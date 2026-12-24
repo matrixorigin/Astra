@@ -389,6 +389,7 @@ pub(crate) async fn post_tool_result_handler(
             target_lookup_ms,
             dispatch_delivery_ms,
             delivery_route = receipt["delivery_route"].as_str(),
+            ledger_enqueued = receipt["ledger_enqueued"].as_bool(),
             "edge tool result callback recorded"
         ),
         Err((status, Json(error))) => tracing::warn!(
@@ -4094,7 +4095,7 @@ mod edge_callback_insert_tests {
 
             let logs = std::fs::read_to_string(log.path()).unwrap();
             assert!(logs.contains("client_reported_ms=12"), "{logs}");
-            assert!(!logs.contains("executor_ms="));
+            assert!(logs.contains("ledger_enqueued=false"), "{logs}");
             assert_eq!(logs.contains("not_executed"), rejected);
             assert!(logs.contains("durable_dispatch"));
             assert!(!logs.contains("tool output"));
@@ -4966,7 +4967,7 @@ mod edge_callback_insert_tests {
             assert!(logs.contains("target_lookup_ms="), "{logs}");
             assert!(logs.contains("dispatch_delivery_ms="), "{logs}");
             assert!(logs.contains(&format!("http_status={}", status.as_u16())));
-            assert!(!logs.contains("lost acknowledgement"));
+            assert!(!logs.contains("ledger_enqueued="), "{logs}");
             assert_eq!(error.0, status);
             assert_eq!(error.1.0.error_code.as_deref(), code);
             assert!(state.edge_callback_ledger.lock().await.is_empty());
@@ -5115,7 +5116,7 @@ mod edge_callback_insert_tests {
         assert!(state.edge_callback_ledger.lock().await.is_empty());
     }
 
-    #[tokio::test(flavor = "current_thread")]
+    #[tokio::test(start_paused = true)]
     async fn local_callback_replay_remains_idempotent_during_consumption_and_after_terminal() {
         for divergent in [false, true] {
             let lifecycle = Arc::new(
@@ -5180,6 +5181,15 @@ mod edge_callback_insert_tests {
             tokio::time::timeout(Duration::from_secs(5), entered.notified())
                 .await
                 .expect("first request reaches dispatch");
+            let waiting = astra_turn_core::cloud_tool_delivery::receive_expected_tool_receipt(
+                &state.edge_callback_ledger,
+                &key,
+                astra_turn_core::edge_ledger::ToolReceiptWait::DispatchOwner("edge-a"),
+                Duration::from_secs(10),
+                None,
+            );
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
             let winner = post_tool_result_handler(
                 Extension(RequestTrace {
                     request_id: "winner".into(),
@@ -5191,13 +5201,15 @@ mod edge_callback_insert_tests {
             .await
             .expect("winning local result");
             assert_eq!(winner.0["delivery_route"], "same_pod_ledger");
-            let consumed = astra_turn_core::edge_ledger::take_ledger_entry(
-                &state.edge_callback_ledger,
-                &key,
+            let start = tokio::time::Instant::now();
+            let (consumed, cancelled) = waiting.await;
+            assert_eq!(
+                start.elapsed(),
                 Duration::ZERO,
-            )
-            .await
-            .unwrap();
+                "callback must interrupt backoff"
+            );
+            assert!(!cancelled);
+            let consumed = consumed.unwrap();
             let safe = consumed["body"]["output"].as_str().unwrap();
             assert_eq!(safe.matches("tail ").count(), 15_000);
             assert!(!safe.contains("://@"));

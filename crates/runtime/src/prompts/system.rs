@@ -676,12 +676,12 @@ pub(crate) fn tool_conditional_section(tool_names: &[&str]) -> String {
         body.push_str(concat!(
             "- Preserve user-assigned model/task pairs and verbatim output constraints. Put exact text alone on a line. Brevity needs no token cap. Use runtime model/status receipts, not child self-report. ",
             astra_tools::agent_parent_scope_guidance!(),
-            " Match requested depth. Built-in explore/code-review have no shell. Give same-executor children accessible source ranges and revisions. Verify the base and share relevant hunks. Keep review conclusions independent. Check counterevidence. Avoid polling.\n",
+            " Match requested depth. Prefer read-only profiles when sufficient. Built-in explore/code-review have no shell. Give same-executor children accessible source ranges and revisions. Verify the base and share hunks. Keep review conclusions independent. Check counterevidence. Avoid polling.\n",
         ));
     }
     if agent_visible {
         body.push_str(
-            "- Delegate when the user asks for a child using defaults or a known selector. If inputs are ready and all required arguments fit the visible schema, the first native call is `agent(action=\"spawn\", ...)`. Share evidence a child cannot access via `attach_result` (prior batch tool name or call:<id>, 16 KiB preview). Omit `requested_model_policy` for profile/parent defaults. Use it for an Astra Offering override, or use the exact provider tool/model from the current provider directory. Use `model_catalog` only for unknown Astra Offerings; never inspect credentials or silently substitute a requested provider/model. Task text is not a control.\n",
+            "- Delegate when the user asks for a child using defaults or a known selector. If inputs are ready and all required arguments fit the visible schema, the first native call is `agent(action=\"spawn\", ...)`. Share prior results via `attach_result` (last batch, tool name or call:<id>, 1–4 sharing 16 KiB). Omit `requested_model_policy` for profile/parent defaults. Use it for an Astra Offering override, or use the exact provider tool/model from the current provider directory. Use `model_catalog` only for unknown Astra Offerings; never inspect credentials or silently substitute a requested provider/model. Task text is not a control.\n",
         );
         body.push_str(
             "- If blocked, send launch/reply and `agent(action=\"wait\")` together. Wait takes no agent_id. Otherwise do independent requested work. `send_message` requires `to` (parent or ID) and `message`. Ask via message_type=question. Reply with `message_type=answer` and the incoming `request_id`. Final prose is not a coordination message. Verify stops from outcomes. Resume completed provider collaborators via spawn+exact collaborator_id. Ask once on typed model selection. Never guess. Pending is not failure.\n",

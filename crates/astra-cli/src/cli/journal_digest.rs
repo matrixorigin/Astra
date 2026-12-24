@@ -181,6 +181,8 @@ pub struct Aggregates {
     pub subrun_total_duration_ms: u64,
     pub observed_child_tool_requests: u64,
     pub observed_child_llm_rounds: u64,
+    /// Effective failures in retained child rounds, deduplicated by invocation when known.
+    pub observed_child_tool_failures: u64,
     /// Known root terminal usage plus observed child rounds. This is a mixed,
     /// potentially partial diagnostic total, never an authoritative bill.
     pub inclusive_total_tokens_in: u64,
@@ -2538,6 +2540,8 @@ fn build_digest_with_owners(
     let mut subrun_total_duration_ms = 0u64;
     let mut observed_child_tool_requests = 0u64;
     let mut observed_child_llm_rounds = 0u64;
+    let mut observed_child_tool_failures = 0u64;
+    let mut seen_child_failures = std::collections::HashSet::new();
     let root_terminal_buckets_complete = root_usage.prompt_complete
         && root_usage.completion_complete
         && root_usage.cache_read_complete
@@ -3229,6 +3233,20 @@ fn build_digest_with_owners(
                     subrun_total_tokens_out += ev.tokens_out.unwrap_or(0);
                     subrun_total_duration_ms += ev.duration_ms.unwrap_or(0);
                     observed_child_llm_rounds += 1;
+                    // Error callbacks can repeat these records without an agent scope.
+                    // Attribute outcomes only from the producer's own retained rounds.
+                    for call in ev
+                        .tool_calls
+                        .iter()
+                        .flatten()
+                        .filter(|call| is_effective_failure(call))
+                    {
+                        if super::journal_diff::call_key(ev, call)
+                            .is_none_or(|key| seen_child_failures.insert(key))
+                        {
+                            observed_child_tool_failures += 1;
+                        }
+                    }
                     observed_child_tool_requests += u64::from(ev.tool_calls_returned.unwrap_or(0));
                     if matches!(focus, DigestFocus::All) {
                         let mut round = llm_round_row(ev);
@@ -3454,6 +3472,7 @@ fn build_digest_with_owners(
             subrun_total_duration_ms,
             observed_child_tool_requests,
             observed_child_llm_rounds,
+            observed_child_tool_failures,
             inclusive_total_tokens_in: total_tokens_in + subrun_total_tokens_in,
             inclusive_total_cache_read_tokens: total_cache_read_tokens
                 .saturating_add(subrun_total_cache_read_tokens),
@@ -3602,7 +3621,7 @@ pub fn print_text(d: &JournalDigest) {
         a.error_event_count
     );
     stdout_println!(
-        "  known_tokens_in={} known_tokens_out={} duration_ms={} tool_calls={} fresh={} noop_or_cached={} tool_failures={} tool_outcomes_unknown={}",
+        "  known_tokens_in={} known_tokens_out={} duration_ms={} root_tool_calls={} fresh={} noop_or_cached={} root_tool_failures={} root_tool_outcomes_unknown={}",
         a.total_tokens_in.to_string().magenta(),
         a.total_tokens_out.to_string().magenta(),
         a.total_duration_ms,
@@ -3633,6 +3652,13 @@ pub fn print_text(d: &JournalDigest) {
         a.observed_root_llm_rounds,
         a.observed_child_llm_rounds,
     );
+    if a.observed_child_llm_rounds > 0 {
+        stdout_println!(
+            "  observed tool failures: root={} children={} (retained child rounds only)",
+            a.observed_root_tool_failures,
+            a.observed_child_tool_failures,
+        );
+    }
     stdout_println!(
         "  observed_model_tool_requests: root={} children={} (not execution counts) superseded_root={}{}",
         a.observed_root_tool_requests,
@@ -3882,13 +3908,16 @@ pub fn print_text(d: &JournalDigest) {
         }
     }
     if !d.other_errors.is_empty() {
-        stdout_println!(
-            "\n  {} {}",
-            "other_errors:".red(),
-            d.other_errors.len().to_string().magenta()
-        );
+        stdout_println!("\n  {}", "Error observations (may overlap)".red());
         for e in &d.other_errors {
-            stdout_println!("    {} {}", e.ts.as_str().dim(), e.detail);
+            if e.kind == "tool_error_observations_omitted" {
+                stdout_println!(
+                    "    … {} earlier tool error observations omitted",
+                    e.detail["omitted"]
+                );
+            } else {
+                stdout_println!("    {} {}", e.ts.as_str().dim(), e.detail);
+            }
         }
     }
 }
@@ -4423,7 +4452,7 @@ mod tests {
                 r#"{"type":"llm_round","ts":"2026-01-01T00:00:00Z","session_id":"S","producer_scope":{"run_id":"child-one","parent_run_id":"root-run","agent_id":"agent-one","local_turn":2},"round":0,"tokens_in":10,"tokens_out":2,"duration_ms":30,"tool_calls_returned":1,"metadata":{"source":"child_agent"}}"#,
                 "\n",
                 // Canonical child event: root turn absent and local turn typed in producer_scope.
-                r#"{"type":"llm_round","ts":"2026-01-01T00:00:01Z","session_id":"S","producer_scope":{"run_id":"child-new","parent_run_id":"root-run","agent_id":"agent-new","local_turn":3},"round":1,"tokens_in":20,"tokens_out":3,"duration_ms":40,"tool_calls_returned":2,"metadata":{"source":"child_agent"}}"#,
+                r#"{"type":"llm_round","ts":"2026-01-01T00:00:01Z","session_id":"S","producer_scope":{"run_id":"child-new","parent_run_id":"root-run","agent_id":"agent-new","local_turn":3},"round":1,"tokens_in":20,"tokens_out":3,"duration_ms":40,"tool_calls_returned":2,"tool_calls":[{"name":"bash","ok":false,"ms":7,"disposition":"executed"},{"name":"read_file","ok":false,"ms":1,"disposition":"unknown"}],"metadata":{"source":"child_agent"}}"#,
                 "\n",
                 r#"{"type":"llm_round","ts":"2026-01-01T00:00:02Z","session_id":"S","turn":2,"round":0,"producer_scope":{"run_id":"root-run"},"metadata":{"source":"agentic_loop"}}"#,
                 "\n",
@@ -4448,6 +4477,11 @@ mod tests {
         assert_eq!(digest.aggregates.subrun_total_tokens_out, 5);
         assert_eq!(digest.aggregates.subrun_total_duration_ms, 70);
         assert_eq!(digest.aggregates.observed_child_tool_requests, 3);
+        let summary = build_digest(sid, DigestFocus::Summary).unwrap();
+        for view in [&digest, &summary] {
+            assert_eq!(view.aggregates.observed_root_tool_failures, 0);
+            assert_eq!(view.aggregates.observed_child_tool_failures, 1);
+        }
         assert_eq!(digest.aggregates.inclusive_total_tokens_in, 130);
         assert_eq!(digest.aggregates.inclusive_total_tokens_out, 15);
         assert_eq!(

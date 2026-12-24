@@ -326,16 +326,19 @@ including partial work and failures.
 
 ### Sharing a result with a child
 
-An internal `agent` spawn can share one displayed tool result from the
-parent's immediately preceding batch. Set `attach_result` to a unique tool
-name, or use `call:<id>` to select one of several calls to the same tool.
+An internal `agent` spawn can share displayed results from the parent's
+immediately preceding batch. Set `attach_result` to a unique tool name,
+`call:<id>`, or an ordered list of up to four selectors. For example,
+`["call:a", "call:b"]` selects two results even when the tool names match.
+Each selection must resolve to a distinct result or the entire spawn is rejected.
 For example, a parent with shell access can share a focused diff with two
 read-only reviewers. Include the revisions in the brief. Cached remote
 branches and recent commit titles are hints and may be stale.
 
 Admission verifies the current run and source before delegation. The original
 provider call stays intact for replay. The child receives up to 16 KiB of
-untrusted text including the original advisories. A long result keeps both
+untrusted text split equally across results, including their original
+advisories. A long result keeps both
 ends with an explicit gap. A preview cannot prove absence. Empty, ambiguous
 or foreign results are rejected, as are attachments to external collaborators.
 The child gains no access to the parent's history, artifacts or shell.

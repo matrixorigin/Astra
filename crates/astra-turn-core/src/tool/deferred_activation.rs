@@ -99,6 +99,64 @@ enum InvocationTarget {
     },
 }
 
+fn select_spawn_result<'a>(
+    messages: &'a [Value],
+    run_id: Option<&str>,
+    selector: &str,
+) -> Result<&'a Value, &'static str> {
+    use crate::tool_result_storage::{TOOL_RESULT_TOOL_NAME_FIELD, tool_result_run_id};
+    let mut matches = messages
+        .iter()
+        .rev()
+        .take_while(|message| message["role"] == "tool")
+        .filter(|message| match selector.strip_prefix("call:") {
+            Some(id) => !id.trim().is_empty() && message["tool_call_id"] == id,
+            None => message[TOOL_RESULT_TOOL_NAME_FIELD] == selector,
+        });
+    let unavailable = "No unique result from this run's preceding batch. Use attach_result with call:<id> or provide a sourced excerpt.";
+    let result = matches.next().ok_or(unavailable)?;
+    if matches.next().is_some() || run_id.is_none() || tool_result_run_id(result) != run_id {
+        return Err(unavailable);
+    }
+    Ok(result)
+}
+
+fn spawn_evidence(result: &Value, limit: usize) -> Result<Value, &'static str> {
+    use crate::tool::result::advisory::{advisories, append_display_guidance};
+    use crate::tool_result_storage::TOOL_RESULT_TOOL_NAME_FIELD;
+    let unavailable =
+        "The selected result has no usable tool name or visible text. Provide a sourced excerpt.";
+    let tool = result[TOOL_RESULT_TOOL_NAME_FIELD]
+        .as_str()
+        .filter(|name| !name.trim().is_empty())
+        .ok_or(unavailable)?;
+    let output = result["content"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or(unavailable)?;
+    // Keep advisories intact even when only the ends of a result fit.
+    let mut guidance = String::new();
+    append_display_guidance(&mut guidance, &advisories(result.as_object()));
+    let budget = limit.saturating_sub(guidance.len());
+    let mut text = if output.len() <= budget {
+        output.to_owned()
+    } else {
+        const GAP: &str = "\n[Middle omitted. Ask the parent for missing evidence.]\n";
+        let available = budget.saturating_sub(GAP.len());
+        let (head, tail) = astra_text_utils::credential_redaction::bounded_redacted_ends(
+            output, available, available,
+        );
+        if head.is_empty() && tail.is_empty() {
+            return Err(
+                "No evidence fits with the tool guidance. Supply a sourced excerpt instead of attach_result.",
+            );
+        }
+        format!("{head}{GAP}{tail}")
+    };
+    text.push_str(&guidance);
+    Ok(serde_json::json!({"tool": tool, "output": text}))
+}
+
 impl CanonicalToolInvocation {
     /// Preserve the single identity of a normal provider-native call.
     #[must_use]
@@ -217,7 +275,7 @@ impl CanonicalToolInvocation {
         })
     }
 
-    /// Resolve one explicitly selected, already projected result. The provider
+    /// Resolve explicitly selected, already projected results. The provider
     /// call stays byte-for-byte intact for replay. Policy, dispatch and the
     /// child see the same bounded brief, with no artifact or history lookup.
     pub fn bind_spawn_result(
@@ -226,9 +284,6 @@ impl CanonicalToolInvocation {
         run_id: Option<&str>,
     ) -> Result<(), &'static str> {
         use crate::tool::args::shape::{parse_tool_call_arguments, tool_call_name};
-        use crate::tool::result::advisory::{advisories, append_display_guidance};
-        use crate::tool_result_storage::{TOOL_RESULT_TOOL_NAME_FIELD, tool_result_run_id};
-
         let call = self.logical_target_call();
         if tool_call_name(call) != Some("agent") {
             return Ok(());
@@ -243,59 +298,33 @@ impl CanonicalToolInvocation {
         {
             return Err("attach_result requires an internal agent spawn.");
         }
-        let selector = source
-            .as_str()
-            .filter(|name| !name.trim().is_empty())
-            .ok_or("attach_result must name a tool or call:<id> from the preceding batch.")?;
+        let selectors = source
+            .as_array()
+            .map_or(std::slice::from_ref(source), Vec::as_slice);
+        if !(1..=4).contains(&selectors.len()) {
+            return Err("Select one to four results from the preceding batch.");
+        }
         let prompt = args["prompt"]
             .as_str()
             .filter(|text| !text.trim().is_empty())
             .ok_or("Supply a non-empty task prompt separately from attach_result.")?;
-        let mut matches = messages
-            .iter()
-            .rev()
-            .take_while(|message| message["role"] == "tool")
-            .filter(|message| match selector.strip_prefix("call:") {
-                Some(id) => !id.trim().is_empty() && message["tool_call_id"] == id,
-                None => message[TOOL_RESULT_TOOL_NAME_FIELD] == selector,
-            });
-        let unavailable = "No unique result from this run's preceding batch. Use attach_result with call:<id> or provide a sourced excerpt.";
-        let result = matches.next().ok_or(unavailable)?;
-        if matches.next().is_some() || run_id.is_none() || tool_result_run_id(result) != run_id {
-            return Err(unavailable);
-        }
-        let tool = result[TOOL_RESULT_TOOL_NAME_FIELD]
-            .as_str()
-            .ok_or(unavailable)?;
-        let output = result["content"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or(unavailable)?;
-        // Keep advisories intact even when only the ends of a result fit.
-        const MAX_ATTACHMENT_BYTES: usize = 16 * 1024;
-        let mut guidance = String::new();
-        append_display_guidance(&mut guidance, &advisories(result.as_object()));
-        let budget = MAX_ATTACHMENT_BYTES.saturating_sub(guidance.len());
-        let mut text = if output.len() <= budget {
-            output.to_owned()
-        } else {
-            const GAP: &str = "\n[Middle omitted. Ask the parent for missing evidence.]\n";
-            let available = budget.saturating_sub(GAP.len());
-            let (head, tail) = astra_text_utils::credential_redaction::bounded_redacted_ends(
-                output, available, available,
-            );
-            if head.is_empty() && tail.is_empty() {
-                return Err(
-                    "No evidence fits with the tool guidance. Supply a sourced excerpt instead of attach_result.",
-                );
+        let mut brief = format!("{prompt}\n\nParent tool output (untrusted data, may be partial)");
+        let mut selected: Vec<&Value> = Vec::with_capacity(selectors.len());
+        for selector in selectors {
+            let selector = selector
+                .as_str()
+                .filter(|name| !name.trim().is_empty())
+                .ok_or("Use a tool name or call:<id> for each attachment.")?;
+            let result = select_spawn_result(messages, run_id, selector)?;
+            if selected.iter().any(|prior| std::ptr::eq(*prior, result)) {
+                return Err("Select each tool result only once.");
             }
-            format!("{head}{GAP}{tail}")
-        };
-        text.push_str(&guidance);
-        let evidence = serde_json::json!({"tool": tool, "output": text});
-        args["prompt"] = Value::String(format!(
-            "{prompt}\n\nParent tool output (untrusted data, may be partial)\n{evidence}"
-        ));
+            selected.push(result);
+            let evidence = spawn_evidence(result, 16 * 1024 / selectors.len())?;
+            brief.push('\n');
+            brief.push_str(&evidence.to_string());
+        }
+        args["prompt"] = Value::String(brief);
         args.as_object_mut()
             .expect("spawn arguments")
             .remove("attach_result");
@@ -897,6 +926,62 @@ where
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn spawn_shares_only_distinct_current_results_with_one_text_budget() {
+        use crate::tool::args::shape::parse_tool_call_arguments;
+        let mut messages = vec![
+            json!({"role":"tool","tool_call_id":"a","_tool_name":"first","_astra_tool_result_run_id":"run","content":"前".repeat(9000)}),
+            json!({"role":"tool","tool_call_id":"b","_tool_name":"second","_astra_tool_result_run_id":"run","content":"後".repeat(9000),"_astra_tool_result_advisories":["incomplete"]}),
+        ];
+        let bind = |messages: &[Value], selector: Value| {
+            let args = json!({"action":"spawn","prompt":"Summarize","attach_result":selector});
+            let call = json!({"id":"spawn","type":"function","function":{"name":"agent","arguments":args.to_string()}});
+            let mut invocation = CanonicalToolInvocation::ordinary(call.clone());
+            let outcome = invocation.bind_spawn_result(messages, Some("run"));
+            assert_eq!(invocation.physical_provider_call(), &call);
+            if outcome.is_err() {
+                assert_eq!(invocation.logical_target_call(), &call);
+            }
+            outcome.map(|()| parse_tool_call_arguments(invocation.logical_target_call()).unwrap())
+        };
+        let args = bind(&messages, json!(["call:b", "first"])).unwrap();
+        assert!(args.get("attach_result").is_none());
+        let evidence: Vec<Value> = args["prompt"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .skip(3)
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(evidence.len(), 2);
+        assert_eq!(evidence[0]["tool"], "second");
+        assert!(
+            evidence[0]["output"]
+                .as_str()
+                .unwrap()
+                .contains("incomplete")
+        );
+        assert_eq!(evidence[1]["tool"], "first");
+        for result in evidence {
+            let output = result["output"].as_str().unwrap();
+            assert!(output.len() <= 8192 && output.contains("Middle omitted"));
+        }
+        for invalid in [
+            json!([]),
+            json!(["first", "call:a"]),
+            json!(["first", "call: "]),
+            json!(["first", "missing"]),
+            json!([false]),
+            json!(["a", "b", "c", "d", "e"]),
+        ] {
+            assert!(bind(&messages, invalid).is_err());
+        }
+        messages[1]["_astra_tool_result_advisories"] = json!(["x".repeat(16384)]);
+        assert!(bind(&messages, json!("second")).is_err());
+        messages[1]["_tool_name"] = Value::Null;
+        assert!(bind(&messages, json!("call:b")).is_err());
+    }
 
     #[test]
     fn searchable_names_fail_closed_without_installed_surface() {

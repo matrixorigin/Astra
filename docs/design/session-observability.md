@@ -288,6 +288,11 @@ work. These counts reuse the same deduplicated observations as the tool
 request totals. A partial journal can undercount work. Tool proposals do
 not establish execution and parallel child durations can overlap.
 
+The digest reports `observed_child_tool_failures` from retained child
+rounds separately from root failures. It counts each known invocation once
+and excludes duplicate callback reports. Missing rounds can undercount
+failures. An error sample or an omission marker is not a failure count.
+
 An internal child reports completed loop iterations in its termination
 receipt when available. A replaced producer cannot contribute its count
 to a different committed run generation or event position. Retries within
