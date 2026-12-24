@@ -783,8 +783,8 @@ async fn apply_core_schema_migration_step(
             for column in &columns {
                 validate_schema_identifier(column, "matrixone index column")?;
             }
-            let mut actual = existing_index_columns(pool, database, table, index).await?;
-            if actual.is_empty() {
+            let mut actual = existing_index(pool, database, table, index).await?;
+            if actual.is_none() {
                 lease.ensure_owned().await?;
                 query(sqlx::AssertSqlSafe(format!(
                     "ALTER TABLE `{table}` ADD INDEX `{index}` (`{}`)",
@@ -792,11 +792,14 @@ async fn apply_core_schema_migration_step(
                 )))
                 .execute(pool)
                 .await?;
-                actual = existing_index_columns(pool, database, table, index).await?;
+                actual = existing_index(pool, database, table, index).await?;
             }
-            if actual != columns {
+            if !actual
+                .as_ref()
+                .is_some_and(|shape| shape.non_unique && shape.columns == columns)
+            {
                 return Err(sqlx::Error::Protocol(format!(
-                    "incompatible migration index {table}.{index}: expected {columns:?}, found {actual:?}"
+                    "incompatible migration index {table}.{index}: expected non-unique {columns:?}, found {actual:?}"
                 )));
             }
         }
@@ -2475,7 +2478,10 @@ async fn verify_work_canonical_schema(
         ),
     ];
     for &(table, index, expected) in required_indexes {
-        let observed = existing_index_columns(pool, database, table, index).await?;
+        let observed = existing_index(pool, database, table, index)
+            .await?
+            .map(|index| index.columns)
+            .unwrap_or_default();
         if !observed
             .iter()
             .map(String::as_str)
@@ -2585,7 +2591,10 @@ async fn verify_agent_runs_canonical_schema(
     ];
     let mut index_mismatches = Vec::new();
     for &(name, expected_columns) in expected_indexes {
-        let observed = existing_index_columns(pool, database, AGENT_RUNS_TABLE, name).await?;
+        let observed = existing_index(pool, database, AGENT_RUNS_TABLE, name)
+            .await?
+            .map(|index| index.columns)
+            .unwrap_or_default();
         if !observed
             .iter()
             .map(String::as_str)
@@ -2939,33 +2948,7 @@ async fn verify_inference_provider_attempt_schema_contract(
     .bind(table)
     .fetch_all(pool)
     .await?;
-    let mut indexes = BTreeMap::<String, ObservedIndexShape>::new();
-    for row in index_rows {
-        let name: String = row.try_get("INDEX_NAME")?;
-        let non_unique = match row.try_get::<i64, _>("NON_UNIQUE")? {
-            0 => false,
-            1 => true,
-            value => {
-                return Err(sqlx::Error::Protocol(format!(
-                    "schema constraint {table}.{name} has invalid NON_UNIQUE value {value}"
-                )));
-            }
-        };
-        let column: String = row.try_get("COLUMN_NAME")?;
-        let index = indexes
-            .entry(name.clone())
-            .or_insert_with(|| ObservedIndexShape {
-                columns: Vec::new(),
-                non_unique,
-            });
-        if index.non_unique != non_unique {
-            return Err(sqlx::Error::Protocol(format!(
-                "schema constraint {table}.{name} reports inconsistent uniqueness"
-            )));
-        }
-        index.columns.push(column);
-    }
-
+    let indexes = observed_indexes(table, index_rows)?;
     let reasons = inference_provider_attempt_schema_mismatches(&columns, &indexes);
     if reasons.is_empty() {
         return Ok(());
@@ -3114,18 +3097,52 @@ async fn fail_if_varchar_columns_shorter_than(
     )))
 }
 
-async fn existing_index_columns(
+fn observed_indexes(
+    table: &str,
+    index_rows: Vec<sqlx::mysql::MySqlRow>,
+) -> Result<BTreeMap<String, ObservedIndexShape>, sqlx::Error> {
+    let mut indexes = BTreeMap::<String, ObservedIndexShape>::new();
+    for row in index_rows {
+        let name: String = row.try_get("INDEX_NAME")?;
+        let non_unique = match row.try_get::<i64, _>("NON_UNIQUE")? {
+            0 => false,
+            1 => true,
+            value => {
+                return Err(sqlx::Error::Protocol(format!(
+                    "schema constraint {table}.{name} has invalid NON_UNIQUE value {value}"
+                )));
+            }
+        };
+        let column: String = row.try_get("COLUMN_NAME")?;
+        let index = indexes
+            .entry(name.clone())
+            .or_insert_with(|| ObservedIndexShape {
+                columns: Vec::new(),
+                non_unique,
+            });
+        if index.non_unique != non_unique {
+            return Err(sqlx::Error::Protocol(format!(
+                "schema constraint {table}.{name} reports inconsistent uniqueness"
+            )));
+        }
+        index.columns.push(column);
+    }
+
+    Ok(indexes)
+}
+
+async fn existing_index(
     pool: &sqlx::Pool<MySql>,
     database: &str,
     table: &str,
     index: &str,
-) -> Result<Vec<String>, sqlx::Error> {
+) -> Result<Option<ObservedIndexShape>, sqlx::Error> {
     validate_schema_identifier(database, "matrixone database")?;
     validate_schema_identifier(table, "matrixone table")?;
     validate_schema_identifier(index, "matrixone index")?;
 
     let rows = query(
-        "SELECT COLUMN_NAME FROM information_schema.STATISTICS \
+        "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME FROM information_schema.STATISTICS \
          WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = ? \
          ORDER BY SEQ_IN_INDEX",
     )
@@ -3134,9 +3151,7 @@ async fn existing_index_columns(
     .bind(index)
     .fetch_all(pool)
     .await?;
-    rows.into_iter()
-        .map(|row| row.try_get::<String, _>("COLUMN_NAME"))
-        .collect::<Result<Vec<_>, _>>()
+    Ok(observed_indexes(table, rows)?.remove(index))
 }
 
 fn ensure_index_shape(

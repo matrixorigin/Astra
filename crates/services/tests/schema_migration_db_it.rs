@@ -295,14 +295,34 @@ async fn interrupted_upgrade_resumes_after_its_change_committed() {
 #[tokio::test]
 #[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
 async fn concurrent_starts_apply_a_migration_once() {
+    // Separate processes cannot serialize on CORE_SCHEMA_INIT_LOCK.
+    const CHILD_DB: &str = "ASTRA_MIGRATION_CONCURRENCY_TEST_DB";
+    if let Ok(database) = std::env::var(CHILD_DB) {
+        let mut settings = common::require_db_it_env();
+        assert!(database.starts_with("astra_migration_it_concurrent_"));
+        settings.database = database;
+        ensure_core_schema_with_migrations(&settings, &bootstrap_catalog(), chain(), true)
+            .await
+            .unwrap();
+        return;
+    }
     let db = previous_release_database("concurrent", true).await;
-    let catalog = bootstrap_catalog();
-    let (first, second) = tokio::join!(
-        ensure_core_schema_with_migrations(&db.settings, &catalog, chain(), true),
-        ensure_core_schema_with_migrations(&db.settings, &catalog, chain(), true),
-    );
-    first.expect("first start");
-    second.expect("second start");
+    let start = || {
+        tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "concurrent_starts_apply_a_migration_once",
+            ])
+            .env(CHILD_DB, &db.settings.database)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let mut first = start();
+    let mut second = start();
+    let (first, second) = tokio::join!(first.wait(), second.wait());
+    assert!(first.unwrap().success() && second.unwrap().success());
     assert_eq!(contract(&db).await, CORE_SCHEMA_CONTRACT_VERSION);
     assert_eq!(ledger(&db).await.len(), 1);
     assert!(has_column(&db).await);
@@ -603,5 +623,39 @@ async fn same_name_does_not_certify_column_or_index_shape() {
     );
     assert_eq!(contract(&db).await, TEST_BASELINE);
     assert!(ledger(&db).await.is_empty());
+    drop_database(db).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
+async fn same_columns_cannot_hide_an_unexpected_unique_constraint() {
+    let db = previous_release_database("unique", false).await;
+    for sql in [
+        "ALTER TABLE user_llm_models DROP INDEX idx_user_llm_models_default",
+        "ALTER TABLE user_llm_models ADD UNIQUE INDEX idx_user_llm_models_default (user_id,is_default,is_active)",
+    ] {
+        sqlx::query(sql).execute(&db.pool).await.unwrap();
+    }
+    let migrations = [CoreSchemaMigration {
+        steps: &[MigrationStep::AddIndex {
+            table: TABLE,
+            index: RESTORED_INDEX,
+            columns: "user_id,is_default,is_active",
+        }],
+        ..RESTORE_COLUMN
+    }];
+    let plan = MigrationChain {
+        baseline: TEST_BASELINE,
+        migrations: &migrations,
+    };
+    let error = ensure_core_schema_with_migrations(&db.settings, &bootstrap_catalog(), plan, true)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("incompatible migration index"),
+        "{error}"
+    );
+    assert!(ledger(&db).await.is_empty());
+    assert_eq!(contract(&db).await, TEST_BASELINE);
     drop_database(db).await;
 }

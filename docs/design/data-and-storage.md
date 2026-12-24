@@ -269,7 +269,7 @@ Under the existing database lease, startup reads the completion marker and:
 
 Each migration step runs as its own statement. Before reusing an existing
 column, bootstrap checks its catalog type, nullability and absence of a default.
-A secondary index must match the declared column order. A custom SQL step must
+An index added with `AddIndex` must be non-unique and match the declared column order. A custom SQL step must
 be safe to repeat after an interrupted attempt.
 
 Before each migration mutation, the owner checks the heartbeat task and the
