@@ -287,10 +287,20 @@ The next owner probes for committed changes before retrying. The database
 accepts a migration ledger row only from a valid holder.
 
 At startup, including a current-version restart, bootstrap checks recorded
-versions and checksums against the binary. A fresh install can have no ledger.
+versions and checksums against the binary. The current published manifest
+must match every canonical table name, owner and DDL hash. Physical runtime
+column and index checks are separate. A fresh install can have no ledger.
+Once a published upgrade is recorded, later published upgrades must form a
+continuous history. An empty ledger alone cannot distinguish a fresh install
+from a database whose entire migration history was removed.
 Before an upgrade, bootstrap checks the published table manifest against the
 database. Missing tables block startup unless the upgrade explicitly retires
-them. During an upgrade only a contiguous completed prefix of the pending migrations
+them. Before executing any step, bootstrap rejects a table retirement if the
+target still uses that table or if neither the source manifest nor an earlier
+creation in the upgrade establishes ownership. The target manifest and executed
+DDL come from the same ordered declarations.
+
+During an upgrade only a contiguous completed prefix of the pending migrations
 can be skipped. Bootstrap publishes the target version, generated manifest and
 completion time together after all declarations and shape checks succeed.
 Failure before publication leaves the previous version in place. Restart with

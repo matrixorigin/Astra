@@ -241,12 +241,82 @@ async fn drop_database(db: TestDatabase) {
 
 #[tokio::test]
 #[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
+async fn current_schema_checks_published_declarations_and_required_columns() {
+    let db = fresh_database("current").await;
+    let mut original = String::new();
+    edit_manifest(&db, |tables| {
+        let table = tables.iter_mut().find(|t| t.name == "auth_users").unwrap();
+        original = std::mem::replace(&mut table.ddl_sha256, "a".repeat(64));
+    })
+    .await;
+    let error = ensure_core_schema(&db.settings, &bootstrap_catalog())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("auth_users"), "{error}");
+    edit_manifest(&db, |tables| {
+        tables
+            .iter_mut()
+            .find(|t| t.name == "auth_users")
+            .unwrap()
+            .ddl_sha256 = original;
+    })
+    .await;
+    sqlx::query("ALTER TABLE auth_users DROP COLUMN password_hash")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let error = ensure_core_schema(&db.settings, &bootstrap_catalog())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("password_hash"), "{error}");
+    drop_database(db).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
 async fn upgrade_in_place_keeps_sessions_and_matches_fresh_schema() {
     let fresh = fresh_database("fresh").await;
     let old = previous_release_database("old", true).await;
     let session_id = format!("migration-{}", uuid::Uuid::new_v4().simple());
     insert_session(&old, &session_id).await;
 
+    for (steps, reason) in [
+        (
+            &[MigrationStep::DropTable {
+                table: "agent_sessions",
+            }][..],
+            "active",
+        ),
+        (
+            &[MigrationStep::DropTable {
+                table: "AGENT_SESSIONS",
+            }][..],
+            "active",
+        ),
+        (
+            &[MigrationStep::DropTable { table: "other_app" }][..],
+            "unowned",
+        ),
+    ] {
+        let migrations = [CoreSchemaMigration {
+            steps,
+            ..RESTORE_COLUMN
+        }];
+        let plan = MigrationChain {
+            baseline: TEST_BASELINE,
+            migrations: &migrations,
+        };
+        let err =
+            ensure_core_schema_with_migrations(&old.settings, &bootstrap_catalog(), plan, true)
+                .await
+                .unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("cannot retire {reason}")),
+            "{err}"
+        );
+        assert!(session_events(&old, &session_id).await.is_some());
+        assert!(!table_present(&old, "astra_schema_migrations").await);
+    }
     // Missing published data blocks the upgrade before any column rewrite.
     sqlx::query("ALTER TABLE agent_sessions RENAME TO retained_sessions")
         .execute(&old.pool)
@@ -607,8 +677,9 @@ async fn lease_takeover_stops_the_next_step_and_ledger_write() {
     for steps in [
         &[
             TAKEOVER,
-            MigrationStep::DropTable {
-                table: "agent_bindings",
+            MigrationStep::DropColumn {
+                table: TABLE,
+                column: COLUMN,
             },
         ][..],
         &[TAKEOVER][..],
@@ -627,7 +698,7 @@ async fn lease_takeover_stops_the_next_step_and_ledger_write() {
                 .await
                 .unwrap_err();
         assert!(error.to_string().contains("lost its lease"), "{error}");
-        assert!(table_present(&db, "agent_bindings").await);
+        assert!(has_column(&db).await);
         assert!(ledger(&db).await.is_empty());
         assert_eq!(contract(&db).await, TEST_BASELINE);
         drop_database(db).await;
@@ -804,6 +875,18 @@ async fn skipped_release_creates_the_table_before_later_index_migration() {
             if version == TEST_BASELINE { 2 } else { 1 }
         );
         assert_eq!(contract(&db).await, CORE_SCHEMA_CONTRACT_VERSION);
+        if version == MIDDLE {
+            // A fresh middle release never executed the first migration.
+            // Replay after the second ledger write and restart after publication.
+            set_contract(&db, MIDDLE).await;
+            for _ in 0..2 {
+                ensure_core_schema_with_migrations(&db.settings, &bootstrap_catalog(), plan, false)
+                    .await
+                    .unwrap();
+                assert_eq!(contract(&db).await, CORE_SCHEMA_CONTRACT_VERSION);
+                assert_eq!(ledger(&db).await.len(), 1);
+            }
+        }
         drop_database(db).await;
     }
 }

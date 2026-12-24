@@ -244,6 +244,37 @@ impl<'a> MigrationChain<'a> {
         ))
     }
 
+    // A fresh install at any version starts with no ledger. Once upgrades
+    // begin, their records must be contiguous up to the published version.
+    pub(crate) fn verify_published_history(
+        &self,
+        plan: SchemaPlan<'_>,
+        applied: &std::collections::HashSet<String>,
+    ) -> Result<(), String> {
+        let published = match plan {
+            SchemaPlan::Current => self.migrations,
+            SchemaPlan::Upgrade(pending) => {
+                &self.migrations[..self.migrations.len() - pending.len()]
+            }
+            SchemaPlan::Fresh if applied.is_empty() => return Ok(()),
+            SchemaPlan::Fresh => {
+                return Err("migration ledger exists without a published schema".into());
+            }
+        };
+        for migration in published
+            .iter()
+            .skip_while(|m| !applied.contains(m.version))
+        {
+            if !applied.contains(migration.version) {
+                return Err(format!(
+                    "missing published migration {} in core schema ledger",
+                    migration.version
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Check that every migration recorded in the ledger is one this binary
     /// knows, with the definition it ran.
     pub fn verify_ledger(&self, applied: &[(String, String)]) -> Result<(), String> {
@@ -492,6 +523,30 @@ mod tests {
             .verify_ledger(&[("m1".into(), "0".repeat(64))])
             .unwrap_err();
         assert!(edited.contains("changed after it was applied"), "{edited}");
+    }
+
+    #[test]
+    fn ledger_can_start_after_a_fresh_install_but_cannot_skip_a_published_upgrade() {
+        let applied = std::collections::HashSet::from(["m1".to_owned()]);
+        assert!(
+            CHAIN
+                .verify_published_history(SchemaPlan::Current, &applied)
+                .is_err()
+        );
+        assert!(
+            CHAIN
+                .verify_published_history(SchemaPlan::Fresh, &applied)
+                .is_err()
+        );
+        CHAIN
+            .verify_published_history(CHAIN.plan(Some("m1")).unwrap(), &applied)
+            .unwrap();
+        CHAIN
+            .verify_published_history(SchemaPlan::Current, &["m2".to_owned()].into())
+            .unwrap();
+        CHAIN
+            .verify_published_history(SchemaPlan::Current, &Default::default())
+            .unwrap();
     }
 
     #[test]
