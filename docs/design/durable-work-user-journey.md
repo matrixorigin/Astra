@@ -516,8 +516,11 @@ even when no Controller writer lease exists.
   even if the execution completed. Reconnect using the original request ID.
   Replay starts at the beginning. Web keeps the previous preview until
   replayed text replaces it or confirmed completion clears an empty answer.
-  SDK and Web treat malformed JSON data or EOF before `[DONE]` as interrupted
-  observation. Explicit reconnects cancel the previous reader, reset the
+  Malformed answer or diagnostic fields interrupt delivery before clients
+  render them or promote a partial preview to a final answer. Empty text is
+  valid. Unknown event types remain extensible. SDK and Web treat malformed
+  JSON data or EOF before `[DONE]` as interrupted observation.
+  Explicit reconnects cancel the previous reader, reset the
   decoder and retain the admitted root identity.
   The Server filters child text
   before projecting stored deltas. Finite Rust Work HTTP requests, including

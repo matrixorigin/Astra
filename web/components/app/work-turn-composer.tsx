@@ -348,7 +348,7 @@ export function WorkTurnComposer({
     }
     pending.current = null;
     stream.current?.close();
-    if (status === "cancelled" && cancellationOrigin !== "user") {
+    if (status === "delegated" || (status === "cancelled" && cancellationOrigin !== "user")) {
       const root = rootRunId.current;
       if (root) {
         setPromptDrafts(current => Object.fromEntries(Object.entries(current).filter(([key]) => {
@@ -365,7 +365,8 @@ export function WorkTurnComposer({
       setPendingInteraction(null);
       setPromptDrafts({});
     }
-    setState(message ? "disconnected" : "idle");
+    // Delegation ends the root stream while child work and its prompts remain live.
+    setState(status === "delegated" ? "waiting" : message ? "disconnected" : "idle");
     setCanReconnect(false);
     setError(message);
     rootRunId.current = null;
@@ -1355,7 +1356,9 @@ export function WorkTurnComposer({
               : state === "working"
                 ? "Working…"
                 : state === "waiting"
-                  ? "Waiting for a required input or capability"
+                  ? pending.current || pendingInteraction
+                    ? "Waiting for a required input or capability"
+                    : "Execution delegated · Waiting for the delegated work"
                   : "Enter to send · Shift+Enter for a new line"}
           </p>
           <button

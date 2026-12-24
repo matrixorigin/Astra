@@ -1,0 +1,10 @@
+[
+  {"type": "text_delta", "content": null},
+  {"type": "text_done", "full_text": {"bad": 1}},
+  {"type": "warning", "message": []},
+  {"type": "error", "message": {"bad": 1}},
+  {"type": "error", "message": "retry", "action_hints": {}},
+  {"type": "run_error", "message": 1},
+  {"type": "run_finished", "run_id": "root", "owner_generation": 4, "status": "completed", "error": {}},
+  {"type": "turn_complete", "continuation_owner": "server", "assistant_text": []}
+]

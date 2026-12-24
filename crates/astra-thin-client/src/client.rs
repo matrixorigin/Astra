@@ -144,6 +144,33 @@ fn sse_response_events(
 // starts a new window, so active turns have no total duration cap.
 const WORK_STREAM_IDLE: Duration = Duration::from_secs(300);
 
+fn validate_work_payload(event: &serde_json::Value) -> Result<(), ThinClientError> {
+    let optional_text = |key: &str| event[key].is_null() || event[key].is_string();
+    let valid = match event["type"].as_str() {
+        Some("text_delta") => event["content"].is_string(),
+        Some("text_done") => event["full_text"].is_string(),
+        Some("turn_complete") => optional_text("assistant_text"),
+        Some("warning") => event["message"].is_string(),
+        Some("error") => {
+            event["message"].is_string()
+                && (event["action_hints"].is_null()
+                    || event["action_hints"]
+                        .as_array()
+                        .is_some_and(|hints| hints.iter().all(serde_json::Value::is_string)))
+        }
+        Some("run_error" | "run_finished") => ["message", "error", "error_code"]
+            .into_iter()
+            .all(optional_text),
+        _ => true,
+    };
+    if !valid {
+        return Err(ThinClientError::SseParse(
+            "Invalid Work event payload".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn work_stream_progress<T>(
     future: impl std::future::Future<Output = T>,
 ) -> Result<T, ThinClientError> {
@@ -2021,6 +2048,8 @@ impl ThinClient {
                         if event.get("run_id").is_some_and(|id| id != &root) => continue,
                     _ => {}
                 }
+                // Do not promote provisional text when the final frame is damaged.
+                validate_work_payload(&event)?;
                 yield crate::protocol::classify_stream_event(event)?;
             }
         }

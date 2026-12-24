@@ -2784,7 +2784,8 @@ export function decodeWorkTurnStreamEventV2(
   if (containsStructuralField(value, "session_id")) {
     throw new TypeError("work_turn_event exposes an internal session identity");
   }
-  const type = nonEmptyString((value as WireObject).type, "work_turn_event.type");
+  const event = value as WireObject;
+  const type = nonEmptyString(event.type, "work_turn_event.type");
   if (type === "work_turn_started") {
     const object = exactObject(
       value,
@@ -2831,12 +2832,24 @@ export function decodeWorkTurnStreamEventV2(
   if (type === "session_info") {
     throw new TypeError("work_turn_event exposes an internal session event");
   }
-  // These fields go straight to text renderers. Empty strings are valid.
-  const event = value as WireObject;
+  // Validate fields consumed as text before a preview can become the answer.
+  // Unknown observation types remain forward compatible.
   if ((type === "text_delta" && typeof event.content !== "string") ||
       (type === "text_done" && typeof event.full_text !== "string") ||
-      (type === "warning" && typeof event.message !== "string")) {
+      ((type === "warning" || type === "error") && typeof event.message !== "string") ||
+      (type === "turn_complete" && event.assistant_text != null && typeof event.assistant_text !== "string")) {
     throw new TypeError(`Invalid Work ${type} text`);
+  }
+  if (type === "error" && event.action_hints != null &&
+      (!Array.isArray(event.action_hints) || event.action_hints.some(hint => typeof hint !== "string"))) {
+    throw new TypeError("Invalid Work error action hints");
+  }
+  if (type === "run_error" || type === "run_finished") {
+    for (const field of ["message", "error", "error_code"]) {
+      if (event[field] != null && typeof event[field] !== "string") {
+        throw new TypeError(`Invalid Work ${type}.${field}`);
+      }
+    }
   }
   return value as WorkTurnStreamEvent;
 }

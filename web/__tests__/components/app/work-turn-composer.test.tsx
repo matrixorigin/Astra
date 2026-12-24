@@ -1,3 +1,4 @@
+import invalidFrames from "../../../../packages/sdk/src/__tests__/__fixtures__/sse/work-turn-invalid.json";
 import receiptCases from "../../../../packages/sdk/src/__tests__/__fixtures__/sse/work-turn-receipts.json";
 import workProjection from "../../../../packages/sdk/src/__tests__/__fixtures__/sse/work-turn-projection.json";
 const streamHarness = vi.hoisted(() => ({
@@ -1778,6 +1779,30 @@ test.each(["takeover denial", "keep viewing"])("writer-conflict navigation prese
   } finally { rendered.unmount(); fetch.mockRestore(); }
 });
 
+test.each(["root", "child"])("delegation releases only the root interaction: %s", async (producer) => {
+  render(<WorkTurnComposer workId="work-1" branchId="branch-1" attachmentId="attachment-1" />);
+  const input = screen.getByRole("textbox", { name: "Guide this Work" });
+  fireEvent.change(input, { target: { value: "Continue" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
+  const { options, close } = streamHarness.instances[0];
+  act(() => {
+    options.onEvent({ type: "work_turn_started", schema_version: 2, work_id: "work-1",
+      branch_id: "branch-1", run_id: "root", requires_turn_complete: false });
+    options.onEvent({ type: "approval_required", run_id: producer, request_id: "review",
+      tool: "bash", approval_kind: "standard", display_label: "Approve child action" });
+    options.onEvent({ type: "run_finished", run_id: "root", status: "delegated", owner_generation: 1 });
+  });
+  expect(close).toHaveBeenCalledOnce();
+  if (producer === "child") {
+    expect(screen.getByText("Approve child action")).toBeInTheDocument();
+    expect(input).toBeDisabled();
+    await pollInteractions([]);
+  }
+  expect(screen.queryByText("Approve child action")).not.toBeInTheDocument();
+  expect(screen.getByText(/Execution delegated/)).toBeInTheDocument();
+  expect(input).toBeEnabled();
+});
+
 test.each(receiptCases)("Work SSE preserves root evidence for $name", async ({ events, text, outcome, error }) => {
   streamHarness.real = true;
   const body = events.map(event => "data: " + JSON.stringify(event) + "\n\n").join("") + "data: [DONE]\n\n";
@@ -1809,9 +1834,7 @@ test.each(receiptCases)("Work SSE preserves root evidence for $name", async ({ e
 
 test.each([
   { frame: '{"type":"error","code":"stream_observation_interrupted"', afterReceipt: true },
-  { frame: JSON.stringify({ type: "text_done", full_text: { bad: 1 } }), afterReceipt: false },
-  { frame: JSON.stringify({ type: "text_delta", content: null }), afterReceipt: false },
-  { frame: JSON.stringify({ type: "warning", message: [] }), afterReceipt: false },
+  ...invalidFrames.map(event => ({ frame: JSON.stringify(event), afterReceipt: false })),
 ])("a damaged replay frame cannot confirm Work delivery: $frame", async ({ frame, afterReceipt }) => {
   streamHarness.real = true;
   const payload = [

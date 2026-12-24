@@ -995,10 +995,22 @@ mod tests {
 
     #[tokio::test]
     async fn work_stream_preserves_root_evidence_across_clients() {
-        let cases: Vec<Value> = serde_json::from_str(include_str!(
+        let mut cases: Vec<Value> = serde_json::from_str(include_str!(
             "../../../../packages/sdk/src/__tests__/__fixtures__/sse/work-turn-receipts.json"
         ))
         .unwrap();
+        let invalid: Vec<Value> = serde_json::from_str(include_str!(
+            "../../../../packages/sdk/src/__tests__/__fixtures__/sse/work-turn-invalid.json"
+        ))
+        .unwrap();
+        cases.extend(invalid.into_iter().map(|frame| json!({
+            "name": frame["type"], "text": "partial", "outcome": "unknown", "error": "Invalid Work event payload",
+            "events": [
+                {"type":"work_turn_started","schema_version":2,"work_id":"work-1","branch_id":"branch-1","run_id":"root","requires_turn_complete":false},
+                {"type":"text_delta","content":"partial"}, frame,
+                {"type":"run_finished","run_id":"root","owner_generation":4,"status":"completed"}
+            ]
+        })));
         let server = MockServer::start().await;
         let api = ThinClient::new(&server.uri(), None).unwrap();
         let request = WorkTurnRequestV1 {
