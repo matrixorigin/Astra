@@ -1,11 +1,8 @@
 name: Windows Native Probe
 
-# Standalone test binaries only. Exercise the workflow on its own CI branches
-# before it is available for manual dispatch from the default branch.
+# Test artifacts only, independent of pull request checks and stable releases.
 on:
   workflow_dispatch:
-  push:
-    branches: ['ci/windows-native-*']
 
 permissions:
   contents: read

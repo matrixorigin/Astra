@@ -522,9 +522,9 @@ full-stack execution.
 ## Windows AMD64 test builds
 
 Use **Actions → Windows Native Probe → Run workflow** and select the branch
-to test. Pushes to `ci/windows-native-*` branches also run this
-[workflow](../../.github/workflows/windows-native-probe.yml). It has no
-release job and runs independently of the Linux and macOS release workflows.
+to test. This [workflow](../../.github/workflows/windows-native-probe.yml)
+runs only on manual dispatch. It has no release job and runs independently
+of pull request checks and the Linux and macOS release workflows.
 
 Wait for **Build and test Windows AMD64 (debug)** and **Start downloaded
 Windows binaries** to pass. The first job runs the Windows tests and checks
