@@ -327,11 +327,13 @@ export function WorkTurnComposer({
 
   function updateAssistant(text: string, replace = false) {
     const id = assistantMessageId.current;
-    if (!id) return;
+    if (!id || !pending.current) return;
+    const overwrite = replace || pending.current.replacePreview;
+    pending.current.replacePreview = false;
     setMessages((current) =>
       current.map((message) =>
         message.id === id
-          ? { ...message, text: replace ? text : `${message.text}${text}` }
+          ? { ...message, text: overwrite ? text : `${message.text}${text}` }
           : message,
       ),
     );
@@ -339,6 +341,11 @@ export function WorkTurnComposer({
 
   function finishTurn(message: string | null, status: string, cancellationOrigin?: "user" | "runtime" | "unverified") {
     interactionVersion.current += 1;
+    const id = assistantMessageId.current;
+    if (status === "completed" && id && pending.current?.replacePreview) {
+      // A confirmed empty replay must not promote the previous preview.
+      setMessages(current => current.filter(message => message.id !== id));
+    }
     pending.current = null;
     stream.current?.close();
     if (status === "cancelled" && cancellationOrigin !== "user") {
@@ -400,14 +407,10 @@ export function WorkTurnComposer({
         setError(null);
         break;
       case isWorkTurnEventType(event, "text_delta"):
-        if (!pending.current || !event.content) break;
-        updateAssistant(event.content, pending.current.replacePreview);
-        pending.current.replacePreview = false;
+        if (event.content) updateAssistant(event.content);
         break;
       case isWorkTurnEventType(event, "text_done"):
-        if (!pending.current) break;
         updateAssistant(event.full_text, true);
-        pending.current.replacePreview = false;
         break;
       case isWorkTurnEventType(event, "run_paused"):
         if (pending.current?.requiresTurnComplete === false && event.run_id === rootRunId.current) {

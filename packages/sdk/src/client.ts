@@ -1,3 +1,4 @@
+import { isWorkTurnEventType } from "./types";
 import type {
   AstraClientConfig,
   AgentBindingCreateRequest,
@@ -1886,7 +1887,10 @@ export class AstraClient {
       );
     }
     const url = this.apiPath(workBranchTurnsPath(workId, branchId));
-    const decode = createWorkTurnDecoder({ workId, branchId });
+    // Admission and text progress belong to one connection. A manual
+    // reconnect must still observe the same durable run.
+    let runId: string | undefined;
+    let decode: ReturnType<typeof createWorkTurnDecoder>;
     const generation = this.authGeneration;
     let client: SSEClient;
     client = new SSEClient({
@@ -1907,7 +1911,9 @@ export class AstraClient {
       onEvent: (event) => {
         try {
           const decoded = decode(event);
-          if (decoded) callbacks.onEvent(decoded);
+          if (!decoded) return;
+          if (isWorkTurnEventType(decoded, "work_turn_started")) runId = decoded.run_id;
+          callbacks.onEvent(decoded);
         } catch {
           client.close();
           callbacks.onEvent({
@@ -1919,7 +1925,10 @@ export class AstraClient {
         }
       },
       onDone: callbacks.onDone,
-      onStateChange: callbacks.onStateChange,
+      onStateChange: state => {
+        if (state === "connecting") decode = createWorkTurnDecoder({ workId, branchId, runId });
+        callbacks.onStateChange?.(state);
+      },
       onRawLine: callbacks.onRawLine,
       decodeHttpError: async (response) => {
         const error = decodeAstraError(response, await response.text());
@@ -1937,6 +1946,7 @@ export class AstraClient {
         };
       },
       maxRetries: 0,
+      requireTerminalEvent: true,
       heartbeatTimeoutMs: ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
       signal: callbacks.signal,
     });

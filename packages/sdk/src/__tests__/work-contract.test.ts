@@ -2190,7 +2190,7 @@ test("continueWorkBranch sends one Work-only turn and validates its stream", asy
       },
       { type: "text_delta", content: "working" },
       { type: "run_finished", run_id: "run-1", status: "completed" },
-    ]),
+    ], true),
   );
   globalThis.fetch = fetchMock;
   const client = new AstraClient({
@@ -2604,4 +2604,34 @@ test("public Work continuation stops on a second admission in the same SSE chunk
   } finally {
     stream.close();
   }
+});
+
+test("Work reports premature EOF and keeps only the run identity across explicit reconnects", async () => {
+  const start = { type: "work_turn_started", schema_version: 2, work_id: "work-1",
+    branch_id: "branch-1", run_id: "root", requires_turn_complete: false };
+  const delta = { type: "text_delta", content: "replayed" };
+  const receipt = { type: "run_finished", run_id: "root", owner_generation: 1, status: "completed" };
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(streamResponse([start, { type: "text_done", full_text: "preview" }, receipt]))
+    .mockResolvedValueOnce(streamResponse([start, delta, receipt], true))
+    .mockResolvedValueOnce(streamResponse([{ ...start, run_id: "other" }, delta], true));
+  globalThis.fetch = fetchMock;
+  const received: unknown[] = [];
+  const onDone = vi.fn();
+  const stream = new AstraClient({ baseUrl: "https://example.test" }).continueWorkBranch(
+    "work-1", "branch-1",
+    { requestId: "request-1", attachmentId: "attachment-1", message: "Continue" },
+    { onEvent: event => received.push(event), onDone },
+  );
+  await vi.waitFor(() => expect(received.at(-1)).toMatchObject({ code: "stream_observation_interrupted" }));
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(onDone).not.toHaveBeenCalled();
+  received.length = 0;
+  await stream.connect();
+  expect(received).toEqual([start, delta, receipt]);
+  expect(onDone).toHaveBeenCalledOnce();
+  received.length = 0;
+  await stream.connect();
+  expect(received).toEqual([expect.objectContaining({ code: "WORK_PROTOCOL_ERROR" })]);
+  expect(onDone).toHaveBeenCalledOnce();
 });

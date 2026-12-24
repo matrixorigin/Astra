@@ -1219,7 +1219,7 @@ test("refreshes the Work projection once per committed Task Graph revision", () 
   expect(refresh).toHaveBeenCalledTimes(1);
 });
 
-test.each(["replayed deltas", "missing receipt", "completed receipt", "diagnostic", "5xx", "408", "protocol failure"])("reconnects a dropped stream with the same durable request identity (prior=%s)", async (prior) => {
+test.each(["empty replay", "replayed deltas", "missing receipt", "completed receipt", "diagnostic", "5xx", "408", "protocol failure"])("reconnects a dropped stream with the same durable request identity (prior=%s)", async (prior) => {
   render(
     <StrictMode>
       <WorkTurnComposer
@@ -1269,13 +1269,17 @@ test.each(["replayed deltas", "missing receipt", "completed receipt", "diagnosti
       retry.options.onEvent({ type: "text_delta", run_id: "child", content: "ignored" });
       retry.options.onEvent({ type: "text_delta", content: "Useful partial answer" });
       retry.options.onEvent({ type: "text_delta", content: " completed" });
-    } else {
+    } else if (prior !== "empty replay") {
       retry.options.onEvent({ type: "text_done", full_text: "Durably saved answer" });
     }
     retry.options.onEvent({ type: "run_finished", run_id: "root", owner_generation: 4, index: 12, status: "completed" });
     retry.options.onDone();
   });
-  expect(screen.getByText(prior === "replayed deltas" ? "Useful partial answer completed" : "Durably saved answer")).toBeInTheDocument();
+  if (prior === "empty replay") {
+    expect(screen.queryByText("Useful partial answer")).not.toBeInTheDocument();
+  } else {
+    expect(screen.getByText(prior === "replayed deltas" ? "Useful partial answer completed" : "Durably saved answer")).toBeInTheDocument();
+  }
   expect(screen.getByRole("textbox", { name: "Guide this Work" })).toBeEnabled();
   expect(refresh).toHaveBeenCalledOnce();
 });
