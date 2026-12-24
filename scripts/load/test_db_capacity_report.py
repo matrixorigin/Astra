@@ -127,6 +127,38 @@ class DbCapacityReportTests(unittest.TestCase):
         self.assertTrue(report["release_safe"])
         self.assertEqual(report["failure_modes"], [])
 
+    def test_release_gate_exact_threshold_boundaries(self) -> None:
+        clean = "release_safe_capacity_sample"
+        watch = "db_pressure_watch"
+        saturated = "db_saturation_boundary"
+        broad = {
+            "slow_sql_by_summary": {"SELECT x": 30, "SELECT y": 30, "UPDATE x": 20, "UPDATE y": 20},
+            "top_elapsed_secs": 10.0,
+        }
+        cases = (
+            ("pool zero", {}, clean),
+            ("pool warning", {"pool_wait_count": 1}, watch),
+            ("pool below saturation", {"pool_wait_count": 49}, watch),
+            ("pool saturation", {"pool_wait_count": 50}, saturated),
+            ("pool timeout", {"pool_wait_by_kind": {"pool_timeout": 1}}, saturated),
+            ("slow SQL below warning", {"slow_sql_count": 49}, clean),
+            ("slow SQL warning", {"slow_sql_count": 50}, watch),
+            ("elapsed below warning", {"top_elapsed_secs": 9.99}, clean),
+            ("elapsed warning", {"top_elapsed_secs": 10.0}, watch),
+            ("broad below saturation", {**broad, "slow_sql_count": 99}, watch),
+            ("broad saturation", {**broad, "slow_sql_count": 100}, saturated),
+            ("single SQL shape", {**broad, "slow_sql_count": 100,
+                "slow_sql_by_summary": {"SELECT a": 25, "SELECT b": 25, "SELECT c": 25, "SELECT d": 25}}, watch),
+            ("three distinct SQL", {**broad, "slow_sql_count": 100,
+                "slow_sql_by_summary": {"SELECT a": 40, "SELECT b": 30, "UPDATE c": 30}}, watch),
+            ("broad below elapsed", {**broad, "slow_sql_count": 100, "top_elapsed_secs": 9.99}, watch),
+        )
+        for label, fields, expected in cases:
+            with self.subTest(case=label):
+                report = reporter.build_report(probe_summary(), slow_summary(**fields), reporter.Thresholds())
+                self.assertEqual(report["verdict"], expected)
+                self.assertEqual(report["release_safe"], expected == clean)
+
     def test_empty_probe_is_not_release_safe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "summary.json"

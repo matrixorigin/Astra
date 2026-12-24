@@ -189,6 +189,38 @@ class ExtractSlowSqlTests(unittest.TestCase):
                     self.assertIn("--min-elapsed-secs", result.stderr)
                     self.assertFalse(out.exists())
 
+    def test_cli_orders_pool_waits_by_actual_time(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "api.log"
+            out = Path(tmp) / "out"
+            # Include whole seconds, fractional seconds, equivalent offsets,
+            # and one later event whose local clock looks earlier.
+            times = [
+                "2026-07-03T05:54:01.100Z",
+                "2026-07-03T01:54:02-04:00",
+                "2026-07-03T05:54:01Z",
+                "2026-07-03T07:54:01+02:00",
+                "2026-07-03T05:54:00.999Z",
+            ]
+            rows = [
+                {
+                    "timestamp": value,
+                    "fields": {"message": "pool timed out while waiting for an open connection"},
+                    "span": {"request_id": f"req-{index}"},
+                }
+                for index, value in enumerate(times)
+            ]
+            log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--log", str(log), "--output-dir", str(out)],
+                check=True, capture_output=True, text=True,
+            )
+            report = json.loads(result.stdout)
+            self.assertEqual(report["pool_wait_count"], len(times))
+            fields = [line.split("\t") for line in (out / "db-pool-waits.tsv").read_text().splitlines()]
+            self.assertEqual([row[5] for row in fields], ["req-4", "req-2", "req-3", "req-0", "req-1"])
+            self.assertEqual([row[0] for row in fields], [times[i] for i in (4, 2, 3, 0, 1)])
+
     def test_parse_timestamp_rejects_invalid_input(self) -> None:
         self.assertIsNone(extractor.parse_timestamp("not-a-time"))
 

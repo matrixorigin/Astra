@@ -184,28 +184,51 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
+  # A skipped matrix loses its per-segment names. Keep the five protected
+  # checks as named jobs so unrelated PRs can skip them before runner allocation.
   shard-a:
-    name: "Test: astra-cli (${{ matrix.segment }})"
+    name: "Test: astra-cli (non-edge)"
     needs: [scope, cli-test-build]
-    if: ${{ !cancelled() }}
+    if: &cli_gate ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    env:
-      RUN_TESTS: ${{ needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        segment: [non-edge, edge-shell, edge-fs-tools, edge-git-gix, edge-rest]
-
-    steps:
-      - name: Skip unaffected test segment
-        if: env.RUN_TESTS != 'true'
-        run: echo "No astra-cli test impact detected."
+    steps: &cli_steps
       - name: Require complete CLI test result
-        if: env.RUN_TESTS == 'true'
         env:
           TEST_RESULT: ${{ needs.cli-test-build.result }}
         run: test "$TEST_RESULT" = success
+
+  cli-edge-shell:
+    name: "Test: astra-cli (edge-shell)"
+    needs: [scope, cli-test-build]
+    if: *cli_gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps: *cli_steps
+
+  cli-edge-fs-tools:
+    name: "Test: astra-cli (edge-fs-tools)"
+    needs: [scope, cli-test-build]
+    if: *cli_gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps: *cli_steps
+
+  cli-edge-git-gix:
+    name: "Test: astra-cli (edge-git-gix)"
+    needs: [scope, cli-test-build]
+    if: *cli_gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps: *cli_steps
+
+  cli-edge-rest:
+    name: "Test: astra-cli (edge-rest)"
+    needs: [scope, cli-test-build]
+    if: *cli_gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps: *cli_steps
 
   shard-b:
     name: "Test: astra-runtime"
@@ -315,7 +338,10 @@ jobs:
   terminal-pty:
     name: "Test: terminal PTY (${{ matrix.os }})"
     needs: [scope, terminal-pty-shards, terminal-pty-shards-macos]
-    if: ${{ !cancelled() }}
+    if: >-
+      ${{ !cancelled() && (needs.scope.result != 'success' ||
+          needs.scope.outputs.test_cli == 'true' || needs.scope.outputs.test_core == 'true' ||
+          needs.scope.outputs.test_macos != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:
@@ -374,7 +400,10 @@ jobs:
   macos-workspace-coordination:
     name: "Test: macOS workspace coordination"
     needs: [scope, macos-workspace-coordination-tests, terminal-pty-shards, terminal-pty-shards-macos, vendored-terminal]
-    if: ${{ !cancelled() }}
+    if: >-
+      ${{ !cancelled() && (needs.scope.result != 'success' ||
+          needs.scope.outputs.test_cli == 'true' || needs.scope.outputs.test_core == 'true' ||
+          needs.scope.outputs.test_macos != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -587,7 +616,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [core-runtime, core-services, integration]
+        # The integration name is protected even when no online tests apply.
+        lane: ${{ fromJSON((needs.scope.result != 'success' || needs.scope.outputs.online_core != 'false') && '["core-runtime","core-services","integration"]' || '["integration"]') }}
     env:
       RUN_TESTS: >-
         ${{ needs.scope.result != 'success' ||

@@ -641,6 +641,12 @@ The Rust terminal-reader PTY tests also
 verify that a resize cursor query preserves keyboard/paste input and times out
 when the terminal does not answer.
 
+The five protected CLI check names share one test result. Each check skips
+before runner allocation when the CLI is unaffected. Terminal and coordination
+checks also skip when neither Linux nor macOS coverage is selected. The online
+matrix keeps its protected integration entry and adds the two core entries
+only when core tests are selected or scope detection fails.
+
 ## Live MatrixOne system E2E
 
 CI runs three independent online jobs: `core-runtime`,
@@ -943,7 +949,7 @@ python3 scripts/load/ingestion_capacity_probe.py \
 
 # Use the exact evidence path printed by the preceding command.
 python3 scripts/load/ingestion_capacity_report.py \
-  target/expriment/ingestion-capacity/REPLACE_WITH_RESULT.json
+  target/load/ingestion-capacity/REPLACE_WITH_RESULT.json
 ```
 
 `uniform` spreads arrivals over all Sessions; `hot` sends half to one owner's
@@ -962,7 +968,7 @@ durable identities, payload hashes, per-session counts, and parent edges.
 Observer capacity is bounded; unavailable observation invalidates measurement
 completeness without suppressing offered work.
 
-Evidence is written under ignored `target/expriment/ingestion-capacity/`. It
+Evidence is written under ignored `target/load/ingestion-capacity/`. It
 includes source and binary fingerprints, compiler profile, parameters, bounded
 timing histograms, backlog samples, and structured reconciliation results—not
 raw database logs or credentials. Leave compiled sources unchanged and avoid

@@ -74,17 +74,17 @@ sys.exit(17 if sys.argv[1] == os.environ["FAIL_COMMAND"] else 0)
         self.assertNotIn("junit", config["profile"]["strict"])
 
     def test_required_labels_share_the_complete_inventory(self):
-        matrix = self.consumer.split("      matrix:\n", 1)[1].split("    steps:\n", 1)[0]
-        labels = re.search(r"segment: \[([^\]]+)\]", matrix).group(1).split(", ")
+        labels = re.findall(r'name: "Test: astra-cli \(([^)]+)\)"', self.consumer)
         self.assertEqual(len(labels), 5)
         self.assertEqual(set(labels), {
             "non-edge", "edge-shell", "edge-fs-tools", "edge-git-gix", "edge-rest",
         })
-        self.assertIn('name: "Test: astra-cli (${{ matrix.segment }})"', self.consumer)
+        self.assertEqual(self.consumer.count("needs: [scope, cli-test-build]"), len(labels))
+        self.assertEqual(self.consumer.count("if: *cli_gate"), len(labels) - 1)
+        self.assertEqual(self.consumer.count("steps: *cli_steps"), len(labels) - 1)
 
     def test_required_labels_reject_failed_cancelled_or_missing_test_result(self):
-        gate = self.consumer.split("      - name: Require complete CLI test result\n", 1)[1].split("      - ", 1)[0]
-        self.assertIn("if: env.RUN_TESTS == 'true'", gate)
+        gate = self.consumer.split("      - name: Require complete CLI test result\n", 1)[1].split("\n\n", 1)[0]
         self.assertIn("TEST_RESULT: ${{ needs.cli-test-build.result }}", gate)
         script = gate.split("        run: ", 1)[1].strip()
         for status in ("success", "failure", "cancelled", "skipped", ""):
@@ -93,7 +93,7 @@ sys.exit(17 if sys.argv[1] == os.environ["FAIL_COMMAND"] else 0)
                     env={**os.environ, "TEST_RESULT": status}, capture_output=True)
                 self.assertEqual(result.returncode == 0, status == "success")
         self.assertIn("needs: [scope, cli-test-build]", self.consumer)
-        self.assertIn("if: ${{ !cancelled() }}", self.consumer)
+        self.assertIn("if: &cli_gate ${{ !cancelled() &&", self.consumer)
         for section in (self.producer, self.consumer):
             self.assertIn("needs.scope.result != 'success'", section)
             self.assertIn("needs.scope.outputs.test_cli == 'true'", section)
@@ -261,18 +261,23 @@ class ParallelGateTests(unittest.TestCase):
         self.assertIn("needs.scope.outputs.test_cli == 'true'", terminal)
         self.assertIn("needs.scope.outputs.test_core == 'true'", terminal)
         self.assertIn("needs.terminal-pty-shards.result", terminal)
-        self.assertIn("if: ${{ !cancelled() }}", terminal)
         coordination = workflow.split("\n  macos-workspace-coordination:\n", 1)[1].split("\n  macos-workspace-coordination-tests:", 1)[0]
         self.assertIn('name: "Test: macOS workspace coordination"', coordination)
         self.assertIn("needs: [scope, macos-workspace-coordination-tests, terminal-pty-shards, terminal-pty-shards-macos, vendored-terminal]", coordination)
         self.assertIn("needs.scope.result != 'success'", coordination)
-        self.assertIn("if: ${{ !cancelled() }}", coordination)
+        for job in (terminal, coordination):
+            guard = job.split("    runs-on:", 1)[0]
+            for flag in ("test_cli", "test_core", "test_macos"):
+                self.assertIn(f"needs.scope.outputs.{flag}", guard)
         contracts = workflow.split("\n  macos-workspace-coordination-tests:\n", 1)[1].split("    steps:\n", 1)[0]
         self.assertIn("needs: [scope, macos-plan, macos-hosted, terminal-pty-shards, vendored-terminal]", contracts)
         hosted = workflow.split("\n  macos-hosted:\n", 1)[1].split("    steps:\n", 1)[0]
         self.assertNotIn("terminal-pty-shards", hosted, "Actual Mac work starts independently; only adapters wait for portable coverage")
         online = workflow.split("\n  test-online:\n", 1)[1]
-        self.assertIn("lane: [core-runtime, core-services, integration]", online)
+        lanes = online.split("        lane: ", 1)[1].splitlines()[0]
+        self.assertIn("needs.scope.result != 'success' || needs.scope.outputs.online_core != 'false'", lanes)
+        self.assertEqual([json.loads(value) for value in re.findall(r"'(\[.*?\])'", lanes)],
+                         [["core-runtime", "core-services", "integration"], ["integration"]])
         self.assertIn("matrix.lane != 'integration' && needs.scope.outputs.online_core == 'true'", online)
         self.assertIn("matrix.lane == 'integration' && needs.scope.outputs.online_integration == 'true'", online)
         self.assertIn('ASTRA_ONLINE_LANE: ${{ matrix.lane }}', online)
