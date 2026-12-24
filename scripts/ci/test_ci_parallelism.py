@@ -162,11 +162,6 @@ class MacRunnerTests(unittest.TestCase):
             header = workflow.split(f"\n  {job}:\n", 1)[1].split("    runs-on:", 1)[0]
             comparison = "== 'true'" if job in ("macos-plan", "macos-hosted") else "!= 'false'"
             self.assertIn(f"needs.scope.outputs.test_macos {comparison}", header)
-        script = workflow_run_script(".github/workflows/test.yml", "Require macOS coordination and CLI execution")
-        result = subprocess.run(["bash", "-c", script], env={**os.environ,
-            "SHARDS_REQUIRED": "false", "MACOS_REQUIRED": "false", "COORDINATION_RESULT": "skipped",
-            "TERMINAL_RESULT": "skipped", "MACOS_TERMINAL_RESULT": "skipped", "VENDOR_RESULT": "skipped"}, capture_output=True)
-        self.assertEqual(result.returncode, 0)
 
     def test_mac_result_reuses_same_frozen_success_and_rejects_invalid_proofs(self):
         script = workflow_run_script(".github/workflows/test.yml", "Require current macOS bundle")
@@ -222,17 +217,17 @@ class ParallelGateTests(unittest.TestCase):
              {"COORDINATION_RESULT", "MACOS_TERMINAL_RESULT"}),
         ):
             script = workflow_run_script(".github/workflows/test.yml", step)
-            for linux_required, mac_required in ((True, True), (True, False), (False, False)):
-                baseline = {key: "success" if (mac_required if key in mac_variables else linux_required) else "skipped" for key in variables}
+            for mac_required in (True, False):
+                baseline = {key: "success" if (key not in mac_variables or mac_required) else "skipped" for key in variables}
                 for key in variables:
                     for status in ("success", "failure", "cancelled", "skipped", ""):
                         statuses = {**baseline, key: status}
-                        with self.subTest(step=step, linux=linux_required, mac=mac_required, statuses=statuses):
+                        with self.subTest(step=step, mac=mac_required, statuses=statuses):
                             result = subprocess.run(["bash", "-c", script], env={
-                                **os.environ, "SHARDS_REQUIRED": str(linux_required).lower(),
+                                **os.environ,
                                 "MACOS_REQUIRED": str(mac_required).lower(), **statuses,
                             }, capture_output=True, text=True)
-                            required = mac_required if key in mac_variables else linux_required
+                            required = key not in mac_variables or mac_required
                             self.assertEqual(result.returncode == 0, status == "success" or (not required and status == "skipped"))
 
     def test_online_gate_requires_all_matrix_jobs_to_succeed(self):
@@ -268,7 +263,7 @@ class ParallelGateTests(unittest.TestCase):
             return ({expression("test-online", "RUN_TESTS")});
           }});
           console.log(JSON.stringify([{expression("cli-test-build")}, {expression("shard-a")},
-            {expression("terminal-pty")}, {expression("macos-workspace-coordination")}, lanes, active]));
+            {expression("vendored-terminal")}, lanes, active]));
         }}
         """
         core = ["core-runtime", "core-services"]
@@ -295,29 +290,25 @@ class ParallelGateTests(unittest.TestCase):
         for (paths, cli, terminal, active), result in zip(cases, results):
             with self.subTest(paths=paths):
                 lanes = core + integration if core[0] in active else integration
-                self.assertEqual(json.loads(result), [cli, cli, terminal, terminal, lanes, active])
+                self.assertEqual(json.loads(result), [cli, cli, terminal, lanes, active])
 
     def test_parallel_jobs_depend_only_on_scope_and_gates_depend_on_shards(self):
         workflow = (ROOT / ".github/workflows/test.yml").read_text()
-        for job in ("terminal-pty-shards", "test-online"):
+        for job in ("vendored-terminal", "terminal-pty-shards", "test-online"):
             header = workflow.split(f"\n  {job}:\n", 1)[1].split("    steps:\n", 1)[0]
             self.assertIn("    needs: scope\n", header)
-            self.assertIn("!cancelled()", header)
+            if job != "terminal-pty-shards":
+                self.assertIn("!cancelled()", header)
             self.assertIn("fail-fast: false", header)
         terminal = workflow.split("\n  terminal-pty:\n", 1)[1].split("\n  terminal-pty-shards:", 1)[0]
         self.assertIn("needs: [scope, terminal-pty-shards, terminal-pty-shards-macos]", terminal)
-        self.assertIn("needs.scope.result != 'success'", terminal)
-        self.assertIn("needs.scope.outputs.test_cli != 'false'", terminal)
-        self.assertIn("needs.scope.outputs.test_core != 'false'", terminal)
         self.assertIn("needs.terminal-pty-shards.result", terminal)
         coordination = workflow.split("\n  macos-workspace-coordination:\n", 1)[1].split("\n  macos-workspace-coordination-tests:", 1)[0]
         self.assertIn('name: "Test: macOS workspace coordination"', coordination)
         self.assertIn("needs: [scope, macos-workspace-coordination-tests, terminal-pty-shards, terminal-pty-shards-macos, vendored-terminal]", coordination)
-        self.assertIn("needs.scope.result != 'success'", coordination)
-        for job in (terminal, coordination):
-            guard = job.split("    runs-on:", 1)[0]
-            for flag in ("test_cli", "test_core", "test_macos"):
-                self.assertIn(f"needs.scope.outputs.{flag}", guard)
+        for job in ("terminal-pty", "terminal-pty-shards", "macos-workspace-coordination"):
+            header = workflow.split(f"\n  {job}:\n", 1)[1].split("    runs-on:", 1)[0]
+            self.assertIn("if: *terminal_gate", header)
         contracts = workflow.split("\n  macos-workspace-coordination-tests:\n", 1)[1].split("    steps:\n", 1)[0]
         self.assertIn("needs: [scope, macos-plan, macos-hosted, terminal-pty-shards, vendored-terminal]", contracts)
         hosted = workflow.split("\n  macos-hosted:\n", 1)[1].split("    steps:\n", 1)[0]

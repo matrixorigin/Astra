@@ -226,6 +226,25 @@ class ExtractSlowSqlTests(unittest.TestCase):
             order = [4, 2, 3, 0, 7, 6, 8, 5, 1]
             self.assertEqual([(row[5], row[0]) for row in fields], [(f"req-{i}", times[i]) for i in order])
 
+    def test_cli_filters_and_reports_nanosecond_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "api.log"
+            times = [f"2026-07-03T05:54:01.123456{ns}Z" for ns in ("001", "500", "999")]
+            messages = [extractor.SLOW_SQL_MESSAGE, "pool timed out while waiting for an open connection"]
+            log.write_text("".join(json.dumps({
+                "timestamp": ts, "fields": {"message": message, "elapsed_secs": 1},
+            }) + "\n" for ts in times for message in messages), encoding="utf-8")
+            cmd = [sys.executable, str(SCRIPT), "--log", str(log), "--output-dir", tmp]
+            output = subprocess.check_output(
+                cmd + ["--start", "2026-07-03T07:54:01.1234565+02:00", "--end", times[1]], text=True,
+            )
+            report = json.loads(output)
+            self.assertEqual((report["start"], report["end"]), (times[1], times[1]))
+            self.assertEqual((report["slow_sql_count"], report["pool_wait_count"]), (1, 1))
+            self.assertEqual(report["top_slow_sql"][0]["timestamp"], times[1])
+            invalid = subprocess.run(cmd + ["--start", times[2], "--end", times[0]], capture_output=True)
+            self.assertEqual(invalid.returncode, 2)
+
     def test_parse_timestamp_rejects_invalid_input(self) -> None:
         self.assertIsNone(extractor.parse_timestamp("not-a-time"))
 
