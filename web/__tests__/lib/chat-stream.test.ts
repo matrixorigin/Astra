@@ -759,7 +759,7 @@ describe('streamChatMessage cancellation semantics', () => {
       body: sseBody([
         'data: {"type":"run_started","run_id":"run-123"}\n\n',
         'data: {"type":"run_interrupted","run_id":"run-123","kind":"budget_exhausted","resumable":true,"message":"Budget exhausted. You can continue."}\n\n',
-        "data: {\"type\":\"run_finished\",\"run_id\":\"run-123\",\"status\":\"paused\",\"interrupted\":true,\"resumable\":true,\"owner_generation\":4}\n\ndata: {\"type\":\"turn_complete\",\"continuation_owner\":\"server\"}\n\n",
+        "data: {\"type\":\"run_finished\",\"run_id\":\"run-123\",\"status\":\"paused\",\"waiting_for\":\" Waiting:  \",\"interrupted\":true,\"resumable\":true,\"owner_generation\":4}\n\ndata: {\"type\":\"turn_complete\",\"continuation_owner\":\"server\"}\n\n",
       ]),
     });
 

@@ -485,3 +485,58 @@ test("surfaces an incomplete terminal pagination response as inconsistent", asyn
     expect(screen.getByRole("alert")).toHaveTextContent(/inconsistent/i),
   );
 });
+
+test("keeps the selected attention filter visible when live delivery resolves its final item", async () => {
+  const terminal = item("root", "Implement change", {
+    status: "completed",
+    terminal: true,
+    run: {
+      run_id: "run-1",
+      attempt_id: "run-1",
+      graph_revision: 2,
+      run_generation: 1,
+      last_event_idx: 4,
+      updated_at: "2026-08-03T00:00:04Z",
+    },
+  });
+  const planned = item("verify", "Verify behavior");
+  const initial = page({
+    next_cursor: null,
+    items: { offset: 0, limit: 8, total: 2, entries: [terminal, planned] },
+  });
+  const delivered = {
+    ...terminal,
+    delivery: {
+      status: "delivered" as const,
+      summary: "Done",
+      blocker_kind: null,
+      unavailable_capabilities: [],
+    },
+  };
+  const result = Promise.withResolvers();
+  refreshHead.mockReturnValueOnce(result.promise);
+  render(<WorkTaskGraph initial={initial} live />);
+  await waitFor(() => expect(refreshHead).toHaveBeenCalledOnce());
+
+  fireEvent.click(screen.getByRole("button", { name: "Needs attention 1" }));
+  expect(screen.getByText("Implement change")).toBeInTheDocument();
+  expect(screen.queryByText("Verify behavior")).not.toBeInTheDocument();
+
+  await act(async () => {
+    result.resolve({
+      ok: true,
+      page: page({
+        ...initial,
+        items: { ...initial.items, entries: [delivered, planned] },
+      }),
+    });
+  });
+
+  expect(screen.getByRole("button", { name: "Needs attention 0" })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByText("No plan items currently need attention.")).toBeInTheDocument();
+  expect(screen.queryByText("Verify behavior")).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Current 1" }));
+  expect(screen.getByText("Verify behavior")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Needs attention 0" })).not.toBeInTheDocument();
+});

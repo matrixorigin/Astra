@@ -17,10 +17,11 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
   const [retry, setRetry] = useState(0);
   const [page, setPage] = useState<{ query: string; results: SearchResponse | null } | null>(null);
 
+  // Keep the query across openings, but discard selectable rows on close.
+  if (!open && page) setPage(null);
+
   useEffect(() => {
-    if (!open) {
-      return;
-    }
+    if (!open) return;
     let cancelled = false;
     searchWorkspace(debounced)
       .then((value) => {

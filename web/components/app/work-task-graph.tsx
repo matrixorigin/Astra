@@ -335,7 +335,7 @@ export function WorkTaskGraph({
               count={counts.open}
               onClick={() => setFilter("active")}
             />
-            {counts.attention > 0 ? (
+            {counts.attention > 0 || filter === "attention" ? (
               <FilterButton
                 active={filter === "attention"}
                 label="Needs attention"

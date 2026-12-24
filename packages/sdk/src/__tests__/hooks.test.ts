@@ -860,6 +860,7 @@ describe("useAstraChat", () => {
       {
         type: "run_waiting",
         run_id: "run-edge-1",
+        waiting_for: "  ",
         reason: "waiting: executor_offline",
         workspace: {
           kind: "edge_workspace",
@@ -964,7 +965,11 @@ describe("useAstraChat", () => {
     });
   });
 
-  test("tracks the owned paused response after a provisional interruption", () => {
+  test.each([
+    [undefined, "user_resume"],
+    ["  ", "user_resume"],
+    [" Waiting: budget_exhausted ", "budget_exhausted"],
+  ] as const)("tracks the owned pause after interruption with waiting_for %j", (waitingFor, expected) => {
     const { client, streamChatMock } = createMockClient();
     mockStreamEvents(streamChatMock, [
       { type: "run_started", run_id: "run-paused-1" },
@@ -986,7 +991,7 @@ describe("useAstraChat", () => {
         transport: "server_local",
         fallback_policy: "disabled",
       } as StreamEvent,
-      { type: "run_finished", run_id: "run-paused-1", owner_generation: 4, status: "paused" },
+      { type: "run_finished", run_id: "run-paused-1", owner_generation: 4, status: "paused", waiting_for: waitingFor },
       { type: "turn_complete", continuation_owner: "server" },
     ]);
 
@@ -998,7 +1003,7 @@ describe("useAstraChat", () => {
 
     expect(result.current.runId).toBe("run-paused-1");
     expect(result.current.runStatus).toBe("paused");
-    expect(result.current.waitingFor).toBe("user_resume");
+    expect(result.current.waitingFor).toBe(expected);
     expect(result.current.isStreaming).toBe(false);
     expect(result.current.workspace).toMatchObject({
       kind: "server_sandbox",

@@ -5,7 +5,7 @@ import { pendingRunApproval, type PendingRunApproval } from "@/lib/api/run-appro
 import { readWebResponseError, requestJson, toQuery } from "@/lib/api/request";
 import { WebApiError, readHttpErrorStatus, streamObservationInterrupted } from "@/lib/api/errors";
 import type { StreamEventState } from "@/lib/api/stream-event-handler";
-import { isExplainAnalyzeEventV1, isArtifactPublicationV1, cancelledContextObservation, contextSaveWarning } from "@astra/sdk";
+import { normalizeRunWaitingFor, isExplainAnalyzeEventV1, isArtifactPublicationV1, cancelledContextObservation, contextSaveWarning } from "@astra/sdk";
 import type { ExplainAnalyzeEventV1, ArtifactPublicationV1 } from "@astra/sdk";
 import { mergeTextDelta, splitThinkingTags } from "@/lib/api/stream-text";
 import {
@@ -742,7 +742,7 @@ function applyStreamEvent(
     state.error = undefined;
     state.terminalStatus = status;
     state.terminalCancellationOrigin = typeof event.cancellation_origin === "string" ? event.cancellation_origin : undefined;
-    state.waitingFor = status === "paused" && typeof event.waiting_for === "string" ? event.waiting_for : undefined;
+    state.waitingFor = status === "paused" ? normalizeRunWaitingFor(status, event.waiting_for) : undefined;
     if (status === "paused") {
       state.runLifecycle = requiresRunCompletionProjection(event) ? "running" : "paused";
       if (state.runId) handlers.onRunUpdated?.(runUpdate(state, {
