@@ -18,6 +18,9 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
   const [page, setPage] = useState<{ query: string; results: SearchResponse | null } | null>(null);
 
   useEffect(() => {
+    // A new lookup (including reopening with the same query) must not
+    // offer cached rows from the previous opening while it refreshes.
+    setPage(null);
     if (!open) {
       return;
     }
