@@ -24,7 +24,8 @@ def latency(values):
 
 def usage_cost(calls, price):
     totals = Counter()
-    complete = 0
+    input_output_known = 0
+    priced_calls = 0
     cache_known = 0
     estimate = 0.0
     cold_input_estimate = 0.0
@@ -32,7 +33,7 @@ def usage_cost(calls, price):
         usage = call.get("usage", {})
         presence = call.get("usage_presence", {})
         if presence.get("fresh") and presence.get("output"):
-            complete += 1
+            input_output_known += 1
             # Native JEV usage has no cache evidence; its prompt count is reported
             # input, not proof of a cache hit/miss. Do not infer cache rate.
             input_count = sum(usage.get(k, 0) for k in
@@ -42,19 +43,18 @@ def usage_cost(calls, price):
             totals["reported_output"] += output_count
             cold_input_estimate += input_count * price["input"] + output_count * price["output"]
             cache_count = usage.get("cached_input_tokens", 0)
-            if price["cache_read"] is not None and not presence.get("cache_read"):
-                complete -= 1
-            else:
+            if price["cache_read"] is None or presence.get("cache_read"):
+                priced_calls += 1
                 estimate += (input_count - cache_count) * price["input"] + output_count * price["output"]
                 estimate += cache_count * (price["cache_read"] if price["cache_read"] is not None else price["input"])
         if presence.get("cache_read"):
             cache_known += 1
             totals["reported_cache_read"] += usage.get("cached_input_tokens", 0)
-    return {"calls": len(calls), "input_output_coverage": complete,
+    return {"calls": len(calls), "input_output_coverage": input_output_known,
             "cache_read_coverage": cache_known, "tokens": dict(totals),
             "list_price_estimate_usd": estimate,
             "all_input_cache_miss_scenario_usd": cold_input_estimate,
-            "estimate_complete": complete == len(calls),
+            "estimate_complete": priced_calls == len(calls),
             "cache_discount_applied": price["cache_read"] is not None}
 
 

@@ -29,6 +29,37 @@ class MemoryArticleMetricsTest(unittest.TestCase):
         self.assertEqual(usage_cost([call], FLASH_PRICE)["cache_read_coverage"], 0)
         self.assertFalse(usage_cost([call], FLASH_PRICE)["estimate_complete"])
 
+
+    def test_reported_io_coverage_is_independent_of_cache_price_evidence(self):
+        no_cache = {"usage": {"input_tokens": 100, "output_tokens": 10},
+                    "usage_presence": {"fresh": True, "output": True}}
+        result = usage_cost([no_cache], FLASH_PRICE)
+        self.assertEqual(result["input_output_coverage"], 1)
+        self.assertEqual(result["cache_read_coverage"], 0)
+        self.assertFalse(result["estimate_complete"])
+        self.assertEqual(result["tokens"], {"reported_input": 100, "reported_output": 10})
+        self.assertAlmostEqual(result["all_input_cache_miss_scenario_usd"], .00012)
+
+    def test_mixed_unpriced_and_priced_calls_count_independent_coverage(self):
+        unpriced = {"usage": {"input_tokens": 100, "output_tokens": 10},
+                    "usage_presence": {"fresh": True, "output": True}}
+        priced = {"usage": {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 10},
+                  "usage_presence": {"fresh": True, "output": True, "cache_read": True}}
+        result = usage_cost([unpriced, priced, {}], FLASH_PRICE)
+        self.assertEqual(result["input_output_coverage"], 2)
+        self.assertEqual(result["cache_read_coverage"], 1)
+        self.assertFalse(result["estimate_complete"])
+        self.assertAlmostEqual(result["list_price_estimate_usd"], .000122)
+
+    def test_non_discounted_price_does_not_require_cache_evidence(self):
+        call = {"usage": {"input_tokens": 100, "output_tokens": 10},
+                "usage_presence": {"fresh": True, "output": True}}
+        result = usage_cost([call], {**FLASH_PRICE, "cache_read": None})
+        self.assertEqual(result["input_output_coverage"], 1)
+        self.assertEqual(result["cache_read_coverage"], 0)
+        self.assertTrue(result["estimate_complete"])
+        self.assertAlmostEqual(result["list_price_estimate_usd"], .00012)
+
     def test_selection_and_answer_are_independent_metrics(self):
         rows = [{"case": "test", "arm": "no_jev", "expected": [0], "selected": [0, 1],
                  "selection_exact": False, "selector_calls": [], "selection_ms": 0,
