@@ -4,6 +4,7 @@
 //! existing argv is started from a terminal. Sandbox and image-managed runners
 //! pass credentials through the environment and stay in the foreground.
 
+use super::{display_server_url, list_cell};
 use fs2::FileExt;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1561,18 +1562,6 @@ fn print_list(records: &[&Record]) -> i32 {
     code
 }
 
-fn list_cell(value: &str) -> String {
-    let mut cell = String::new();
-    for ch in value.chars() {
-        if ch.is_control() {
-            cell.extend(ch.escape_default());
-        } else {
-            cell.push(ch);
-        }
-    }
-    cell
-}
-
 fn print_status(record: &Record) -> i32 {
     eprintln!("edge-id: {}", record.edge_id);
     let code = match phase_label(&record.dir) {
@@ -2086,29 +2075,6 @@ fn managed_launcher_for(executable: &Path, root: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(launcher)
-}
-
-/// Keep URL credentials out of summaries and hints without changing the
-/// destination used for matching a local record.
-pub(crate) fn display_server_url(raw: &str) -> String {
-    let Ok(mut url) = reqwest::Url::parse(raw) else {
-        return "<invalid URL>".into();
-    };
-    if !matches!(url.scheme(), "ws" | "wss" | "http" | "https") || !url.has_host() {
-        return "<invalid URL>".into();
-    }
-    if url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none()
-    {
-        return list_cell(raw);
-    }
-    let _ = url.set_username("");
-    let _ = url.set_password(None);
-    url.set_query(None);
-    url.set_fragment(None);
-    format!("{url} (redacted)")
 }
 
 fn management_command(
@@ -3109,7 +3075,7 @@ exec "$client_root/current/astra-edge" "$@"
     const HOLD_CONNECTED_ENV: &str = "ASTRA_EDGE_TEST_HOLD_CONNECTED";
     const HOLD_DELAY_ENV: &str = "ASTRA_EDGE_TEST_HOLD_DELAY_MS";
     const HOLD_READY_DELAY_ENV: &str = "ASTRA_EDGE_TEST_HOLD_READY_DELAY_MS";
-    const HOLDER_TEST: &str = "managed_background::tests::runner_lock_holder";
+    const HOLDER_TEST: &str = "managed_background::unix::tests::runner_lock_holder";
     const HOLDER_READY: &str = "astra-edge-test-holder-ready";
 
     /// Does nothing in a normal run. Other tests start this binary with only

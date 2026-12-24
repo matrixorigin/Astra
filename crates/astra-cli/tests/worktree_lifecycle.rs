@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    if cfg!(not(unix)) {
+        // The sandbox coordination-root contract is Unix-specific.
+        println!("worktree_lifecycle: skipped (requires a Unix host)");
+        return;
+    }
     if let Some(code) = astra_sandbox::run_invocation_supervisor_if_requested() {
         std::process::exit(code);
     }
