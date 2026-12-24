@@ -12681,6 +12681,24 @@ pub struct DatabaseRunStateStore {
     recovery_page_continue: Option<std::sync::Arc<tokio::sync::Notify>>,
     #[cfg(test)]
     recovery_batch_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    guidance_fence_barrier: Option<std::sync::Arc<GuidanceFenceBarrier>>,
+}
+
+/// Orders guidance admission against another transaction at its Session
+/// write fence without timing. On the current-thread test runtime a
+/// notification resumes its waiter only after the notifying task yields, so
+/// a task that notifies and then requests the fence has sent that request
+/// before the waiter continues.
+#[cfg(test)]
+#[derive(Default)]
+struct GuidanceFenceBarrier {
+    /// Notified after the transaction begins, before the fence is requested.
+    begun: tokio::sync::Notify,
+    /// Notified once the fence is held and the Run row is loaded.
+    admitted: tokio::sync::Notify,
+    /// Awaited while the fence is held.
+    resume: tokio::sync::Notify,
 }
 
 const UNSETTLED_USER_INTENT_EVENTS_SELECT_SQL: &str =
@@ -13420,6 +13438,8 @@ impl DatabaseRunStateStore {
             recovery_page_continue: None,
             #[cfg(test)]
             recovery_batch_reads: Default::default(),
+            #[cfg(test)]
+            guidance_fence_barrier: None,
         }
     }
 
@@ -13885,6 +13905,15 @@ impl DatabaseRunStateStore {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.generic_append_commit_ack_loss_conflicting_proof_once
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_guidance_fence_barrier(
+        mut self,
+        barrier: std::sync::Arc<GuidanceFenceBarrier>,
+    ) -> Self {
+        self.guidance_fence_barrier = Some(barrier);
         self
     }
 
@@ -20434,15 +20463,24 @@ impl RunStateStore for DatabaseRunStateStore {
         let mut tx = connection.begin().await.map_err(|source| {
             db_error("admit_run_guidance_begin", request.run_id, source).to_string()
         })?;
-        let Some((run, owner_lease_live)) = load_run_metadata_with_lease_for_exact_session_tx(
+        #[cfg(test)]
+        if let Some(barrier) = &self.guidance_fence_barrier {
+            barrier.begun.notify_one();
+        }
+        let loaded = load_run_metadata_with_lease_for_exact_session_tx(
             &mut tx,
             request.user_id,
             request.expected_session_id,
             request.run_id,
         )
         .await
-        .map_err(|error| error.to_string())?
-        else {
+        .map_err(|error| error.to_string())?;
+        #[cfg(test)]
+        if let Some(barrier) = &self.guidance_fence_barrier {
+            barrier.admitted.notify_one();
+            barrier.resume.notified().await;
+        }
+        let Some((run, owner_lease_live)) = loaded else {
             tx.rollback().await.map_err(|source| {
                 db_error(
                     "admit_run_guidance_rollback_missing",
@@ -39483,99 +39521,214 @@ mod tests {
             .unwrap();
     }
 
+    /// A quiet root Run owned by the integration store, with the exact receipt
+    /// that fails it.
+    #[derive(Clone)]
+    struct QuietTerminalFixture {
+        user: String,
+        session: String,
+        run_id: String,
+        generation: u64,
+        tail: i64,
+        receipt: CanonicalRunTerminalReceipt,
+    }
+
+    impl QuietTerminalFixture {
+        async fn start(store: &DatabaseRunStateStore, pool: &astra_core::SharedPool) -> Self {
+            let suffix = Uuid::new_v4();
+            let user = format!("terminal-user-{suffix}");
+            let session = format!("terminal-session-{suffix}");
+            let run_id = format!("terminal-run-{suffix}");
+            insert_active_database_session_fixture(pool, &user, &session).await;
+            let mut participant =
+                RunInputOpeningFixture::new(pool.clone(), &user, &session, &run_id, "input".into());
+            let mut run = durable_run_record(&run_id);
+            run.user_id = user.clone();
+            run.session_id = session.clone();
+            run.events = vec![json!({"event_type":"run_started", "data":{}})];
+            participant.capture_input(&mut run);
+            assert!(matches!(
+                store
+                    .insert_run_with_participant(run, true, Some(&session), &mut participant)
+                    .await
+                    .unwrap(),
+                DurableRunStartClaim::Started { .. }
+            ));
+            let opened = store.load_run(&user, &run_id).await.unwrap().unwrap();
+            let receipt = CanonicalRunTerminalReceipt {
+                context_compaction: None,
+                schema_version: 1,
+                user_id: user.clone(),
+                session_id: session.clone(),
+                run_id: run_id.clone(),
+                generation: opened.run_generation,
+                opening_hash: opened.opening_hash.clone().unwrap(),
+                context_admission_hash: opened.context_admission_hash.clone(),
+                outcome: CanonicalTerminalOutcome::Failed,
+                error_hash: None,
+                error_code: Some("business_failure".into()),
+                error_kind: Some(astra_core::ErrorKind::Unknown),
+                error_metadata: None,
+                interruption: None,
+                context: CanonicalTerminalContext::Unchanged,
+                transcript: CanonicalTerminalTranscript {
+                    item_count: 0,
+                    digest: format!("{:x}", Sha256::digest([])),
+                    assistant_source_event_id: None,
+                },
+                usage: None,
+                llm_rounds: None,
+                last_request_context: None,
+                tool_failure_samples: Vec::new(),
+                tool_ledger: None,
+            };
+            Self {
+                user,
+                session,
+                run_id,
+                generation: opened.run_generation,
+                tail: opened.last_event_idx,
+                receipt,
+            }
+        }
+
+        fn request(&self) -> CanonicalRunTerminalRequest<'_> {
+            CanonicalRunTerminalRequest {
+                user_id: &self.user,
+                run_id: &self.run_id,
+                expected_session_id: &self.session,
+                expected_statuses: &[STATUS_RUNNING],
+                expected_owner_generation: self.generation,
+                status: STATUS_FAILED,
+                waiting_for: None,
+                error_message: None,
+                error_code: Some("business_failure"),
+                error_kind: Some(astra_core::ErrorKind::Unknown),
+                error_metadata: None,
+                interruption: None,
+                cancellation_origin: None,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                tool_calls: 0,
+            }
+        }
+
+        fn guidance<'a>(
+            &'a self,
+            intent_id: &'a str,
+            event: &'a serde_json::Value,
+        ) -> AtomicRunGuidanceAdmissionRequest<'a> {
+            AtomicRunGuidanceAdmissionRequest {
+                user_id: &self.user,
+                run_id: &self.run_id,
+                expected_session_id: &self.session,
+                intent_id,
+                event,
+                process_local_execution_live: false,
+            }
+        }
+
+        async fn event_indices(&self, pool: &astra_core::SharedPool, event_type: &str) -> Vec<i64> {
+            sqlx::query_scalar(
+                "SELECT event_idx FROM agent_run_events
+                 WHERE user_id = ? AND run_id = ? AND event_type = ? ORDER BY event_idx",
+            )
+            .bind(&self.user)
+            .bind(&self.run_id)
+            .bind(event_type)
+            .fetch_all(pool.get())
+            .await
+            .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+    async fn database_quiet_terminal_tail_probes_each_interaction_control_type() {
+        let (store, pool) = setup_database_run_state_store_it().await;
+        let fixture = QuietTerminalFixture::start(&store, &pool).await;
+        let quiet_tail = || async {
+            let mut tx = pool.get().begin().await.unwrap();
+            let tail = store
+                .quiet_terminal_tail_tx(&mut tx, &fixture.user, &fixture.run_id)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+            tail
+        };
+        assert_eq!(quiet_tail().await, Some(fixture.tail));
+        // Each control type is a separate probe; every one must count.
+        for event_type in [
+            "user_intent",
+            "user_intent_applied",
+            "user_intent_returned",
+            "approval_required",
+            "approval_resolved",
+            "ask_user_prompted",
+            "ask_user_resolved",
+            "provider_interaction_required",
+            "provider_interaction_resolved",
+        ] {
+            sqlx::query(
+                "INSERT INTO agent_run_events
+                   (id, run_id, event_idx, user_id, session_id, event_type, event_id, event_hash, payload_json)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, '{}')",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(&fixture.run_id)
+            .bind(fixture.tail + 1)
+            .bind(&fixture.user)
+            .bind(&fixture.session)
+            .bind(event_type)
+            .bind(format!("probe-{event_type}"))
+            .bind("0".repeat(64))
+            .execute(pool.get())
+            .await
+            .unwrap();
+            assert_eq!(quiet_tail().await, None, "{event_type} is control history");
+            sqlx::query(
+                "DELETE FROM agent_run_events WHERE user_id = ? AND run_id = ? AND event_idx = ?",
+            )
+            .bind(&fixture.user)
+            .bind(&fixture.run_id)
+            .bind(fixture.tail + 1)
+            .execute(pool.get())
+            .await
+            .unwrap();
+        }
+        assert_eq!(quiet_tail().await, Some(fixture.tail));
+        cleanup_database_run_fixture(&pool, &fixture.user, &fixture.run_id).await;
+    }
+
+    /// The UPDATE's tail predicate rejects a quiet read that a control has
+    /// since advanced, independently of the Session fence. The two tests
+    /// below cover the production writers, which serialize on that fence.
     #[tokio::test]
     #[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
     async fn database_quiet_terminal_claim_rejects_a_tail_that_a_control_advanced() {
         let (store, pool) = setup_database_run_state_store_it().await;
-        let suffix = Uuid::new_v4();
-        let user = format!("terminal-user-{suffix}");
-        let session = format!("terminal-session-{suffix}");
-        let run_id = format!("terminal-run-{suffix}");
-        insert_active_database_session_fixture(&pool, &user, &session).await;
-        let mut participant =
-            RunInputOpeningFixture::new(pool.clone(), &user, &session, &run_id, "input".into());
-        let mut run = durable_run_record(&run_id);
-        run.user_id = user.clone();
-        run.session_id = session.clone();
-        run.events = vec![json!({"event_type":"run_started", "data":{}})];
-        participant.capture_input(&mut run);
-        assert!(matches!(
-            store
-                .insert_run_with_participant(run, true, Some(&session), &mut participant)
-                .await
-                .unwrap(),
-            DurableRunStartClaim::Started { .. }
-        ));
-        let opened = store.load_run(&user, &run_id).await.unwrap().unwrap();
-        let receipt = CanonicalRunTerminalReceipt {
-            context_compaction: None,
-            schema_version: 1,
-            user_id: user.clone(),
-            session_id: session.clone(),
-            run_id: run_id.clone(),
-            generation: opened.run_generation,
-            opening_hash: opened.opening_hash.clone().unwrap(),
-            context_admission_hash: opened.context_admission_hash.clone(),
-            outcome: CanonicalTerminalOutcome::Failed,
-            error_hash: None,
-            error_code: Some("business_failure".into()),
-            error_kind: Some(astra_core::ErrorKind::Unknown),
-            error_metadata: None,
-            interruption: None,
-            context: CanonicalTerminalContext::Unchanged,
-            transcript: CanonicalTerminalTranscript {
-                item_count: 0,
-                digest: format!("{:x}", Sha256::digest([])),
-                assistant_source_event_id: None,
-            },
-            usage: None,
-            llm_rounds: None,
-            last_request_context: None,
-            tool_failure_samples: Vec::new(),
-            tool_ledger: None,
-        };
-        let request = CanonicalRunTerminalRequest {
-            user_id: &user,
-            run_id: &run_id,
-            expected_session_id: &session,
-            expected_statuses: &[STATUS_RUNNING],
-            expected_owner_generation: opened.run_generation,
-            status: STATUS_FAILED,
-            waiting_for: None,
-            error_message: None,
-            error_code: Some("business_failure"),
-            error_kind: Some(astra_core::ErrorKind::Unknown),
-            error_metadata: None,
-            interruption: None,
-            cancellation_origin: None,
-            prompt_tokens: 0,
-            completion_tokens: 0,
-            tool_calls: 0,
-        };
+        let fixture = QuietTerminalFixture::start(&store, &pool).await;
+        let (user, session, run_id) = (&fixture.user, &fixture.session, &fixture.run_id);
+        let (request, receipt) = (fixture.request(), &fixture.receipt);
         // Observe the quiet tail, then let a control commit before the claim.
         let mut tx = pool.get().begin().await.unwrap();
         let observed = store
-            .quiet_terminal_tail_tx(&mut tx, &user, &run_id)
+            .quiet_terminal_tail_tx(&mut tx, user, run_id)
             .await
             .unwrap()
             .expect("a quiet root Run has a tail");
         tx.rollback().await.unwrap();
         store
-            .append_events_batch_for_user(
-                &user,
-                &session,
-                &run_id,
-                &[user_intent_event("steering")],
-            )
+            .append_events_batch_for_user(user, session, run_id, &[user_intent_event("steering")])
             .await
             .unwrap();
         let mut tx = pool.get().begin().await.unwrap();
-        crate::storage::admit_session_execution_write(&mut tx, &session, &user)
+        crate::storage::admit_session_execution_write(&mut tx, session, user)
             .await
             .unwrap();
         assert!(
             store
-                .claim_quiet_terminal_at_tail_for_test(&mut tx, request, &receipt, observed)
+                .claim_quiet_terminal_at_tail_for_test(&mut tx, request, receipt, observed)
                 .await
                 .unwrap()
                 .is_none(),
@@ -39583,7 +39736,7 @@ mod tests {
         );
         assert!(
             store
-                .quiet_terminal_tail_tx(&mut tx, &user, &run_id)
+                .quiet_terminal_tail_tx(&mut tx, user, run_id)
                 .await
                 .unwrap()
                 .is_none(),
@@ -39594,7 +39747,7 @@ mod tests {
             control_events: controls,
             ..
         } = store
-            .claim_canonical_terminal_with_controls_in_transaction(&mut tx, request, &receipt)
+            .claim_canonical_terminal_with_controls_in_transaction(&mut tx, request, receipt)
             .await
             .unwrap()
         else {
@@ -39603,9 +39756,163 @@ mod tests {
         assert_eq!(controls.len(), 1);
         assert_eq!(controls[0]["event_type"], "user_intent_returned");
         tx.commit().await.unwrap();
-        let settled = store.load_run(&user, &run_id).await.unwrap().unwrap();
+        let settled = store.load_run(user, run_id).await.unwrap().unwrap();
         assert_eq!(settled.status, STATUS_FAILED);
-        cleanup_database_run_fixture(&pool, &user, &run_id).await;
+        cleanup_database_run_fixture(&pool, user, run_id).await;
+    }
+
+    /// Guidance holds the Session fence while the settlement transaction is
+    /// already open and about to request it. The settlement must observe the
+    /// committed control and return it exactly once in the same terminal.
+    #[tokio::test]
+    #[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+    async fn database_quiet_terminal_settles_after_guidance_holding_the_session_fence() {
+        let (store, pool) = setup_database_run_state_store_it().await;
+        let fixture = std::sync::Arc::new(QuietTerminalFixture::start(&store, &pool).await);
+        let barrier = std::sync::Arc::new(GuidanceFenceBarrier::default());
+        let guidance = tokio::spawn({
+            let store = store.clone().with_guidance_fence_barrier(barrier.clone());
+            let fixture = fixture.clone();
+            async move {
+                let event = user_intent_event("fence-first");
+                store
+                    .admit_run_guidance(fixture.guidance("fence-first", &event))
+                    .await
+                    .unwrap()
+            }
+        });
+        barrier.admitted.notified().await;
+        let settlement_begun = std::sync::Arc::new(tokio::sync::Notify::new());
+        // The production settlement transaction (persistence.rs): fence, claim,
+        // commit.
+        let settlement = tokio::spawn({
+            let (store, pool) = (store.clone(), pool.clone());
+            let (fixture, begun) = (fixture.clone(), settlement_begun.clone());
+            async move {
+                let mut tx = pool.get().begin().await.unwrap();
+                begun.notify_one();
+                crate::storage::admit_session_execution_write(
+                    &mut tx,
+                    &fixture.session,
+                    &fixture.user,
+                )
+                .await
+                .unwrap();
+                let claim = store
+                    .claim_canonical_terminal_with_controls_in_transaction(
+                        &mut tx,
+                        fixture.request(),
+                        &fixture.receipt,
+                    )
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
+                claim
+            }
+        });
+        settlement_begun.notified().await;
+        barrier.resume.notify_one();
+
+        let intent_idx = fixture.tail + 1;
+        assert_eq!(
+            guidance.await.unwrap(),
+            AtomicRunGuidanceAdmission::Committed {
+                event_index: intent_idx
+            }
+        );
+        let CanonicalTerminalClaim::Claimed { control_events, .. } = settlement.await.unwrap()
+        else {
+            panic!("the settlement must claim the Run after the guidance commits");
+        };
+        assert_eq!(control_events.len(), 1);
+        assert_eq!(control_events[0]["event_type"], "user_intent_returned");
+        assert_eq!(control_events[0]["data"]["intent_id"], "fence-first");
+        assert_eq!(
+            fixture.event_indices(&pool, "user_intent").await,
+            [intent_idx]
+        );
+        assert_eq!(
+            fixture.event_indices(&pool, "user_intent_returned").await,
+            [intent_idx + 1]
+        );
+        let settled = store
+            .load_run(&fixture.user, &fixture.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.status, STATUS_FAILED);
+        let committed = terminal::committed_terminal_for_run(&settled)
+            .unwrap()
+            .unwrap();
+        assert_eq!(committed.completion_first(), intent_idx + 2);
+        cleanup_database_run_fixture(&pool, &fixture.user, &fixture.run_id).await;
+    }
+
+    /// The settlement holds the Session fence while a guidance transaction is
+    /// already open. The guidance must observe the settled Run and append no
+    /// control, so no control waits behind a terminal receipt.
+    #[tokio::test]
+    #[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+    async fn database_guidance_after_quiet_terminal_holding_the_session_fence_is_inactive() {
+        let (store, pool) = setup_database_run_state_store_it().await;
+        let fixture = std::sync::Arc::new(QuietTerminalFixture::start(&store, &pool).await);
+        let barrier = std::sync::Arc::new(GuidanceFenceBarrier::default());
+        // Guidance does not pause once it is admitted.
+        barrier.resume.notify_one();
+        let mut tx = pool.get().begin().await.unwrap();
+        crate::storage::admit_session_execution_write(&mut tx, &fixture.session, &fixture.user)
+            .await
+            .unwrap();
+        let guidance = tokio::spawn({
+            let store = store.clone().with_guidance_fence_barrier(barrier.clone());
+            let fixture = fixture.clone();
+            async move {
+                let event = user_intent_event("fence-second");
+                store
+                    .admit_run_guidance(fixture.guidance("fence-second", &event))
+                    .await
+                    .unwrap()
+            }
+        });
+        barrier.begun.notified().await;
+        let CanonicalTerminalClaim::Claimed { control_events, .. } = store
+            .claim_canonical_terminal_with_controls_in_transaction(
+                &mut tx,
+                fixture.request(),
+                &fixture.receipt,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("the settlement holding the fence must claim the quiet Run");
+        };
+        assert!(control_events.is_empty());
+        tx.commit().await.unwrap();
+
+        assert_eq!(
+            guidance.await.unwrap(),
+            AtomicRunGuidanceAdmission::Inactive {
+                status: STATUS_FAILED.into()
+            }
+        );
+        assert!(fixture.event_indices(&pool, "user_intent").await.is_empty());
+        assert!(
+            fixture
+                .event_indices(&pool, "user_intent_returned")
+                .await
+                .is_empty()
+        );
+        let settled = store
+            .load_run(&fixture.user, &fixture.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.status, STATUS_FAILED);
+        let committed = terminal::committed_terminal_for_run(&settled)
+            .unwrap()
+            .unwrap();
+        assert_eq!(committed.completion_first(), fixture.tail + 1);
+        cleanup_database_run_fixture(&pool, &fixture.user, &fixture.run_id).await;
     }
 
     #[tokio::test]

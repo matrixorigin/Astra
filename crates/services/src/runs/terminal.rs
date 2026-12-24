@@ -33,6 +33,46 @@ pub struct CanonicalRunTerminalRequest<'a> {
 
 const MAX_TERMINAL_RECEIPT_BYTES: usize = 16 * 1024;
 
+// One non-locking read for the quiet terminal claim: the root Run's tail plus
+// whether it has any interaction control event. Each control type is its own
+// equality probe stopping at its first row. MatrixOne 4.2.9 serves an
+// `event_type IN (...)` list on this index with the (user_id, run_id) prefix
+// only and reads every event of the Run on a miss, while the caller holds the
+// Session write fence. The subquery binds the keys instead of correlating
+// with the Run row: a correlated EXISTS plans a MARK join that scans the
+// events table instead of this index.
+// Recheck scan rows with EXPLAIN ANALYZE on a MatrixOne upgrade.
+const QUIET_TERMINAL_TAIL_SQL: &str = "SELECT last_event_idx, (SELECT 1 FROM (
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'user_intent' LIMIT 1)
+       UNION ALL
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'user_intent_applied' LIMIT 1)
+       UNION ALL
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'user_intent_returned' LIMIT 1)
+       UNION ALL
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'approval_required' LIMIT 1)
+       UNION ALL
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'approval_resolved' LIMIT 1)
+       UNION ALL
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'ask_user_prompted' LIMIT 1)
+       UNION ALL
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'ask_user_resolved' LIMIT 1)
+       UNION ALL
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'provider_interaction_required' LIMIT 1)
+       UNION ALL
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'provider_interaction_resolved' LIMIT 1)
+     ) AS control LIMIT 1) AS has_control
+     FROM agent_runs
+     WHERE user_id = ? AND run_id = ? AND parent_run_id IS NULL AND work_id IS NULL";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CanonicalTerminalOutcome {
@@ -728,34 +768,25 @@ impl DatabaseRunStateStore {
         user_id: &str,
         run_id: &str,
     ) -> Result<Option<i64>, String> {
-        let Some(tail) = sqlx::query_scalar::<_, i64>(
-            "SELECT last_event_idx FROM agent_runs
-             WHERE user_id = ? AND run_id = ? AND parent_run_id IS NULL AND work_id IS NULL",
-        )
-        .bind(user_id)
-        .bind(run_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|error| error.to_string())?
+        let mut query = sqlx::query(QUIET_TERMINAL_TAIL_SQL);
+        // Nine control probes, then the Run row itself.
+        for _ in 0..10 {
+            query = query.bind(user_id).bind(run_id);
+        }
+        let Some(row) = query
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|error| error.to_string())?
         else {
             return Ok(None);
         };
-        let has_control = sqlx::query_scalar::<_, i64>(
-            "SELECT 1 FROM agent_run_events
-                 FORCE INDEX (idx_agent_run_events_control_type_idx)
-             WHERE user_id = ? AND run_id = ?
-               AND event_type IN ('user_intent', 'user_intent_applied', 'user_intent_returned',
-                 'approval_required', 'approval_resolved', 'ask_user_prompted', 'ask_user_resolved',
-                 'provider_interaction_required', 'provider_interaction_resolved')
-             LIMIT 1",
-        )
-        .bind(user_id)
-        .bind(run_id)
-        .fetch_optional(&mut **tx)
-        .await
-        .map_err(|error| error.to_string())?
-        .is_some();
-        Ok((!has_control).then_some(tail))
+        let tail: i64 = row
+            .try_get("last_event_idx")
+            .map_err(|error| error.to_string())?;
+        let has_control: Option<i64> = row
+            .try_get("has_control")
+            .map_err(|error| error.to_string())?;
+        Ok(has_control.is_none().then_some(tail))
     }
 
     async fn claim_canonical_terminal_tx(
@@ -831,13 +862,13 @@ impl DatabaseRunStateStore {
         }
         let generation = i64::try_from(request.expected_owner_generation)
             .map_err(|_| "Run generation exceeds BIGINT")?;
-        // The quiet path proves "no interaction control history" with two
-        // point reads instead of a correlated anti-join in the UPDATE. MatrixOne
-        // estimates that anti-join at close to the whole table and escalates
-        // the UPDATE to an `agent_runs` table lock (#1746). Every control write
-        // advances `last_event_idx` in its transaction, so pinning the tail read
-        // here makes a concurrent control match no row; the caller then uses
-        // the locked control path.
+        // The quiet path proves "no interaction control history" with one
+        // bounded indexed read instead of a correlated anti-join in the
+        // UPDATE. MatrixOne estimates that anti-join at close to the whole
+        // table and escalates the UPDATE to an `agent_runs` table lock (#1746).
+        // Every control write advances `last_event_idx` in its transaction, so
+        // pinning the tail read here makes a concurrent control match no row;
+        // the caller then uses the locked control path.
         let quiet_tail = match guard {
             TerminalClaimGuard::Locked(_) => None,
             TerminalClaimGuard::Quiet => match self
