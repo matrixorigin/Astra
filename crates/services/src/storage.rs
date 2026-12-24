@@ -723,12 +723,24 @@ async fn apply_core_schema_migration_step(
     match step {
         MigrationStep::CreateTable { table, definition } => {
             validate_schema_identifier(table, "matrixone table")?;
+            // MatrixOne normalizes the table body. Use that same representation
+            // for creation and verification, including defaults and constraints.
+            let declaration = format!("`{table}` (\n  {}\n)", definition.join(",\n  "));
             lease.ensure_owned().await?;
             query(sqlx::AssertSqlSafe(format!(
-                "CREATE TABLE IF NOT EXISTS `{table}` ({definition})"
+                "CREATE TABLE IF NOT EXISTS {declaration}"
             )))
             .execute(pool)
             .await?;
+            let actual: String = query(sqlx::AssertSqlSafe(format!("SHOW CREATE TABLE `{table}`")))
+                .fetch_one(pool)
+                .await?
+                .try_get(1)?;
+            if actual.trim() != format!("CREATE TABLE {declaration}") {
+                return Err(sqlx::Error::Protocol(format!(
+                    "incompatible migration table {table}: compare SHOW CREATE TABLE with the introducing migration"
+                )));
+            }
         }
         MigrationStep::AddColumn {
             table,

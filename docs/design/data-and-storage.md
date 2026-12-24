@@ -268,7 +268,10 @@ Under the existing database lease, startup reads the completion marker and:
   a newer binary, without changing the database.
 
 New tables require a `CreateTable` step in the release that introduces them.
-Freeze the original body in that migration. Keep the canonical declaration at
+Freeze each column and constraint as emitted by MatrixOne `SHOW CREATE TABLE`.
+Startup checks that definition even if an earlier attempt already created the
+table. Include all initial indexes in the same declaration. Put subsequent
+shape changes in a later migration so an interrupted creation can replay. Keep the canonical declaration at
 the latest shape for fresh installs. A direct upgrade must create the table
 before any later migration indexes, alters or backfills it. Test the direct
 upgrade and the upgrade from the intermediate release against a fresh install.

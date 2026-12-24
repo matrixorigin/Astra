@@ -668,13 +668,15 @@ async fn skipped_release_creates_the_table_before_later_index_migration() {
     const MIDDLE: &str = "test-middle";
     const CREATE: MigrationStep = MigrationStep::CreateTable {
         table: FENCES,
-        definition: "session_id VARCHAR(64) NOT NULL,
-            user_id VARCHAR(128) NOT NULL,
-            delete_requested_at DATETIME(6) NULL,
-            database_deleted_at DATETIME(6) NULL,
-            created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-            PRIMARY KEY (user_id, session_id)",
+        definition: &[
+            "`session_id` varchar(64) NOT NULL",
+            "`user_id` varchar(128) NOT NULL",
+            "`delete_requested_at` datetime(6) DEFAULT NULL",
+            "`database_deleted_at` datetime(6) DEFAULT NULL",
+            "`created_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
+            "`updated_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
+            "PRIMARY KEY (`user_id`,`session_id`)",
+        ],
     };
     let migrations = [
         CoreSchemaMigration {
@@ -700,9 +702,35 @@ async fn skipped_release_creates_the_table_before_later_index_migration() {
     let columns = column_shape(&fresh, FENCES).await;
     let index = index_columns(&fresh, FENCES, INDEX).await;
     drop_database(fresh).await;
-    for version in [TEST_BASELINE, MIDDLE] {
+    // A previous CREATE may have committed before the ledger write. A
+    // same-name table with a missing non-indexed column is not that receipt.
+    let drift = previous_release_database("drift_fences", false).await;
+    for sql in [
+        "ALTER TABLE agent_session_lifecycle_fences DROP INDEX idx_agent_session_fences_pending_delete",
+        "ALTER TABLE agent_session_lifecycle_fences DROP COLUMN updated_at",
+    ] {
+        sqlx::query(sql).execute(&drift.pool).await.unwrap();
+    }
+    let error =
+        ensure_core_schema_with_migrations(&drift.settings, &bootstrap_catalog(), plan, false)
+            .await
+            .unwrap_err();
+    assert!(
+        error.to_string().contains("incompatible migration table"),
+        "{error}"
+    );
+    assert!(ledger(&drift).await.is_empty());
+    assert_eq!(contract(&drift).await, TEST_BASELINE);
+    assert!(index_columns(&drift, FENCES, INDEX).await.is_empty());
+    drop_database(drift).await;
+
+    for (version, table_exists) in [
+        (TEST_BASELINE, false),
+        (TEST_BASELINE, true),
+        (MIDDLE, true),
+    ] {
         let db = previous_release_database("fences", false).await;
-        if version == TEST_BASELINE {
+        if !table_exists {
             sqlx::query("DROP TABLE agent_session_lifecycle_fences")
                 .execute(&db.pool)
                 .await
@@ -711,7 +739,7 @@ async fn skipped_release_creates_the_table_before_later_index_migration() {
             // Independently reconstruct a fresh install of the middle release.
             sqlx::query("ALTER TABLE agent_session_lifecycle_fences DROP INDEX idx_agent_session_fences_pending_delete")
                 .execute(&db.pool).await.unwrap();
-            set_contract(&db, MIDDLE).await;
+            set_contract(&db, version).await;
         }
         ensure_core_schema_with_migrations(&db.settings, &bootstrap_catalog(), plan, false)
             .await

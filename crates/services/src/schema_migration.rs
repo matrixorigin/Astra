@@ -45,11 +45,11 @@ impl MigrationMode {
 /// be retried from the beginning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MigrationStep {
-    /// The original table body at the version that introduced it. Later
-    /// migrations can depend on this even when releases are skipped.
+    /// Columns and constraints in MatrixOne SHOW CREATE TABLE form, one
+    /// entry per clause. Freeze the full shape for this version.
     CreateTable {
         table: &'static str,
-        definition: &'static str,
+        definition: &'static [&'static str],
     },
     /// A plain column without a default. Use the catalog type spelling, e.g. VARCHAR(16).
     AddColumn {
@@ -83,7 +83,10 @@ impl MigrationStep {
     fn canonical(self) -> String {
         match self {
             Self::CreateTable { table, definition } => {
-                format!("create_table\u{1f}{table}\u{1f}{definition}")
+                format!(
+                    "create_table\u{1f}{table}\u{1f}{}",
+                    definition.join(",\n  ")
+                )
             }
             Self::AddColumn {
                 table,
@@ -172,6 +175,29 @@ impl<'a> MigrationChain<'a> {
                     "core schema migration {} has no steps",
                     migration.version
                 ));
+            }
+            // Replay starts at step zero. A later ALTER in the same version
+            // would invalidate the CREATE postcondition on restart.
+            let mut created = std::collections::BTreeSet::new();
+            for step in migration.steps {
+                match step {
+                    MigrationStep::CreateTable { table, definition } => {
+                        if definition.is_empty() || !created.insert(*table) {
+                            return Err(format!("empty or duplicate CreateTable for {table}"));
+                        }
+                    }
+                    MigrationStep::AddColumn { table, .. }
+                    | MigrationStep::DropColumn { table, .. }
+                    | MigrationStep::AddIndex { table, .. }
+                    | MigrationStep::DropTable { table }
+                        if created.contains(table) =>
+                    {
+                        return Err(format!(
+                            "include the complete shape of {table} in CreateTable or alter it in a later migration"
+                        ));
+                    }
+                    _ => {}
+                }
             }
             if migration.mode == MigrationMode::Online
                 && migration.steps.iter().any(|step| step.requires_quiesce())
@@ -400,6 +426,24 @@ mod tests {
         );
 
         CHAIN.validate().unwrap();
+    }
+
+    #[test]
+    fn create_must_be_replayable_after_the_last_step() {
+        let chain = MigrationChain {
+            baseline: "base",
+            migrations: &[CoreSchemaMigration {
+                steps: &[
+                    MigrationStep::CreateTable {
+                        table: "agent_sessions",
+                        definition: &["`id` int NOT NULL"],
+                    },
+                    INDEX,
+                ],
+                ..M2
+            }],
+        };
+        assert!(chain.validate().unwrap_err().contains("later migration"));
     }
 
     #[test]
