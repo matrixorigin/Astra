@@ -136,3 +136,21 @@ it.each(["pending", "resolved"])(
     expect(screen.queryByText("stale")).toBeNull();
   },
 );
+
+it("rejects a nonadvancing continuation and retries the same page without exposing partial rows", async () => {
+  list.mockResolvedValueOnce(page("first", "50"))
+    .mockResolvedValueOnce(page("partial", "50"))
+    .mockResolvedValueOnce(page("second", null));
+  render(<ChatsList />);
+  const more = await screen.findByRole("button", { name: "Load more" });
+  fireEvent.click(more);
+  expect(await screen.findByText("Pagination did not advance. Try again.")).toBeInTheDocument();
+  expect(screen.getByText("first")).toBeInTheDocument();
+  expect(screen.queryByText("partial")).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  expect(await screen.findByText("second")).toBeInTheDocument();
+  expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ cursor: "50" }));
+  expect(screen.queryByText("Pagination did not advance. Try again.")).toBeNull();
+  expect(screen.queryByText("Load more")).toBeNull();
+});

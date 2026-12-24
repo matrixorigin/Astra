@@ -147,6 +147,7 @@ pub(crate) struct TerminalGuard {
     pending_history: VecDeque<PendingHistory>,
     workspace: Option<WorkspaceScreen>,
     is_zellij: bool,
+    tmux_min_width: Option<u16>,
     pub(crate) resize_pending: Arc<AtomicBool>,
     pub(crate) alternate_screen: Arc<AtomicBool>,
     clear_viewport_from: Option<u16>,
@@ -264,6 +265,7 @@ impl TerminalGuard {
             pending_history: VecDeque::new(),
             workspace: None,
             is_zellij,
+            tmux_min_width: None,
             resize_pending: Arc::new(AtomicBool::new(false)),
             alternate_screen: Arc::new(AtomicBool::new(false)),
             clear_viewport_from: None,
@@ -398,11 +400,14 @@ impl TerminalGuard {
     ) -> io::Result<()> {
         let size = self.terminal.size()?;
         if let Some(workspace) = &mut self.workspace {
-            workspace.resized = true;
+            let geometry_changed = size != self.terminal.last_known_screen_size;
+            workspace.resized |= geometry_changed;
             let pending = interrupted || (size.width, size.height) != queried_size;
             self.resize_pending.store(pending, Ordering::Release);
-            if !pending {
+            if !pending && geometry_changed {
                 // The workspace is always anchored at the top of its own screen.
+                // SIGWINCH and the size watchdog can reconcile the same geometry
+                // more than once; do not clear an already-reconciled frame again.
                 self.clear_viewport_from = Some(0);
                 self.terminal.resize(size)?;
             }
@@ -426,6 +431,27 @@ impl TerminalGuard {
             };
             if append_pending || timed_out {
                 // The reader keeps the unanswered cursor request quarantined.
+                // Clear relative to the physical cursor. Its absolute row is
+                // unknown, so never clear from the previous screen origin.
+                if !append_pending && self.terminal.viewport_area.height > 0 {
+                    let (before, after) = self.terminal.viewport_reflow_rows(size);
+                    let up = self
+                        .terminal
+                        .last_known_cursor_pos
+                        .y
+                        .saturating_sub(self.terminal.viewport_area.top())
+                        .saturating_add(before)
+                        .saturating_add(after);
+                    let backend = self.terminal.backend_mut();
+                    if up > 0 {
+                        queue!(backend, cursor::MoveUp(up))?;
+                    }
+                    execute!(
+                        backend,
+                        cursor::MoveToColumn(0),
+                        crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown)
+                    )?;
+                }
                 // Reflow may have moved committed rows into the old frame's
                 // footprint. Allocate fresh rows after the physical bottom.
                 self.terminal.set_viewport_area(ratatui::layout::Rect::new(
@@ -488,6 +514,16 @@ impl TerminalGuard {
             - i32::from(self.terminal.last_known_cursor_pos.y)
             - i32::from(reflow_rows);
         let mut area = self.terminal.viewport_area;
+        // tmux wraps the transient rows before it delivers SIGWINCH.
+        // Size the next frame for a return to the narrowest observed width.
+        if unreconciled_width && super::background_shortcut::is_tmux_session() {
+            self.tmux_min_width = Some(
+                self.tmux_min_width
+                    .unwrap_or(area.width)
+                    .min(size.width)
+                    .max(1),
+            );
+        }
         area.y =
             (i32::from(area.y) + offset).clamp(0, i32::from(size.height.saturating_sub(1))) as u16;
         // A coalesced resize can return to the last drawn dimensions while
@@ -598,11 +634,8 @@ impl TerminalGuard {
         Ok(())
     }
 
-    /// Draw the viewport — matches Codex tui.rs::draw() sequence:
-    /// 1. update_inline_viewport (scroll if height changed, clear if viewport moved)
-    /// 2. flush_pending_history (insert above viewport)
-    /// 3. invalidate_viewport only when needed (viewport moved or Zellij flush)
-    /// 4. terminal.draw (diff buffer + ClearToEnd handles stale content per-row)
+    /// Clear the old inline footprint, insert committed history above the
+    /// viewport, then repaint the live content in one synchronized update.
     pub fn draw(
         &mut self,
         height: u16,
@@ -618,25 +651,28 @@ impl TerminalGuard {
             return Ok(());
         }
         stdout().sync_update(|_| {
-            let terminal = &mut self.terminal;
-
-            Self::update_inline_viewport(terminal, height, self.clear_viewport_from.take())?;
-            if Self::flush_pending_history(terminal, &mut self.pending_history, self.is_zellij)? {
-                terminal.invalidate_viewport();
+            // Keep reflow space inside the live frame only. New committed
+            // output must always start directly below the previous result.
+            if !self.pending_history.is_empty() {
+                self.tmux_min_width = None;
             }
-
-            terminal.draw(draw_fn)
+            let size = self.terminal.last_known_screen_size;
+            let padding = self.tmux_min_width.map_or(0, |cols| {
+                // Allow one more wrap if the drag crosses the previous minimum.
+                height
+                    .saturating_mul(size.width.div_ceil(cols))
+                    .min(size.height / 2)
+                    .min(size.height.saturating_sub(height))
+                    .saturating_sub(self.terminal.viewport_area.top())
+            });
+            Self::update_inline_viewport(
+                &mut self.terminal,
+                height + padding,
+                self.clear_viewport_from.take(),
+            )?;
+            self.flush_ready_history()?;
+            self.terminal.draw(draw_fn)
         })??;
-
-        // The frame scheduler intentionally coalesces ordinary redraws. A
-        // large final response needs one additional wake for each bounded
-        // scrollback batch, otherwise the tail would wait until an unrelated
-        // keypress or runtime event arrives.
-        if self.pending_history_has_ready_lines()
-            && let Some(requester) = self.history_drain_requester.as_ref()
-        {
-            requester.schedule_frame();
-        }
         Ok(())
     }
 
@@ -692,18 +728,27 @@ impl TerminalGuard {
         )
     }
 
-    fn pending_history_has_ready_lines(&self) -> bool {
-        self.pending_history
-            .front()
-            .is_some_and(|pending| match pending {
-                PendingHistory::Lines { lines, .. } => !lines.is_empty(),
-                PendingHistory::Assistant(queued) => {
-                    !queued.layout_preparing.load(Ordering::Acquire)
-                        && (!queued.ready.is_empty()
-                            || !queued.rendered_complete
-                            || queued.pending_separators > 0)
-                }
-            })
+    /// Flush at most one bounded batch. Ready work schedules another frame.
+    /// A pending layout wakes the renderer when its worker finishes.
+    fn flush_ready_history(&mut self) -> io::Result<()> {
+        let flushed = if pending_history_has_ready_lines(&mut self.pending_history) {
+            Self::flush_pending_history(
+                &mut self.terminal,
+                &mut self.pending_history,
+                self.is_zellij,
+            )?
+        } else {
+            false
+        };
+        if flushed {
+            self.terminal.invalidate_viewport();
+        }
+        if pending_history_has_ready_lines(&mut self.pending_history)
+            && let Some(requester) = self.history_drain_requester.as_ref()
+        {
+            requester.schedule_frame();
+        }
+        Ok(())
     }
 
     /// Take input ownership for an external command or final scrollback drain.
@@ -717,6 +762,9 @@ impl TerminalGuard {
             let (size, cursor, interrupted) =
                 tokio::task::spawn_blocking(super::event::read_resize_cursor).await??;
             self.reconcile_resize(cursor, size, interrupted)?;
+        }
+        if !self.defer_draw_for_resize()? {
+            self.flush_ready_history()?;
         }
         Ok(())
     }
@@ -813,6 +861,29 @@ impl TerminalGuard {
         self.terminal.invalidate_viewport();
 
         Ok(result)
+    }
+}
+
+fn pending_history_has_ready_lines(pending: &mut VecDeque<PendingHistory>) -> bool {
+    loop {
+        let Some(front) = pending.front() else {
+            return false;
+        };
+        let exhausted = match front {
+            PendingHistory::Lines { lines, .. } => lines.is_empty(),
+            PendingHistory::Assistant(queued) => {
+                if queued.layout_preparing.load(Ordering::Acquire) {
+                    return false;
+                }
+                queued.ready.is_empty()
+                    && queued.rendered_complete
+                    && queued.pending_separators == 0
+            }
+        };
+        if !exhausted {
+            return true;
+        }
+        pending.pop_front();
     }
 }
 
@@ -991,8 +1062,8 @@ mod tests {
 
     use super::{
         MAX_HISTORY_CHARS_PER_DRAW, MAX_HISTORY_LINES_PER_DRAW, PendingHistory,
-        QueuedAssistantHistory, take_pending_history_batch, update_session_title,
-        write_session_title,
+        QueuedAssistantHistory, pending_history_has_ready_lines, take_pending_history_batch,
+        update_session_title, write_session_title,
     };
     use crate::tui::history_cell::{HistoryCell, assistant::AssistantCell};
 
@@ -1744,6 +1815,67 @@ mod tests {
             .kind(),
             std::io::ErrorKind::BrokenPipe
         );
+    }
+
+    fn pending_lines(count: usize, prefix: &str) -> PendingHistory {
+        PendingHistory::Lines {
+            lines: (0..count)
+                .map(|index| Line::from(format!("{prefix}-{index}")).into())
+                .collect(),
+            trusted_links: false,
+        }
+    }
+
+    #[test]
+    fn ready_history_skips_exhausted_batches_at_exact_boundaries() {
+        for count in [15, 16, 17, 32] {
+            let mut pending = VecDeque::from([
+                pending_lines(count, "row"),
+                pending_lines(1, "next-message"),
+            ]);
+            let mut emitted = Vec::new();
+            for _ in 0..8 {
+                if !pending_history_has_ready_lines(&mut pending) {
+                    break;
+                }
+                let (mut batch, _) = take_pending_history_batch(&mut pending);
+                assert!(!batch.is_empty(), "ready queue produced no work");
+                assert!(batch.len() <= MAX_HISTORY_LINES_PER_DRAW);
+                emitted.append(&mut batch);
+            }
+            assert_eq!(emitted.len(), count + 1, "count={count}");
+            assert!(
+                emitted
+                    .iter()
+                    .any(|row| row.line.spans[0].content.starts_with("next-message"))
+            );
+            assert!(!pending_history_has_ready_lines(&mut pending));
+            assert!(
+                pending.is_empty(),
+                "exhausted entries retained: count={count}"
+            );
+        }
+    }
+
+    #[test]
+    fn ready_history_preserves_an_assistant_whose_layout_is_pending() {
+        let mut pending = queued_assistant("pending layout", 80);
+        let PendingHistory::Assistant(queued) = &pending[0] else {
+            unreachable!()
+        };
+        queued
+            .layout_preparing
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(!pending_history_has_ready_lines(&mut pending));
+        assert_eq!(pending.len(), 1, "waiting layout was discarded");
+
+        let PendingHistory::Assistant(queued) = &pending[0] else {
+            unreachable!()
+        };
+        queued
+            .layout_preparing
+            .store(false, std::sync::atomic::Ordering::Release);
+        assert!(pending_history_has_ready_lines(&mut pending));
     }
 
     #[test]

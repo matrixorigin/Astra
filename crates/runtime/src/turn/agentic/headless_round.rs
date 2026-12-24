@@ -148,6 +148,8 @@ pub struct HeadlessToolRoundCtx<'a, E: EdgeToolRoundRow> {
     pub assistant_content: &'a str,
     pub reasoning_content: &'a str,
     pub reasoning_signature: &'a str,
+    pub anthropic_replay_blocks:
+        Option<&'a [astra_core::model_wire::anthropic::AnthropicReplayBlock]>,
     pub provider_continuation: Option<&'a Value>,
     /// Aggregate canonical space available to this batch's tool results.
     pub canonical_result_budget: u64,
@@ -244,6 +246,7 @@ async fn prepare_headless_tool_round<'a, E: EdgeToolRoundRow>(
     assistant_content: &str,
     reasoning_content: &str,
     reasoning_signature: &str,
+    anthropic_replay_blocks: Option<&[astra_core::model_wire::anthropic::AnthropicReplayBlock]>,
     provider_continuation: Option<&Value>,
     pre_resolved_results: &[HeadlessPreResolvedToolResult],
     messages: &mut Vec<Value>,
@@ -264,6 +267,11 @@ async fn prepare_headless_tool_round<'a, E: EdgeToolRoundRow>(
         force_reasoning,
         assistant_content,
     );
+    if let Some(blocks) =
+        anthropic_replay_blocks.and_then(astra_core::model_wire::anthropic::serialize_replay_blocks)
+    {
+        opening.assistant_message[astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY] = blocks;
+    }
     if let Some(continuation) = provider_continuation {
         opening.assistant_message[astra_core::model_wire::responses::CONTINUATION_KEY] =
             continuation.clone();
@@ -344,6 +352,7 @@ pub(crate) async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToo
         assistant_content,
         reasoning_content,
         reasoning_signature,
+        anthropic_replay_blocks,
         provider_continuation,
         canonical_result_budget,
         round_records_start,
@@ -470,6 +479,7 @@ pub(crate) async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToo
         assistant_content,
         reasoning_content,
         reasoning_signature,
+        anthropic_replay_blocks,
         provider_continuation,
         pre_resolved_results,
         messages,
@@ -1566,6 +1576,7 @@ mod tests {
                 "",
                 "",
                 "",
+                None,
                 Some(&continuation),
                 &prepared.pre_resolved_results,
                 &mut messages,
@@ -1901,6 +1912,7 @@ mod tests {
             "",
             "",
             "",
+            None,
             Some(&continuation),
             &pre_resolved,
             &mut messages,
@@ -1935,6 +1947,26 @@ mod tests {
         assert_eq!(messages[2]["_tool_name"], "pre_resolved");
         assert_eq!(tool_results[0]["name"], "pre_resolved");
         assert_eq!(tool_results[1]["name"], "pre_resolved");
+    }
+
+    #[test]
+    fn foreground_shell_reads_batch_only_between_ordered_effects() {
+        let calls = [
+            json!({"command":"df -h /"}),
+            json!({"command":"du -sh . | sort -h", "timeout":5}),
+            json!({"command":"echo ok > result"}),
+            json!({"command":"cat result"}),
+            json!({"command":"cat result","stdin":true}),
+            json!({"command":"cat result","yield_time_ms":0}),
+            json!({"command":"cat result","run_in_background":true}),
+            json!({"command":"unknown-program"}),
+        ]
+        .map(|args| json!({"function":{"name":"bash","arguments":args.to_string()}}));
+        let batches = partition_tool_batches(&(0..calls.len()).collect::<Vec<_>>(), &calls);
+        assert!(matches!(&batches[..], [
+            ToolBatch::Concurrent(first), ToolBatch::Serial(2), ToolBatch::Concurrent(second),
+            ToolBatch::Serial(4), ToolBatch::Serial(5), ToolBatch::Serial(6), ToolBatch::Serial(7)
+        ] if first == &[0, 1] && second == &[3]),);
     }
 
     #[test]

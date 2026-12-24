@@ -559,7 +559,7 @@ pub fn openai_assistant_with_tool_calls_message_ext(
     if !tool_calls.is_empty() {
         msg["tool_calls"] = Value::Array(tool_calls);
     }
-    if !reasoning_content.is_empty() {
+    if !reasoning_content.is_empty() || !reasoning_signature.is_empty() {
         if let Some(obj) = msg.as_object_mut() {
             obj.insert(
                 "reasoning_content".to_string(),

@@ -115,16 +115,17 @@ rules remain authoritative. Local controls retain their dispatcher semantics.
 The primary turn stream carries guidance dispositions. After it closes,
 unresolved accepted messages receive one exact receipt lookup; a failed or
 still-pending lookup remains unconfirmed and is not resent.
-After the originating turn ends, opening an unknown main-conversation message
-can check its intent once when the original Run and session are known. A
-message with an unknown outcome is read-only: the user can copy or discard it,
-and attempts to type or paste explain that the input was not inserted. The
-view stays open when a receipt arrives, showing the result until the user
-closes it. A returned message remains account- and session-scoped until Alt+U
-restores the original for editing; an applied receipt shows a short
-preview for its originating task, not a new user message. Alt+R opens the full
-local message for reading and copying while this session remains attached;
-the local receipt does not survive replacing the current session view. An
+When an acknowledgement is lost, the CLI checks the original intent once
+after its turn ends, provided it is still pending in the same account and
+session. Opening the root message list with `/messages` or Alt+U is local.
+Select an unknown message and press C to check it again after its turn,
+Y to copy it, or D then Y to discard the local copy. Discarding does not
+cancel server processing. A returned message can be restored to the composer
+with R then Y. Restoration parks the current draft and leaves the list open.
+Close the list with Esc and review the restored draft before sending it.
+An applied receipt shows a short preview for the originating task. Alt+R
+opens the full local message while the session remains attached. The local
+receipt does not survive replacing the current session view. An
 accepted receipt confirms delivery but not use. A failed lookup preserves the
 last confirmed status, and checking never resends the message. The lookup adds
 no recurring or ordinary-turn query.
@@ -239,8 +240,11 @@ transient UI before scrolling. Resize must preserve native history and must
 not purge scrollback. A terminal can move old composer rows into its scrollback
 before Astra receives the resize. Astra redraws the live composer and preserves
 those terminal-owned rows. Ctrl+O shows the transcript independently of the
-terminal's scrollback. Terminals that do not answer cursor queries fall back to
-height-clamping corrections; width-reflow recovery requires a cursor reply.
+terminal's scrollback. In a bound session, L inside Ctrl+O opens the local
+history with tool and command receipts. Esc returns to the durable transcript.
+On a missing width-change report, recovery uses the previous frame to estimate
+the relative cursor movement and allocates fresh rows at the physical bottom.
+The terminal owns reflow, so exact recovery depends on its cursor behavior.
 
 The agent navigator and typed run transcript are the active inspection surfaces.
 The disconnected task-detail overlay and its TaskCell refresh hooks are retired;

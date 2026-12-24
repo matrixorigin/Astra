@@ -200,6 +200,7 @@ async fn terminal_run_fixture(
             .map(|n| CanonicalTokenUsage::new(Some(n), Some(0), Some(0), Some(0)).unwrap()),
         llm_rounds: None,
         last_request_context: None,
+        tool_failure_samples: Vec::new(),
         tool_ledger: None,
     };
     let mut tx = pool.get().begin().await.unwrap();

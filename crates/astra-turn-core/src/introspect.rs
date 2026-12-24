@@ -954,8 +954,9 @@ snapshot_cutoff=before_current_introspect_execution; the selecting round may lis
     // A text boundary is front-loaded and can outlive the body when the
     // downstream model sanitizer truncates the result. Only claim coverage
     // when the complete marked result fits that same model budget.
+    // Leave room for a live parameter warning appended by the server.
     let covered_facets = if candidate_output.chars().count()
-        <= crate::tool::result::sanitize::INTROSPECT_MODEL_RESULT_CHARS
+        <= crate::tool::result::sanitize::MAX_TOOL_RESULT_CHARS - 256
     {
         candidate_facets
     } else {

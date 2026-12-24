@@ -1387,9 +1387,7 @@ pub async fn run_stream_corrects_invalid_model_policy_before_child_execution(exp
     let mut stream = response.into_body().into_data_stream();
     let mut bytes = Vec::new();
     let mut wait_observed = false;
-    // This scenario requires an admitted wait. Hold the child response
-    // until that receipt is published; a child arriving during inference
-    // correctly supersedes the stale response at the Action fence.
+    // Exercise the ordering where the wait is admitted before the child finishes.
     while let Some(chunk) = tokio::time::timeout_at(deadline, stream.next())
         .await
         .expect("bounded correction/wait/final sequence")
@@ -1697,6 +1695,8 @@ pub async fn run_stream_structured_fanout_has_one_parent_synthesis_and_durable_t
         .expect("session_id")
         .to_string();
 
+    let prompt = "Run three reviews as one structured work group.";
+    let wait_id = "online-fanout-wait";
     let final_reply = "One parent synthesis after all three durable child results.";
     let fanout_args = json!({
         "action": "start",
@@ -1741,6 +1741,12 @@ pub async fn run_stream_structured_fanout_has_one_parent_synthesis_and_durable_t
         "durable journey finding".to_owned(),
     ];
     assert!(child_markers[1].len() > 4096);
+    let mut wait_call = provider_tool_call(
+        wait_id,
+        "invoke_tool",
+        json!({"name":"agent","arguments":{"action":"wait","timeout_ms":10000}}),
+    );
+    wait_call["index"] = json!(0);
     ctx.install_native_provider(
         auth,
         vec![
@@ -1753,43 +1759,57 @@ pub async fn run_stream_structured_fanout_has_one_parent_synthesis_and_durable_t
                         && delegation_assessment(&request.body).is_none()
                         && request.body["messages"].as_array().is_some_and(|messages| {
                             messages.iter().any(|message| {
-                                message["role"] == "user"
-                                    && message["content"]
-                                        == "Run three reviews as one structured work group."
+                                message["role"] == "user" && message["content"] == prompt
                             })
                         })
                 },
                 vec![
                     native_search_response("online-fanout-search", &["agent_fanout", "agent"]),
                     native_invoke_response("online-fanout-start", "agent_fanout", fanout_args),
-                    gated_native_delta(json!({"tool_calls":[{"index":0,"id":"online-fanout-wait","type":"function","function":{"name":"invoke_tool","arguments":json!({"name":"agent","arguments":{"action":"wait","timeout_ms":10000}}).to_string()}}]}), "tool_calls", releases.0[3].clone()),
+                    gated_native_delta(
+                        json!({"tool_calls":[wait_call]}),
+                        "tool_calls",
+                        releases.0[3].clone(),
+                    ),
                     native_text_response(final_reply),
                 ],
             ),
             native_child_script(
                 child_model.clone(),
-                "Run three reviews as one structured work group.",
+                prompt,
                 "Inspect storage behavior and return one finding.",
-                gated_native_delta(json!({"content":child_markers[0]}), "stop", releases.0[0].clone()),
+                gated_native_delta(
+                    json!({"content":child_markers[0]}),
+                    "stop",
+                    releases.0[0].clone(),
+                ),
             ),
             native_child_script(
                 child_model.clone(),
-                "Run three reviews as one structured work group.",
+                prompt,
                 "Inspect runtime behavior and return one finding.",
-                gated_native_delta(json!({"content":child_markers[1]}), "stop", releases.0[1].clone()),
+                gated_native_delta(
+                    json!({"content":child_markers[1]}),
+                    "stop",
+                    releases.0[1].clone(),
+                ),
             ),
             native_child_script(
                 child_model.clone(),
-                "Run three reviews as one structured work group.",
+                prompt,
                 "Inspect the user journey and return one finding.",
-                gated_native_delta(json!({"content":child_markers[2]}), "stop", releases.0[2].clone()),
+                gated_native_delta(
+                    json!({"content":child_markers[2]}),
+                    "stop",
+                    releases.0[2].clone(),
+                ),
             ),
         ],
     )
     .await;
     let payload = json!({
-        "message": "Run three reviews as one structured work group.",
-    "execution_policy":{"turn_intent":"fixed_default","skill_auto_route":"disabled"},
+        "message": prompt,
+        "execution_policy":{"turn_intent":"fixed_default","skill_auto_route":"disabled"},
         "session_id": &session_id,
         "model_selection": seeded_model_selection(ctx),
         "context": {
@@ -1815,9 +1835,8 @@ pub async fn run_stream_structured_fanout_has_one_parent_synthesis_and_durable_t
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
     let mut bytes = Vec::new();
-    // The third root response stays in flight until every real child result
-    // arrives. This exercises exactly one Action-fence supersession, rather
-    // than depending on how a scheduler interleaves three independent inputs.
+    // Hold the parent's wait in flight until all three children finish.
+    // Their results must reach synthesis without discarding the wait.
     loop {
         let requests = ctx.native_provider_requests().await;
         let entered = requests
@@ -1870,30 +1889,10 @@ pub async fn run_stream_structured_fanout_has_one_parent_synthesis_and_durable_t
         bytes.extend_from_slice(&chunk.unwrap());
     }
     let raw_sse = String::from_utf8(bytes).unwrap();
-    let requests = ctx.native_provider_requests().await;
-    let root: Vec<_> = requests
-        .iter()
-        .filter(|request| {
-            request.body["stream"] == true
-                && delegation_assessment(&request.body).is_none()
-                && request.body["messages"].as_array().is_some_and(|messages| {
-                    messages.iter().any(|m| {
-                        m["role"] == "user"
-                            && m["content"] == "Run three reviews as one structured work group."
-                    })
-                })
-        })
-        .collect();
-    assert_eq!(root.len(), 4, "one supersession and one parent synthesis");
-    let final_context = root[3].body["messages"].to_string();
-    assert!(
-        final_context.contains("runtime_input_action_fence.v1"),
-        "the in-flight response must be fenced by real child input"
-    );
     assert_native_delegation_without_auxiliary_selector(
         ctx,
         1,
-        "Run three reviews as one structured work group.",
+        prompt,
         &[
             (
                 "Online storage review",
@@ -1919,14 +1918,11 @@ pub async fn run_stream_structured_fanout_has_one_parent_synthesis_and_durable_t
         .as_str()
         .expect("root run_id")
         .to_string();
-    let delivered = captured_synthesis_children(
-        ctx,
-        &root_run_id,
-        "Run three reviews as one structured work group.",
-        final_reply,
-        &events,
-    )
-    .await;
+    let wait = captured_tool_receipt(ctx, &events, prompt, "agent", wait_id, false).await;
+    assert_eq!(wait["status"], "wait_admitted");
+    assert_eq!(wait["wait_request"]["parent_run_id"], root_run_id);
+    let delivered =
+        captured_synthesis_children(ctx, &root_run_id, prompt, final_reply, &events).await;
     assert_eq!(delivered.len(), child_markers.len());
     for expected in &child_markers {
         assert_eq!(
@@ -1972,13 +1968,14 @@ pub async fn run_stream_structured_fanout_has_one_parent_synthesis_and_durable_t
             .all(|position| *position < final_positions[0]),
         "parent synthesis appeared before the complete fanout: {raw_sse}"
     );
+    let mut completions = events
+        .iter()
+        .filter(|event| event["type"] == "turn_complete");
+    let completion = completions.next().expect("one terminal boundary");
+    assert!(completions.next().is_none(), "duplicate turn completion");
     assert_eq!(
-        events
-            .iter()
-            .filter(|event| event["type"].as_str() == Some("turn_complete"))
-            .count(),
-        1,
-        "one user turn must have one terminal boundary"
+        completion["llm_rounds"], 4,
+        "search, fanout, wait and one parent synthesis"
     );
 
     let durable_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);

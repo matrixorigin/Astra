@@ -11,6 +11,8 @@ use crate::diff_utils::parse_hunk_header;
 
 pub use astra_text_utils::str_preview::{shorten_path, truncate_line};
 
+pub(crate) const RTK_DESCRIPTION_PREFIX: &str = "[RTK] ";
+
 pub(crate) fn friendly_tool_display_name(name: &str) -> String {
     match name {
         "bash" => "Bash".into(),

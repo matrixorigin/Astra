@@ -4330,22 +4330,6 @@ impl ToolExecutor {
                 .await;
         }
         let mut config = self.shell_run_config("bash", "-c", &command, timeout_secs, true, None);
-        #[cfg(unix)]
-        if !nested_in_run_script
-            && args.get("stdin").and_then(Value::as_bool) != Some(true)
-            && args.get("yield_time_ms").is_none()
-            && args
-                .get(astra_tools::source_preimage::SOURCE_ARTIFACTS_FIELD)
-                .is_none()
-            && let Some(launch) =
-                astra_tools::rtk::local_bash_command(&command, &custody_roots, |candidate| {
-                    self.validate_bash_path_boundary(candidate, &workdir)
-                        .is_ok()
-                })
-                .await
-        {
-            config.command = launch;
-        }
         config.workdir = Some(workdir.clone());
         let output_limit = self.scaled_output_limit_for("bash");
         // Captured streams belong to the executor, not the user's source tree.
@@ -4401,6 +4385,23 @@ impl ToolExecutor {
             None => (None, PathBuf::new(), PathBuf::new(), None),
         };
         let retain_for_task = self.background_tasks_shared && capture.is_some();
+        // Cargo owns both streams. An optional filter sees only the finished preview.
+        #[cfg(unix)]
+        let output_filter = if !nested_in_run_script
+            && (!self.background_tasks_shared || task_output_available)
+            && args.get("stdin").and_then(Value::as_bool) != Some(true)
+            && args.get("yield_time_ms").and_then(Value::as_u64) != Some(0)
+            && args
+                .get(astra_tools::source_preimage::SOURCE_ARTIFACTS_FIELD)
+                .is_none()
+        {
+            astra_tools::rtk::output_filter(&command, &custody_roots, |candidate| {
+                self.validate_bash_path_boundary(candidate, &workdir)
+                    .is_ok()
+            })
+        } else {
+            None
+        };
         let owned = OwnedShellInvocation {
             config,
             workspace: std::sync::Arc::new(workspace_guard),
@@ -4437,6 +4438,8 @@ impl ToolExecutor {
                 cancel_token,
                 task_output_available,
                 invocation.foreground_wait_epoch,
+                #[cfg(unix)]
+                output_filter,
             )
             .await;
         self.record_bash_output(&command, &outcome);
@@ -4619,6 +4622,7 @@ impl ToolExecutor {
         let fields = outcome.tool_result_fields.get_or_insert_default();
         astra_tools::execution_outcome::insert_started_execution_fact(fields);
         fields.insert("exit_code".into(), json!(exit_code));
+        exit_semantics::insert_stderr_diagnostic(fields, &stderr, &outcome.output);
         fields.insert(
             "cleanup_authoritative".into(),
             json!(
@@ -4726,8 +4730,14 @@ impl BashOutputRenderer {
     }
 
     // The task ID and the reader notice are added only after retention succeeds.
+    const READER_RESERVE: usize = 256;
+
     fn reader_reserve(&self) -> usize {
-        if self.task_output_available { 256 } else { 0 }
+        if self.task_output_available {
+            Self::READER_RESERVE
+        } else {
+            0
+        }
     }
 
     fn preview_budget(&self) -> usize {
@@ -4851,6 +4861,11 @@ impl BashOutputRenderer {
             fields.insert("background_children_reaped".to_string(), Value::Bool(true));
         }
         if outcome.is_error {
+            exit_semantics::insert_stderr_diagnostic(
+                fields,
+                &String::from_utf8_lossy(&out.stderr),
+                &outcome.output,
+            );
             let evidence =
                 astra_tools::exit_semantics::command_exit_failure_evidence(Some(exit_code));
             fields.insert(
@@ -5407,8 +5422,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn environment_background_rejects_weak_ownership_before_spawn() {
-        use std::os::unix::fs::MetadataExt;
-
         let _lock = ENVIRONMENT_BACKGROUND_TEST_LOCK.lock().await;
         let temp = crate::edge_tools::tests::worktree_tests::init_temp_git_repo();
         let selected = temp.path().join("selected");
@@ -5420,8 +5433,8 @@ mod tests {
             .unwrap();
         assert!(worktree.status.success(), "{worktree:?}");
         let repo = gix::open(&selected).unwrap();
-        let metadata = std::fs::metadata(repo.git_dir()).unwrap();
-        let git_identity = format!("{}:{}", metadata.dev(), metadata.ino());
+        let git_identity =
+            crate::edge_tools::worktree::borrowed_checkout_identity(repo.git_dir()).unwrap();
         let old_auth = std::env::var_os(super::ENVIRONMENT_BACKGROUND_TASK_AUTH);
         let old_state = std::env::var_os("XDG_STATE_HOME");
         // SAFETY: this module serializes mutations of these test-only env vars.
@@ -9212,6 +9225,32 @@ mod tests {
     // -----------------------------------------------------------------------
     // Bash integration: command semantics in output
     // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn bash_only_quotes_diagnostics_from_the_stderr_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let executor = test_executor_in(dir.path());
+        for (suffix, expected) in [
+            ("", None),
+            (
+                "printf 'trace\\nError: invalid option' >&2;",
+                Some("Error: invalid option"),
+            ),
+        ] {
+            let command = format!("printf 'stdout\\nstderr:\\nError: misleading'; {suffix} exit 1");
+            let result = executor
+                .execute_with_metadata("bash", &serde_json::json!({"command": command}))
+                .await;
+            assert!(result.is_error, "{result:?}");
+            let fields = result.tool_result_fields.unwrap();
+            assert_eq!(
+                fields
+                    .get("stderr_diagnostic")
+                    .and_then(serde_json::Value::as_str),
+                expected
+            );
+        }
+    }
 
     #[tokio::test]
     async fn bash_reports_nonzero_status_without_guessing_a_domain_answer() {

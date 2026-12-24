@@ -164,3 +164,38 @@ it('backs off on a rejected refresh and restores its cadence after success', asy
   expect(refresh).toHaveBeenCalledTimes(4);
   unmount();
 });
+
+it('drops a queued follow-up if hidden before the active refresh settles', async () => {
+  const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  const first = Promise.withResolvers<boolean>();
+  const second = Promise.withResolvers<boolean>();
+  const refresh = vi.fn<() => Promise<boolean>>()
+    .mockReturnValueOnce(first.promise)
+    .mockReturnValueOnce(second.promise)
+    .mockResolvedValue(true);
+  const { result, unmount } = renderHook(() => useVisiblePoll({
+    enabled: true, immediate: true, intervalMs: null, refresh,
+  }));
+  await act(async () => {});
+  expect(refresh).toHaveBeenCalledTimes(1);
+
+  visibility.mockReturnValue('hidden');
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+  visibility.mockReturnValue('visible');
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')); result.current(); });
+  expect(refresh).toHaveBeenCalledTimes(1);
+
+  visibility.mockReturnValue('hidden');
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')); first.resolve(true); });
+  expect(refresh).toHaveBeenCalledTimes(1);
+
+  visibility.mockReturnValue('visible');
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+  expect(refresh).toHaveBeenCalledTimes(2);
+
+  await act(async () => { result.current(); result.current(); });
+  expect(refresh).toHaveBeenCalledTimes(2);
+  unmount();
+  await act(async () => { second.resolve(true); });
+  expect(refresh).toHaveBeenCalledTimes(2);
+});

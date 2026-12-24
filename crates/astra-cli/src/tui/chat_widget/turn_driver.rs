@@ -77,6 +77,7 @@ fn canonical_turn_commits_every_cell_kind_in_order() {
         parent_tool_use_id: None,
     }));
     w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+        run_id: None,
         name: "bash".into(),
         description: String::new(),
         status: "completed".into(),
@@ -145,6 +146,7 @@ fn canonical_turn_snapshots_full_scrollback() {
         parent_tool_use_id: None,
     }));
     w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+        run_id: None,
         name: "bash".into(),
         description: String::new(),
         status: "completed".into(),
@@ -350,6 +352,7 @@ fn tool_start_ends_an_answer_with_pending_same_item_reasoning() {
         parent_tool_use_id: None,
     }));
     w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+        run_id: None,
         name: "list_dir".into(),
         description: "List files".into(),
         status: "completed".into(),
@@ -392,6 +395,7 @@ fn two_back_to_back_tools_both_commit() {
             parent_tool_use_id: None,
         }));
         w.handle_event(AppEvent::wire(WireEvent::ToolCompleted {
+            run_id: None,
             name: format!("t{i}"),
             description: String::new(),
             status: "completed".into(),

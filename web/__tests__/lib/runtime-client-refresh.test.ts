@@ -1,5 +1,6 @@
 // @vitest-environment node
 vi.mock("next/headers", () => ({ cookies: vi.fn() }));
+import { ASTRA_WORK_API_MAJOR, ASTRA_WORK_API_MAJOR_HEADER } from "@astra/sdk";
 import { cookies } from "next/headers";
 import {
   WebRuntimeClient,
@@ -375,6 +376,7 @@ it("retries Work stream admission after a late 401 without changing its request 
         });
       }
       expect(path).toBe("/v1/works/work-1/branches/branch-1/turns");
+      expect(new Headers(init?.headers).get(ASTRA_WORK_API_MAJOR_HEADER)).toBe(ASTRA_WORK_API_MAJOR);
       admissions.push({
         body: String(init?.body),
         bearer: new Headers(init?.headers).get("authorization"),
@@ -396,7 +398,7 @@ it("retries Work stream admission after a late 401 without changing its request 
       "http://web.test/api/works/work-1/branches/branch-1/turns",
       {
         method: "POST",
-        body: JSON.stringify(input),
+        body: JSON.stringify({ work_api_major: ASTRA_WORK_API_MAJOR, ...input }),
       },
     ),
     { params: Promise.resolve({ workId: "work-1", branchId: "branch-1" }) },

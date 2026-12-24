@@ -383,6 +383,20 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
             ][..],
             astra_tools::schemas::BASH_COMMAND_GUIDANCE,
         ),
+        "task_output" => (
+            &[
+                "task_id",
+                "block",
+                "wake_on_output",
+                "after_output_revision",
+                "timeout_ms",
+                "offset",
+                "max_bytes",
+                "pattern",
+                "context_lines",
+            ][..],
+            astra_tools::schemas::TASK_OUTPUT_GUIDANCE,
+        ),
         "str_replace" => (
             &[
                 "path",
@@ -401,6 +415,7 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 "agent_type",
                 "description",
                 "prompt",
+                "attach_result",
                 "requested_model_policy",
                 // Reasoning is a first-class child execution control. Keep it
                 // on the resident spawn contract so ordinary language such as
@@ -473,6 +488,8 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
                 "case_sensitive",
                 "fixed_strings",
                 "max_matches",
+                "offset",
+                "head_limit",
                 "context_lines",
                 "output_mode",
             ][..],
@@ -589,7 +606,8 @@ pub(crate) fn resident_schema_projection(name: &str, mut schema: Value) -> Value
         // constraints. Keep them in the full catalog for explicit discovery.
         if matches!(
             (name, field.as_str()),
-            ("agent", "description" | "prompt" | "execution" | "agent_id")
+            ("task_output", _)
+                | ("agent", "description" | "prompt" | "execution" | "agent_id")
                 | ("memory", "memory_type")
         ) && let Some(obj) = property.as_object_mut()
         {

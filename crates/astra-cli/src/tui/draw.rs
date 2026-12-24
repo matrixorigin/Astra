@@ -788,8 +788,10 @@ pub(crate) fn do_draw(
 
     guard
         .draw(total_h, |frame| {
-            let area = frame.area();
+            let mut area = frame.area();
             Clear.render(area, frame.buffer_mut());
+            area.y += area.height.saturating_sub(total_h);
+            area.height = area.height.min(total_h);
             flex.render(area, frame.buffer_mut());
 
             if let Some((x, y)) = flex.cursor_pos(area) {
@@ -840,7 +842,13 @@ fn compact_view<'a>(
     bottom_pane.set_composer_frame_allowed(
         height
             >= framed_bottom_h
-                .saturating_add(required_rows)
+                // Leave room for the latest result and its separator even
+                // when the composer is the only active surface.
+                .saturating_add(if required_rows == 0 && !bottom_pane.has_active_view() {
+                    3
+                } else {
+                    required_rows
+                })
                 .saturating_add(minimum_picker_rows),
     );
 

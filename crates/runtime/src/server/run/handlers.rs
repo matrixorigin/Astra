@@ -2099,6 +2099,7 @@ mod tests {
                     usage: sample,
                     llm_rounds: None,
                     last_request_context: None,
+                    tool_failure_samples: Vec::new(),
                     tool_ledger: None,
                 };
                 let completion = receipt
@@ -2213,6 +2214,7 @@ mod tests {
                     window: astra_turn_types::ContextWindowUsage::provider_reported(0, 8000),
                     request_identity: None,
                 }),
+                tool_failure_samples: Vec::new(),
                 tool_ledger: None,
             };
             // Cold replay must preserve the same typed fact as live completion.

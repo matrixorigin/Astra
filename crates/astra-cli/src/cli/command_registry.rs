@@ -721,6 +721,13 @@ pub static COMMANDS: &[CommandMeta] = &[
     )
     .with_usage_examples(&["tasks"])
     .with_tui_route(TuiCommandRoute::Native),
+    CommandMeta::new(
+        "/messages",
+        "Review pending and unsent messages without sending input",
+        CommandGroup::Work,
+    )
+    .with_usage_examples(&["messages"])
+    .with_tui_route(TuiCommandRoute::Native),
     // ── Inspect and settings ───────────────────────────────────────────────
     CommandMeta::new(
         "/explain",
@@ -1415,6 +1422,7 @@ mod tests {
                 "/memory",
                 "/work",
                 "/tasks",
+                "/messages",
                 "/explain",
                 "/reflect",
                 "/inspect",

@@ -58,10 +58,30 @@ identity. Descendant admission uses that chain and the current execution-owner
 generation while retaining the original human requirement provenance; child
 prompt text cannot replace either authority.
 
+A failed, rejected or deferred sibling is surfaced before an optional wait.
+An inconclusive observation or a running task can share a batch with an
+explicit wait. A live child or fanout page reports `running` unless it also
+reports a failure or inconsistent result. These observations cannot authorize
+automatic completion. A standalone admitted wait breaks the repetition streak
+in both loop diagnostics and harness snapshots. Mixed batches retain their
+execution history. Wait admission binds the parent run and invocation, and
+the original deadline and cancellation apply.
+
 Wait guidance applies while required children remain pending. After their
 terminal outcomes have been observed, the parent uses those outcomes to finish
 the request. Waiting for future input is appropriate only when the request
 requires continued observation, not merely because a child was launched earlier.
+
+Delegated briefs carry the user's scope, requested depth, evidence sources and
+output constraints. Suggested leads are optional. A limited search alone cannot
+establish absence. Check material claims against counterevidence before synthesis.
+
+When an explicit observation times out, the parent receives the wait call ID,
+elapsed wait, pending reply count and direct child count with up to eight status
+and activity summaries. The count includes results awaiting adoption. The snapshot
+comes from the existing in-memory owner and does not consume results or cancel
+work. Only a successfully admitted wait on its own breaks the repeated-call
+streak. Failures and batches containing other tools remain observable.
 
 Model-authored child sizing (`complexity` and `initial_turns`) selects only an
 initial, renewable execution slice. It is not a user-owned hard limit: a parent
@@ -69,6 +89,9 @@ model cannot stop a child after an arbitrary number of rounds. Explicit
 request/runtime limits and inherited wall-clock deadlines remain authoritative.
 The child must retain a path from a successful action to a truthful terminal
 answer while it is still making progress.
+When round activity is relevant, the advisory reports a lower bound rounded
+down to a power of two. The journal retains exact counts. Activity never
+establishes completion or mandates stopping.
 
 ## Child deadline ownership
 
@@ -295,3 +318,29 @@ load through the spawner's canonical reconciliation path. Same-Run execution
 handoff restores durable children before reattaching fan-in; process-local child
 completion remains in memory. Starting a new conversation turn is not a durable
 agent-recovery operation.
+
+The `agent` list receipt identifies the requesting parent run at the top level
+and the originating parent run on each row. Its in-memory view can omit
+earlier children. Previously delivered terminal notices remain evidence,
+including partial work and failures.
+
+### Sharing a result with a child
+
+An internal `agent` spawn can share displayed results from the parent's
+immediately preceding batch. Set `attach_result` to a unique tool name,
+`call:<id>`, or an ordered list of up to four selectors. For example,
+`["call:a", "call:b"]` selects two results even when the tool names match.
+Each selection must resolve to a distinct result or the entire spawn is rejected.
+For example, a parent with shell access can share a focused diff with two
+read-only reviewers. Include the revisions in the brief. Cached remote
+branches and recent commit titles are hints and may be stale.
+
+Admission verifies the current run and source before delegation. The original
+provider call stays intact for replay. The child receives up to 16 KiB of
+untrusted text split equally across results, including their original
+advisories. A long result keeps both
+ends with an explicit gap. A preview cannot prove absence. Empty, ambiguous
+or foreign results are rejected, as are attachments to external collaborators.
+The child gains no access to the parent's history, artifacts or shell.
+A child can request missing evidence using `agent(action="send_message")` with
+`to=parent` and `message_type=question`.

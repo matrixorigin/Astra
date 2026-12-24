@@ -447,6 +447,7 @@ pub(crate) fn map_stream_event(event: StreamEvent) -> Option<TuiAppEvent> {
             fanout_title,
         },
         StreamEvent::ToolCompleted {
+            run_id,
             name,
             description,
             status,
@@ -457,6 +458,7 @@ pub(crate) fn map_stream_event(event: StreamEvent) -> Option<TuiAppEvent> {
             parent_tool_use_id,
             server_terminal: _,
         } => TuiAppEvent::ToolCompleted {
+            run_id,
             name,
             description,
             status,

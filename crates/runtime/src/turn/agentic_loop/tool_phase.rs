@@ -47,11 +47,47 @@ use astra_turn_core::orchestration::agent_result_wire::agent_fanout_result_has_r
 use astra_turn_core::sse_stream_host::EdgeToolExecResult;
 use astra_turn_core::tool_result_semantics::ToolResultStatus;
 
+/// Use the same projection for admission and the actual history opening.
+/// Only optional Anthropic replay can be omitted. Canonical calls, text,
+/// pending history and the result reserve must still pass the full check.
+fn fit_tool_group(
+    accum: &mut astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum,
+    continuation: Option<&Value>,
+    pending: &[Value],
+) -> Result<u64, String> {
+    let budget = |reasoning: &str, signature: &str, blocks| {
+        validate_tool_group_storage_budget(
+            &accum.tool_calls,
+            reasoning,
+            signature,
+            blocks,
+            &accum.full_text,
+            continuation,
+            pending,
+        )
+    };
+    let full = budget(
+        &accum.reasoning_content,
+        &accum.reasoning_signature,
+        accum.anthropic_replay_blocks.as_deref(),
+    );
+    if full.is_ok() || accum.anthropic_replay_blocks.is_none() {
+        return full;
+    }
+    let remaining = budget("", "", None)?;
+    tracing::warn!(
+        "Anthropic replay exceeds tool history budget; retaining canonical text and calls"
+    );
+    accum.discard_reasoning_replay();
+    Ok(remaining)
+}
+
 /// Reserve a bounded canonical result for every call before any call can act.
 fn validate_tool_group_storage_budget(
     calls: &[Value],
     reasoning: &str,
     signature: &str,
+    anthropic_replay_blocks: Option<&[astra_core::model_wire::anthropic::AnthropicReplayBlock]>,
     assistant_content: &str,
     continuation: Option<&Value>,
     pending_messages: &[Value],
@@ -114,7 +150,16 @@ fn validate_tool_group_storage_budget(
     if let Some(continuation) = continuation {
         opening[astra_core::model_wire::responses::CONTINUATION_KEY] = continuation.clone();
     }
-    let opening_bytes = astra_turn_types::canonical_conversation_serialized_len(&[opening]);
+    let mut opening_bytes = astra_turn_types::canonical_conversation_serialized_len(&[opening]);
+    if let Some(blocks) = anthropic_replay_blocks {
+        // Count the borrowed sequence without building a second JSON tree.
+        // The opening is nonempty, so the field costs a comma, quotes and colon.
+        let field_bytes = astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY.len() as u64 + 4;
+        let replay_bytes = astra_turn_types::json_serialized_len(blocks).unwrap_or(u64::MAX);
+        opening_bytes = opening_bytes
+            .saturating_add(field_bytes)
+            .saturating_add(replay_bytes);
+    }
     if opening_bytes > available {
         return Err("Tool batch is too large to save safely; no requested tool ran".into());
     }
@@ -263,10 +308,8 @@ fn provider_tool_call_facts(tool_calls: &[Value]) -> (u32, Vec<String>) {
     )
 }
 
-/// A failed or deferred call in the same provider batch must be visible before
-/// an optional wait or automatic completion. Reused and suppressed calls can
-/// still represent successful observations. A delivered command result can
-/// also report a failed or inconclusive execution independently of delivery.
+/// Surface a failed or deferred sibling before parking on an optional wait.
+/// A successful observation can still be insufficient to certify completion.
 fn settled_round_has_failed_call(settled_tool_calls: &[ToolCallRecord]) -> bool {
     settled_tool_calls.iter().any(|record| {
         matches!(
@@ -274,10 +317,11 @@ fn settled_round_has_failed_call(settled_tool_calls: &[ToolCallRecord]) -> bool 
             astra_services::session_journal::ToolCallDisposition::Rejected
                 | astra_services::session_journal::ToolCallDisposition::Deferred
         ) || !record.ok
-            || matches!(
-                record.result_class.as_deref(),
-                Some("test_failure" | "env_failure" | "execution_error" | "inconclusive")
-            )
+            || record.outcome_is_unknown()
+            || record
+                .result_class
+                .as_deref()
+                .is_some_and(astra_turn_core::evaluation::result_class_is_outcome_failure)
     })
 }
 
@@ -1427,7 +1471,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
     Box::pin(async move {
         let TurnExecutionPhase {
             llm_elapsed_ms,
-            turn_result,
+            mut turn_result,
         } = phase;
         let mut edge_tool_round = Vec::new();
 
@@ -1597,14 +1641,14 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             &turn_result.accum.tool_calls,
         )
         .map_err(|error| format!("provider tool-call protocol violation: {error}"))?;
-        let canonical_result_budget = validate_tool_group_storage_budget(
-            &turn_result.accum.tool_calls,
-            &turn_result.accum.reasoning_content,
-            &turn_result.accum.reasoning_signature,
-            &turn_result.accum.full_text,
+        let canonical_result_budget = fit_tool_group(
+            &mut turn_result.accum,
             state.pending_provider_continuation.as_ref(),
             state.pending_canonical_messages_for_commit(),
         )?;
+        if turn_result.accum.anthropic_replay_blocks.is_none() {
+            state.pending_anthropic_replay_blocks = None;
+        }
         let provider_tool_attempts =
             ToolLedgerAttemptBatch::from_validated_provider_calls(&turn_result.accum.tool_calls);
         let (provider_tool_calls_returned, provider_tool_call_names) =
@@ -1657,6 +1701,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 .await;
             admitted_tool_call_control = delivered.control;
             delegation_model_admissions = delivered.delegation_model_admissions;
+            state.edge_delivery_timing = delivered.edge_timing;
             edge_dispatches = delivered.edge_dispatches;
             if !delivered.pre_execution_rejections.is_empty() {
                 let rejected_ids = delivered
@@ -1908,6 +1953,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             assistant_content: turn_result.accum.full_text.as_str(),
             reasoning_content: turn_result.accum.reasoning_content.as_str(),
             reasoning_signature: turn_result.accum.reasoning_signature.as_str(),
+            anthropic_replay_blocks: turn_result.accum.anthropic_replay_blocks.as_deref(),
             provider_continuation: state.pending_provider_continuation.as_ref(),
             canonical_result_budget,
             round_records_start,
@@ -2069,7 +2115,50 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         .await;
         let mut journal_tool_calls = pre_execution_tool_calls;
         journal_tool_calls.extend(round_tool_calls.iter().cloned());
-        let settled_round_has_failure = settled_round_has_failed_call(&journal_tool_calls);
+        let batch_failed = settled_round_has_failed_call(&journal_tool_calls);
+        let run_id = state.current_run_id.as_deref().unwrap_or_default();
+        let admitted_wait = round_tool_calls
+            .iter()
+            .filter(|record| record.ok && record.was_executed() && record.name == "agent")
+            .filter_map(|record| {
+                let args = serde_json::from_str::<Value>(record.authoritative_args_full()?).ok()?;
+                if astra_tools::agent_tool_contract::agent_action_from_args(&args).ok()?
+                    != astra_tools::agent_tool_contract::AgentAction::Wait
+                {
+                    return None;
+                }
+                let result =
+                    serde_json::from_str::<Value>(record.runtime_model_result_full.as_deref()?)
+                        .ok()?;
+                use astra_turn_core::orchestration::agent_result_wire::{
+                    AgentControlReceipt, DecodedAgentToolResult, decode_agent_tool_result,
+                };
+                let DecodedAgentToolResult::ControlReceipt(AgentControlReceipt::Wait(receipt)) =
+                    decode_agent_tool_result(&result)?
+                else {
+                    return None;
+                };
+                (receipt.parent_run_id == run_id
+                    && record.tool_call_id.as_deref() == Some(receipt.tool_call_id.as_str()))
+                .then_some(receipt)
+            })
+            .min_by_key(|receipt| receipt.timeout_ms);
+        // Both the full round history and the guard's bounded window feed
+        // post-tool diagnostics. Only a standalone, admitted wait is idle.
+        if !batch_failed && attempted_tool_count == 1 && admitted_wait.is_some() {
+            for rounds in [&mut state.stall.turn_sigs, &mut state.turn_guard.tool_sigs] {
+                if let Some(signatures) = rounds.last_mut() {
+                    signatures.clear();
+                }
+            }
+        }
+        let blocks_completion = batch_failed
+            || journal_tool_calls.iter().any(|record| {
+                matches!(
+                    record.result_class.as_deref(),
+                    Some("inconclusive" | "running")
+                )
+            });
         state
             .tool_ledger_receipt
             .observe_round(&provider_tool_attempts, &journal_tool_calls);
@@ -2267,7 +2356,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         // a producer version advance resets the counter for that work unit.
         // A successful sibling or an older deferred completion cannot settle a
         // failure the model has not seen yet.
-        if settled_round_has_failure {
+        if blocks_completion {
             state
                 .hooks
                 .completion_settlement
@@ -2279,7 +2368,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             return Ok(TurnToolPhaseControl::Return(AgenticLoopOutcome::Completed));
         }
 
-        let current_completion = if settled_round_has_failure {
+        let current_completion = if blocks_completion {
             None
         } else {
             host.stop_after_successful_tool_round(&round_tool_calls, &new_tool_results)
@@ -2323,7 +2412,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         // consume the retained terminal template only after the next action has
         // settled the typed obligation; the following host round may legitimately
         // return no descriptor at all.
-        if !settled_round_has_failure
+        if !blocks_completion
             && state
                 .hooks
                 .completion_settlement
@@ -2572,35 +2661,8 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
 
         // Message sending is asynchronous. Only an explicit observation asks
         // this batch to yield; canonical child-result adoption owns completion.
-        let run_id = state.current_run_id.as_deref().unwrap_or_default();
-        let admitted_wait = round_tool_calls
-            .iter()
-            .filter(|record| record.ok && record.was_executed() && record.name == "agent")
-            .filter_map(|record| {
-                let args = serde_json::from_str::<Value>(record.authoritative_args_full()?).ok()?;
-                if astra_tools::agent_tool_contract::agent_action_from_args(&args).ok()?
-                    != astra_tools::agent_tool_contract::AgentAction::Wait
-                {
-                    return None;
-                }
-                let result =
-                    serde_json::from_str::<Value>(record.runtime_model_result_full.as_deref()?)
-                        .ok()?;
-                use astra_turn_core::orchestration::agent_result_wire::{
-                    AgentControlReceipt, DecodedAgentToolResult, decode_agent_tool_result,
-                };
-                let DecodedAgentToolResult::ControlReceipt(AgentControlReceipt::Wait(receipt)) =
-                    decode_agent_tool_result(&result)?
-                else {
-                    return None;
-                };
-                (receipt.parent_run_id == run_id
-                    && record.tool_call_id.as_deref() == Some(receipt.tool_call_id.as_str()))
-                .then_some(receipt)
-            })
-            .min_by_key(|receipt| receipt.timeout_ms);
         if let Some(wait) = admitted_wait {
-            if !settled_round_has_failure {
+            if !batch_failed {
                 return Ok(TurnToolPhaseControl::WaitForInput(
                     super::host::RuntimeInputWait::from_observation(Some(wait))
                         .map_err(|error| error.to_string())?,
@@ -2656,11 +2718,74 @@ mod tests {
     }
 
     #[test]
+    fn scheduler_dispatch_budgets_only_the_retained_answer_and_host_call() {
+        let mut accum = astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum {
+            full_text: "answer".into(),
+            reasoning_content: "x"
+                .repeat(astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES as usize),
+            reasoning_signature: "sig".into(),
+            tool_calls: vec![
+                json!({"id":"host","type":"function","function":{"name":"run_next_work_item","arguments":"{}"}}),
+            ],
+            ..Default::default()
+        };
+        accum.discard_reasoning_replay();
+        assert!(fit_tool_group(&mut accum, None, &[]).is_ok());
+        assert!(accum.reasoning_signature.is_empty());
+        assert_eq!(accum.full_text, "answer");
+    }
+
+    #[test]
+    fn anthropic_tool_budget_preserves_fitting_replay_and_never_drops_canonical_text() {
+        use astra_core::model_wire::anthropic::AnthropicReplayBlock;
+        use astra_turn_core::chat_turn_sse_dispatch::ChatTurnSseAccum;
+        let call =
+            json!({"id":"call","type":"function","function":{"name":"read_file","arguments":"{}"}});
+        for mib in [1, 5, 9] {
+            let text = "x".repeat(mib * 1024 * 1024);
+            let mut accum = ChatTurnSseAccum {
+                full_text: text.clone(),
+                reasoning_content: "thought".into(),
+                reasoning_signature: "sig".into(),
+                tool_calls: vec![call.clone()],
+                anthropic_replay_blocks: Some(vec![
+                    AnthropicReplayBlock::Thinking {
+                        thinking: "thought".into(),
+                        signature: "sig".into(),
+                    },
+                    AnthropicReplayBlock::Text { text: text.clone() },
+                    AnthropicReplayBlock::ToolUseRef { id: "call".into() },
+                ]),
+                ..Default::default()
+            };
+            let budget = fit_tool_group(&mut accum, None, &[]);
+            assert_eq!(accum.full_text, text);
+            assert_eq!(accum.tool_calls, std::slice::from_ref(&call));
+            if mib == 9 {
+                assert!(budget.is_err());
+                continue;
+            }
+            assert!(budget.unwrap() >= astra_core::runtime_limits::MIN_CANONICAL_TOOL_RESULT_BYTES);
+            assert_eq!(accum.anthropic_replay_blocks.is_some(), mib == 1);
+            assert_eq!(accum.reasoning_content.is_empty(), mib == 5);
+            assert_eq!(accum.reasoning_signature.is_empty(), mib == 5);
+        }
+    }
+
+    #[test]
     fn tool_group_budget_counts_json_expansion_and_reserves_results() {
         let call = json!({"id":"call", "type":"function", "function":{"name":"read_file", "arguments":"{}"}});
         assert!(
-            validate_tool_group_storage_budget(std::slice::from_ref(&call), "", "", "", None, &[])
-                .is_ok()
+            validate_tool_group_storage_budget(
+                std::slice::from_ref(&call),
+                "",
+                "",
+                None,
+                "",
+                None,
+                &[]
+            )
+            .is_ok()
         );
         let escaped = "\0".repeat(1_400_000);
         for (reasoning, content) in [(escaped.as_str(), ""), ("", escaped.as_str())] {
@@ -2669,6 +2794,7 @@ mod tests {
                     std::slice::from_ref(&call),
                     reasoning,
                     "",
+                    None,
                     content,
                     None,
                     &[]
@@ -2683,12 +2809,15 @@ mod tests {
                 call
             })
             .collect();
-        let budget = validate_tool_group_storage_budget(&batch, "", "", "", None, &[]).unwrap();
+        let budget =
+            validate_tool_group_storage_budget(&batch, "", "", None, "", None, &[]).unwrap();
         assert!(budget >= 8 * 1024);
         assert!(budget < astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES);
         let pending = vec![json!({"role":"user", "content":"x".repeat(32 * 1024 * 1024)})];
         let call = json!({"id":"call", "type":"function", "function":{"name":"read_file", "arguments":"{}"}});
-        assert!(validate_tool_group_storage_budget(&[call], "", "", "", None, &pending).is_err());
+        assert!(
+            validate_tool_group_storage_budget(&[call], "", "", None, "", None, &pending).is_err()
+        );
     }
 
     #[tokio::test]
@@ -4243,6 +4372,7 @@ mod tests {
         use astra_services::session_journal::ToolCallDisposition;
 
         for (disposition, ok, needs_followup) in [
+            (ToolCallDisposition::Unknown, true, true),
             (ToolCallDisposition::Deferred, true, true),
             (ToolCallDisposition::Rejected, false, true),
             (ToolCallDisposition::Executed, false, true),
@@ -4264,7 +4394,10 @@ mod tests {
     fn delivered_command_failure_requires_followup_but_domain_answers_do_not() {
         for (class, needs_followup) in [
             ("test_failure", true),
-            ("inconclusive", true),
+            ("inconclusive", false),
+            ("running", false),
+            ("agent_incomplete", true),
+            ("fanout_incomplete", true),
             ("env_failure", true),
             ("execution_error", true),
             ("success", false),

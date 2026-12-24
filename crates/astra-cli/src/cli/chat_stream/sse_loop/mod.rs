@@ -147,7 +147,7 @@ async fn stream_chat_sse_inner(
 ) -> Result<StreamResult, crate::TurnFailure> {
     let start = Instant::now();
     p.model = normalize_turn_model(p.model);
-    let mut model_context_window = None;
+    let mut model_context_window = p.preflight_context_window;
     let default_model = if p.model.is_none() {
         match session_runtime::resolve_server_default_model(p.api, p.token).await {
             ServerDefaultModel::Selected(selection) => {
@@ -965,9 +965,13 @@ async fn stream_chat_sse_inner(
                 .map(ToOwned::to_owned),
             effective_explain_analyze_degraded,
         );
-        return Err(crate::TurnFailure {
+        let mut failure = crate::TurnFailure {
             error,
             partial: crate::PartialTurnData {
+                pending_context_assembly_trace: state
+                    .telemetry
+                    .pending_context_assembly_trace
+                    .take(),
                 tool_call_records: std::mem::take(&mut state.stall.tool_call_records),
                 tools_used,
                 stall_events: Vec::new(),
@@ -1022,7 +1026,9 @@ async fn stream_chat_sse_inner(
                 output_transport_failure: host.output_transport_failure,
                 interruption: state.interruption.as_ref().map(|i| i.to_json()),
             },
-        });
+        };
+        failure.partial.apply_terminal_rounds();
+        return Err(failure);
     }
 
     // The runtime publishes `AssistantOutputSettled` at the terminal-output

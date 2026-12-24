@@ -1,6 +1,6 @@
 {
   "name": "astra-tui-reflow-tests",
   "private": true,
-  "scripts": { "test": "node resize.cjs" },
+  "scripts": { "test": "node resize.cjs && python3 tmux_reflow.py" },
   "devDependencies": { "@xterm/headless": "5.5.0" }
 }

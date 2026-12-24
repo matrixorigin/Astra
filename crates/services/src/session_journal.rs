@@ -668,6 +668,13 @@ fn serialize_journal_events<'a>(
 ) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     for event in events {
+        // Context traces include history and memory previews. Omit the
+        // entire diagnostic event so ingestion cannot project raw content.
+        if event.event_type == JournalEventType::ContextAssemblyRecorded
+            && journal_content_redact_enabled()
+        {
+            continue;
+        }
         let redacted_event = if matches!(&event.event_type, JournalEventType::AgentTerminated)
             && journal_content_redact_enabled()
         {
@@ -950,7 +957,18 @@ pub struct ToolResultArtifactDescriptor {
 pub enum RuntimeWorkEstablishmentReceipt {
     Started,
     Continued,
-    Deferred { operation_id: String },
+    Deferred {
+        operation_id: String,
+    },
+    /// Non-retryable typed precondition rejection returned by `start_work`
+    /// (`status == "rejected"` and `retryable == false`), captured before
+    /// presentation/artifact substitution so host reconciliation stops
+    /// retrying immediately and preserves the original rejection reason.
+    Rejected {
+        error_kind: String,
+        error: String,
+        next_action: Option<String>,
+    },
 }
 
 /// Per-tool-call audit record, embedded in turn events for granular tracking.
@@ -1088,6 +1106,9 @@ pub struct ToolCallRecord {
     /// produce a follow-the-instructions stub and returned a BLOCKED result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_locked_out: Option<bool>,
+    /// Process status supplied by the shell executor, never parsed from output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_exit_code: Option<i32>,
     /// Exit-code semantic classification for this tool call.
     /// Serialized from `ExitSemantics` enum (snake_case). When present,
     /// downstream exit-code logic uses this to distinguish real errors
@@ -1168,7 +1189,7 @@ impl fmt::Debug for ToolCallRecord {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Hash, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolCallDisposition {
     /// The executor ran and produced a success or failure outcome.
@@ -1250,7 +1271,7 @@ pub struct ToolOutcomeSummary {
 }
 
 impl ToolOutcomeSummary {
-    pub fn from_records(records: &[ToolCallRecord]) -> Self {
+    pub fn from_records<'a>(records: impl IntoIterator<Item = &'a ToolCallRecord>) -> Self {
         let mut summary = Self::default();
         for record in records {
             summary.requested = summary.requested.saturating_add(1);
@@ -1473,7 +1494,7 @@ fn normalize_tool_call_records(records: Vec<ToolCallRecord>) -> Vec<ToolCallReco
 /// `JournalEvent::turn` is reserved for the root session turn. Child-local
 /// counters live here so consumers cannot join independent turn namespaces by
 /// comparing bare integers.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Hash, Serialize, Deserialize, PartialEq, Eq)]
 pub struct JournalProducerScope {
     pub run_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

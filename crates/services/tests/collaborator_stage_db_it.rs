@@ -84,6 +84,7 @@ async fn committed_terminal_guidance_withholding_survives_late_physical_completi
         usage: None,
         llm_rounds: None,
         last_request_context: None,
+        tool_failure_samples: Vec::new(),
         tool_ledger: None,
     };
     let request = CanonicalRunTerminalRequest {

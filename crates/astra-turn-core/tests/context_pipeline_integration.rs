@@ -130,7 +130,15 @@ fn sanitize_then_compress_for_500k_payload_fits_max() {
             "read_file",
             astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS,
         ),
-        ("grep", MAX_TOOL_RESULT_CHARS),
+        (
+            "grep",
+            astra_core::runtime_limits::SEARCH_RESULT_INLINE_CHARS,
+        ),
+        (
+            "glob",
+            astra_core::runtime_limits::SEARCH_RESULT_INLINE_CHARS,
+        ),
+        ("other", MAX_TOOL_RESULT_CHARS),
     ] {
         let sanitized = tool_result_content_for_model(tool, &raw);
         assert!(

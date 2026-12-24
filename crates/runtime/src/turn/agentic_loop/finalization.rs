@@ -676,9 +676,17 @@ fn materialize_terminal_text_message(state: &mut AgenticLoopState) {
     {
         if state.final_text_model_item_id.is_some()
             && state.final_text_model_item_id == state.current_model_item_id
-            && let Some(continuation) = state.pending_provider_continuation.as_ref()
         {
-            message[astra_core::model_wire::responses::CONTINUATION_KEY] = continuation.clone();
+            if let Some(continuation) = state.pending_provider_continuation.as_ref() {
+                message[astra_core::model_wire::responses::CONTINUATION_KEY] = continuation.clone();
+            }
+            if let Some(blocks) = state
+                .pending_anthropic_replay_blocks
+                .as_deref()
+                .and_then(astra_core::model_wire::anthropic::serialize_replay_blocks)
+            {
+                message[astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY] = blocks;
+            }
         }
         state.messages.push(message);
     }
@@ -692,7 +700,7 @@ pub(crate) fn terminal_context_omitted(message: &serde_json::Value) -> bool {
     message[OVERSIZED_TERMINAL_MARKER] == true
 }
 
-fn terminal_message_fits(state: &AgenticLoopState, message: &serde_json::Value) -> bool {
+fn assistant_message_fits(state: &AgenticLoopState, message: &serde_json::Value) -> bool {
     // A terminal answer is a separate segment, but it shares the same
     // commit frame as earlier tool results. Do not lose already-executed
     // actions because the model produced an uncommittable final message.
@@ -707,6 +715,30 @@ fn terminal_message_fits(state: &AgenticLoopState, message: &serde_json::Value) 
         .saturating_add(2048)
         <= astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_BATCH_BYTES;
     fits_segment && fits_batch
+}
+
+/// Retry and terminal messages share the same canonical segment and batch limits.
+/// Drop optional replay as a unit before committing or attesting the message.
+pub(crate) fn fit_assistant_message(
+    state: &AgenticLoopState,
+    message: &mut serde_json::Value,
+) -> bool {
+    if assistant_message_fits(state, message) {
+        return true;
+    }
+    let Some(object) = message.as_object_mut() else {
+        return false;
+    };
+    if object
+        .remove(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
+        .is_none()
+    {
+        return false;
+    }
+    object.remove("reasoning_signature");
+    object.remove("reasoning_content");
+    tracing::warn!("Omitted oversized Anthropic replay from assistant history");
+    assistant_message_fits(state, message)
 }
 
 fn note_oversized_terminal(state: &mut AgenticLoopState) {
@@ -741,9 +773,22 @@ pub(crate) fn bound_ingested_terminal_message(state: &mut AgenticLoopState, star
         return;
     };
     let mut message = std::mem::take(&mut state.messages[index]);
-    if message[OVERSIZED_TERMINAL_MARKER] != true && !terminal_message_fits(state, &message) {
+    let had_replay = message
+        .get(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
+        .is_some();
+    let fits =
+        message[OVERSIZED_TERMINAL_MARKER] == true || fit_assistant_message(state, &mut message);
+    if had_replay
+        && message
+            .get(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
+            .is_none()
+    {
+        state.pending_anthropic_replay_blocks = None;
+    }
+    if !fits {
         note_oversized_terminal(state);
         state.pending_provider_continuation = None;
+        state.pending_anthropic_replay_blocks = None;
         // The answer remains visible in the transcript. Preserve only a
         // scoped loss fact when provider reasoning cannot fit in context.
         let lost_reasoning =
@@ -760,12 +805,18 @@ pub(crate) fn bound_ingested_terminal_message(state: &mut AgenticLoopState, star
                 });
         if let Some(object) = message.as_object_mut() {
             object.remove(astra_core::model_wire::responses::CONTINUATION_KEY);
+            object.remove("reasoning_signature");
         }
         if let Some(saved) = lost_reasoning {
             message[astra_core::model_wire::responses::CONTINUATION_KEY] = saved;
         }
+        if !assistant_message_fits(state, &message)
+            && let Some(object) = message.as_object_mut()
+        {
+            object.remove("reasoning_content");
+        }
         message[OVERSIZED_TERMINAL_MARKER] = serde_json::json!(true);
-        if !terminal_message_fits(state, &message) {
+        if !assistant_message_fits(state, &message) {
             let mut bounded = serde_json::json!({"role":"assistant", "content":OVERSIZED_TERMINAL_CONTEXT, OVERSIZED_TERMINAL_MARKER:true});
             for field in [
                 astra_core::model_wire::responses::CONTINUATION_KEY,
@@ -1088,6 +1139,103 @@ mod tests {
         assert!(request(&restored, "another-route").is_ok());
         crate::turn::llm::private_continuation::discard_completed_turn_reasoning(&mut restored);
         assert!(request(&restored, route).is_ok());
+    }
+
+    #[tokio::test]
+    async fn oversized_anthropic_replay_preserves_complete_answer_and_success() {
+        use astra_core::model_wire::anthropic::{AnthropicReplayBlock, REPLAY_BLOCKS_KEY};
+
+        let answer = "a".repeat(5 * 1024 * 1024);
+        assert!(
+            astra_turn_types::json_serialized_fits(
+                &serde_json::json!({"role": "assistant", "content": &answer}),
+                astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES,
+            )
+            .unwrap(),
+            "5 MiB answer alone must fit the 8 MiB canonical segment"
+        );
+        let replay_blocks = vec![
+            AnthropicReplayBlock::Thinking {
+                thinking: "brief thought".into(),
+                signature: "sig-brief".into(),
+            },
+            AnthropicReplayBlock::Text {
+                text: answer.clone(),
+            },
+        ];
+
+        for ingested in [false, true] {
+            let mut host = MockHost::new(vec![]);
+            let mut state = make_state();
+            let user = serde_json::json!({"role": "user", "content": "summarize"});
+            state.messages = vec![user.clone()];
+            state.initialize_provider_canonical_wal_base(std::slice::from_ref(&user));
+            state.final_text = answer.clone();
+            state.final_text_streamed = true;
+            state.final_text_model_item_id = Some("anthropic-msg-1".into());
+            state.current_model_item_id = Some("anthropic-msg-1".into());
+            state.pending_anthropic_replay_blocks = Some(replay_blocks.clone());
+            state.begin_run_transcript_capture(std::iter::empty());
+
+            if ingested {
+                let mut message = serde_json::json!({
+                    "role": "assistant",
+                    "content": &answer,
+                    "reasoning_content": "brief thought",
+                    "reasoning_signature": "sig-brief",
+                });
+                message[REPLAY_BLOCKS_KEY] =
+                    astra_core::model_wire::anthropic::serialize_replay_blocks(&replay_blocks)
+                        .expect("valid replay blocks");
+                astra_turn_types::mark_model_message(&mut message, Some("anthropic-msg-1"));
+                let start = state.messages.len();
+                state.messages.push(message);
+                state.record_appended_prompt_history_from(start);
+                bound_ingested_terminal_message(&mut state, start);
+            }
+
+            finalize_and_render(&mut host, &mut state).await;
+
+            assert_eq!(state.final_text, answer);
+            assert!(state.pending_anthropic_replay_blocks.is_none());
+            assert!(state.interruption.is_none());
+            let assistant = state.messages.last().expect("assistant message");
+            assert_eq!(
+                assistant["content"].as_str(),
+                Some(answer.as_str()),
+                "ingested={ingested}: fittable 5 MiB answer must not be replaced by placeholder"
+            );
+            assert!(assistant.get(REPLAY_BLOCKS_KEY).is_none());
+            assert!(assistant.get("reasoning_signature").is_none());
+            assert!(assistant.get("reasoning_content").is_none());
+            assert!(!terminal_context_omitted(assistant));
+
+            let (_, segments) = crate::turn::canonical_commit::canonical_commit_delta(
+                &[],
+                false,
+                &state.messages,
+                None,
+                false,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(segments.iter().all(|segment| {
+                astra_turn_types::json_serialized_fits(
+                    segment,
+                    astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES,
+                )
+                .unwrap()
+            }));
+            let restored = astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics(
+                segments.concat(),
+            )
+            .unwrap();
+            assert!(
+                restored.iter().any(|msg| msg["role"] == "assistant"
+                    && msg["content"].as_str() == Some(answer.as_str())),
+                "restored canonical history must retain the fittable answer"
+            );
+        }
     }
 
     #[tokio::test]

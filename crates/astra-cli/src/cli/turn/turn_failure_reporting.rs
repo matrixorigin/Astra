@@ -353,6 +353,9 @@ fn stopped_model_request(failure: &crate::TurnFailure) -> Option<String> {
                 "The provider stopped the response."
             }
         }),
+        ErrorKind::StreamTransport if partial.error_metadata.as_ref().is_some_and(|m| m["stream_failure_reason"] == "timeout_before_headers") => {
+            "The connection timed out before response headers arrived. The provider may have received the request."
+        }
         ErrorKind::StreamTransport if partial.error_metadata.as_ref().is_some_and(|m| m["stream_failure_reason"] == "eof_before_headers") => {
             "The connection closed before response headers arrived. The provider may have received the request."
         }
@@ -642,22 +645,28 @@ pub(crate) fn report_turn_failure(
         .extend(crate::cli::session::session_runtime::turn_error_history_pairs(&err_event));
 
     if let Some(journal) = state.journal.as_ref() {
-        crate::cli::cli_config::cli_utils::append_journal_event_or_warn(
-            journal,
-            state.session_id.as_deref(),
-            &err_event,
-            "turn_failure_reporting:report_turn_failure",
-        );
-        schedule_journal_ingestion(journal);
-
-        let transcript_events = crate::cli::stream::streaming_types::root_run_transcript_events(
+        let primary = journal.append(&err_event);
+        let mut transcript_events = crate::cli::stream::streaming_types::root_run_transcript_events(
             state.session_id.as_deref(),
             failure.partial.run_id.as_deref(),
             &failure.partial.run_transcript_messages,
         );
-        if !transcript_events.is_empty() {
-            if let Err(error) = journal.append_bulk(&transcript_events) {
-                let message = format!("failed to persist interrupted run transcript: {error}");
+        // Never publish a trace for a retry or a missing primary turn.
+        if primary.is_ok()
+            && !session_journal::journal_content_redact_enabled()
+            && let Some((_, trace)) = &failure.partial.pending_context_assembly_trace
+        {
+            transcript_events.push(session_journal::JournalEvent::context_assembly_recorded(
+                state.session_id.as_deref(),
+                state.turn + 1,
+                trace.clone(),
+            ));
+        }
+        // Preserve independent transcript evidence even if the primary write failed.
+        let details = journal.append_bulk(&transcript_events);
+        for (part, result) in [("turn", primary), ("run details", details)] {
+            if let Err(error) = result {
+                let message = format!("failed to persist interrupted {part}: {error}");
                 tracing::warn!(%error, "{message}");
                 ui.show_error(&format!("  {} {message}", crate::cli::theme::icon_err()));
                 state.session_persistence_error =
@@ -666,9 +675,9 @@ pub(crate) fn report_turn_failure(
                         None => message,
                     });
             }
-            // The append may have written complete records before failing.
-            schedule_journal_ingestion(journal);
         }
+        // Even a failed append may have written complete records.
+        schedule_journal_ingestion(journal);
     }
 
     state.last_turn_event = Some(err_event);
@@ -677,6 +686,9 @@ pub(crate) fn report_turn_failure(
     // local turn cursor aligned with the turn_error written above so the next
     // bridge request cannot reuse a stale explicit session_turn.
     state.turn += 1;
+    if let Some((_, trace)) = &failure.partial.pending_context_assembly_trace {
+        super::turn_commit::cache_pending_context_assembly_trace(state, trace);
+    }
 
     if !failure.partial.partial_text.is_empty() {
         state.last_response = Some(failure.partial.partial_text.as_str().into());
@@ -733,6 +745,12 @@ mod tests {
         assert!(message.contains("before response headers"));
         assert!(message.contains("may have received"));
         assert!(message.contains("already tried to recover once"));
+        failure.partial.error_metadata = Some(serde_json::json!({
+            "source":"provider_recovery","stream_failure_reason":"timeout_before_headers"
+        }));
+        let message = super::stopped_model_request(&failure).unwrap();
+        assert!(message.contains("timed out before response headers"));
+        assert!(message.contains("may have received"));
         failure.partial.error_metadata = None;
         let message = super::stopped_model_request(&failure).unwrap();
         assert!(message.contains("run stopped"));
@@ -1188,6 +1206,7 @@ mod tests {
                     ],
                     tools_used: vec!["read_file".into()],
                     run_id: Some("run-failure-1".into()),
+                    llm_rounds: Some(3),
                     prompt_tokens: 13,
                     completion_tokens: 7,
                     tool_calls_count: 2,
@@ -1215,6 +1234,7 @@ mod tests {
                     .contains("cybersecurity policy")
             );
             assert!(!metadata.to_string().contains("untrusted raw provider text"));
+            assert_eq!(event.llm_rounds, Some(3));
             assert_eq!(event.tool_count, expected_count);
             assert_eq!(event.tool_outcomes, expected_outcomes);
             assert_eq!(event.turn, Some(1));
@@ -1319,6 +1339,57 @@ mod tests {
     }
 
     #[test]
+    fn report_turn_failure_persists_no_context_previews_under_redaction() {
+        // Run the real policy in isolation from tests sharing this process.
+        if std::env::var(session_journal::ASTRA_JOURNAL_CONTENT_REDACT_ENV).as_deref() != Ok("1") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(session_journal::ASTRA_JOURNAL_CONTENT_REDACT_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let (_tmp, _g) = crate::tests::isolated_sessions_dir();
+        let sid = "redacted-failed-context";
+        let mut state = SessionState {
+            session_id: Some(sid.into()),
+            journal: Some(session_journal::JournalWriter::new(sid).unwrap()),
+            ..Default::default()
+        };
+        let mut trace = astra_turn_core::context_assembly_trace::ContextAssemblyTrace::default();
+        trace.memory.query = "private-memory-query".into();
+        let failure = crate::TurnFailure {
+            error: "provider stream ended".into(),
+            partial: crate::PartialTurnData {
+                pending_context_assembly_trace: Some((1, trace.to_json_value())),
+                run_id: Some("failed-run".into()),
+                ..Default::default()
+            },
+        };
+        report_turn_failure(
+            &mut state,
+            None,
+            "hello",
+            &failure,
+            Instant::now(),
+            &mut crate::cli::ui_adapter::LineUiAdapter,
+        );
+        let events = session_journal::read_journal(sid).unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.event_type == session_journal::JournalEventType::TurnError)
+        );
+        assert!(events.iter().all(|e| e.context_assembly_trace.is_none()));
+        assert!(
+            !std::fs::read_to_string(session_journal::journal_file_path(sid))
+                .unwrap()
+                .contains("private-memory-query")
+        );
+    }
+
+    #[test]
     fn report_turn_failure_persists_captured_root_run_items() {
         let (_tmp, _g) = crate::tests::isolated_sessions_dir();
         let sid = format!("test-turn-failure-transcript-{}", uuid::Uuid::new_v4());
@@ -1331,6 +1402,15 @@ mod tests {
         let failure = crate::TurnFailure {
             error: "provider stream ended".into(),
             partial: crate::PartialTurnData {
+                pending_context_assembly_trace: Some((
+                    99,
+                    astra_turn_core::context_assembly_trace::ContextAssemblyTrace {
+                        session_id: sid.clone(),
+                        turn_id: "failed-request".into(),
+                        ..Default::default()
+                    }
+                    .to_json_value(),
+                )),
                 run_id: Some("run-root-failure-1".into()),
                 partial_text: "partial answer".into(),
                 run_transcript_messages: vec![
@@ -1351,14 +1431,27 @@ mod tests {
             &mut crate::cli::ui_adapter::LineUiAdapter,
         );
 
-        let items = session_journal::read_journal_for_owner(
+        let events = session_journal::read_journal_for_owner(
             state.journal.as_ref().unwrap().owner_scope(),
             &sid,
         )
-        .expect("journal should be readable")
-        .into_iter()
-        .filter_map(|event| event.transcript_item)
-        .collect::<Vec<_>>();
+        .expect("journal should be readable");
+        let cached = state.latest_context_assembly_trace.as_ref().unwrap();
+        assert_eq!(cached.local_turn, 1);
+        assert_eq!(cached.trace.turn_id, "failed-request");
+        let recorded = events
+            .iter()
+            .find(|event| event.context_assembly_trace.is_some())
+            .unwrap();
+        assert_eq!(recorded.turn, Some(1));
+        assert_eq!(
+            recorded.context_assembly_trace.as_ref().unwrap()["turn_id"],
+            "failed-request"
+        );
+        let items = events
+            .into_iter()
+            .filter_map(|event| event.transcript_item)
+            .collect::<Vec<_>>();
         assert_eq!(items.len(), 3);
         assert!(items.iter().all(|item| item.run_id == "run-root-failure-1"));
         assert_eq!(

@@ -351,6 +351,12 @@ impl OwnedShellInvocation {
             &self.workdir,
             &self.args,
         );
+        if !outcome.is_error {
+            astra_turn_core::evaluation::qualify_shell_success(
+                &self.args,
+                &mut outcome.tool_result_fields,
+            );
+        }
         if capture_failed {
             mark_bash_capture_unavailable(&mut outcome);
         }
@@ -367,6 +373,7 @@ impl OwnedShellInvocation {
             || outcome.output.len() > inline_limit;
         if needs_more_output {
             let fields = outcome.tool_result_fields.get_or_insert_default();
+            fields.insert("preview_incomplete".into(), json!(true));
             if capture.is_some() {
                 fields.insert(
                     "bash_output_capture".into(),
@@ -436,6 +443,7 @@ impl ToolExecutor {
         cancellation: Option<&tokio_util::sync::CancellationToken>,
         can_release: bool,
         foreground_wait_epoch: Option<astra_tools::detach::ForegroundWaitEpoch>,
+        #[cfg(unix)] output_filter: Option<astra_tools::rtk::OutputFilter>,
     ) -> super::super::ToolExecutionOutcome {
         let mut cancel_on_drop = CancelShellOnDrop {
             cancel: Some(task.cancel.clone()),
@@ -454,6 +462,22 @@ impl ToolExecutor {
             .map(|wait_ms| {
                 tokio::time::Instant::now() + Duration::from_millis(wait_ms.min(30_000))
             });
+        // The command and optional presentation share one foreground wait.
+        let release = async {
+            if let Some(wait) = foreground.as_mut() {
+                wait.shell_released().await;
+            } else {
+                std::future::pending().await
+            }
+        };
+        let timeout = async {
+            if let Some(t) = deadline {
+                tokio::time::sleep_until(t).await;
+            } else {
+                std::future::pending().await
+            }
+        };
+        tokio::pin!(release, timeout);
         let result = tokio::select! {
             biased;
             outcome = task.wait() => Some(outcome),
@@ -461,10 +485,52 @@ impl ToolExecutor {
                 task.cancel.cancel();
                 Some(task.wait().await)
             }
-            _ = async { match foreground.as_mut() { Some(wait) => wait.released().await, None => std::future::pending().await } } => None,
-            _ = async { match deadline { Some(deadline) => tokio::time::sleep_until(deadline).await, None => std::future::pending().await } } => None,
+            _ = &mut release => None,
+            _ = &mut timeout => None,
         };
         if let Some(result) = result {
+            // The terminal is already published. Optional presentation must
+            // never promote a finished task or change its original evidence.
+            #[cfg(unix)]
+            if let (Some(filter), Ok(raw)) = (output_filter, &result) {
+                let reserve = if can_release {
+                    BashOutputRenderer::READER_RESERVE
+                } else {
+                    0
+                };
+                if raw.output.len() > reserve
+                    && !raw.is_error
+                    && raw.tool_result_fields.as_ref().is_some_and(|fields| {
+                        fields.get("exit_code").and_then(Value::as_i64) == Some(0)
+                            && fields.get("cleanup_authoritative") == Some(&Value::Bool(true))
+                            && !fields.contains_key("background_children_reaped")
+                            && !fields.contains_key("preview_incomplete")
+                    })
+                {
+                    let compact = tokio::select! {
+                        biased;
+                        _ = task.cancel.cancelled() => None,
+                        _ = &mut release => None,
+                        _ = &mut timeout => None,
+                        output = filter.compact(&raw.output) => output,
+                    };
+                    if let Some(output) = compact.filter(|v| v.len() + reserve < raw.output.len()) {
+                        let mut shown = (**raw).clone();
+                        shown.output = output;
+                        let fields = shown.tool_result_fields.get_or_insert_default();
+                        fields.insert("rtk_filtered".into(), json!(true));
+                        if can_release {
+                            fields.insert("task_output_retained".into(), json!(true));
+                        }
+                        cancel_on_drop.cancel = None;
+                        return delivered_shell_outcome(
+                            &self.background_tasks,
+                            &task,
+                            Ok(Arc::new(shown)),
+                        );
+                    }
+                }
+            }
             cancel_on_drop.cancel = None;
             return delivered_shell_outcome(&self.background_tasks, &task, result);
         }
@@ -480,6 +546,7 @@ impl ToolExecutor {
                 cancel_on_drop.cancel = None;
                 let mut fields = serde_json::Map::new();
                 fields.insert("bash_detached".into(), json!(true));
+                fields.insert("result_class".into(), json!("running"));
                 fields.insert("background_task_id".into(), json!(&task.id));
                 fields.insert("task_id".into(), json!(&task.id));
                 if let Some(context) = registry.model_context(&task.id) {
@@ -527,8 +594,8 @@ fn delivered_shell_outcome(
 ) -> super::super::ToolExecutionOutcome {
     match result {
         Ok(outcome) => {
-            let mut delivered = (*outcome).clone();
-            if outcome.tool_result_fields.as_ref().is_some_and(|fields| {
+            let mut delivered = Arc::unwrap_or_clone(outcome);
+            if delivered.tool_result_fields.as_ref().is_some_and(|fields| {
                 fields.get("task_output_retained").and_then(Value::as_bool) == Some(true)
             }) {
                 if registry.retain_completed_output(&task.id) {
@@ -551,7 +618,7 @@ fn delivered_shell_outcome(
                 }
             }
             if astra_tools::execution_outcome::outcome_is_unknown(
-                outcome.tool_result_fields.as_ref(),
+                delivered.tool_result_fields.as_ref(),
             ) {
                 // Until the result reaches its consumer, retain an
                 // inspectable owner for effects that may have occurred.

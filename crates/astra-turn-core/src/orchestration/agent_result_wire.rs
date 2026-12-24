@@ -84,23 +84,9 @@ impl FromStr for AgentToolResultStatusKind {
 }
 
 pub const AGENT_RESULT_CLASS_SUCCESS: &str = "success";
+pub const AGENT_RESULT_CLASS_RUNNING: &str = "running";
 pub const AGENT_RESULT_CLASS_AGENT_INCOMPLETE: &str = "agent_incomplete";
 pub const AGENT_RESULT_CLASS_FANOUT_INCOMPLETE: &str = "fanout_incomplete";
-
-pub fn agent_tool_status_needs_recovery(status: AgentToolResultStatusKind) -> bool {
-    matches!(
-        status,
-        AgentToolResultStatusKind::Failed
-            | AgentToolResultStatusKind::TimedOut
-            | AgentToolResultStatusKind::Cancelled
-            | AgentToolResultStatusKind::Interrupted
-            | AgentToolResultStatusKind::Waiting
-            | AgentToolResultStatusKind::Paused
-            | AgentToolResultStatusKind::StillRunning
-            | AgentToolResultStatusKind::Launched
-            | AgentToolResultStatusKind::Other
-    )
-}
 
 pub fn agent_tool_result_looks_like(value: &Value) -> bool {
     value.get("result_family").is_some()
@@ -269,11 +255,10 @@ pub fn agent_tool_structured_result_class(value: &Value) -> Option<&'static str>
         {
             Some(AGENT_RESULT_CLASS_SUCCESS)
         }
-        AgentToolResultStatusKind::Completed => Some(AGENT_RESULT_CLASS_AGENT_INCOMPLETE),
-        status if agent_tool_status_needs_recovery(status) => {
-            Some(AGENT_RESULT_CLASS_AGENT_INCOMPLETE)
+        AgentToolResultStatusKind::StillRunning | AgentToolResultStatusKind::Launched => {
+            Some(AGENT_RESULT_CLASS_RUNNING)
         }
-        _ => None,
+        _ => Some(AGENT_RESULT_CLASS_AGENT_INCOMPLETE),
     }
 }
 
@@ -423,6 +408,7 @@ pub fn agent_fanout_structured_result_class(value: &Value) -> Option<&'static st
 
     match value.get("status").and_then(Value::as_str)? {
         "completed" => Some(AGENT_RESULT_CLASS_SUCCESS),
+        "incomplete" if fanout_is_live(value) => Some(AGENT_RESULT_CLASS_RUNNING),
         "incomplete"
         | "completed_with_issues"
         | "failed"
@@ -446,6 +432,10 @@ pub fn agent_fanout_results_delivered(value: &Value) -> bool {
         && agent_fanout_structured_result_class(value) == Some(AGENT_RESULT_CLASS_SUCCESS)
 }
 
+fn fanout_is_live(value: &Value) -> bool {
+    value["status"] == "incomplete" && value["active"].as_u64().is_some_and(|n| n > 0)
+}
+
 pub fn agent_fanout_result_has_recoverable_issue(value: &Value) -> bool {
     const ISSUE_COUNT_FIELDS: &[&str] = &[
         "failed",
@@ -456,25 +446,44 @@ pub fn agent_fanout_result_has_recoverable_issue(value: &Value) -> bool {
         "spawn_rejected",
         "incomplete_results",
     ];
-    if ISSUE_COUNT_FIELDS
-        .iter()
-        .any(|field| value.get(*field).and_then(Value::as_u64).unwrap_or(0) > 0)
+    if (value["status"] == "completed" && value["active"].as_u64().is_some_and(|n| n > 0))
+        || ISSUE_COUNT_FIELDS
+            .iter()
+            .any(|field| value.get(*field).and_then(Value::as_u64).unwrap_or(0) > 0)
     {
         return true;
     }
 
+    // A pending slot is expected in a live snapshot but contradicts a
+    // terminal group. Do not carry it forward as a failed page.
+    let live = fanout_is_live(value);
     value
         .get("results")
         .and_then(Value::as_array)
         .is_some_and(|results| {
-            results.iter().any(|item| {
-                item.get("status")
-                    .and_then(Value::as_str)
-                    .is_some_and(fanout_slot_status_is_recoverable_issue)
-                    || item
-                        .get("result")
-                        .is_some_and(agent_tool_result_needs_recovery)
-            })
+            results
+                .iter()
+                .any(|item| fanout_item_needs_recovery(item, live))
+        })
+}
+
+/// A live child is ordinary progress only while its slot can still run.
+/// A control receipt cannot satisfy a child result slot.
+pub fn fanout_child_result_class(child: &Value, active: bool) -> &'static str {
+    match agent_tool_structured_result_class(child) {
+        Some(AGENT_RESULT_CLASS_SUCCESS) => AGENT_RESULT_CLASS_SUCCESS,
+        Some(AGENT_RESULT_CLASS_RUNNING) if active => AGENT_RESULT_CLASS_RUNNING,
+        _ => AGENT_RESULT_CLASS_AGENT_INCOMPLETE,
+    }
+}
+
+pub fn fanout_item_needs_recovery(item: &Value, group_active: bool) -> bool {
+    item.get("status")
+        .and_then(Value::as_str)
+        .is_some_and(fanout_slot_status_is_recoverable_issue)
+        || item.get("result").is_some_and(|child| {
+            fanout_child_result_class(child, group_active && item["status"] != "completed")
+                == AGENT_RESULT_CLASS_AGENT_INCOMPLETE
         })
 }
 
@@ -846,7 +855,7 @@ fn render_child_agent_result(mut body: Value) -> String {
 
 pub const CHILD_OUTCOME_GUIDANCE: &str = concat!(
     astra_tools::agent_parent_scope_guidance!(),
-    " Continue independent requested work. When blocked on children, use agent(action='wait') for new messages or results. Answer child questions with send_message and the incoming request_id. Report observed results; get_result/get_results can recover missing or truncated output. Waiting does not cancel children."
+    " When blocked on children, use agent(action='wait') for new messages or results. Answer child questions with send_message and the incoming request_id. Report observed results; get_result/get_results can recover missing or truncated output. Waiting does not cancel children."
 );
 
 pub const PENDING_CHILD_RUNTIME_WAIT_GUIDANCE: &str = "The child has not completed. Continue independent requested work, or use agent(action='wait') for new messages/results. Answer pending child questions before waiting. Do not claim an unobserved result.";
@@ -1264,9 +1273,9 @@ mod tests {
         }));
         assert_eq!(
             agent_tool_structured_result_class(&active_agent),
-            Some(AGENT_RESULT_CLASS_AGENT_INCOMPLETE)
+            Some(AGENT_RESULT_CLASS_RUNNING)
         );
-        assert!(agent_tool_result_needs_recovery(&active_agent));
+        assert!(!agent_tool_result_needs_recovery(&active_agent));
 
         let timeout_agent = child(json!({
             "status": "timed_out",
@@ -1330,6 +1339,31 @@ mod tests {
             Some(AGENT_RESULT_CLASS_FANOUT_INCOMPLETE)
         );
         assert!(agent_fanout_result_has_recoverable_issue(&fanout));
+        let mut live = fanout;
+        live["status"] = json!("incomplete");
+        live["active"] = json!(1);
+        assert_eq!(
+            agent_fanout_structured_result_class(&live),
+            Some(AGENT_RESULT_CLASS_RUNNING)
+        );
+        for field in [
+            "failed",
+            "interrupted",
+            "cancelled_by_user",
+            "spawn_rejected",
+        ] {
+            let mut mixed = live.clone();
+            mixed[field] = json!(1);
+            assert_eq!(
+                agent_fanout_structured_result_class(&mixed),
+                Some(AGENT_RESULT_CLASS_FANOUT_INCOMPLETE)
+            );
+        }
+        live["results"][0]["status"] = json!("completed");
+        assert!(agent_fanout_result_has_recoverable_issue(&live));
+        live["results"][0]["status"] = json!("running");
+        live["results"][0]["result"]["error"] = json!("lost child");
+        assert!(agent_fanout_result_has_recoverable_issue(&live));
         assert!(fanout_slot_status_is_recoverable_issue("spawn_rejected"));
         assert!(fanout_slot_status_is_recoverable_issue("timed_out"));
         assert!(fanout_slot_status_is_recoverable_issue(

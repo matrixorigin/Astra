@@ -253,7 +253,7 @@ fn native_interaction_error(
         });
     }
     match error {
-        E::AdmissionDeadlineExpired | E::CallbackDeadlineExpired => D::Timeout,
+        E::AdmissionDeadlineExpired | E::CallbackDeadlineExpired | E::WorkStreamIdle => D::Timeout,
         E::Http(error) if error.is_timeout() => D::Timeout,
         E::CallbackRetryCancelled => D::Cancelled,
         error => D::DeliveryFailed(native_delivery_failure(&error)),
@@ -273,7 +273,9 @@ fn native_delivery_failure(
                 ..native_delivery_failure(cause)
             };
         }
-        E::AdmissionDeadlineExpired | E::CallbackDeadlineExpired => ("timed out", None),
+        E::AdmissionDeadlineExpired | E::CallbackDeadlineExpired | E::WorkStreamIdle => {
+            ("timed out", None)
+        }
         E::Http(error) if error.is_timeout() => ("timed out", None),
         E::Http(error) if error.is_decode() => ("protocol failure", None),
         E::Http(_) => ("network failure", None),

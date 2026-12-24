@@ -97,6 +97,12 @@ error with reason-specific retryability, never raw backend error text.
 
 ## Runtime and artifact observations
 
+Live text snapshots that fit the ordinary 8,000-character tool budget
+reach the model in full. Larger snapshots use a compact preview with
+exact recovery information when available. Structured reports retain
+their separate projection budget. A journal preview can be shorter
+than the model input. Live requests do not use artifact byte windows.
+
 Historical execution is read lazily through the same `introspect` tool:
 `explain={target:"previous"}` selects the latest root strictly before the trusted
 current server root's `(created_at, run_id)` admission key for the authenticated

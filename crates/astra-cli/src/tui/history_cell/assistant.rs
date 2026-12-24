@@ -540,11 +540,11 @@ impl AssistantCell {
             return true;
         }
         let inner_width = (width as usize).saturating_sub(2).max(20);
-        astra_core::sync_poison::recover_mutex_lock(&self.render_cache)
-            .as_ref()
-            .is_some_and(|cache| {
+        self.render_cache.try_lock().is_ok_and(|cache| {
+            cache.as_ref().is_some_and(|cache| {
                 Self::layout_matches(cache, source, inner_width, self.render_revision)
             })
+        })
     }
 
     /// Perform the expensive final Markdown layout. `TerminalGuard` invokes

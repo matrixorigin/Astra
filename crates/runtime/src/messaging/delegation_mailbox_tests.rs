@@ -82,37 +82,27 @@ mod tests {
                     .send_progress(0, 0, "completed", Some(format!("{agent_id} done")))
                     .await;
 
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id,
-                        run_id,
-                        status: "completed".to_string(),
-                        output: Some(format!("mailbox=true, sent=2, received={}", received.len())),
-                        error: None,
-                        prompt_tokens: 10,
-                        completion_tokens: 5,
-                        tool_calls: 0,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id,
+                    run_id,
+                    status: "completed".to_string(),
+                    output: Some(format!("mailbox=true, sent=2, received={}", received.len())),
+                    error: None,
+                    prompt_tokens: 10,
+                    completion_tokens: 5,
+                    tool_calls: 0,
+                }))
             } else {
-                Ok(SubRunExecutionResult {
-                    cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                    result: AgentResult {
-                        agent_id,
-                        run_id,
-                        status: "completed".to_string(),
-                        output: Some("mailbox=false".to_string()),
-                        error: None,
-                        prompt_tokens: 0,
-                        completion_tokens: 0,
-                        tool_calls: 0,
-                    },
-                    committed_frontier: None,
-                    applied_user_intents: Vec::new(),
-                })
+                Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                    agent_id,
+                    run_id,
+                    status: "completed".to_string(),
+                    output: Some("mailbox=false".to_string()),
+                    error: None,
+                    prompt_tokens: 0,
+                    completion_tokens: 0,
+                    tool_calls: 0,
+                }))
             }
         }
     }

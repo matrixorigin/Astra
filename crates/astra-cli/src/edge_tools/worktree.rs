@@ -98,12 +98,24 @@ pub struct WorktreeSession {
     pub branch_name: String,
     /// Original project root to restore on `exit`.
     pub original_root: PathBuf,
-    /// Creation baseline for a new worktree; absent for a selected existing branch.
+    /// Creation baseline for a new worktree; absent for a selected existing checkout.
     pub original_head_commit: Option<String>,
-    /// Identity of the checkout's own Git metadata directory.
+    /// Creation marker for a new checkout, directory identity for a borrowed one.
     pub(crate) git_identity: String,
     /// Set when a saved checkout cannot safely be rebound on resume.
     pub(crate) recovery_error: Option<String>,
+}
+
+impl WorktreeSession {
+    pub(super) fn removal_baseline(&self) -> Result<&str, &'static str> {
+        let baseline = self.original_head_commit.as_deref().ok_or(
+            "This checkout predates the selection. Use exit_action=keep to leave it intact. discard_changes does not grant ownership.",
+        )?;
+        if uuid::Uuid::parse_str(&self.git_identity).is_err() {
+            return Err("Checkout ownership is unverified. Use exit_action=keep to preserve it.");
+        }
+        Ok(baseline)
+    }
 }
 
 fn validate_saved_worktree(
@@ -124,7 +136,7 @@ fn validate_saved_worktree(
     if !current.starts_with(&original) && !current.starts_with(&selected) {
         return Err("the current directory does not belong to the saved session workspace".into());
     }
-    let common_dir = |path: &Path| -> Result<PathBuf, String> {
+    let open = |path: &Path| -> Result<gix::Repository, String> {
         let repo = gix::open(path).map_err(|error| error.to_string())?;
         if repo
             .workdir()
@@ -134,17 +146,16 @@ fn validate_saved_worktree(
         {
             return Err("the saved checkout is no longer a Git worktree".into());
         }
-        repo.common_dir()
-            .canonicalize()
-            .map_err(|error| error.to_string())
+        Ok(repo)
     };
-    if common_dir(&original)? != common_dir(&selected)? {
+    let checkout = open(&selected)?;
+    let common =
+        |repo: &gix::Repository| repo.common_dir().canonicalize().map_err(|e| e.to_string());
+    if common(&open(&original)?)? != common(&checkout)? {
         return Err("the saved checkout no longer belongs to the original repository".into());
     }
-    if let Some(expected) = expected_identity
-        && (expected.is_empty() || worktree_identity(&selected)? != expected)
-    {
-        return Err("the saved checkout has been replaced".into());
+    if let Some(expected) = expected_identity {
+        check_checkout_identity(checkout.git_dir(), expected)?;
     }
     Ok(())
 }
@@ -164,27 +175,42 @@ fn validate_fixed_selected_worktree(root: &Path, session: &WorktreeSession) -> R
     {
         return Err("the saved checkout is no longer a Git worktree".into());
     }
-    if session.git_identity.is_empty() || worktree_identity(root)? != session.git_identity {
-        return Err("the saved checkout has been replaced".into());
+    check_checkout_identity(repo.git_dir(), &session.git_identity)
+}
+
+// Git removes the private administration directory when a worktree is removed.
+// A fresh checkout can reuse its inode immediately. Bind creation to a unique
+// empty entry there, without changing the index, refs or tracked files.
+fn checkout_marker(git_dir: &Path, id: uuid::Uuid) -> PathBuf {
+    git_dir.join(format!("astra-checkout-{id}"))
+}
+
+fn check_checkout_identity(git_dir: &Path, expected: &str) -> Result<(), String> {
+    let matches = if let Ok(id) = uuid::Uuid::parse_str(expected) {
+        checkout_marker(git_dir, id)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+    } else {
+        borrowed_checkout_identity(git_dir).map_err(|e| e.to_string())? == expected
+    };
+    if !matches {
+        return Err("the saved checkout has been replaced or its identity is unavailable".into());
     }
     Ok(())
 }
 
-fn worktree_identity(path: &Path) -> Result<String, String> {
-    let repo = gix::open(path).map_err(|error| error.to_string())?;
-    let metadata = std::fs::metadata(repo.git_dir()).map_err(|error| error.to_string())?;
+// Selecting an existing checkout never writes into its Git metadata or grants removal.
+pub(super) fn borrowed_checkout_identity(git_dir: &Path) -> std::io::Result<String> {
+    let metadata = std::fs::metadata(git_dir)?;
+    let created = metadata.created().ok();
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+        Ok(format!("{}:{}:{created:?}", metadata.dev(), metadata.ino()))
     }
     #[cfg(not(unix))]
     {
-        Ok(format!(
-            "{}:{:?}",
-            repo.git_dir().display(),
-            metadata.created().ok()
-        ))
+        Ok(format!("{}:{created:?}", git_dir.display()))
     }
 }
 
@@ -234,6 +260,8 @@ fn existing_worktree_for_branch(
     Ok(found)
 }
 
+const START_POINT_MISMATCH: &str = "The branch is at a different commit than start_point. Omit start_point to use its current tip.";
+
 fn resolve_worktree_start_point(root: &Path, start_point: &str) -> Result<String, WorktreeError> {
     let revision = format!("{start_point}^{{commit}}");
     let resolved = astra_tools::git_gix::inspect_bound_git_worktree(
@@ -258,8 +286,7 @@ pub(crate) struct WorktreeSessionOwner {
 /// Returns (changed_files, commits). Used by `exit_worktree` to warn before discarding work.
 fn count_worktree_changes(
     worktree_path: &Path,
-    original_head: Option<&str>,
-    branch: &str,
+    base: &str,
 ) -> Result<(usize, usize), WorktreeError> {
     // A directory entry is enough to establish that untracked work exists.
     let status = astra_tools::git_gix::inspect_bound_git_worktree(
@@ -288,50 +315,20 @@ fn count_worktree_changes(
         .count();
 
     // Treat any history change as user work, including a reset to an ancestor.
-    let commits = if let Some(base) = original_head {
-        let output = astra_tools::git_gix::inspect_bound_git_worktree(
-            worktree_path,
-            &["rev-list", "--count", &format!("{base}...HEAD")],
-        )?;
-        if !output.status.success() || !output.stderr.is_empty() {
-            return Err(astra_tools::git_gix::GitProcessError::Exit(
-                "failed to inspect commits in the exact bound worktree".to_string(),
-            )
-            .into());
-        }
-        let head_changes: usize = String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse()
-            .map_err(|_| "git returned an invalid structural commit count".to_string())?;
-        // HEAD can be detached or moved independently of the branch that
-        // cleanup would delete. Inspect that exact ref too.
-        let branch_ref = format!("refs/heads/{branch}^{{commit}}");
-        let branch_head = astra_tools::git_gix::inspect_bound_git_worktree(
-            worktree_path,
-            &["rev-parse", "--verify", "--end-of-options", &branch_ref],
-        )?;
-        if !branch_head.status.success()
-            || !branch_head.stderr.is_empty()
-            || String::from_utf8_lossy(&branch_head.stdout).trim() != base
-        {
-            head_changes.max(1)
-        } else {
-            head_changes
-        }
-    } else {
-        // A selected branch is preserved, but detached or switched HEAD may
-        // contain commits that removing the checkout would abandon.
-        let repo = gix::open(worktree_path).map_err(|error| error.to_string())?;
-        let expected_branch = format!("refs/heads/{branch}");
-        let on_preserved_branch = repo
-            .head_name()
-            .ok()
-            .flatten()
-            .is_some_and(|head| head.to_string() == expected_branch)
-            && repo.head_id().is_ok();
-        usize::from(!on_preserved_branch)
-    };
-
+    let output = astra_tools::git_gix::inspect_bound_git_worktree(
+        worktree_path,
+        &["rev-list", "--count", &format!("{base}...HEAD")],
+    )?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(astra_tools::git_gix::GitProcessError::Exit(
+            "failed to inspect commits in the exact bound worktree".to_string(),
+        )
+        .into());
+    }
+    let commits: usize = String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse()
+        .map_err(|_| "git returned an invalid structural commit count".to_string())?;
     Ok((changed_files, commits))
 }
 
@@ -727,41 +724,34 @@ impl ToolExecutor {
         {
             return Err("Invalid Git branch name".into());
         }
+        let branch_ref = format!("refs/heads/{branch}");
+        let base = start_point
+            .map(|point| resolve_worktree_start_point(&project_root, point))
+            .transpose()?;
         let existing = existing_worktree_for_branch(&project_root, branch)?;
         let (worktree_path, original_head) = if let Some(path) = existing {
-            validate_saved_worktree(&project_root, &project_root, &path, None).map_err(
-                |error| {
-                    WorktreeError::Domain(format!(
-                        "Cannot select the existing worktree at {}: {error}",
-                        path.display()
-                    ))
-                },
-            )?;
             if path.canonicalize().ok() == project_root.canonicalize().ok() {
                 return Err("This branch is already checked out in the current workspace.".into());
             }
-            let repo = gix::open(&path).map_err(|error| error.to_string())?;
-            let actual_branch = repo.head_name().map_err(|error| error.to_string())?;
-            if actual_branch.as_ref().map(ToString::to_string)
-                != Some(format!("refs/heads/{branch}"))
-            {
-                return Err("The worktree branch changed while selecting it; try again.".into());
-            }
-            if let Some(start_point) = start_point
-                && repo
-                    .head_id()
-                    .map_err(|error| error.to_string())?
-                    .to_string()
-                    != resolve_worktree_start_point(&project_root, start_point)?
-            {
-                return Err("The existing worktree is at a different commit than start_point; omit start_point to select it without changing its branch.".into());
-            }
-            // An existing branch is user-owned: its creation baseline is not
-            // known, and selecting it must never grant authority to delete it.
+            // Removal authority belongs to a newly created checkout only.
             (path, None)
         } else {
-            let original_head =
-                resolve_worktree_start_point(&project_root, start_point.unwrap_or("HEAD"))?;
+            let repo = gix::open(&project_root).map_err(|error| error.to_string())?;
+            let retained = repo
+                .try_find_reference(branch_ref.as_str())
+                .map_err(|error| error.to_string())?
+                .is_some();
+            let original_head = if retained {
+                let tip = resolve_worktree_start_point(&project_root, &branch_ref)?;
+                if base.as_ref().is_some_and(|base| base != &tip) {
+                    return Err(START_POINT_MISMATCH.into());
+                }
+                tip
+            } else if let Some(base) = &base {
+                base.clone()
+            } else {
+                resolve_worktree_start_point(&project_root, "HEAD")?
+            };
             let repo_name = project_root
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -774,8 +764,14 @@ impl ToolExecutor {
 
             let mut command = astra_tools::git_gix::prepare_bound_git_command(&project_root)
                 .map_err(astra_tools::git_gix::GitProcessError::RepositoryBinding)?;
-            command.args(["worktree", "add", "-b", branch]);
-            command.arg(&path).arg(&original_head);
+            command.args(["worktree", "add", "--no-guess-remote"]);
+            if !retained {
+                command.args(["-b", branch]);
+            }
+            command
+                .arg("--")
+                .arg(&path)
+                .arg(if retained { branch } else { &original_head });
             let output = match command.output_with_ownership() {
                 Ok(output) => {
                     record_checkout_ownership(&path, output.ownership);
@@ -808,17 +804,53 @@ impl ToolExecutor {
                 worktree_path.display()
             ))
         })?;
+        validate_saved_worktree(&project_root, &project_root, &worktree_path, None)?;
+        let checkout = gix::open(&worktree_path).map_err(|error| error.to_string())?;
+        if checkout
+            .head_name()
+            .map_err(|error| error.to_string())?
+            .as_ref()
+            .map(ToString::to_string)
+            != Some(branch_ref)
+        {
+            return Err(format!(
+                "The worktree branch changed while selecting it. Checkout kept at {}",
+                worktree_path.display()
+            )
+            .into());
+        }
+        if let Some(expected) = original_head.as_ref().or(base.as_ref())
+            && checkout
+                .head_id()
+                .map_err(|error| error.to_string())?
+                .to_string()
+                != *expected
+        {
+            return Err(format!(
+                "{START_POINT_MISMATCH} Checkout kept at {}",
+                worktree_path.display()
+            )
+            .into());
+        }
+        let git_identity = if original_head.is_some() {
+            let id = uuid::Uuid::new_v4();
+            std::fs::File::create_new(checkout_marker(checkout.git_dir(), id))
+                .map(|_| id.to_string())
+        } else {
+            borrowed_checkout_identity(checkout.git_dir())
+        }
+        .map_err(|error| {
+            WorktreeError::Domain(format!(
+                "Cannot identify the worktree: {error}. Worktree was kept at {}",
+                worktree_path.display()
+            ))
+        })?;
         let session = WorktreeSession {
             worktree_path: worktree_path.clone(),
             branch_name: branch.to_string(),
             original_root: project_root,
             original_head_commit: original_head,
-            git_identity: worktree_identity(&worktree_path).map_err(|error| {
-                WorktreeError::Domain(format!(
-                    "Cannot identify the worktree: {error}. Worktree was kept at {}",
-                    worktree_path.display()
-                ))
-            })?,
+            git_identity,
             recovery_error: None,
         };
 
@@ -915,71 +947,64 @@ impl ToolExecutor {
             )));
         }
 
-        if action == "remove" && !workspace_safe_for_cleanup(&session.worktree_path) {
-            return Err("A previous command may still be running; the worktree was kept. Choose keep to return to the original workspace.".into());
-        }
-
-        // Only an unconfirmed removal needs to inspect local work. Explicit
-        // discard must also work when the checkout is too large or damaged to
-        // inspect, provided its process ownership is settled.
-        if action == "remove" && !discard_changes {
-            let (changed_files, commits) = count_worktree_changes(
-                &session.worktree_path,
-                session.original_head_commit.as_deref(),
-                &session.branch_name,
-            )?;
-            if !workspace_safe_for_cleanup(&session.worktree_path) {
-                return Err("A command may still be running; the worktree was kept. Choose keep to return to the original workspace.".into());
-            }
-            if changed_files > 0 || commits > 0 {
-                let mut parts = Vec::new();
-                if changed_files > 0 {
-                    parts.push(format!("{} uncommitted path(s)", changed_files));
-                }
-                if commits > 0 {
-                    parts.push(format!(
-                        "{} changed commit(s) in {}",
-                        commits, session.branch_name
-                    ));
-                }
-                return Err((format!(
-                    "Worktree has {}. Set discard_changes=true to confirm removal, or use action='keep' to preserve.",
-                    parts.join(" and ")
-                )).into());
-            }
-            ensure_worktree_index_is_visible(&session.worktree_path)?;
-            if !workspace_safe_for_cleanup(&session.worktree_path) {
-                return Err("A command may still be running; the worktree was kept. Choose keep to return to the original workspace.".into());
-            }
-        }
-
         let worktree_path_str = session.worktree_path.display().to_string();
-        let branch_name = session.branch_name.clone();
         let original_root = session.original_root.clone();
-        let cleanup_commands = if action == "remove" {
-            Some((
-                astra_tools::git_gix::prepare_bound_git_command(&original_root)
-                    .map_err(astra_tools::git_gix::GitProcessError::RepositoryBinding)?,
-                session
-                    .original_head_commit
-                    .as_ref()
-                    .map(|_| {
-                        astra_tools::git_gix::prepare_bound_git_command(&original_root)
-                            .map_err(astra_tools::git_gix::GitProcessError::RepositoryBinding)
-                    })
-                    .transpose()?,
-            ))
-        } else {
-            None
-        };
+        if action == "remove" {
+            let base = session.removal_baseline()?;
+            if !workspace_safe_for_cleanup(&session.worktree_path) {
+                return Err("A previous command may still be running; the worktree was kept. Choose keep to return to the original workspace.".into());
+            }
 
-        let branch_warning = if let Some((mut remove_command, delete_branch_command)) =
-            cleanup_commands
-        {
+            // Only an unconfirmed removal needs to inspect local work. Explicit
+            // discard must also work when the checkout is too large or damaged to
+            // inspect, provided its process ownership is settled.
+            if !discard_changes {
+                let repo = gix::open(&session.worktree_path).map_err(|e| e.to_string())?;
+                let head = repo.head_name().map_err(|e| e.to_string())?;
+                if head.as_ref().map(ToString::to_string).as_deref()
+                    != Some(&format!("refs/heads/{}", session.branch_name))
+                {
+                    return Err("The worktree changed branches or has a detached HEAD. Use exit_action=keep to preserve it, or explicitly confirm removal with discard_changes=true.".into());
+                }
+                let (changed_files, commits) =
+                    count_worktree_changes(&session.worktree_path, base)?;
+                if !workspace_safe_for_cleanup(&session.worktree_path) {
+                    return Err("A command may still be running; the worktree was kept. Choose keep to return to the original workspace.".into());
+                }
+                if changed_files > 0 || commits > 0 {
+                    let mut parts = Vec::new();
+                    if changed_files > 0 {
+                        parts.push(format!("{} uncommitted path(s)", changed_files));
+                    }
+                    if commits > 0 {
+                        parts.push(format!("{commits} changed commit(s) since checkout"));
+                    }
+                    return Err(format!(
+                        "Worktree has {}. Set discard_changes=true to confirm removal, or use exit_action=keep to preserve it.",
+                        parts.join(" and ")
+                    ).into());
+                }
+                ensure_worktree_index_is_visible(&session.worktree_path)?;
+                if !workspace_safe_for_cleanup(&session.worktree_path) {
+                    return Err("A command may still be running; the worktree was kept. Choose keep to return to the original workspace.".into());
+                }
+            }
+
+            // Branch names are reusable. Checkout cleanup never owns a ref deletion.
+            let mut remove_command =
+                astra_tools::git_gix::prepare_bound_git_command(&original_root)
+                    .map_err(astra_tools::git_gix::GitProcessError::RepositoryBinding)?;
             remove_command.args(["worktree", "remove"]);
             if discard_changes {
                 remove_command.arg("--force");
             }
+            // Revalidate after inspection, including direct callers without a tool lease.
+            validate_saved_worktree(
+                &self.project_root,
+                &original_root,
+                &session.worktree_path,
+                Some(&session.git_identity),
+            )?;
             let removed = remove_command
                 .arg(&session.worktree_path)
                 .output()
@@ -991,20 +1016,7 @@ impl ToolExecutor {
                 ))
                 .into());
             }
-            match delete_branch_command {
-                Some(mut command) => match command.args(["branch", "-D", &branch_name]).output() {
-                    Ok(out) if out.status.success() => String::new(),
-                    Ok(out) => format!(
-                        " Branch cleanup failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ),
-                    Err(error) => format!(" Branch cleanup failed: {error}"),
-                },
-                None => format!(" Existing branch {branch_name} was preserved."),
-            }
-        } else {
-            String::new()
-        };
+        }
         // Only forget the session once removal succeeded (or keep was selected)
         // and the session's durable selection has been updated.
         self.persist_selected_worktree(None, &session.original_root)?;
@@ -1023,17 +1035,13 @@ impl ToolExecutor {
             };
 
             Ok(format!(
-                "✓ Exited and removed worktree at {}.{} Session restored to {}{}",
-                worktree_path_str,
-                discard_note,
-                original_root.display(),
-                branch_warning
+                "✓ Exited and removed worktree at {worktree_path_str}.{discard_note} No branches deleted. Session restored to {}",
+                original_root.display()
             ))
         } else {
             Ok(format!(
-                "✓ Exited worktree. Work preserved at {} on branch {}. Session restored to {}",
+                "✓ Exited worktree. Work preserved at {}. Session restored to {}",
                 worktree_path_str,
-                branch_name,
                 original_root.display()
             ))
         }
@@ -1064,6 +1072,7 @@ impl ToolExecutor {
                                 Value::String(session.branch_name.clone()),
                             ),
                             ("session_scoped".to_string(), Value::Bool(true)),
+                            ("created".to_string(), Value::Bool(created)),
                         ]);
                         if let Some(original_head_commit) = session.original_head_commit.as_ref() {
                             tool_result_fields.insert(
@@ -1074,7 +1083,7 @@ impl ToolExecutor {
                         super::ToolExecutionOutcome {
                             sandbox_approval_scope: None,
                             output: format!(
-                                "✓ Entered {}worktree\n  Branch: {}\n{}  Path: {}\n  Session is now working in the worktree. Use `worktree` action=`exit` to leave.",
+                                "✓ Entered {}worktree\n  Branch: {}\n{}  Path: {}\n  Use action=exit to leave. {}",
                                 if created { "" } else { "existing " },
                                 session.branch_name,
                                 session
@@ -1082,7 +1091,12 @@ impl ToolExecutor {
                                     .as_ref()
                                     .map(|head| format!("  Commit: {head}\n"))
                                     .unwrap_or_default(),
-                                session.worktree_path.display()
+                                session.worktree_path.display(),
+                                if created {
+                                    "Remove it after temporary work only when safe."
+                                } else {
+                                    "Existing checkout: exit_action=keep only."
+                                }
                             ),
                             tool_result_fields: Some(tool_result_fields),
                             is_error: false,
@@ -1214,7 +1228,7 @@ mod tests {
         for index in 0..100 {
             std::fs::write(untracked.join(index.to_string()), "local work\n").unwrap();
         }
-        let (files, _) = count_worktree_changes(repo.path(), None, "unused").unwrap();
+        let (files, _) = count_worktree_changes(repo.path(), "HEAD").unwrap();
         assert_eq!(
             files, 1,
             "untracked directories must stay visible without expanding each file"

@@ -124,6 +124,7 @@ impl PtyAstra {
             ])
             .current_dir(home)
             .env("HOME", home)
+            .env("ASTRA_LOCAL_STATE_ROOT", home.join(".astra"))
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env("XDG_DATA_HOME", home.join(".local/share"))
@@ -352,6 +353,22 @@ impl PtyAstra {
         }
     }
 
+    // Model separate human keystrokes, not a single unbracketed paste.
+    // A PTY read returns on the first paint and cannot delimit an input burst.
+    async fn write_distinct_key(&mut self, bytes: &[u8]) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        self.write(bytes);
+    }
+
+    async fn drain_input_burst(&mut self) {
+        // Drain all frames through the trailing Enter guard, including frames
+        // that may have been queued before the last write.
+        let end = Instant::now() + Duration::from_millis(150);
+        while let Some(remaining) = end.checked_duration_since(Instant::now()) {
+            self.receive(remaining);
+        }
+    }
+
     fn receive(&mut self, timeout: Duration) {
         match self.output_rx.recv_timeout(timeout) {
             Ok(chunk) => {
@@ -512,28 +529,20 @@ fn selected_task_slot(screen: &str) -> Option<usize> {
 
 fn select_task_slot(astra: &mut PtyAstra, target: usize, timeout: Duration) {
     let deadline = Instant::now() + timeout;
+    let mut previous = None;
     loop {
-        let before = selected_task_slot(&astra.current_screen());
-        if before == Some(target) {
+        // A PTY read may end after clearing the old selection but before
+        // painting the new one. Only a visible slot acknowledges navigation.
+        astra.wait_for_screen(
+            &format!("selection moving toward slot {target}"),
+            deadline.saturating_duration_since(Instant::now()),
+            |screen| selected_task_slot(screen).is_some_and(|slot| Some(slot) != previous),
+        );
+        previous = selected_task_slot(&astra.current_screen());
+        if previous == Some(target) {
             return;
         }
         astra.write(b"\x1b[B");
-        loop {
-            astra.receive(Duration::from_millis(50));
-            if selected_task_slot(&astra.current_screen()) != before {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "task selection did not move toward {target}\n{}",
-                astra.current_screen()
-            );
-        }
-        assert!(
-            Instant::now() < deadline,
-            "could not select task slot {target}\n{}",
-            astra.current_screen()
-        );
     }
 }
 
@@ -1035,9 +1044,13 @@ async fn active_turn_guidance_preserves_order_and_steers_queued_turns() {
     astra.wait_for("after discard", UI_TRANSITION_TIMEOUT);
     assert!(sent_rx.try_recv().is_err());
     astra.write(b"\x1bu"); // Open the existing recovery view.
-    astra.wait_for("delivery unknown", UI_TRANSITION_TIMEOUT);
-    astra.write(b"\x1bd"); // Discard the local copy explicitly.
+    astra.wait_for("Delivery unknown", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1bd"); // Ask to discard the local copy explicitly.
+    astra.wait_for("Discard this local message?", UI_TRANSITION_TIMEOUT);
+    astra.write(b"y");
     astra.wait_for("may still apply it", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
     let after_discard = tokio::time::timeout(UI_TRANSITION_TIMEOUT, sent_rx.recv())
         .await
         .unwrap()
@@ -1078,12 +1091,36 @@ async fn active_turn_guidance_preserves_order_and_steers_queued_turns() {
     );
     // Rejected input remains scoped to this session until explicitly recovered.
     astra.write(b"\x1bu");
+    astra.wait_for_screen(
+        "first returned message listed",
+        UI_TRANSITION_TIMEOUT,
+        |screen| screen.contains("/messages") && screen.contains("needs correction"),
+    );
+    astra.write(b"r");
+    astra.wait_for(
+        "Restore this message to the composer?",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.write_distinct_key(b"y").await;
+    astra.write(b"\x1b");
     astra.wait_for_screen("first message recovered", UI_TRANSITION_TIMEOUT, |screen| {
         screen.contains("↳ needs correction")
     });
     astra.write(&[0x03]);
     astra.wait_for_absent("↳ needs correction", UI_TRANSITION_TIMEOUT);
     astra.write(b"\x1bu");
+    astra.wait_for_screen(
+        "later returned message listed",
+        UI_TRANSITION_TIMEOUT,
+        |screen| screen.contains("/messages") && screen.contains("later pending"),
+    );
+    astra.write(b"r");
+    astra.wait_for(
+        "Restore this message to the composer?",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.write_distinct_key(b"y").await;
+    astra.write(b"\x1b");
     astra.wait_for_screen("later message recovered", UI_TRANSITION_TIMEOUT, |screen| {
         screen.contains("› later pending")
     });
@@ -1670,10 +1707,27 @@ async fn rejected_plan_guidance_can_be_recovered_without_exiting_plan_mode() {
             astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
         }
         astra.write(b"\x1bu");
+        astra.wait_for_screen(
+            "returned plan in messages",
+            UI_TRANSITION_TIMEOUT,
+            |screen| {
+                screen.contains("/messages")
+                    && screen
+                        .lines()
+                        .any(|line| line.contains('›') && line.contains("plan"))
+            },
+        );
+        astra.write(b"r");
+        astra.wait_for(
+            "Restore this message to the composer?",
+            UI_TRANSITION_TIMEOUT,
+        );
+        astra.write_distinct_key(b"y").await;
+        astra.write(b"\x1b");
         astra.wait_for_screen("recovered plan draft", UI_TRANSITION_TIMEOUT, |screen| {
             screen
                 .lines()
-                .any(|line| line.contains('›') && line.contains("plan"))
+                .any(|line| line.contains('›') && line.contains("/plan"))
         });
         astra.write(b"\r");
         if closed {
@@ -2419,7 +2473,12 @@ async fn active_plan_waits_for_permission_and_keeps_undelivered_goal() {
     assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
 }
 
-async fn check_unknown_root_message(disposition: &'static str, next_turn: bool, hold_lookup: bool) {
+async fn check_unknown_root_message(
+    disposition: &'static str,
+    next_turn: bool,
+    hold_lookup: bool,
+    manual_recheck: bool,
+) {
     use axum::{
         Json,
         extract::Path,
@@ -2430,6 +2489,8 @@ async fn check_unknown_root_message(disposition: &'static str, next_turn: bool, 
     let (checked, mut checks) = tokio::sync::mpsc::unbounded_channel();
     let release_lookup = std::sync::Arc::new(tokio::sync::Notify::new());
     let lookup_gate = release_lookup.clone();
+    let lookup_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let lookup_count_for_route = lookup_count.clone();
     let routes = axum::Router::new()
         .route(
             "/chat/runs/{run_id}/intents",
@@ -2446,12 +2507,20 @@ async fn check_unknown_root_message(disposition: &'static str, next_turn: bool, 
             get(move |Path((run, intent)): Path<(String, String)>| {
                 let checked = checked.clone();
                 let lookup_gate = lookup_gate.clone();
+                let lookup_count = lookup_count_for_route.clone();
                 async move {
                     checked.send((run, intent)).unwrap();
+                    let this_lookup =
+                        lookup_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                     if hold_lookup {
                         lookup_gate.notified().await;
                     }
-                    Json(disposition)
+                    let status = if manual_recheck && this_lookup == 1 {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::OK
+                    };
+                    (status, Json(disposition))
                 }
             }),
         );
@@ -2501,6 +2570,18 @@ async fn check_unknown_root_message(disposition: &'static str, next_turn: bool, 
         .unwrap();
     assert_eq!(first["intent_id"], retry["intent_id"]);
     astra.wait_for("Message delivery is unknown", UI_TRANSITION_TIMEOUT);
+    assert!(
+        checks.try_recv().is_err(),
+        "the active turn must own settlement before any receipt lookup"
+    );
+    astra.paste_and_submit("/messages");
+    astra.wait_for("waiting for the current task", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    assert!(
+        checks.try_recv().is_err(),
+        "opening the local messages view during a turn performed a lookup"
+    );
     mock.release_held_response();
     astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
     if next_turn {
@@ -2517,52 +2598,91 @@ async fn check_unknown_root_message(disposition: &'static str, next_turn: bool, 
         mock.release_held_binding();
         astra.wait_for("Start the next task.", UI_TRANSITION_TIMEOUT);
     }
-    astra.write(b"\x1bu");
+    // Turn completion, not Alt+U or another recovery gesture, triggers the
+    // bounded read-only reconciliation for the original intent identity.
     let (run, intent) = tokio::time::timeout(UI_TRANSITION_TIMEOUT, checks.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(run, "mock-run-agent-root");
     assert_eq!(intent, first["intent_id"].as_str().unwrap());
-    if hold_lookup {
-        astra.wait_for("read-only", UI_TRANSITION_TIMEOUT);
-        astra.write(b"\x1b[200~");
-        astra.write(b"SHOULD_NOT_BE_INSERTED");
-        astra.write(b"\x1b[201~");
-        astra.wait_for("Paste not inserted", UI_TRANSITION_TIMEOUT);
-        release_lookup.notify_one();
+    if manual_recheck || disposition == "returned" {
+        astra.paste_and_submit("/messages");
+        astra.wait_for("Enter details", UI_TRANSITION_TIMEOUT);
+        astra.write(b"\r");
+        // Receipt notices and statuses are also visible in the list. Wait for
+        // the detail frame before sending another key or testing its content.
+        astra.wait_for("Esc list", UI_TRANSITION_TIMEOUT);
+    }
+    if manual_recheck {
+        astra.wait_for("check failed temporarily", UI_TRANSITION_TIMEOUT);
+        assert!(
+            checks.try_recv().is_err(),
+            "opening the failed message performed another GET"
+        );
+        astra.write(b"\x1bn");
+        let (run, intent) = tokio::time::timeout(UI_TRANSITION_TIMEOUT, checks.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run, "mock-run-agent-root");
+        assert_eq!(intent, first["intent_id"].as_str().unwrap());
+    }
+    if disposition == "returned" {
+        if hold_lookup {
+            astra.wait_for("Delivery unknown", UI_TRANSITION_TIMEOUT);
+            astra.write(b"\x1b[200~");
+            astra.write(b"SHOULD_NOT_BE_INSERTED");
+            astra.write(b"\x1b[201~");
+            astra.wait_for_screen(
+                "read-only detail rejects a paste",
+                UI_TRANSITION_TIMEOUT,
+                |screen| {
+                    screen.contains("Paste not inserted") || screen.contains("Input not inserted")
+                },
+            );
+            astra.write(b"d");
+            astra.wait_for("Discard this local message?", UI_TRANSITION_TIMEOUT);
+            release_lookup.notify_one();
+        }
+        astra.wait_for_screen(
+            "returned message remains in focus",
+            UI_TRANSITION_TIMEOUT,
+            |screen| {
+                screen.contains("Local only")
+                    && screen.contains("not used")
+                    && (!hold_lookup || !screen.contains("Discard this local message?"))
+            },
+        );
+        if hold_lookup {
+            astra.write(b"y");
+            astra.receive(Duration::from_millis(100));
+            assert!(astra.current_screen().contains("Local only"));
+            assert!(
+                !astra
+                    .current_screen()
+                    .contains("Discard this local message?")
+            );
+            // A non-bracketed paste may deliver several key events after the
+            // receipt. None may restore the message or reach the composer.
+            astra.write(b"TRAILING_INPUT_MUST_NOT_SEND\r");
+            astra.wait_for("Input not inserted", UI_TRANSITION_TIMEOUT);
+        }
+        astra.write(b"\x1b");
+        astra.wait_for("Enter details", UI_TRANSITION_TIMEOUT);
+        astra.write(b"\x1b");
     }
     astra.wait_for_screen(
-        "settled message remains in focus",
+        "recovered outcome visible",
         UI_TRANSITION_TIMEOUT,
         |screen| {
-            screen.lines().any(|line| {
-                line.contains("main conversation")
-                    && line.contains(if disposition == "returned" {
-                        "not used"
-                    } else {
-                        "applied"
-                    })
-            })
-        },
-    );
-    if hold_lookup {
-        // A non-bracketed paste may deliver several key events after the
-        // receipt. None may reach the composer or submit a partial message.
-        astra.write(b"TRAILING_INPUT_MUST_NOT_SEND\r");
-        astra.wait_for("Input not inserted", UI_TRANSITION_TIMEOUT);
-    }
-    astra.write(b"\x1b");
-    astra.wait_for_screen("recovery view closed", UI_TRANSITION_TIMEOUT, |screen| {
-        !screen
-            .lines()
-            .any(|line| line.contains("main conversation") && line.contains("read-only"))
-            && screen.contains(if disposition == "returned" {
+            screen.contains(if disposition == "returned" {
                 "Unsent message"
             } else {
                 "Earlier message applied"
             })
-    });
+        },
+    );
     if hold_lookup {
         assert_eq!(
             mock.received_requests().len(),
@@ -2578,6 +2698,14 @@ async fn check_unknown_root_message(disposition: &'static str, next_turn: bool, 
     if disposition == "returned" {
         astra.wait_for("Earlier message was not used", UI_TRANSITION_TIMEOUT);
         astra.write(b"\x1bu");
+        astra.wait_for("/messages", UI_TRANSITION_TIMEOUT);
+        astra.write(b"r");
+        astra.wait_for(
+            "Restore this message to the composer?",
+            UI_TRANSITION_TIMEOUT,
+        );
+        astra.write_distinct_key(b"y").await;
+        astra.write(b"\x1b");
         astra.wait_for_screen(
             "returned message in composer",
             UI_TRANSITION_TIMEOUT,
@@ -2641,20 +2769,474 @@ async fn check_unknown_root_message(disposition: &'static str, next_turn: bool, 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_root_message_can_be_rechecked_after_turn_completion() {
     let _journey = pty_journey_lock().lock().await;
-    check_unknown_root_message("returned", false, false).await;
-    check_unknown_root_message("applied", false, false).await;
+    check_unknown_root_message("returned", false, false, false).await;
+    check_unknown_root_message("applied", false, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_root_message_is_read_only_while_receipt_is_pending() {
     let _journey = pty_journey_lock().lock().await;
-    check_unknown_root_message("returned", false, true).await;
+    check_unknown_root_message("returned", false, true, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn old_root_receipt_is_visible_during_a_quiet_next_turn() {
     let _journey = pty_journey_lock().lock().await;
-    check_unknown_root_message("applied", true, false).await;
+    check_unknown_root_message("applied", true, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_root_message_can_be_manually_rechecked_after_unavailable() {
+    let _journey = pty_journey_lock().lock().await;
+    check_unknown_root_message("returned", false, false, true).await;
+}
+
+async fn check_mixed_unknown_and_returned_messages(disposition: &'static str, keep_open: bool) {
+    use axum::{
+        Json,
+        extract::Path,
+        http::StatusCode,
+        routing::{get, post},
+    };
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let (checked, mut checks) = tokio::sync::mpsc::unbounded_channel();
+    let release_lookup = std::sync::Arc::new(tokio::sync::Notify::new());
+    let lookup_gate = release_lookup.clone();
+    let routes = axum::Router::new()
+        .route(
+            "/chat/runs/{run_id}/intents",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sent = sent.clone();
+                async move {
+                    sent.send(body).unwrap();
+                    (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({})))
+                }
+            }),
+        )
+        .route(
+            "/chat/runs/{run_id}/intents/{intent_id}",
+            get(move |Path((run, intent)): Path<(String, String)>| {
+                let checked = checked.clone();
+                let lookup_gate = lookup_gate.clone();
+                async move {
+                    checked.send((run, intent)).unwrap();
+                    if disposition == "applied" {
+                        lookup_gate.notified().await;
+                    }
+                    let status = if disposition == "applied" {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::NOT_FOUND
+                    };
+                    (status, Json(disposition))
+                }
+            }),
+        );
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_held_orchestration_and_routes(
+        astra_cli::cli::mock_llm::MockScenario::AgentThenComplete,
+        true,
+        routes,
+    )
+    .await
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    seed_account(home.path());
+    let mut astra = PtyAstra::spawn_with_config(
+        home.path(),
+        &mock.base_url,
+        "mock-model",
+        "gateway-token",
+        &[],
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Start the current task.");
+    let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+    while mock.received_requests().is_empty() {
+        assert!(Instant::now() < deadline, "turn did not reach the server");
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    mock.release_held_binding();
+
+    // A crossed the transport boundary twice but received no acknowledgement.
+    // B has identical text and must remain behind A without inheriting A's ID.
+    let message = "repeat this instruction";
+    astra.paste_and_submit(message);
+    let first = tokio::time::timeout(UI_TRANSITION_TIMEOUT, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let retry = tokio::time::timeout(UI_TRANSITION_TIMEOUT, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first["intent_id"], retry["intent_id"]);
+    astra.wait_for("Message delivery is unknown", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit(message);
+    astra.wait_for("Pending · repeat this instruction", UI_TRANSITION_TIMEOUT);
+    assert!(
+        received.try_recv().is_err(),
+        "the second identical message overtook A"
+    );
+
+    // The local view works without Alt and cannot query or submit while the
+    // originating turn still owns ordering.
+    astra.paste_and_submit("/messages");
+    astra.wait_for_screen(
+        "mixed messages during the active turn",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            screen.contains("waiting for the current task") && screen.contains("Waiting locally")
+        },
+    );
+    assert!(checks.try_recv().is_err(), "active turn performed a GET");
+    if !keep_open {
+        astra.write(b"\x1b");
+        astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    }
+    assert!(
+        received.try_recv().is_err(),
+        "the messages view submitted B"
+    );
+
+    mock.release_held_response();
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
+    let (run, intent) = tokio::time::timeout(UI_TRANSITION_TIMEOUT, checks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run, "mock-run-agent-root");
+    assert_eq!(intent, first["intent_id"].as_str().unwrap());
+    if keep_open {
+        release_lookup.notify_one();
+        astra.wait_for_screen(
+            "the already-open list refreshes both canonical states",
+            UI_TRANSITION_TIMEOUT,
+            |screen| {
+                screen.contains("Server confirmed applied")
+                    && screen.contains("Local only")
+                    && !screen.contains("Waiting locally")
+            },
+        );
+        astra.write(b"\x1b");
+        astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    }
+
+    // Alt+U is only a shortcut to the same local view. Opening and closing it
+    // must not consume an unrelated composer draft or issue another lookup.
+    astra.write(b"\x1b[200~preserve this draft\x1b[201~");
+    astra.wait_for("preserve this draft", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1bu");
+    astra.wait_for("/messages", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b");
+    astra.wait_for("preserve this draft", UI_TRANSITION_TIMEOUT);
+    assert!(checks.try_recv().is_err(), "Alt+U performed another GET");
+    astra.write(&[0x15]);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+
+    astra.paste_and_submit("/messages");
+    if disposition == "applied" {
+        if keep_open {
+            // The resolved A row belonged to the previous open projection. A
+            // newly opened list contains only canonical pending B.
+            astra.wait_for("Local only", UI_TRANSITION_TIMEOUT);
+        } else {
+            release_lookup.notify_one();
+            astra.wait_for_screen(
+                "A confirmed while only B remains recoverable",
+                UI_TRANSITION_TIMEOUT,
+                |screen| {
+                    screen.contains("Server confirmed applied")
+                        && screen.contains("Local only")
+                        && !screen.contains("Delivery unknown ·")
+                },
+            );
+            // A is selected first and is no longer recoverable. Only B may be
+            // restored after an explicit selection change.
+            astra.write(b"r");
+            astra.drain_input_burst().await;
+            assert!(astra.current_screen().contains("/messages"));
+            astra.write(b"\x1b[B");
+        }
+        astra.write(b"r");
+    } else {
+        astra.wait_for_screen(
+            "A unknown and B local after a missing receipt",
+            UI_TRANSITION_TIMEOUT,
+            |screen| {
+                screen.contains("Delivery unknown")
+                    && screen.contains("Local only")
+                    && screen.contains("No server receipt was found")
+            },
+        );
+        // A is selected first. Restore must not apply to an uncertain message.
+        astra.write(b"r");
+        astra.drain_input_burst().await;
+        assert!(astra.current_screen().contains("/messages"));
+        astra.write(b"\r");
+        astra.wait_for_screen(
+            "Missing receipt in message details",
+            UI_TRANSITION_TIMEOUT,
+            |screen| screen.contains("No server receipt was found") && screen.contains("Esc list"),
+        );
+        astra.write(b"\x1b");
+        astra.wait_for("Enter details", UI_TRANSITION_TIMEOUT);
+        astra.write(b"\x1b[B");
+        astra.write(b"r");
+    }
+
+    astra.wait_for(
+        "Restore this message to the composer?",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.write_distinct_key(b"y").await;
+    astra.wait_for(
+        "Unsent message restored to the composer",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.write(b"\x1b");
+    astra.wait_for_screen(
+        "only B is restored and nothing sends automatically",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            screen.contains("Unsent message restored to the composer")
+                && screen.lines().any(|line| {
+                    (line.contains("│↳") || line.contains("│›")) && line.contains(message)
+                })
+        },
+    );
+    assert!(
+        received.try_recv().is_err(),
+        "restoring B submitted a new intent or replayed A"
+    );
+    assert!(
+        checks.try_recv().is_err(),
+        "opening or navigating /messages performed another GET"
+    );
+    if disposition == "applied" {
+        astra.wait_for(
+            "Earlier message applied to its original task:",
+            UI_TRANSITION_TIMEOUT,
+        );
+    }
+    astra.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_unknown_applied_and_local_messages_require_explicit_restore() {
+    let _journey = pty_journey_lock().lock().await;
+    check_mixed_unknown_and_returned_messages("applied", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_unknown_missing_and_local_messages_never_auto_resend() {
+    let _journey = pty_journey_lock().lock().await;
+    check_mixed_unknown_and_returned_messages("missing", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_messages_refresh_pending_rows_when_the_turn_finishes() {
+    let _journey = pty_journey_lock().lock().await;
+    check_mixed_unknown_and_returned_messages("applied", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn message_confirmation_blocks_key_splices_and_skips_discarded_reconciliation() {
+    use axum::{
+        Json,
+        extract::Path,
+        http::StatusCode,
+        routing::{get, post},
+    };
+    let _journey = pty_journey_lock().lock().await;
+    let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let (checked, mut checks) = tokio::sync::mpsc::unbounded_channel();
+    let routes = axum::Router::new()
+        .route(
+            "/chat/runs/{run_id}/intents",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let sent = sent.clone();
+                async move {
+                    sent.send(body).unwrap();
+                    (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({})))
+                }
+            }),
+        )
+        .route(
+            "/chat/runs/{run_id}/intents/{intent_id}",
+            get(move |Path((run, intent)): Path<(String, String)>| {
+                let checked = checked.clone();
+                async move {
+                    checked.send((run, intent)).unwrap();
+                    Json("returned")
+                }
+            }),
+        );
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_held_orchestration_and_routes(
+        astra_cli::cli::mock_llm::MockScenario::AgentThenComplete,
+        true,
+        routes,
+    )
+    .await
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    seed_account(home.path());
+    let mut astra = PtyAstra::spawn_with_config(
+        home.path(),
+        &mock.base_url,
+        "mock-model",
+        "gateway-token",
+        &[],
+    );
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.paste_and_submit("Start the current task.");
+    let deadline = Instant::now() + UI_TRANSITION_TIMEOUT;
+    while mock.received_requests().is_empty() {
+        assert!(Instant::now() < deadline, "turn did not reach the server");
+        astra.receive(Duration::from_millis(25));
+        tokio::task::yield_now().await;
+    }
+    mock.release_held_binding();
+
+    astra.paste_and_submit("message A unknown");
+    let a = tokio::time::timeout(UI_TRANSITION_TIMEOUT, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let a_retry = tokio::time::timeout(UI_TRANSITION_TIMEOUT, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(a["intent_id"], a_retry["intent_id"]);
+    astra.wait_for("Message delivery is unknown", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1b[200~unsent draft must remain\x1b[201~");
+    astra.wait_for("unsent draft must remain", UI_TRANSITION_TIMEOUT);
+
+    astra.write(b"\x1bu");
+    astra.wait_for("/messages", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\r");
+    astra.wait_for("Delivery unknown", UI_TRANSITION_TIMEOUT);
+    astra.write(b"d\r");
+    astra.receive(Duration::from_millis(100));
+    assert!(
+        !astra
+            .current_screen()
+            .contains("Discard this local message?")
+    );
+    assert!(received.try_recv().is_err(), "d+Enter submitted the draft");
+    assert!(
+        checks.try_recv().is_err(),
+        "the active turn performed a GET"
+    );
+    astra.write(b"deploy");
+    astra.wait_for_screen(
+        "ordinary deploy leaves the message pending",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            screen.contains("Delivery unknown") && !screen.contains("Discard this local message?")
+        },
+    );
+    assert!(
+        !astra
+            .current_screen()
+            .contains("Discard this local message?")
+    );
+    assert!(
+        received.try_recv().is_err(),
+        "ordinary deploy input discarded the message or submitted the draft"
+    );
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    astra.write(b"\x1bd");
+    astra.wait_for("Discard this local message?", UI_TRANSITION_TIMEOUT);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    astra.write(b"y\r");
+    astra.wait_for(
+        "No messages waiting for delivery or recovery",
+        UI_TRANSITION_TIMEOUT,
+    );
+    assert!(
+        received.try_recv().is_err(),
+        "the Enter after discard confirmation submitted the draft"
+    );
+    astra.write(b"\x1b");
+    astra.wait_for("unsent draft must remain", UI_TRANSITION_TIMEOUT);
+    astra.write(&[0x15]);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+
+    astra.paste_and_submit("message B unknown");
+    let b = tokio::time::timeout(UI_TRANSITION_TIMEOUT, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let b_retry = tokio::time::timeout(UI_TRANSITION_TIMEOUT, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(b["intent_id"], b_retry["intent_id"]);
+    astra.wait_for("Message delivery is unknown", UI_TRANSITION_TIMEOUT);
+    mock.release_held_response();
+    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
+
+    let (run, intent) = tokio::time::timeout(UI_TRANSITION_TIMEOUT, checks.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run, "mock-run-agent-root");
+    assert_eq!(intent, b["intent_id"].as_str().unwrap());
+    astra.wait_for("Earlier message was not used", UI_TRANSITION_TIMEOUT);
+    astra.receive(Duration::from_millis(200));
+    assert!(
+        checks.try_recv().is_err(),
+        "discarded A occupied or started a reconciliation GET"
+    );
+    assert!(
+        received.try_recv().is_err(),
+        "reconciliation resent a message"
+    );
+
+    astra.write(b"\x1b[200~draft before restore\x1b[201~");
+    astra.wait_for("draft before restore", UI_TRANSITION_TIMEOUT);
+    astra.write(b"\x1bu");
+    astra.wait_for("Local only", UI_TRANSITION_TIMEOUT);
+    astra.write(b"r\r");
+    astra.drain_input_burst().await;
+    assert!(
+        !astra
+            .current_screen()
+            .contains("Restore this message to the composer?")
+    );
+    assert!(received.try_recv().is_err(), "r+Enter submitted the draft");
+    astra.write_distinct_key(b"r").await;
+    astra.wait_for(
+        "Restore this message to the composer?",
+        UI_TRANSITION_TIMEOUT,
+    );
+    astra.write_distinct_key(b"y\r").await;
+    astra.wait_for(
+        "No messages waiting for delivery or recovery",
+        UI_TRANSITION_TIMEOUT,
+    );
+    assert!(
+        received.try_recv().is_err(),
+        "the Enter after restore confirmation submitted the composer"
+    );
+    astra.write(b"\x1b");
+    astra.wait_for_screen(
+        "restored message is editable but not submitted",
+        UI_TRANSITION_TIMEOUT,
+        |screen| {
+            screen.lines().any(|line| {
+                (line.contains("│↳") || line.contains("│›")) && line.contains("message B unknown")
+            })
+        },
+    );
+    assert!(received.try_recv().is_err());
+    astra.signal(nix::sys::signal::Signal::SIGHUP);
+    assert!(astra.wait_for_exit(Duration::from_secs(10)).success());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4542,8 +5124,12 @@ exit 1
     assert!(mock.received_requests().is_empty());
     std::fs::write(root.join("release"), "").unwrap();
     mock.release_held_response();
-    astra.wait_for("total ·", UI_TRANSITION_TIMEOUT);
-    assert!(astra.current_screen().contains("next draft"));
+    // The PTY can split a redraw between the usage receipt and the composer.
+    astra.wait_for_screen(
+        "completed turn with intact draft",
+        UI_TRANSITION_TIMEOUT,
+        |screen| screen.contains("total ·") && screen.contains("next draft"),
+    );
     assert_eq!(mock.received_requests()[0]["message"], "first request");
     astra.write(b"\x15");
     astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
@@ -4882,6 +5468,42 @@ async fn image_paste_preserves_annotations_and_rejects_busy_attachments() {
 }
 
 #[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inline_chat_keeps_the_entire_completed_reply_in_a_tall_terminal() {
+    static ANSWER: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| (1..=80).map(|i| format!("- Evidence {i:02}\n")).collect());
+    let _journey = pty_journey_lock().lock().await;
+    let mock = astra_cli::cli::mock_llm::MockLlmServer::start_with_held_slow_answer(
+        axum::Router::new(),
+        &ANSWER,
+    )
+    .await
+    .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    seed_trusted_workspace(home.path());
+    let mut astra = PtyAstra::spawn(home.path(), &mock.base_url);
+    astra.wait_for("Message Astra", UI_TRANSITION_TIMEOUT);
+    astra.resize(100, 100);
+    astra.paste_and_submit("List the evidence.");
+    astra.wait_for("Sending", UI_TRANSITION_TIMEOUT);
+    mock.release_held_response();
+    astra.wait_for_screen("complete inline reply", UI_TRANSITION_TIMEOUT, |screen| {
+        screen.contains("Evidence 80") && screen.contains(" total")
+    });
+    let screen = astra.current_screen();
+    let evidence: Vec<_> = screen
+        .lines()
+        .filter_map(|line| line.split_once("Evidence ").map(|(_, n)| n.trim()))
+        .collect();
+    assert_eq!(
+        evidence,
+        (1..=80).map(|i| format!("{i:02}")).collect::<Vec<_>>(),
+        "{screen}"
+    );
+    astra.paste_and_submit("/exit");
+    assert!(astra.wait_for_exit(UI_TRANSITION_TIMEOUT).success());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn escape_closes_the_menu_before_cancelling_a_pending_clipboard_read() {
     use astra_cli::cli::mock_llm::{MockLlmServer, MockScenario};
@@ -5966,7 +6588,7 @@ async fn assert_live_agent_work_round(
         .get(format!(
             "{api}/v1/works/{work_id}/branches/{branch_id}/task-graph?item_limit=8&dependency_limit=8"
         ))
-        .header("x-astra-work-api-major", "1")
+        .header(astra_server_types::WORK_API_MAJOR_HEADER, astra_server_types::WORK_API_MAJOR)
         .send()
         .await
         .unwrap()

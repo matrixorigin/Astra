@@ -140,6 +140,45 @@ fn sse_response_events(
     })
 }
 
+// Match the SDK's idle window. Each complete frame (including a heartbeat)
+// starts a new window, so active turns have no total duration cap.
+const WORK_STREAM_IDLE: Duration = Duration::from_secs(300);
+
+fn validate_work_payload(event: &serde_json::Value) -> Result<(), ThinClientError> {
+    let optional_text = |key: &str| event[key].is_null() || event[key].is_string();
+    let valid = match event["type"].as_str() {
+        Some("text_delta") => event["content"].is_string(),
+        Some("text_done") => event["full_text"].is_string(),
+        Some("turn_complete") => optional_text("assistant_text"),
+        Some("warning") => event["message"].is_string(),
+        Some("error") => {
+            event["message"].is_string()
+                && (event["action_hints"].is_null()
+                    || event["action_hints"]
+                        .as_array()
+                        .is_some_and(|hints| hints.iter().all(serde_json::Value::is_string)))
+        }
+        Some("run_error" | "run_finished") => ["message", "error", "error_code"]
+            .into_iter()
+            .all(optional_text),
+        _ => true,
+    };
+    if !valid {
+        return Err(ThinClientError::SseParse(
+            "Invalid Work event payload".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn work_stream_progress<T>(
+    future: impl std::future::Future<Output = T>,
+) -> Result<T, ThinClientError> {
+    tokio::time::timeout(WORK_STREAM_IDLE, future)
+        .await
+        .map_err(|_| ThinClientError::WorkStreamIdle)
+}
+
 fn sse_response_frames(
     resp: Response,
     max_frame_bytes: Option<usize>,
@@ -1346,6 +1385,21 @@ impl ThinClient {
 
     // ── Work ───────────────────────────────────────────────────────────────
 
+    // Finite Work requests include admission, snapshots and cleanup. SSE
+    // has its own progress deadline and must not inherit a total timeout.
+    async fn work_request(
+        &self,
+        token: &str,
+        method: reqwest::Method,
+        url: Url,
+    ) -> Result<reqwest::RequestBuilder, ThinClientError> {
+        Ok(self
+            .http
+            .request(method, url)
+            .headers(self.work_api_headers(token).await?)
+            .timeout(authed_text_request_timeout()))
+    }
+
     /// Atomically create one Work with a server-owned branch and conversation.
     pub async fn post_work(
         &self,
@@ -1354,9 +1408,8 @@ impl ThinClient {
     ) -> Result<Value, ThinClientError> {
         let url = self.url(paths::WORKS)?;
         let response = self
-            .http
-            .post(url)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::POST, url)
+            .await?
             .json(request)
             .send()
             .await?;
@@ -1397,10 +1450,7 @@ impl ThinClient {
                 query.append_pair("before_work_id", &cursor.work_id);
             }
         }
-        let response = self
-            .http
-            .get(url)
-            .headers(self.work_api_headers(token).await?);
+        let response = self.work_request(token, reqwest::Method::GET, url).await?;
         let response = response.send().await?;
         let page: WorkCatalogPageV1 = Self::typed_json_or_error(response).await?;
         page.validate().map_err(|error| {
@@ -1414,9 +1464,8 @@ impl ThinClient {
         let path = paths::work(work_id)
             .ok_or_else(|| ThinClientError::InvalidInput("invalid work_id".into()))?;
         let response = self
-            .http
-            .get(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::GET, self.url(&path)?)
+            .await?
             .send()
             .await?;
         Self::json_or_error(response).await
@@ -1432,9 +1481,8 @@ impl ThinClient {
         let path = paths::work_branch_activity(work_id, branch_id)
             .ok_or_else(|| ThinClientError::InvalidInput("invalid Work branch identity".into()))?;
         let response = self
-            .http
-            .get(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::GET, self.url(&path)?)
+            .await?
             .send()
             .await?;
         Self::typed_json_or_error(response).await
@@ -1452,9 +1500,8 @@ impl ThinClient {
         let path = paths::work_branch_execution(work_id, branch_id)
             .ok_or_else(|| ThinClientError::InvalidInput("invalid Work branch identity".into()))?;
         let response = self
-            .http
-            .get(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::GET, self.url(&path)?)
+            .await?
             .send()
             .await?;
         let execution: WorkExecutionViewV1 = Self::typed_json_or_error(response).await?;
@@ -1480,9 +1527,8 @@ impl ThinClient {
         let path = paths::work_branch_execution_targets(work_id, branch_id)
             .ok_or_else(|| ThinClientError::InvalidInput("invalid Work branch identity".into()))?;
         let response = self
-            .http
-            .get(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::GET, self.url(&path)?)
+            .await?
             .send()
             .await?;
         let targets: WorkExecutionTargetPageV1 = Self::typed_json_or_error(response).await?;
@@ -1507,9 +1553,8 @@ impl ThinClient {
         let path = paths::work_session_binding(session_id)
             .ok_or_else(|| ThinClientError::InvalidInput("invalid session_id".into()))?;
         let response = self
-            .http
-            .get(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::GET, self.url(&path)?)
+            .await?
             .send()
             .await?;
         Self::typed_json_or_error(response).await
@@ -1527,9 +1572,8 @@ impl ThinClient {
         let path = paths::work_session_binding(session_id)
             .ok_or_else(|| ThinClientError::InvalidInput("invalid session_id".into()))?;
         let response = self
-            .http
-            .post(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::POST, self.url(&path)?)
+            .await?
             .json(request)
             .send()
             .await?;
@@ -1570,19 +1614,37 @@ impl ThinClient {
         if dependency_offset > 0 {
             query.push(("dependency_offset", dependency_offset.to_string()));
         }
-        let response = self.http.get(self.url(&path)?);
+        let response = self
+            .work_request(token, reqwest::Method::GET, self.url(&path)?)
+            .await?;
         let response = if query.is_empty() {
             response
         } else {
             response.query(&query)
         }
-        .headers(self.work_api_headers(token).await?)
         .send()
         .await?;
         let page: WorkTaskGraphPageV2 = Self::typed_json_or_error(response).await?;
         page.validate().map_err(|reason| {
             ThinClientError::Json(<serde_json::Error as serde::de::Error>::custom(reason))
         })?;
+        if page.basis.work_id != work_id || page.basis.branch_id != branch_id {
+            return Err(ThinClientError::Json(
+                <serde_json::Error as serde::de::Error>::custom(
+                    "Task Graph identity disagrees with the requested Work or branch",
+                ),
+            ));
+        }
+        if graph_revision.is_some_and(|revision| revision != page.cursor.graph_revision)
+            || page.cursor.item_offset != item_offset
+            || page.cursor.dependency_offset != dependency_offset
+        {
+            return Err(ThinClientError::Json(
+                <serde_json::Error as serde::de::Error>::custom(
+                    "Task Graph response did not match the requested pinned cursor",
+                ),
+            ));
+        }
         Ok(page)
     }
 
@@ -1597,9 +1659,8 @@ impl ThinClient {
         let path = paths::work_branch_attachments(work_id, branch_id)
             .ok_or_else(|| ThinClientError::InvalidInput("invalid work_id or branch_id".into()))?;
         let response = self
-            .http
-            .post(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::POST, self.url(&path)?)
+            .await?
             .json(request)
             .send()
             .await?;
@@ -1617,9 +1678,8 @@ impl ThinClient {
         let path = paths::work_branch_control_operations(work_id, branch_id)
             .ok_or_else(|| ThinClientError::InvalidInput("invalid work_id or branch_id".into()))?;
         let response = self
-            .http
-            .post(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::POST, self.url(&path)?)
+            .await?
             .json(request)
             .send()
             .await?;
@@ -1640,9 +1700,8 @@ impl ThinClient {
                 ThinClientError::InvalidInput("invalid work_id, branch_id, or attachment_id".into())
             })?;
         let response = self
-            .http
-            .delete(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::DELETE, self.url(&path)?)
+            .await?
             .send()
             .await?;
         Self::text_or_api(response).await.map(|_| ())
@@ -1664,13 +1723,21 @@ impl ThinClient {
             header::ACCEPT,
             HeaderValue::from_static("text/event-stream"),
         );
-        Ok(self
+        let send = self
             .http_stream
             .post(self.url(&path)?)
             .headers(headers)
             .json(request)
-            .send()
-            .await?)
+            .send();
+        let response = work_stream_progress(send).await??;
+        if !response.status().is_success() {
+            return Err(Self::bounded_api_error(
+                response,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+            )
+            .await);
+        }
+        Ok(response)
     }
 
     // ── Reflect / decision trace ─────────────────────────────────────────────
@@ -1942,61 +2009,48 @@ impl ThinClient {
     /// classified lifecycle events as ordinary chat streaming. Work callers
     /// consume this stream as a projection only; SessionInfo/RunBound events
     /// must never be applied to the caller's ordinary Session UI.
-    pub fn work_branch_turn_stream(
-        &self,
-        token: &str,
-        work_id: &str,
-        branch_id: &str,
-        request: &WorkTurnRequestV1,
-    ) -> impl Stream<Item = Result<StreamEvent, ThinClientError>> + Send + '_ {
-        let path = match paths::work_branch_turns(work_id, branch_id) {
-            Some(path) => path,
-            None => {
-                return stream! {
-                    yield Err(ThinClientError::InvalidInput(
-                        "invalid work_id or branch_id".into(),
-                    ));
-                }
-                .boxed();
-            }
-        };
-        let url = match self.url(&path) {
-            Ok(url) => url,
-            Err(error) => {
-                return stream! {
-                    yield Err(error);
-                }
-                .boxed();
-            }
-        };
-        let token = token.to_owned();
-        let req = self.http_stream.post(url).json(request);
-        let fut = async move {
-            let mut headers = self.work_api_headers(&token).await?;
-            headers.insert(
-                header::ACCEPT,
-                HeaderValue::from_static("text/event-stream"),
-            );
-            let response = req.headers(headers).send().await?;
-            if !response.status().is_success() {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                return Err(ThinClientError::Api { status, body });
-            }
-            Ok(response)
-        };
-
-        stream! {
-            let response = match fut.await {
-                Ok(response) => response,
-                Err(error) => {
-                    yield Err(error);
-                    return;
-                }
+    pub fn work_branch_turn_stream<'a>(
+        &'a self,
+        token: &'a str,
+        work_id: &'a str,
+        branch_id: &'a str,
+        request: &'a WorkTurnRequestV1,
+    ) -> impl Stream<Item = Result<StreamEvent, ThinClientError>> + Send + 'a {
+        async_stream::try_stream! {
+            let response = self.post_work_branch_turn(token, work_id, branch_id, request).await?;
+            let mut frames = sse_response_frames(response, None);
+            let invalid = || ThinClientError::SseParse("Invalid or mismatched Work turn receipt".into());
+            let Some(RunStreamFrame::Event(start)) = work_stream_progress(frames.next()).await?.transpose()? else {
+                Err(invalid())?
             };
-            let mut events = classified_sse_response(response);
-            while let Some(event) = events.next().await {
-                yield event;
+            let root = start["run_id"].as_str()
+                .filter(|id| id.len() <= 64 && crate::paths::is_safe_path_segment(id))
+                .ok_or_else(invalid)?.to_owned();
+            if start["type"] != "work_turn_started" || start["schema_version"] != 2
+                || start.as_object().is_none_or(|fields| fields.len() != 6)
+                || start["work_id"] != work_id
+                || start["branch_id"] != branch_id || !start["requires_turn_complete"].is_boolean()
+            {
+                Err(invalid())?;
+            }
+            yield crate::protocol::classify_stream_event(start)?;
+            loop {
+                let event = match work_stream_progress(frames.next()).await? {
+                    Some(Ok(RunStreamFrame::Event(event))) => event,
+                    Some(Ok(RunStreamFrame::End { .. })) => break,
+                    Some(Err(error)) => Err(error)?,
+                    None => Err(ThinClientError::SseParse("Work stream ended before [DONE]".into()))?,
+                };
+                match event["type"].as_str() {
+                    Some("work_turn_started") => Err(invalid())?,
+                    // Text events lose their producer ID during classification.
+                    Some("text_delta" | "text_done" | "turn_complete")
+                        if event.get("run_id").is_some_and(|id| id != &root) => continue,
+                    _ => {}
+                }
+                // Do not promote provisional text when the final frame is damaged.
+                validate_work_payload(&event)?;
+                yield crate::protocol::classify_stream_event(event)?;
             }
         }
         .boxed()
@@ -3851,7 +3905,7 @@ mod tests {
                 "message": "Continue from canonical Work state."
             })))
             .respond_with(ResponseTemplate::new(200).set_body_string(
-                "data: {\"type\":\"work_turn_started\",\"work_id\":\"work-1\"}\n\n",
+                "data: {\"type\":\"work_turn_started\",\"schema_version\":2,\"work_id\":\"work-1\"}\n\n",
             ))
             .mount(&srv)
             .await;
@@ -3904,6 +3958,8 @@ mod tests {
             .and(header("authorization", "Bearer work-token"))
             .and(header(WORK_API_MAJOR_HEADER, WORK_API_MAJOR))
             .respond_with(ResponseTemplate::new(200).set_body_json(first.clone()))
+            .expect(1)
+            .up_to_n_times(1)
             .mount(&srv)
             .await;
 
@@ -3940,12 +3996,38 @@ mod tests {
             .and(query_param("item_offset", "1"))
             .and(query_param("dependency_offset", "1"))
             .respond_with(ResponseTemplate::new(200).set_body_json(continuation))
+            .expect(1)
             .mount(&srv)
             .await;
         client
             .get_work_branch_task_graph_page("work-token", "work-1", "branch-1", Some(1), 1, 1)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn work_task_graph_rejects_foreign_work_and_branch_pages() {
+        let srv = MockServer::start().await;
+        let page: Value = serde_json::from_str(include_str!(
+            "../../../fixtures/contracts/work_task_graph_v2.json"
+        ))
+        .unwrap();
+        let client = ThinClient::new(&srv.uri(), None).unwrap();
+        for (work, branch) in [("work-2", "branch-1"), ("work-1", "branch-2")] {
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/v1/works/{work}/branches/{branch}/task-graph"
+                )))
+                .respond_with(ResponseTemplate::new(200).set_body_json(&page))
+                .expect(1)
+                .mount(&srv)
+                .await;
+            let error = client
+                .get_work_branch_task_graph_page("token", work, branch, None, 0, 0)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Task Graph identity"), "{error}");
+        }
     }
 
     #[tokio::test]
@@ -4313,6 +4395,132 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn work_stream_validates_identity_before_exposing_content() {
+        let srv = MockServer::start().await;
+        let client = ThinClient::new(&srv.uri(), None).unwrap();
+        let request = WorkTurnRequestV1 {
+            request_id: "turn-1".into(),
+            attachment_id: "attachment-1".into(),
+            message: "Continue".into(),
+        };
+        for (key, value) in [
+            ("work_id", "other"),
+            ("branch_id", "other"),
+            ("run_id", " "),
+            ("run_id", "bad id"),
+            ("run_id", ".."),
+            ("schema_version", "2"),
+            ("requires_turn_complete", "false"),
+            ("type", "text_delta"),
+        ] {
+            let mut start = serde_json::json!({"type":"work_turn_started","schema_version":2,"work_id":"work-1",
+                "branch_id":"branch-1","run_id":"root","requires_turn_complete":false});
+            start[key] = value.into();
+            Mock::given(path("/v1/works/work-1/branches/branch-1/turns"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                    "data: {start}\n\ndata: {{\"type\":\"text_done\",\"full_text\":\"foreign\"}}\n\n"
+                )))
+                .up_to_n_times(1).expect(1).mount(&srv).await;
+            let events = client
+                .work_branch_turn_stream("token", "work-1", "branch-1", &request)
+                .collect::<Vec<_>>()
+                .await;
+            assert!(
+                matches!(events.as_slice(), [Err(ThinClientError::SseParse(_))]),
+                "{key}: {events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn work_cleanup_bounds_stalled_headers_and_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            ThinClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        for partial_body in [false, true] {
+            let cleanup =
+                client.delete_work_branch_attachment("token", "work-1", "branch-1", "writer");
+            tokio::pin!(cleanup);
+            let mut socket = tokio::select! {
+                socket = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    assert_ne!(socket.read(&mut [0;1024]).await.unwrap(), 0);
+                    socket
+                } => socket,
+                result = &mut cleanup => panic!("unexpected early result: {result:?}"),
+            };
+            if partial_body {
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx")
+                    .await
+                    .unwrap();
+                assert!(futures_util::poll!(&mut cleanup).is_pending());
+            }
+            tokio::time::pause();
+            tokio::time::advance(authed_text_request_timeout() + Duration::from_secs(1)).await;
+            let result = tokio::time::timeout(Duration::from_secs(1), &mut cleanup)
+                .await
+                .unwrap();
+            tokio::time::resume();
+            assert!(matches!(result, Err(ThinClientError::Http(error)) if error.is_timeout()));
+        }
+    }
+
+    #[tokio::test]
+    async fn work_stream_times_out_on_silence_and_renews_on_heartbeats() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{advance, pause, resume};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            ThinClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let request = WorkTurnRequestV1 {
+            request_id: "turn-1".into(),
+            attachment_id: "attachment-1".into(),
+            message: "Continue".into(),
+        };
+        for stall_headers in [true, false] {
+            let mut events =
+                client.work_branch_turn_stream("token", "work-1", "branch-1", &request);
+            let mut socket = tokio::select! {
+                socket = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    assert_ne!(socket.read(&mut [0; 1024]).await.unwrap(), 0);
+                    socket
+                } => socket,
+                event = events.next() => panic!("unexpected event before response: {event:?}"),
+            };
+            if !stall_headers {
+                socket.write_all(concat!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                    "data: {\"type\":\"work_turn_started\",\"schema_version\":2,\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"run_id\":\"root\",\"requires_turn_complete\":false}\n\n"
+                ).as_bytes()).await.unwrap();
+                events.next().await.unwrap().unwrap();
+                for _ in 0..2 {
+                    pause();
+                    assert!(futures_util::poll!(events.next()).is_pending());
+                    advance(WORK_STREAM_IDLE * 2 / 3).await;
+                    resume();
+                    socket
+                        .write_all(b"data: {\"type\":\"ping\"}\n\n")
+                        .await
+                        .unwrap();
+                    events.next().await.unwrap().unwrap();
+                }
+            }
+            pause();
+            assert!(futures_util::poll!(events.next()).is_pending());
+            advance(WORK_STREAM_IDLE + Duration::from_secs(1)).await;
+            assert!(matches!(
+                futures_util::poll!(events.next()),
+                std::task::Poll::Ready(Some(Err(ThinClientError::WorkStreamIdle)))
+            ));
+            resume();
+        }
+    }
+
+    #[tokio::test]
     async fn wiremock_work_branch_turn_stream_uses_work_contract_and_terminal_events() {
         for native in [false, true] {
             let srv = MockServer::start().await;
@@ -4334,6 +4542,8 @@ mod tests {
                     "message": "Continue the Work."
                 })))
                 .respond_with(ResponseTemplate::new(200).set_body_string(concat!(
+                    "data: {\"type\":\"work_turn_started\",\"schema_version\":2,\"work_id\":\"work-1\",\"branch_id\":\"branch-1\",\"run_id\":\"root\",\"requires_turn_complete\":true}\n\n",
+                    "data: {\"type\":\"text_done\",\"run_id\":\"child\",\"full_text\":\"unrelated\"}\n\n",
                     "data: {\"type\":\"text_delta\",\"content\":\"continued\"}\n\n",
                     "data: {\"type\":\"turn_complete\",\"assistant_text\":\"continued\"}\n\n"
                 )))
@@ -4354,9 +4564,12 @@ mod tests {
                 client.work_branch_turn_stream("work-token", "work-1", "branch-1", &request),
             )
             .await;
-            assert_eq!(events.len(), 2);
-            assert!(matches!(events[0], Ok(StreamEvent::TextDelta { .. })));
-            assert!(matches!(events[1], Ok(StreamEvent::TurnComplete { .. })));
+            assert_eq!(events.len(), 4);
+            assert!(
+                matches!(&events[3], Err(ThinClientError::SseParse(message)) if message.contains("[DONE]"))
+            );
+            assert!(matches!(events[1], Ok(StreamEvent::TextDelta { .. })));
+            assert!(matches!(events[2], Ok(StreamEvent::TurnComplete { .. })));
         }
     }
 
@@ -6757,7 +6970,13 @@ mod tests {
                 socket.write_all(response.as_bytes()).await.unwrap();
                 std::future::pending::<()>().await;
             });
-            let response = reqwest::get(format!("http://{addr}/")).await.unwrap();
+            let url = Url::parse(&format!("http://{addr}/")).unwrap();
+            let response = streaming_http_client(&url)
+                .unwrap()
+                .get(url)
+                .send()
+                .await
+                .unwrap();
             let mut events = classified_sse_response(response);
             let result = tokio::time::timeout(Duration::from_secs(2), async {
                 let mut collected = Vec::new();

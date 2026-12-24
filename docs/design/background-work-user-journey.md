@@ -101,12 +101,20 @@ still triggers a warning. A later conflicting identity cannot redirect writes.
 terminal flag, output and available execution facts. An observation can
 succeed even when the task fails. For a normal command exit, successful reads
 return the requested bytes and exit facts without replaying the notification
-preview in each window. A failed read can still report the owner's failure
+preview in each window. The model receives the sanitized page and its cursor
+together when they fit the requested window (8 KiB by default, up to 64 KiB)
+plus 8 KiB for framing, subject to the tool and round budgets. Larger encoded
+results retain the normal bounded preview and recovery path.
+A failed read can still report the owner's failure
 summary. A truncated preview is distinct from an incomplete capture.
 Literal searches preserve leading and trailing spaces in a nonblank,
 single-line pattern. They search the redacted output, reserve space for
 the match before optional context and count matching lines across both
-streams even when the returned page is truncated.
+streams even when the returned page is truncated. Searches use the same JSON
+observation as reads, including available execution facts even for zero
+matches. `matching_lines` counts matches in the searchable scope. `truncated`
+describes the returned excerpt. Live or incomplete capture notes and stream
+warnings stay outside the output byte budget.
 Shell output windows and literal searches omit the task title, which can
 contain the original command. The local task panel and `task_list`
 provide task labels. The tool observes a bounded snapshot or waits for a
@@ -128,7 +136,9 @@ uses the same command-class default at admission and execution, subject to
 resource limits. An explicit timeout overrides that default. Yielding and
 waiting do not extend it. A confirmed command timeout is reported separately
 from uncertain process cleanup and partial capture.
-For completion, use `block=true` alone. For interactive shells, a live
+For completion, use `block=true` or `timeout_ms`. For an immediate snapshot,
+omit both or set `block=false`. A successful read can report a failed task,
+an unknown outcome or unconfirmed cleanup. For interactive shells, a live
 activity preview defaults to 1 KiB. Explicit windows and completed output
 retain their ordinary budgets. A timeout waiting for a newer revision
 returns the status and revision without repeating the old output.
@@ -169,7 +179,11 @@ removal. No automatic shell-effect attribution or source rollback is promised.
 Capture and queues are bounded. Each executor admits at most 32 simultaneous
 shell tasks, with a 50 MiB capture limit per task and 256 MiB retained terminal
 capture budget. The ordinary terminal history retains up to 32 completed and
-32 failed tasks. Unobserved unknown outcomes retain their output within the
+32 failed tasks. Background tasks and truncated foreground outputs share
+each status budget equally when full, borrowing unused slots and keeping the
+most recently completed results in each group. A foreground capture remains readable through
+`task_output` while retained without appearing as a background launch.
+Unobserved unknown outcomes retain their output within the
 shared capture budget; admission applies backpressure when that budget is full.
 Each retained private capture pins two reader handles. Restored
 references remain read-only and cannot authorize deleting user files. Slow consumers
@@ -251,8 +265,10 @@ children, all descendants, durable Work, or complete historical runs. Its
 `coverage: "in_memory"` and observation timestamp describe that limited view.
 An absent or evicted entry yields no matching child; it remains unknown, not
 completed or cancelled. Status inspection neither stops a child nor consumes
-its result. Use `get_result` when the outcome is needed, not for busy-polling
-status; its bounded child wait does not bound any durable reconciliation I/O.
+its result. `get_result` and fanout `get_results` read snapshots without
+waiting for running children. Durable reconciliation may still require I/O.
+A live slot has no collection receipt and does not count as a terminal failure.
+Use `agent.wait` when no independent work remains.
 
 The full journey additionally requires semantic child messages and terminal
 outcomes to be shown promptly with their child identity and delivered to the

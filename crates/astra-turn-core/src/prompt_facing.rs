@@ -520,6 +520,9 @@ fn canonical_text_message(
             .as_array()
             .is_some_and(|items| items.iter().any(|item| item["type"] == "function_call"))
     });
+    let anthropic_blocks = (role == "assistant")
+        .then(|| astra_core::model_wire::anthropic::validated_replay_blocks_value(message))
+        .flatten();
     let content =
         extract_text_content(message).and_then(|raw| prompt_facing_content_for_role(role, &raw));
     let mut images = user_images(message).peekable();
@@ -537,7 +540,7 @@ fn canonical_text_message(
     // A completed Responses item can carry replayable reasoning without
     // visible text. Preserve only validated provider state at this canonical
     // boundary; display projections still omit reasoning-only messages.
-    if content.is_none() && saved.is_none() {
+    if content.is_none() && saved.is_none() && anthropic_blocks.is_none() {
         return None;
     }
     let mut projected = json!({
@@ -546,6 +549,9 @@ fn canonical_text_message(
     });
     if let Some(saved) = saved {
         projected[astra_core::model_wire::responses::CONTINUATION_KEY] = saved;
+    }
+    if let Some(blocks) = anthropic_blocks {
+        projected[astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY] = blocks;
     }
     if role == "assistant" {
         preserve_model_replay_identity(message, &mut projected);
@@ -713,6 +719,14 @@ fn append_complete_tool_group(
         if let Some(reasoning) = assistant.get(field).filter(|value| value.is_string()) {
             projected.insert(field.to_string(), reasoning.clone());
         }
+    }
+    if let Some(blocks) =
+        astra_core::model_wire::anthropic::validated_replay_blocks_value(assistant)
+    {
+        projected.insert(
+            astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY.into(),
+            blocks,
+        );
     }
     // Keep protocol evidence even for an interrupted group. The codec checks
     // it against canonical pairs before replaying any part of that group.
@@ -1180,6 +1194,48 @@ mod tests {
                 .get(CONTINUATION_KEY)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn canonical_history_preserves_valid_anthropic_replay_blocks_and_drops_invalid() {
+        use astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY;
+
+        let valid_assistant = json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{"id": "toolu_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}],
+            REPLAY_BLOCKS_KEY: [
+                {"type": "redacted_thinking", "data": "opaque-data"},
+                {"type": "thinking", "thinking": "", "signature": "sig-empty"},
+                {"type": "tool_use_ref", "id": "toolu_1"}
+            ]
+        });
+        let messages = vec![
+            json!({"role": "user", "content": "run"}),
+            valid_assistant.clone(),
+            json!({"role": "tool", "tool_call_id": "toolu_1", "content": "ok"}),
+        ];
+        let canonical =
+            super::sanitize_canonical_continuation_messages_with_turn_semantics(messages).unwrap();
+        assert_eq!(
+            canonical[1][REPLAY_BLOCKS_KEY],
+            valid_assistant[REPLAY_BLOCKS_KEY]
+        );
+
+        let invalid_assistant = json!({
+            "role": "assistant",
+            "content": "hi",
+            REPLAY_BLOCKS_KEY: [
+                {"type": "thinking", "thinking": "unsigned", "signature": ""}
+            ]
+        });
+        let invalid_canonical =
+            super::sanitize_canonical_continuation_messages_with_turn_semantics(vec![
+                json!({"role": "user", "content": "hi"}),
+                invalid_assistant,
+            ])
+            .unwrap();
+        assert!(invalid_canonical[1].get(REPLAY_BLOCKS_KEY).is_none());
     }
 
     #[test]

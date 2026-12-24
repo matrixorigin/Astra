@@ -69,9 +69,11 @@ Children use the existing same-session run tree and execution owner. Built-in
 profiles may narrow tools, skills, read-only access and budgets; they cannot
 grant capabilities the parent or provider lacks. Explicit model requirements
 remain authoritative; omitted child model selection inherits the parent binding.
-When a child cannot access needed evidence, its parent can provide concise,
-attributed observations. These remain supplied facts, not child verification or
-additional execution authority.
+Before launch, match each brief to its profile and identify the source
+revision and ranges the child can read. When evidence is inaccessible, the
+parent can provide concise, attributed observations in the brief or an
+existing message. Supplied facts do not grant access to the parent's tools
+or private artifacts and do not count as independent verification.
 
 Skills do not introduce reviewer, execution-model or reasoning requirements.
 Independent review follows the user's or configured workflow's requirements;
@@ -411,6 +413,10 @@ the user's model reference is ambiguous. The failed decision is reused for
 the same authenticated intent; changing spawn parameters or reading workspace
 configuration cannot repair it. Physical attempts remain separately accounted.
 
+- A child completion remains with its parent until the next provider request,
+  explicit wait or final settlement. It cannot invalidate an in-flight tool
+  proposal by itself. New user guidance and mailbox messages still fence
+  stale proposals before dispatch.
 - Child failure is recorded as branch failure.
 - Parent may continue if aggregation policy allows partial results.
 - A launched `spawn` receipt or running `get_result` response is nonterminal,

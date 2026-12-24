@@ -1362,6 +1362,7 @@ pub(crate) fn map_thin_err(e: astra_thin_client::ThinClientError) -> String {
             format!("SSE parse error: {error}")
         }
         error @ (astra_thin_client::ThinClientError::IncompatibleRuntime { .. }
+        | astra_thin_client::ThinClientError::WorkStreamIdle
         | astra_thin_client::ThinClientError::ResponseTooLarge { .. }
         | astra_thin_client::ThinClientError::CallbackDeadlineExpired
         | astra_thin_client::ThinClientError::CallbackAuthRefreshUnconfirmed(_)

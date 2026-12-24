@@ -103,6 +103,14 @@ keeps its own Enter action until a child is chosen. One action hint inside
 the menu shows the current key and its result. The status line remains below
 the menu.
 
+Ctrl+O opens the transcript. For an attached session, L opens local history
+including command receipts, and Esc returns to the durable transcript.
+In tmux, narrowing the pane can move the previous input frame into scrollback
+before the resize notification arrives. During a resize sequence the inline
+viewport borrows spare rows for wrapping, up to half the pane height. The next
+committed output releases that space. Rows already in native scrollback are
+never purged to correct a stale frame.
+
 Primary workspaces use the alternate screen while the normal screen keeps
 conversation scrollback. The composer is redrawn from its draft when the
 workspace closes. The alternate screen resizes from dimensions alone. After

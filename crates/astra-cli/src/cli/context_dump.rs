@@ -273,7 +273,7 @@ fn build_dump_from_journal(session_id: &str) -> Result<ContextDump, String> {
 
     let mut chat = Vec::<ChatTurnDump>::new();
     let mut last_turn: u32 = 0;
-    let mut latest_trace_event = None;
+    let mut latest_trace_event: Option<&astra_services::session_journal::JournalEvent> = None;
     let mut model: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut git_branch: Option<String> = None;
@@ -338,7 +338,9 @@ fn build_dump_from_journal(session_id: &str) -> Result<ContextDump, String> {
                     });
                 }
             }
-            JournalEventType::ContextAssemblyRecorded => {
+            JournalEventType::ContextAssemblyRecorded
+                if latest_trace_event.is_none_or(|last| ev.turn >= last.turn) =>
+            {
                 latest_trace_event = Some(ev);
             }
             _ => {}
@@ -498,6 +500,14 @@ mod tests {
                 Some(sid),
                 1,
                 trace.to_json_value(),
+            ))
+            .unwrap();
+        // A delayed sidecar for an earlier turn must not replace the latest trace.
+        writer
+            .append(&JournalEvent::context_assembly_recorded(
+                Some(sid),
+                0,
+                ContextAssemblyTrace::default().to_json_value(),
             ))
             .unwrap();
         for (turn, strategy, saved) in [

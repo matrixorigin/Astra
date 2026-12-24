@@ -595,14 +595,16 @@ cargo test -p astra-cli --test tui_pty_journey \
 
 The inline TUI regression drives the real binary through a controlling PTY and
 xterm.js's headless terminal (including native reflow). It checks repeated
-narrow/wide and short/tall transitions, draft input, rapid resizes with delayed
-cursor replies, duplicate footer and composer rows, and preservation of
-pre-existing and committed startup history. When native reflow can move old
-composer rows beyond the visible screen, the test checks the full live draft,
-committed history, and a single viewport clear. A held reply also
-outlasts the real cursor-query deadline: paste must remain responsive, no second
-query may overlap the expired request, and releasing its reply must allow a
-fresh resize without damaging history. The initialization cursor getter and
+the startup banner on the normal screen, committed command results, repeated
+narrow/wide and short/tall transitions, continuous dragging, draft input, and
+return from full-screen panels. It checks native scrollback for duplicate
+composer and footer rows. Missing cursor reports must not stall typing or
+cause overlapping queries. The Rust PTY journey also checks that an 80-row
+answer fits a tall screen without clipping or duplicating rows.
+When tmux is installed, the same npm command starts a private tmux server
+with an empty configuration. It checks the native pane history after repeated
+width changes and verifies that the next result stays next to the composer.
+The initialization cursor getter and
 resize queries share the same reader and outstanding-request ownership. It uses a
 synthetic token and an unavailable loopback endpoint; no model or real account
 is needed. Python 3 and the repository's Node.js version are required.
@@ -638,6 +640,12 @@ cache once per OS.
 The Rust terminal-reader PTY tests also
 verify that a resize cursor query preserves keyboard/paste input and times out
 when the terminal does not answer.
+
+The five protected CLI check names share one test result. Each check skips
+before runner allocation when the CLI is unaffected. Terminal and coordination
+checks also skip when neither Linux nor macOS coverage is selected. The online
+matrix keeps its protected integration entry and adds the two core entries
+only when core tests are selected or scope detection fails.
 
 ## Live MatrixOne system E2E
 
@@ -941,7 +949,7 @@ python3 scripts/load/ingestion_capacity_probe.py \
 
 # Use the exact evidence path printed by the preceding command.
 python3 scripts/load/ingestion_capacity_report.py \
-  target/expriment/ingestion-capacity/REPLACE_WITH_RESULT.json
+  target/load/ingestion-capacity/REPLACE_WITH_RESULT.json
 ```
 
 `uniform` spreads arrivals over all Sessions; `hot` sends half to one owner's
@@ -960,7 +968,7 @@ durable identities, payload hashes, per-session counts, and parent edges.
 Observer capacity is bounded; unavailable observation invalidates measurement
 completeness without suppressing offered work.
 
-Evidence is written under ignored `target/expriment/ingestion-capacity/`. It
+Evidence is written under ignored `target/load/ingestion-capacity/`. It
 includes source and binary fingerprints, compiler profile, parameters, bounded
 timing histograms, backlog samples, and structured reconciliation results—not
 raw database logs or credentials. Leave compiled sources unchanged and avoid

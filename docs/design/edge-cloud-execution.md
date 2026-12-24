@@ -155,7 +155,22 @@ required. Set `RTK_DISABLED=1` when starting that process to keep raw output.
 Restart after installing or upgrading RTK. Shared server executors, file
 tools and search tools are unchanged.
 
-Only the exact foreground commands `cargo check` and `cargo test` qualify.
+Only exact `cargo check` and `cargo test` qualify. The CLI runs Cargo once,
+including when a positive foreground wait is requested. It captures the raw
+streams before optionally passing a complete, successful preview to
+`rtk pipe` on stdin. The CLI uses the shorter result only if it also saves
+space after accounting for the task reader notice. With task controls,
+`task_output` reads the original capture even after handoff or cancellation.
+Immediate background requests, open stdin and managed services skip filtering.
+The task publishes its original terminal result before foreground filtering.
+The first version probe and filter share the remaining foreground wait budget. Releasing the foreground during filtering returns the original result immediately. A slow filter cannot
+promote a completed command to the background. Incomplete output and
+child-process cleanup warnings always keep the original preview.
+
+The local `[RTK]` label means a smaller preview was delivered. Approval and
+model-facing text do not include the label. Ctrl+O matches recent local
+receipts by run and tool call ID. History without local evidence is unmarked.
+
 Astra runs `git status` directly because RTK can invoke Git twice and lose
 the first failure. It runs `go test ./...` directly because RTK adds `-json`, which
 changes `testing.Verbose()` and can change which tests run.
@@ -165,8 +180,8 @@ their existing behavior.
 
 Astra checks the first `rtk` on PATH against system, Homebrew and user
 installation directories (`$HOME/.local/bin` and `$HOME/.cargo/bin`).
-It skips workspace binaries. Version and exact rewrite probes check
-compatibility with the locally trusted install. They do not authenticate
+It skips workspace binaries. Both paths check the local version. Standalone Edge also checks
+the exact rewrite before using its command wrapper. They do not authenticate
 the publisher. Missing, incompatible or unresponsive tools leave the
 original command intact. Debug logs from `astra_tools::rtk` describe
 discovery and filtering decisions without recording the command output.
@@ -175,8 +190,8 @@ The original request remains the approval and audit input. The proposed
 launch must pass Bash preflight too. Astra constructs it from the resolved
 executable and a fixed command, never from the text printed by a probe.
 RTK runs under the existing shell owner with output archiving and telemetry
-disabled for this invocation. Once launched, its exit status and diagnostics
-are final. A failure never triggers a second execution.
+disabled for this invocation. Standalone Edge retains the wrapper exit status and diagnostics.
+The CLI retains the original Cargo exit status. A failure never triggers a second execution.
 
 ## Offline and degraded behavior
 
@@ -483,6 +498,14 @@ The existing route failure diagnostic
 distinguishes `no_fresh_edge_lease` from `registry_lookup_failed`; a post-dispatch
 failure still carries the existing outcome-unknown evidence. These signals
 come from the existing logs and tool results.
+
+The tool callback log includes `ledger_enqueued` separately from
+`delivery_route`. A durable delivery can also wake a local waiter. Insertion
+notifies the waiters for that key using the existing callback expectation.
+Each waiter subscribes before inspecting the ledger and rechecks ownership
+and receipt contents on wake. The notification carries no result or authority.
+Backoff still covers writes without an insertion notification and changes
+to custody. The original receipt deadline and durable fallback still apply.
 
 Work workspace attestation uses durable relay admission even when the Edge
 socket is local. The relay checks the selected connection incarnation, its

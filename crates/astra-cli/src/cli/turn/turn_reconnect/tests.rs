@@ -9,15 +9,18 @@ use wiremock::{
 
 #[test]
 fn replayed_memory_completion_shows_only_the_receipt() {
-    let events = recovered_tool_completion_events(&json!({
-        "type":"tool_call_end","call_id":"save","tool":"memory",
-        "arguments":{"action":"remember","content":"private"},
-        "result":json!({"status":"completed","memory_id":"p1","content":"private"}).to_string(),
-        "success":true
-    }));
+    let events = recovered_tool_completion_events(
+        &json!({
+            "type":"tool_call_end","call_id":"save","tool":"memory",
+            "arguments":{"action":"remember","content":"private"},
+            "result":json!({"status":"completed","memory_id":"p1","content":"private"}).to_string(),
+            "success":true
+        }),
+        Some("bound"),
+    );
     assert!(matches!(events.as_slice(),
-        [StreamEvent::ToolCompleted { description, output: None, output_summary: None, .. }]
-        if description == "Saved memory · /memory"
+        [StreamEvent::ToolCompleted { run_id: Some(run), description, output: None, output_summary: None, .. }]
+        if run == "bound" && description == "Saved memory · /memory"
     ));
 }
 
@@ -32,7 +35,7 @@ fn replayed_agent_completion_reconciles_the_task_cell() {
         "success":true,
         "duration_ms":12
     });
-    let events = super::recovered_tool_completion_events(&event);
+    let events = super::recovered_tool_completion_events(&event, None);
 
     assert!(matches!(
         events.first(),
@@ -1711,6 +1714,7 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
     ]);
     if failed {
         let terminal = rest.last_mut().unwrap();
+        terminal["llm_rounds"] = json!(7);
         terminal["error_kind"] = json!("provider_failure");
         terminal["source"] = json!("provider_response");
         terminal["provider_http_status"] = json!(200);
@@ -1963,6 +1967,7 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
             .expect("the failed run was journaled");
         assert!(error.error.as_deref().unwrap().contains(expected_error));
         if failed {
+            assert_eq!(error.llm_rounds, Some(7));
             let metadata = error.metadata.as_ref().unwrap();
             assert_eq!(
                 metadata["provider"]["stream_failure_reason"],

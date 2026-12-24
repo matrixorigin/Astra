@@ -21748,7 +21748,7 @@ fn spawn_system_prompt(config: &SpawnRunConfig) -> String {
         )
     } else {
         (
-            "Complete the entire delegated brief before returning. Treat every explicit operation, condition, and requested output as required. Do not return an intermediate result, partial checklist, plan, or first step as the terminal answer. Before finishing, verify that the response answers the full brief; if something remains incomplete, state exactly what remains and why.",
+            "Complete the entire delegated brief at the requested depth. Cover every required operation, condition and output. Treat suggested leads as optional. Stop when the requested outcome is supported. Do not return an intermediate result as final. Identify any remaining gap and its cause.",
             "",
         )
     };
@@ -21761,7 +21761,7 @@ fn spawn_system_prompt(config: &SpawnRunConfig) -> String {
     }
     prompt.push_str("\n\n");
     prompt.push_str(completion_contract);
-    prompt.push_str(" Follow the brief's output format over persona defaults. Return only the requested result and relevant evidence. Leave large logs in artifacts.");
+    prompt.push_str(" Follow the brief's output format over persona defaults. Use focused reads and structured search when available. A limited search cannot prove absence. Check contrary evidence before reporting a gap. Return the result and relevant evidence. Leave large logs in artifacts.");
     prompt.push_str(work_settlement);
     if config.parent_address.is_some()
         && config
@@ -23759,10 +23759,7 @@ impl ServerSpawnAgentExecutor {
             prompt_tokens: result.prompt_tokens,
             completion_tokens: result.completion_tokens,
             tool_calls: result.tool_calls,
-            // The shared delegation result does not currently expose loop
-            // rounds. Keep this explicit instead of inventing a proxy from
-            // tool or token counts.
-            turns_completed: 0,
+            turns_completed: receipt.turns_completed,
             permission_summary: None,
             permission_requests: 0,
             permission_requests_approved: 0,
@@ -25933,6 +25930,7 @@ async fn settle_subrun_activation_cancellation(
         );
     }
     crate::server::delegation::engine::SubRunExecutionResult {
+        turns_completed: 0,
         cancellation_origin: if user_terminal_winner {
             CancellationOrigin::User
         } else {
@@ -26283,6 +26281,7 @@ impl ServerSubRunExecutor {
             let durable_run_id = config.run_id.clone();
             let mut durable_terminal_committed = false;
             let mut atomic_terminal_attempted = false;
+            let mut turns_completed = 0;
             let mut committed_frontier = None;
             let mut applied_user_intents = Vec::new();
             // Keep the large child body out of the enclosing lifecycle poll
@@ -26999,6 +26998,7 @@ impl ServerSubRunExecutor {
         // remain visibly running for seconds while its executor has already
         // stopped, and a control request will be admitted against stale
         // liveness.
+        turns_completed = loop_state.llm_rounds_completed;
         let prompt_tokens = loop_state.provider_input_tokens();
         let projected_status = server_subrun_outcome_status(&outcome, &loop_state);
         let durable_status = server_subrun_durable_status(&outcome, &loop_state);
@@ -27611,6 +27611,7 @@ impl ServerSubRunExecutor {
             drop(owner_lease_heartbeat.take());
             execution_result.map(|result| {
                 crate::server::delegation::engine::SubRunExecutionResult {
+                    turns_completed,
                     cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
                     result,
                     committed_frontier,

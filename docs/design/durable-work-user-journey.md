@@ -451,6 +451,94 @@ even when no Controller writer lease exists.
   retry receipt. The Work goal includes the user's completion requirements.
   Explicit task attempt outcomes drive the task board and activity history.
 
+- CLI `astra work start --workspace <PATH> --permission-mode deny <goal>`
+  binds a new Session and starts turn one through local Chat. The workspace
+  requires an explicit non-interactive permission mode. The CLI acquires the
+  new Session’s execution lease before binding Work. A global `--name`
+  sets the Session title, which defaults to `Work`. If acquisition fails,
+  it reports the Session ID without binding Work or sending Chat.
+  Both start paths require valid Work and branch IDs, a matching branch owner
+  and the exact requested goal before starting the turn.
+  As in Chat, a configured default does not pin the model. Only an explicit
+  model selection does. Before creating a Session, local Work checks the
+  model context window and requires an authenticated owner for native collaborators. The first turn
+  reuses the same Offering and window without a second catalog lookup.
+  If set, `HOME`, `ASTRA_LOCAL_STATE_ROOT` and `ASTRA_CLI_CREDENTIALS_DIR` must be absolute so changing
+  workspace cannot move local state.
+  Omitting both flags retains Server execution. Local Work never resumes an
+  earlier conversation. Options can precede or
+  follow the goal. Use `--` before literal goal text containing option names.
+  Local Work and one-shot Chat resolve project instructions from the selected
+  workspace. The runtime prompt contains the explicit system prompt, project
+  instructions and any appended prompt in that order. `--no-instructions`
+  skips automatic discovery only. These instructions never change the Work goal.
+  Only regular files are loaded, once per file identity, including explicit
+  `@file` prompts resolved from the launch directory. If a knowledge file
+  aliases an instruction file, the complete instruction policy wins even if
+  the file is skipped. Distinct sources retain project, knowledge, user order.
+  Automatic instruction files over 64 KiB are skipped with a warning on stderr.
+  Knowledge uses an 8 KiB excerpt. An explicit `--system-prompt @file` over 1 MiB returns an error.
+  All CLI Work subcommands reject `--print`, `--resume`, `--continue`
+  and `--session-id` before dispatch. The goal and each `--done-when` criterion
+  must separately contain text. Together they must fit the 16 KiB Work limit
+  before Session creation. An uncertain binding response gets one retry with
+  the same Session and request ID. If binding is interrupted or remains unconfirmed, the CLI
+  stops before sending Chat and prints `astra work binding <SESSION_ID>`.
+  This read-only lookup reports the current Work and branch without requiring
+  Chat history. It does not confirm which request established the binding.
+  An interrupt during
+  Session creation leaves creation unconfirmed. After binding, an interrupt
+  during setup identifies the bound Session and states that Chat did not start.
+  Before the first turn there may be no Session history to resume. The CLI
+  offers `work show` and `work continue --use-goal` for the confirmed Work
+  and branch on interruption or local collaborator startup failure.
+  Recovery commands retain the endpoint and explicit profile. For sensitive
+  endpoints the CLI asks the user to set `ASTRA_API_URL` before continuing.
+  `--use-goal` sends the full current goal, including Done-when criteria,
+  from the existing Work read. It cannot be combined with guidance or
+  used on a non-delivery branch. Options may precede or follow guidance.
+  Use `--` before literal guidance containing option names. The CLI and Server
+  reject blank guidance and messages over 256 KiB. If submission is unconfirmed,
+  inspect Work before resubmitting. The CLI does not resend a turn. It detaches
+  the observer or releases control if the Server has already claimed it, and
+  reports cleanup failures alongside the submission error.
+  Work API major 2 requires `x-astra-work-api-major: 2` before admission.
+  A mismatched client receives HTTP 426 before execution starts. The Web
+  proxy validates `work_api_major` in the browser request and forwards the
+  version as a header. An older proxy rejects the extra field. CLI, TUI,
+  SDK and Web validate a single initial `work_turn_started` (schema 2) against
+  the requested Work and branch before displaying content. Its `run_id` identifies
+  the root. Its required boolean `requires_turn_complete` tells the client
+  whether a completed or paused receipt still needs the Server's final answer.
+  On durable replay, a pause or wait may precede a later resume. Clients
+  retain the latest applicable root receipt through the SSE `[DONE]` marker.
+  A missing marker or interrupted observation leaves delivery unconfirmed
+  even if the execution completed. Reconnect using the original request ID.
+  Replay starts at the beginning. Web keeps the previous preview until
+  replayed text replaces it or confirmed completion clears an empty answer.
+  Malformed answer or diagnostic fields interrupt delivery before clients
+  render them or promote a partial preview to a final answer. Empty text is
+  valid. Unknown event types remain extensible. SDK and Web treat malformed
+  JSON data or EOF before `[DONE]` as interrupted observation.
+  Explicit reconnects cancel the previous reader, reset the
+  decoder and retain the admitted root identity.
+  The Server filters child text
+  before projecting stored deltas. Finite Rust Work HTTP requests, including
+  controller cleanup, have a 30-second deadline per request.
+  The Rust client and SDK allow five minutes for headers and between events.
+  Heartbeats renew the idle window without limiting total execution time.
+  For live execution, only a Server-owned `turn_complete` can replace the answer,
+  including with an explicitly empty string. Event indices only identify log
+  positions. On failure the root receipt's error or code takes precedence
+  over earlier root diagnostics. A child result
+  or an open HTTP stream cannot confirm completion. Incomplete turns exit
+  nonzero in the CLI. If cleanup or refresh fails after completion, the CLI
+  identifies the completed turn and warns against resubmission.
+  Continuing uses the Work execution provider without the local workspace
+  or permission flags and requires an explicit user command.
+  Each Task Graph page must match the requested Work and branch. The CLI
+  labels delivery status with the delivery branch and the plan with the
+  selected branch and graph revision.
 - TUI `/work start` promotes its current durable Session through the Server Work
   binding API, creating and binding a Session when the TUI is pristine. It
   reuses the Session on exact retry, and prints the Work id, the next action,

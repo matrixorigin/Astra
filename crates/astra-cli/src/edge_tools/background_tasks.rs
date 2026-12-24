@@ -288,6 +288,7 @@ pub(crate) struct BackgroundTaskHandle {
     output_probe_in_flight: bool,
     last_activity: Instant,
     work_revision: u64,
+    retain_foreground_capture: bool,
     completion: Option<watch::Receiver<Option<Arc<TaskCompletion>>>>,
     restored_terminal_facts:
         Option<astra_services::session_workspace::BackgroundShellTerminalFacts>,
@@ -323,23 +324,12 @@ impl ShellTaskSubscription {
 impl BackgroundTaskHandle {
     /// A completed foreground command can retain its capture for task_output
     /// without becoming a background task or producing a second notification.
-    fn has_retained_output(&self) -> bool {
-        self.capture.is_some()
-            && self.completion.as_ref().is_some_and(|receiver| {
-                receiver.borrow().as_ref().is_some_and(|terminal| {
-                    terminal
-                        .outcome
-                        .tool_result_fields
-                        .as_ref()
-                        .and_then(|fields| fields.get("task_output_retained"))
-                        .and_then(Value::as_bool)
-                        == Some(true)
-                })
-            })
+    fn retention_key(&self) -> (u64, &str) {
+        (self.ended_at_ms.unwrap_or(self.started_at_ms), &self.id)
     }
 
     fn retain_terminal(&self) -> bool {
-        self.background || self.has_retained_output()
+        self.background || self.retain_foreground_capture
     }
 
     pub(crate) fn dismissed(&self) -> bool {
@@ -678,7 +668,7 @@ const MAX_RETAINED_OUTPUT_BYTES: u64 = 256 * 1024 * 1024;
 // Tests run with a small retention budget so accumulation and eviction-retry
 // paths are exercised without creating dozens of processes.
 #[cfg(test)]
-const MAX_RETAINED_COMPLETED_TASKS: usize = 3;
+pub(super) const MAX_RETAINED_COMPLETED_TASKS: usize = 3;
 #[cfg(not(test))]
 const MAX_RETAINED_COMPLETED_TASKS: usize = 32;
 #[cfg(test)]
@@ -1103,7 +1093,7 @@ impl BackgroundTaskRegistry {
                 last_output_size: 0, output_tail: None, output_error: None, output_sampled_at: None,
                 output_probe_in_flight: false,
                 last_activity: Instant::now(), work_revision: 1,
-                completion: Some(completion.clone()), restored_terminal_facts: None, input: input.clone(), capture, background,
+                retain_foreground_capture: false, completion: Some(completion.clone()), restored_terminal_facts: None, input: input.clone(), capture, background,
                 reads: Arc::default(), dismissed: false,
             });
             if background {
@@ -1124,9 +1114,13 @@ impl BackgroundTaskRegistry {
                 }
                 fields.insert("task_id".into(), serde_json::json!(&task_id));
                 let exit_code = fields.get("exit_code").and_then(serde_json::Value::as_i64).and_then(|n| i32::try_from(n).ok());
-                // Tool transport success is not a successful command result:
-                // builds can return a valid, typed negative result.
-                let successful = !outcome.is_error && fields.get("result_class").is_none_or(|class| matches!(class.as_str(), Some("success" | "empty_result" | "domain_negative")));
+                // A zero exit completes the process even when the script
+                // cannot certify each step. Keep that distinction in execution.
+                let successful = !outcome.is_error && fields.get("result_class").is_none_or(|class| match class.as_str() {
+                    Some("success" | "empty_result" | "domain_negative") => true,
+                    Some("inconclusive") => exit_code == Some(0),
+                    _ => false,
+                });
                 let task_status = if successful { BgTaskStatus::Completed }
                     else if fields.get("error_kind").and_then(serde_json::Value::as_str) == Some("cancelled")
                         && fields.get("execution_fact").and_then(serde_json::Value::as_str) != Some("unknown") { BgTaskStatus::Killed }
@@ -1186,10 +1180,14 @@ impl BackgroundTaskRegistry {
     /// when its inline result cannot contain all of its output.
     pub(crate) fn retain_completed_output(&self, id: &str) -> bool {
         self.with_state(|state| {
-            let Some(task) = state.tasks.get(id) else {
+            let Some(task) = state.tasks.get_mut(id) else {
                 return false;
             };
-            task.status().is_terminal() && task.has_retained_output()
+            if !task.status().is_terminal() || task.capture.is_none() {
+                return false;
+            }
+            task.retain_foreground_capture = true;
+            true
         })
     }
 
@@ -1279,6 +1277,8 @@ impl BackgroundTaskRegistry {
                     "side_effects_maybe",
                     "disposition",
                     "exit_code",
+                    "timed_out",
+                    "cancelled",
                     "exit_semantics",
                     "result_class",
                     "error_kind",
@@ -1328,7 +1328,8 @@ impl BackgroundTaskRegistry {
             .flatten()
             .map(|reason| astra_text_utils::credential_redaction::truncate_redacted_output(
                 astra_text_utils::credential_redaction::redact_credentials_for_display(reason).0, 1024));
-        let context = json!({"task_id":id,"kind":"shell","status":if handle.live_control == BgTaskLiveControl::StaleHandle && !status.is_terminal() {"unavailable"} else {status.as_str()},
+        let ended_at_ms = terminal.as_ref().map(|completion| completion.finished_at_ms).or(handle.ended_at_ms);
+        let context = json!({"task_id":id,"kind":"shell","started_at_ms":handle.started_at_ms,"ended_at_ms":ended_at_ms,"status":if handle.live_control == BgTaskLiveControl::StaleHandle && !status.is_terminal() {"unavailable"} else {status.as_str()},
             "controls":{"observe":true,"wait":handle.completion.is_some(),"stdin":handle.stdin_available(),
                 "stop":handle.live_control.is_available() && !status.is_terminal(),"resume":false},"execution":execution,"terminal_reason":terminal_reason});
         let terminal_observation = if status.is_terminal() {
@@ -1746,87 +1747,77 @@ impl BackgroundTaskRegistry {
         .await
         .map_err(|_| BackgroundTaskError::output_unavailable(&task_id, "local output unavailable"))
     }
+}
 
-    pub async fn search_combined_output_async(
-        &mut self,
-        id: &str,
+impl BackgroundTaskHandle {
+    /// Sample the scope and search the same pinned capture. An observation
+    /// that started live cannot certify the entire log if the task exits.
+    pub(super) async fn search_output(
+        &self,
         pattern: &str,
         context_lines: usize,
         max_bytes: usize,
-    ) -> Result<(String, u64, bool), BackgroundTaskError> {
-        self.drain_join_set();
-        let handle = self
-            .get(id)
-            .ok_or_else(|| BackgroundTaskError::not_found(id))?;
-        if handle.stdout_path.as_os_str().is_empty() || handle.stderr_path.as_os_str().is_empty() {
+    ) -> Result<super::BgTaskOutputSearchSnapshot, BackgroundTaskError> {
+        let id = &self.id;
+        if self.stdout_path.as_os_str().is_empty() || self.stderr_path.as_os_str().is_empty() {
             return Err(BackgroundTaskError::output_unavailable(
                 id,
                 "Private task output is no longer retained.",
             ));
         }
-        let settled = handle.output_tail_safe_for_display();
-        let capture_pin = handle.capture.clone();
-        let task_id = id.to_owned();
-        let pattern = pattern.to_owned();
-        let live_capture = (!handle.status().is_terminal())
-            .then(|| handle.capture.clone())
-            .flatten();
-        let stdout_source = OutputSource::new(&handle, CaptureStream::Stdout);
-        let stderr_source = OutputSource::new(&handle, CaptureStream::Stderr);
-        // Bound projection lifetimes as well as the search itself: waiters
-        // must not each pin a large cache entry while queued for search.
+        // Bound projection lifetimes as well as the search itself.
         let permit = OUTPUT_SEARCH_SLOTS
             .acquire()
             .await
             .expect("output search slots remain open");
-        if let Some(capture) = live_capture {
-            let projection = handle
+        let status = self.work_unit_status();
+        let pattern = pattern.to_owned();
+        let search = move |stdout: Option<&SafeOutputProjection>,
+                           stderr: Option<&SafeOutputProjection>,
+                           check: &dyn Fn() -> Result<(), String>| {
+            let _permit = permit;
+            search_projections(stdout, stderr, &pattern, context_lines, max_bytes, check)
+        };
+        let mut warning = None;
+        let result = if !status.is_terminal()
+            && let Some(capture) = &self.capture
+        {
+            let projection = self
                 .reads
                 .live_projection(capture.live_view())
                 .await
                 .map_err(|detail| BackgroundTaskError::output_unavailable(id, detail))?;
-            return blocking_output_read(move |check| {
-                let _permit = permit;
-                let note = "[Live search covers only the latest bounded output; earlier or incomplete content may be omitted.]\n".to_string();
-                let budget = max_bytes.checked_sub(note.len()).ok_or_else(|| {
-                    BackgroundTaskError::output_unavailable(&task_id, "max_bytes is too small to report a live search; increase it and search again")
-                })?;
-                let (output, matching, _) = search_projections(Some(&projection.stdout), Some(&projection.stderr), &pattern, context_lines, budget, check)
-                    .map_err(|detail| BackgroundTaskError::output_unavailable(&task_id, detail))?;
-                Ok((format!("{note}{output}"), matching, true))
-            }).await.map_err(|error| BackgroundTaskError::output_unavailable(id, error.to_string()))?;
-        }
-        let (stdout, stderr) = tokio::join!(
-            safe_projection_async(&stdout_source, settled),
-            safe_projection_async(&stderr_source, settled)
-        );
-        drop(capture_pin);
-        let (stdout, stderr, warning) = separate_stream_results(stdout, stderr)
+            blocking_output_read(move |check| {
+                search(Some(&projection.stdout), Some(&projection.stderr), check)
+            })
+            .await
+        } else {
+            let settled = self.output_tail_safe_for_display();
+            let stdout_source = OutputSource::new(self, CaptureStream::Stdout);
+            let stderr_source = OutputSource::new(self, CaptureStream::Stderr);
+            let (stdout, stderr) = tokio::join!(
+                safe_projection_async(&stdout_source, settled),
+                safe_projection_async(&stderr_source, settled)
+            );
+            let (stdout, stderr, missing) = separate_stream_results(stdout, stderr)
+                .map_err(|detail| BackgroundTaskError::output_unavailable(id, detail))?;
+            warning = missing;
+            blocking_output_read(move |check| search(stdout.as_deref(), stderr.as_deref(), check))
+                .await
+        };
+        let (output, matching_lines, truncated) = result
+            .map_err(|error| BackgroundTaskError::output_unavailable(id, error.to_string()))?
             .map_err(|detail| BackgroundTaskError::output_unavailable(id, detail))?;
-        blocking_output_read(move |check| {
-            let _permit = permit;
-            let warning = warning.map_or_else(String::new, |warning| {
-                format!("[{warning}; search results are incomplete]\n")
-            });
-            let budget = max_bytes.checked_sub(warning.len()).ok_or_else(|| {
-                BackgroundTaskError::output_unavailable(
-                    &task_id,
-                    "max_bytes is too small to report unavailable output; increase it and search again.",
-                )
-            })?;
-            let (output, matching, truncated) = search_projections(
-                stdout.as_deref(),
-                stderr.as_deref(),
-                &pattern,
-                context_lines,
-                budget,
-                check,
-            )
-            .map_err(|detail| BackgroundTaskError::output_unavailable(&task_id, detail))?;
-            Ok((format!("{warning}{output}"), matching, truncated))
+        Ok(super::BgTaskOutputSearchSnapshot {
+            output,
+            matching_lines,
+            truncated,
+            status,
+            warning,
+            output_complete: self
+                .output_complete()
+                .filter(|complete| !complete || status.is_terminal()),
         })
-        .await
-        .map_err(|error| BackgroundTaskError::output_unavailable(id, error.to_string()))?
     }
 }
 
@@ -2021,6 +2012,7 @@ impl TaskRegistryState {
             output_probe_in_flight: false,
             last_activity: Instant::now(),
             work_revision,
+            retain_foreground_capture: false,
             completion: None,
             restored_terminal_facts: Some(
                 trust_projection_details
@@ -2231,20 +2223,11 @@ impl TaskRegistryState {
                 handle.live_control == BgTaskLiveControl::StaleHandle
                     || (handle.status().is_terminal() && handle.ended_at_ms.is_some())
             })
-            // Foreground results are not part of the visible background
-            // history and should be reclaimed before spending that budget.
-            .map(|handle| {
-                let priority = if handle.background {
-                    2
-                } else if handle.retain_terminal() {
-                    1
-                } else {
-                    0
-                };
-                (priority, handle.started_at, handle.id.clone())
-            })
+            // Inline-only results go first. All advertised captures share
+            // one age order, even when background history is already full.
+            .map(|h| (h.retain_terminal(), h.retention_key().0, h.id.clone()))
             .collect::<Vec<_>>();
-        candidates.sort_by_key(|(background, started, _)| (*background, *started));
+        candidates.sort_unstable();
         for (_, _, id) in candidates {
             let handle = &self.tasks[&id];
             // An observer holding the existing capture owner must finish its
@@ -2289,7 +2272,16 @@ impl TaskRegistryState {
                     reclaimed += 1;
                 }
                 remove_cached_output(&handle.stdout_path, &handle.stderr_path);
-                tracing::debug!(task_id = %id, "terminal command output evicted by retention budget");
+                if handle.retain_terminal() {
+                    let reason = if force_reclaim {
+                        "descriptor_pressure"
+                    } else if !retain {
+                        "history_limit"
+                    } else {
+                        "byte_limit"
+                    };
+                    tracing::debug!(task_id = %id, background = handle.background, reason, "terminal command output evicted");
+                }
             }
         }
         // Keep startup and the latest boundary per retained task. Slow/absent views
@@ -2306,34 +2298,36 @@ impl TaskRegistryState {
         matches_status: impl Fn(BgTaskStatus) -> bool,
         max_retained: usize,
     ) -> std::collections::HashSet<String> {
-        let mut terminal: Vec<_> = self
+        let (mut background, mut foreground): (Vec<_>, Vec<_>) = self
             .tasks
             .values()
             .filter(|h| {
+                let status = h.status();
+                let stale =
+                    h.live_control == BgTaskLiveControl::StaleHandle && !status.is_terminal();
                 h.retain_terminal()
-                    && matches_status(
-                        if h.live_control == BgTaskLiveControl::StaleHandle
-                            && !h.status().is_terminal()
-                        {
-                            BgTaskStatus::Failed
-                        } else {
-                            h.status()
-                        },
-                    )
+                    && matches_status(if stale { BgTaskStatus::Failed } else { status })
             })
-            .map(|h| {
-                (
-                    h.id.clone(),
-                    h.ended_at_ms.unwrap_or(h.started_at_ms),
-                    h.background,
-                )
-            })
-            .collect();
-        terminal.sort_by(|a, b| b.2.cmp(&a.2).then(b.1.cmp(&a.1)).then(a.0.cmp(&b.0)));
-        terminal
+            .partition(|h| h.background);
+        // Share each status budget. Either class may borrow unused slots,
+        // but neither can crowd the other out on a long-running session.
+        let background_slots = (max_retained / 2)
+            .max(max_retained.saturating_sub(foreground.len()))
+            .min(background.len());
+        let newest = |tasks: &mut Vec<&BackgroundTaskHandle>, limit: usize| {
+            if tasks.len() > limit {
+                tasks.select_nth_unstable_by(limit, |a, b| {
+                    b.retention_key().cmp(&a.retention_key())
+                });
+                tasks.truncate(limit);
+            }
+        };
+        newest(&mut background, background_slots);
+        newest(&mut foreground, max_retained - background_slots);
+        background
             .into_iter()
-            .take(max_retained)
-            .map(|(id, _, _)| id)
+            .chain(foreground)
+            .map(|h| h.id.clone())
             .collect()
     }
 
@@ -3562,6 +3556,7 @@ mod tests {
             output_probe_in_flight: false,
             last_activity: Instant::now(),
             work_revision: 1,
+            retain_foreground_capture: false,
             completion: None,
             restored_terminal_facts: None,
             input: None,
@@ -4063,19 +4058,30 @@ mod tests {
         let tmp = crate::tests::test_temp_dir();
         let mut reg = BackgroundTaskRegistry::new(tmp.path().to_path_buf());
         let (mut handle, _dir) = test_handle_with_status(BgTaskStatus::Completed);
-        handle.id = "bg-shell-missing-output".to_string();
+        let id = "bg-shell-missing-output";
+        handle.id = id.to_string();
         reg.with_state(|state| state.tasks.insert(handle.id.clone(), handle));
 
         let err = reg
-            .get_combined_output_since_async("bg-shell-missing-output", 0, 1024)
+            .get_combined_output_since_async(id, 0, 1024)
             .await
             .expect_err("terminal task with missing stdout ref should be explicit");
 
         assert!(matches!(
             err,
             BackgroundTaskError::OutputArtifactMissing { task_id, .. }
-                if task_id == "bg-shell-missing-output"
+                if task_id == id
         ));
+
+        // A missing stream limits search scope but must not consume the
+        // other stream's match budget.
+        let task = reg.get(id).unwrap();
+        std::fs::write(&task.stderr_path, "one result\n").unwrap();
+        let search = task.search_output("result", 0, 48).await.unwrap();
+        assert_eq!(search.matching_lines, 1);
+        assert!(search.warning.as_deref().unwrap().contains("stdout"));
+        assert!(search.output.contains("one result"));
+        assert!(!search.truncated);
     }
 
     #[tokio::test]
@@ -4530,29 +4536,31 @@ mod tests {
         let executor =
             super::super::ToolExecutor::new(tmp.path()).with_background_tasks(registry.clone());
         let slots = SMALL_OUTPUT_READ_SLOTS.acquire_many(2).await.unwrap();
-        let outcome = executor
-            .execute_with_invocation_metadata_cancelable(
-                "task_output",
-                &json!({"task_id":task.id,"timeout_ms":5}),
-                astra_tools::tool_engine::ToolInvocationMetadata::default(),
-                None,
-            )
-            .await;
+        for args in [
+            json!({"task_id":task.id,"block":false,"timeout_ms":5}),
+            json!({"task_id":task.id,"timeout_ms":5}),
+        ] {
+            let outcome = executor
+                .execute_with_invocation_metadata_cancelable(
+                    "task_output",
+                    &args,
+                    astra_tools::tool_engine::ToolInvocationMetadata::default(),
+                    None,
+                )
+                .await;
+            let fields = outcome.tool_result_fields.as_ref().unwrap();
+            if outcome.is_error {
+                assert_eq!(fields["error_kind"], "tool_timeout");
+                assert_eq!(fields["stage"], "observation");
+            } else {
+                assert!(args.get("block").is_none(), "{outcome:?}");
+                assert_eq!(fields["wait_result"], "timeout");
+                assert_eq!(fields["result_class"], "inconclusive");
+            }
+            assert!(!fields.contains_key("task"));
+            executor.acknowledge_delivered_task_result("task_output", Some(fields));
+        }
         drop(slots);
-        assert!(
-            outcome.is_error && outcome.output.contains("observation timed out"),
-            "{outcome:?}"
-        );
-        assert!(
-            outcome
-                .tool_result_fields
-                .as_ref()
-                .unwrap()
-                .get("task")
-                .is_none()
-        );
-        executor
-            .acknowledge_delivered_task_result("task_output", outcome.tool_result_fields.as_ref());
         assert_eq!(
             registry
                 .kill_all_and_wait(Duration::from_secs(1))
@@ -4643,7 +4651,9 @@ mod tests {
         let result: Value = serde_json::from_str(&outcome.output).unwrap();
         assert!(!result["terminal"].as_bool().unwrap());
         assert!(result.get("execution").is_none(), "{result}");
-        assert!(outcome.tool_result_fields.unwrap().get("task").is_none());
+        let fields = outcome.tool_result_fields.unwrap();
+        assert!(fields.get("task").is_none());
+        assert_eq!(fields["result_class"], "running");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7156,12 +7166,12 @@ mod concurrency_tests {
         );
         let search = tokio::time::timeout(
             Duration::from_secs(1),
-            registry.search_combined_output_async(&id, "short", 0, 1024),
+            registry.get(&id).unwrap().search_output("short", 0, 1024),
         )
         .await
         .expect("cached search must not queue behind cold scans")
         .unwrap();
-        assert_eq!(search.1, 1);
+        assert_eq!(search.matching_lines, 1);
 
         let (mut cold, _fixture) = super::tests::test_handle_with_status(BgTaskStatus::Completed);
         cold.id = "cold-small".into();
@@ -7230,7 +7240,10 @@ mod concurrency_tests {
             super::super::ToolExecutor::new(temp.path()).with_background_tasks(registry.clone());
         let permits = SMALL_OUTPUT_READ_SLOTS.acquire_many(2).await.unwrap();
         let result = executor
-            .execute_with_metadata("task_output", &json!({"task_id":id,"timeout_ms":25}))
+            .execute_with_metadata(
+                "task_output",
+                &json!({"task_id":id,"block":false,"timeout_ms":25}),
+            )
             .await;
         assert!(result.is_error, "{result:?}");
         let fields = result.tool_result_fields.unwrap();

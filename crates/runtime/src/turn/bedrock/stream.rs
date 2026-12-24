@@ -490,6 +490,7 @@ impl BedrockStreamAccumulator {
             full_text: self.full_text,
             reasoning: self.reasoning,
             reasoning_signature: self.reasoning_signature,
+            anthropic_replay_blocks: None,
             tool_calls,
             usage: usage_map,
             usage_presence,

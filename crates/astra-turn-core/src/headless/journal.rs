@@ -36,7 +36,8 @@ pub fn journal_record_edge_tool_result(
     let mut record = journal_record_executed_tool_call(
         result.tool.clone(),
         astra_tools::tool_result_status::ToolResultStatusKind::from_status_str(&result.status)
-            .is_failure(),
+            .is_failure()
+            .then(|| crate::headless_tool_status_display::callback_error_body(&output)),
         result.duration_ms,
         u32::try_from(args.len()).unwrap_or(u32::MAX),
         &output,
@@ -66,6 +67,16 @@ pub fn journal_record_edge_tool_result(
         .and_then(|fields| fields.get("result_class"))
         .and_then(serde_json::Value::as_str)
         .map(ToString::to_string);
+    if !record.ok
+        && record.was_executed()
+        && let Some(summary) = crate::headless_tool_status_display::shell_failure_summary(
+            &result.tool,
+            &output,
+            fields,
+        )
+    {
+        record.error = Some(summary);
+    }
     record
 }
 
@@ -406,7 +417,7 @@ pub fn journal_record_suppressed_tool_retry(
 #[allow(clippy::too_many_arguments)]
 pub fn journal_record_executed_tool_call(
     name: String,
-    is_err: bool,
+    failure: Option<&str>,
     tool_elapsed_ms: u64,
     args_size: u32,
     result_str: &str,
@@ -438,14 +449,9 @@ pub fn journal_record_executed_tool_call(
 
     ToolCallRecord {
         name,
-        ok: !is_err,
+        ok: failure.is_none(),
         ms: tool_elapsed_ms,
-        error: if is_err {
-            // Keep up to 500 chars of error (multi-line) for better diagnostics
-            Some(result_str.chars().take(500).collect())
-        } else {
-            None
-        },
+        error: failure.map(|body| body.chars().take(500).collect()),
         input_bytes: Some(args_size),
         output_bytes: Some(u32::try_from(result_str.len()).unwrap_or(u32::MAX)),
         args_preview,
@@ -557,7 +563,9 @@ mod tests {
                 );
             let remote = journal_record_executed_tool_call(
                 tool.into(),
-                failed,
+                failed.then(|| {
+                    crate::headless_tool_status_display::callback_error_body(&remote_content)
+                }),
                 1,
                 0,
                 &remote_content,
@@ -568,6 +576,9 @@ mod tests {
             assert_eq!(local.result_full.as_deref(), Some(expected));
             assert_eq!(local.result_full, remote.result_full);
             assert_eq!(local.error, remote.error);
+            if let Some(body) = expected.strip_prefix("status=failed\n") {
+                assert_eq!(local.error.as_deref(), Some(body));
+            }
             assert_eq!(local.ok, !failed);
             assert_eq!(local.tool_call_id.as_deref(), Some("call-1"));
         }
@@ -962,22 +973,21 @@ mod tests {
     }
 
     #[test]
-    fn executed_record_truncates_error_to_500_chars() {
+    fn raw_shell_output_preserves_callback_like_first_line() {
+        let output = "status=failed\nfirst line\nrest";
         let r = journal_record_executed_tool_call(
             "bash".into(),
-            true,
+            Some(output),
             10,
             2,
-            "first line\nrest",
+            output,
             None,
             None,
             None,
         );
-        // Now keeps multi-line errors (up to 500 chars)
-        assert_eq!(r.error.as_deref(), Some("first line\nrest"));
-        assert_eq!(r.output_bytes, Some(15));
-        // result_preview also populated for errors
-        assert_eq!(r.result_preview.as_deref(), Some("first line\nrest"));
+        assert_eq!(r.error.as_deref(), Some(output));
+        assert_eq!(r.output_bytes, Some(output.len() as u32));
+        assert_eq!(r.result_preview.as_deref(), Some(output));
     }
 
     #[test]
@@ -985,7 +995,7 @@ mod tests {
         let long_output = "x".repeat(600);
         let r = journal_record_executed_tool_call(
             "grep".into(),
-            false,
+            None,
             5,
             10,
             &long_output,
@@ -1005,7 +1015,7 @@ mod tests {
         let long_error = "E".repeat(600);
         let r = journal_record_executed_tool_call(
             "bash".into(),
-            true,
+            Some(&long_error),
             5,
             10,
             &long_error,
@@ -1022,7 +1032,7 @@ mod tests {
         let full_result = "x".repeat(1000);
         let r = journal_record_executed_tool_call(
             "read_file".into(),
-            false,
+            None,
             12,
             full_args.len() as u32,
             &full_result,
@@ -1047,7 +1057,7 @@ mod tests {
     #[test]
     fn executed_record_full_fields_none_when_not_provided() {
         let r =
-            journal_record_executed_tool_call("bash".into(), false, 5, 10, "ok", None, None, None);
+            journal_record_executed_tool_call("bash".into(), None, 5, 10, "ok", None, None, None);
         assert!(r.args_full.is_none());
         assert_eq!(r.result_full.as_deref(), Some("ok"));
     }
@@ -1055,16 +1065,8 @@ mod tests {
     #[test]
     fn executed_record_result_full_uses_explicit_durable_projection() {
         let large = "🦀".repeat(astra_turn_types::TOOL_INVOCATION_RESULT_OUTPUT_MAX_BYTES);
-        let r = journal_record_executed_tool_call(
-            "bash".into(),
-            false,
-            5,
-            10,
-            &large,
-            None,
-            None,
-            None,
-        );
+        let r =
+            journal_record_executed_tool_call("bash".into(), None, 5, 10, &large, None, None, None);
         let result = r
             .result_full
             .expect("oversized output has a bounded projection");

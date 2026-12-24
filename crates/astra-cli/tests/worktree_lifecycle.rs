@@ -60,23 +60,15 @@ fn init_repo(root: &Path) {
     git(root, &["commit", "-qm", "initial"]);
 }
 
-fn add_worktree(repo: &Path, parent: &Path, name: &str) -> PathBuf {
-    let path = parent.join(name);
-    git(
-        repo,
-        &["worktree", "add", "-qb", name, path.to_str().unwrap()],
-    );
-    path
-}
-
-async fn enter(repo: &Path, branch: &str) -> ToolExecutor {
+async fn enter(repo: &Path, branch: &str) -> (ToolExecutor, PathBuf) {
     let executor = ToolExecutor::new(repo);
     executor.set_current_visible_tool_schemas(&astra_tools::schemas::all_tool_schemas());
     let result = executor
         .execute_with_metadata("worktree", &json!({"action":"enter", "branch":branch}))
         .await;
     assert!(!result.is_error, "{result:?}");
-    executor
+    let path = executor.get_worktree_session().unwrap().worktree_path;
+    (executor, path)
 }
 
 async fn remove(
@@ -95,8 +87,35 @@ async fn worktree_lifecycle(temp: &Path) {
     let repo = temp.join("repo");
     init_repo(&repo);
 
-    let clean = add_worktree(&repo, temp, "clean");
-    let executor = enter(&repo, "clean").await;
+    let existing = temp.join("existing");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-qb",
+            "existing",
+            existing.to_str().unwrap(),
+        ],
+    );
+    let (selected, path) = enter(&repo, "existing").await;
+    assert_eq!(path, existing.canonicalize().unwrap());
+    for discard in [false, true] {
+        let refused = remove(&selected, discard).await;
+        assert!(
+            refused.is_error && existing.exists() && selected.in_worktree_session(),
+            "{refused:?}"
+        );
+    }
+    let kept = selected
+        .execute_with_metadata("worktree", &json!({"action":"exit","exit_action":"keep"}))
+        .await;
+    assert!(
+        !kept.is_error && existing.exists() && !selected.in_worktree_session(),
+        "{kept:?}"
+    );
+
+    let (executor, clean) = enter(&repo, "clean").await;
     if cfg!(target_os = "macos") {
         let refused = remove(&executor, true).await;
         assert!(
@@ -122,15 +141,72 @@ async fn worktree_lifecycle(temp: &Path) {
     assert!(!removed.is_error, "{removed:?}");
     assert!(!clean.exists() && !executor.in_worktree_session());
     git(&repo, &["show-ref", "--verify", "refs/heads/clean"]);
+    let tip = git(&repo, &["rev-parse", "clean"]);
+    git(
+        &repo,
+        &["commit", "--allow-empty", "-qm", "advance original"],
+    );
+    let mismatch = executor
+        .execute_with_metadata(
+            "worktree",
+            &json!({
+                "action":"enter", "branch":"clean", "start_point":"HEAD"
+            }),
+        )
+        .await;
+    assert!(
+        mismatch.is_error && mismatch.output.contains("different commit") && !clean.exists(),
+        "{mismatch:?}"
+    );
+    let (reopened, path) = enter(&repo, "clean").await;
+    assert_eq!(path, clean);
+    assert_eq!(
+        git(&path, &["symbolic-ref", "HEAD"]).trim(),
+        "refs/heads/clean"
+    );
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), tip);
+    // Reusing the branch and path must not transfer a previous selection's
+    // authority to discard the new checkout, even on inode-reusing filesystems.
+    git(&repo, &["worktree", "remove", path.to_str().unwrap()]);
+    let (replacement, new_path) = enter(&repo, "clean").await;
+    assert_eq!(new_path, path);
+    let unsaved = path.join("unsaved");
+    std::fs::write(&unsaved, "new work").unwrap();
+    let refused = remove(&reopened, true).await;
+    assert!(
+        refused.is_error && reopened.in_worktree_session(),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&unsaved).unwrap(), "new work");
+    let removed = remove(&replacement, true).await;
+    assert!(!removed.is_error && !path.exists(), "{removed:?}");
+    assert_eq!(git(&repo, &["rev-parse", "clean"]), tip);
+
+    // Model a recycled directory identity deterministically. Everything
+    // except the creation marker stays identical, including the inode.
+    let (owner, path) = enter(&repo, "lost-marker").await;
+    let admin = git(&path, &["rev-parse", "--absolute-git-dir"]);
+    let marker = std::fs::read_dir(admin.trim())
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("astra-checkout-")
+        })
+        .unwrap();
+    std::fs::remove_file(marker.path()).unwrap();
+    assert!(owner.exit_worktree("remove", true).is_err());
+    assert!(path.exists() && owner.in_worktree_session());
+    owner.exit_worktree("keep", false).unwrap();
 
     for (name, flag) in [
         ("assume", "--assume-unchanged"),
         ("sparse", "--skip-worktree"),
     ] {
-        let checkout = add_worktree(&repo, temp, name);
+        let (executor, checkout) = enter(&repo, name).await;
         git(&checkout, &["update-index", flag, "tracked.txt"]);
         std::fs::write(checkout.join("tracked.txt"), "uncommitted work\n").unwrap();
-        let executor = enter(&repo, name).await;
         let refused = remove(&executor, false).await;
         assert!(
             refused.is_error && executor.in_worktree_session(),
@@ -150,8 +226,7 @@ async fn worktree_lifecycle(temp: &Path) {
 
     // Explicit discard does not need status inspection, which may itself be
     // unavailable even though Git can remove this worktree.
-    let checkout = add_worktree(&repo, temp, "discard-with-broken-status");
-    let executor = enter(&repo, "discard-with-broken-status").await;
+    let (executor, checkout) = enter(&repo, "discard-with-broken-status").await;
     git(&repo, &["config", "status.showUntrackedFiles", "invalid"]);
     let refused = remove(&executor, false).await;
     assert!(refused.is_error && checkout.exists(), "{refused:?}");
@@ -178,7 +253,7 @@ async fn worktree_lifecycle(temp: &Path) {
     );
     git(&repo, &["commit", "-qm", "add submodule"]);
     git(&repo, &["config", "submodule.module.ignore", "all"]);
-    let checkout = add_worktree(&repo, temp, "submodule");
+    let (executor, checkout) = enter(&repo, "submodule").await;
     git(
         &checkout,
         &[
@@ -192,7 +267,6 @@ async fn worktree_lifecycle(temp: &Path) {
     );
     std::fs::write(checkout.join("module/untracked.txt"), "untracked work\n").unwrap();
     std::fs::write(checkout.join("module/ignored.txt"), "ignored work\n").unwrap();
-    let executor = enter(&repo, "submodule").await;
     let refused = remove(&executor, false).await;
     assert!(
         refused.is_error && executor.in_worktree_session(),
@@ -213,8 +287,7 @@ async fn worktree_lifecycle(temp: &Path) {
     assert!(!removed.is_error && !checkout.exists(), "{removed:?}");
     git(&repo, &["show-ref", "--verify", "refs/heads/submodule"]);
 
-    let checkout = add_worktree(&repo, temp, "detached");
-    let executor = enter(&repo, "detached").await;
+    let (executor, checkout) = enter(&repo, "detached").await;
     git(&checkout, &["checkout", "--detach", "-q"]);
     std::fs::write(checkout.join("tracked.txt"), "detached commit\n").unwrap();
     git(&checkout, &["commit", "-qam", "detached commit"]);

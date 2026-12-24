@@ -237,6 +237,46 @@ fn resident_bash_exposes_interactive_controls_only_when_provider_supplies_them()
 }
 
 #[test]
+fn task_output_is_direct_when_available_and_keeps_observation_bounds() {
+    let catalog = catalog_schemas();
+    let surface = ToolSurface::build(catalog.clone(), &ToolSurfaceConfig::default(), &[]);
+    let output = surface
+        .always_load_schemas()
+        .into_iter()
+        .find(|schema| tool_schema_name(schema) == Some("task_output"))
+        .unwrap();
+    let valid = |args| {
+        astra_tools::schemas::validate_tool_arguments_against_schema("task_output", &args, &output)
+            .is_ok()
+    };
+    assert_eq!(
+        output["function"]["description"],
+        astra_tools::schemas::TASK_OUTPUT_GUIDANCE
+    );
+    assert!(valid(json!({"task_id":"t","timeout_ms":30000})));
+    assert!(valid(
+        json!({"task_id":"t", "block":true, "timeout_ms":30000})
+    ));
+    assert!(valid(json!({"task_id":"t", "offset":12, "max_bytes":1024})));
+    assert!(valid(
+        json!({"task_id":"t", "block":true, "wake_on_output":true, "after_output_revision":2})
+    ));
+    assert!(!valid(json!({"task_id":"t", "after_output_revision":-1})));
+    assert!(!valid(json!({"task_id":"t", "max_bytes":65537})));
+    assert!(!valid(json!({"block":true})));
+    let restricted = catalog
+        .into_iter()
+        .filter(|s| tool_schema_name(s) != Some("task_output"))
+        .collect();
+    assert!(
+        !ToolSurface::build(restricted, &ToolSurfaceConfig::default(), &[])
+            .always_load_names()
+            .iter()
+            .any(|n| n == "task_output")
+    );
+}
+
+#[test]
 fn models_discovery_is_easy_from_resident_and_selected_model_catalog() {
     let schemas = catalog_schemas();
     let surface = ToolSurface::build(schemas.clone(), &ToolSurfaceConfig::default(), &[]);
@@ -598,8 +638,8 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
             .expect("schema")
     }
     let grep = find(&resident, "grep");
-    for (lines, valid) in [(0, true), (10, true), (11, false), (-1, false)] {
-        let args = json!({"pattern":"needle","context_lines":lines});
+    for (lines, valid) in [(0, true), (10, true), (11, true), (-1, false)] {
+        let args = json!({"pattern":"needle","context_lines":lines,"head_limit":25,"offset":5});
         assert_eq!(
             astra_tools::schemas::validate_tool_arguments_against_schema("grep", &args, grep,)
                 .is_ok(),

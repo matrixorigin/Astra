@@ -735,6 +735,24 @@ fn replayed_and_conflicting_terminals_never_inflate_analysis() {
         "round":0,"producer_scope":{"run_id":"root-run"},"duration_ms":100,
         "tool_calls_returned":3,
         "metadata":{"source":"agentic_loop","finish_reason":"superseded_by_runtime_input"}});
+    // The run can stop before a terminal arrives. Replays still count once.
+    std::fs::write(&path, format!("{round}\n{round}\n")).unwrap();
+    let digest = parse(&["digest", sid, "--format", "json"]);
+    let totals = &digest["aggregates"];
+    assert_eq!(totals["observed_root_tool_requests"], 3);
+    assert_eq!(totals["superseded_root_tool_requests"], 3);
+    assert_eq!(totals["reported_root_tool_calls"], 0);
+    assert_eq!(totals["root_tool_totals_complete"], false);
+
+    let mut other = round.clone();
+    other["metadata"]["finish_reason"] = json!("tool_calls");
+    for content in [format!("{round}\n{other}\n"), format!("{other}\n{round}\n")] {
+        std::fs::write(&path, content).unwrap();
+        let digest = parse(&["digest", sid, "--format", "json"]);
+        assert_eq!(digest["aggregates"]["observed_root_tool_requests"], 3);
+        assert_eq!(digest["aggregates"]["superseded_root_tool_requests"], 0);
+    }
+
     let outcome = json!({"requested":3,"executed":0,"succeeded":0,"failed":0,
         "started_unknown":0,"unknown":0,"rejected":3,"reused":0,"suppressed":0,"deferred":0});
     let terminal = json!({"type":"turn","ts":"t2","session_id":sid,"turn":1,
@@ -746,6 +764,7 @@ fn replayed_and_conflicting_terminals_never_inflate_analysis() {
         let digest = parse(&["digest", sid, "--format", "json", "--focus", "all"]);
         assert_eq!(digest["conflicting_round_count"], u8::from(duration != 100));
         assert_eq!(digest["aggregates"]["observed_root_tool_requests"], 3);
+        assert_eq!(digest["aggregates"]["superseded_root_tool_requests"], 3);
         if duration != 100 {
             assert!(
                 digest["turns"][0]["llm_round_details"]
@@ -1057,14 +1076,17 @@ fn digest_reports_only_observed_semantics_and_complete_round_averages() {
     let failed_outcomes = json!({"requested":1,"executed":1,"succeeded":0,"failed":1,
         "started_unknown":0,"unknown":0,"rejected":0,"reused":0,"suppressed":0,"deferred":0});
     let event = json!({"type":"turn","ts":"t1","session_id":sid,"turn":1,"tool_count":1,
-        "tool_calls":[{"name":"bash","ok":false,"ms":1,"error":"safety guard blocked command"}],
+        "tool_calls":[{"name":"bash","ok":false,"ms":1,"disposition":"executed",
+            "error":"safety guard blocked command"}],
         "tool_outcomes":failed_outcomes,"llm_rounds":1});
     std::fs::write(&path, format!("{event}\n")).unwrap();
     let digest = parse();
-    assert_eq!(digest["aggregates"]["safety_guard_blocks"], 1);
+    // A command can print the exact text of a guard rejection.
+    assert_eq!(digest["aggregates"]["observed_root_tool_failures"], 1);
+    assert_eq!(digest["aggregates"]["safety_guard_blocks"], 0);
     assert_eq!(
         digest["failed_tool_calls"][0]["error_category"],
-        "safety_guard"
+        "tool_error"
     );
     assert_eq!(
         digest["failed_tool_calls"][0]["error_preview"],
@@ -1394,6 +1416,141 @@ fn tree_does_not_attribute_rounds_to_conflicting_or_ambiguous_subruns() {
 }
 
 #[test]
+fn child_error_attribution_is_local_to_the_invocation_in_both_digest_views() {
+    let root = tempfile::tempdir().unwrap();
+    let _journals = JournalDirGuard::new(root.path().join("state/sessions"));
+    let sid = "712d763a-41cc-4198-875e-21ab8bd88c33";
+    let owner = OwnerScope::user(local_profile_owner_id("default", None).unwrap()).unwrap();
+    let path = journal_file_path_for_owner(&owner, sid).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let call = json!({"name":"bash","ok":false,"ms":8,"error":"command failed","disposition":"executed",
+        "tool_call_id":"c","invocation_identity":{"user_id":"user","session_id":sid,
+            "run_id":"child","turn_chain_id":"chain","invocation_id":"c"}});
+    let error = json!({"type":"tool_call_error","ts":"t1","turn":1,"session_id":sid,
+        "producer_scope":{"run_id":"child"},"error":"command failed","tool_calls":[call]});
+    let round = json!({"type":"llm_round","ts":"t1","turn":1,"session_id":sid,"round":1,
+        "producer_scope":{"run_id":"child","agent_id":"worker"},"tool_calls":[call]});
+    let other = json!({"type":"llm_round","ts":"t3","turn":2,"session_id":sid,"round":1,
+        "producer_scope":{"run_id":"other"},"tokens_in":1});
+    let mut conflict = other.clone();
+    conflict["tokens_in"] = json!(2);
+    for (first, second) in [(&error, &round), (&round, &error)] {
+        std::fs::write(&path, format!("{first}\n{second}\n{other}\n{conflict}\n")).unwrap();
+        for focus in ["all", "summary"] {
+            let output = run_journal(
+                root.path(),
+                &["digest", sid, "--focus", focus, "--format", "json"],
+            );
+            assert!(output.status.success(), "{output:?}");
+            let digest: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(digest["aggregates"]["observed_child_tool_failures"], 1);
+            assert_eq!(digest["aggregates"]["observed_root_tool_failures"], 0);
+            assert_eq!(digest["conflicting_round_count"], 1);
+            let errors: Vec<_> = digest["other_errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["kind"] == "observed_tool_error")
+                .collect();
+            assert_eq!(errors.len(), 1, "{focus}: {errors:?}");
+            assert_eq!(errors[0]["producer_scope"], round["producer_scope"]);
+        }
+    }
+    // Duplicate projections can be more than a full display window apart.
+    let calls: Vec<_> = (0..8)
+        .map(|n| {
+            let mut next = call.clone();
+            next["tool_call_id"] = json!(format!("id-{n}"));
+            next["invocation_identity"]["invocation_id"] = next["tool_call_id"].clone();
+            next["error"] = json!(format!("failure {n}"));
+            next
+        })
+        .collect();
+    let reports = |ts: &str| {
+        calls
+            .iter()
+            .map(|call| {
+                let mut report = error.clone();
+                report["ts"] = json!(ts);
+                report["tool_calls"] = json!([call]);
+                format!("{report}\n")
+            })
+            .collect::<String>()
+    };
+    let replay = reports("t2");
+    let reports = reports("t1");
+    let mut batch = round.clone();
+    batch["tool_calls"] = json!(calls);
+    let mut root_round = batch.clone();
+    root_round["producer_scope"] = json!({"run_id":"child"});
+    let mut terminal = root_round.clone();
+    terminal["type"] = json!("turn");
+    terminal["ts"] = json!("t2");
+    std::fs::write(&path, format!("{batch}\n{reports}{replay}")).unwrap();
+    let text = run_journal(
+        root.path(),
+        &["digest", sid, "--focus", "summary", "--format", "text"],
+    );
+    assert!(text.status.success(), "{text:?}");
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains("observed tool failures: root=0 children=8"),
+        "{text}"
+    );
+    assert!(
+        text.contains("4 earlier tool error observations omitted"),
+        "{text}"
+    );
+
+    for records in [
+        format!("{reports}{batch}\n"),
+        format!("{batch}\n{reports}"),
+        format!("{reports}{replay}"),
+        format!("{root_round}\n{terminal}\n"),
+    ] {
+        std::fs::write(&path, records).unwrap();
+        let output = run_journal(
+            root.path(),
+            &["digest", sid, "--focus", "summary", "--format", "json"],
+        );
+        assert!(output.status.success(), "{output:?}");
+        let digest: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let errors = digest["other_errors"].as_array().unwrap();
+        assert_eq!(
+            errors
+                .iter()
+                .filter_map(|e| e["detail"]["message"].as_str())
+                .collect::<Vec<_>>(),
+            ["failure 4", "failure 5", "failure 6", "failure 7"]
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e["kind"] == "tool_error_observations_omitted"
+                    && e["detail"]["omitted"] == 4),
+            "{errors:?}"
+        );
+    }
+    // An explicit producer disagreement must survive even with identical call IDs.
+    let mut other_error = error;
+    other_error["producer_scope"]["agent_id"] = json!("different-worker");
+    std::fs::write(&path, format!("{other_error}\n{round}\n")).unwrap();
+    let output = run_journal(
+        root.path(),
+        &["digest", sid, "--focus", "summary", "--format", "json"],
+    );
+    assert!(output.status.success(), "{output:?}");
+    let digest: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let agents: Vec<_> = digest["other_errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["producer_scope"]["agent_id"].as_str())
+        .collect();
+    assert_eq!(agents, ["different-worker", "worker"]);
+}
+
+#[test]
 fn conflicting_invocation_dispositions_remain_unconfirmed() {
     let root = tempfile::tempdir().unwrap();
     let _journals = JournalDirGuard::new(root.path().join("state/sessions"));
@@ -1416,6 +1573,49 @@ fn conflicting_invocation_dispositions_remain_unconfirmed() {
         assert!(output.status.success(), "{args:?}: {output:?}");
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
+    // Runtime-only calls fill gaps in the Edge list only when every identity
+    // and final bucket agrees. Superseded proposals never reached admission.
+    let edge = call("edge", "executed");
+    let mut server = call("server", "executed");
+    server["name"] = json!("agent");
+    let superseded = json!({"type":"llm_round","ts":"t1","session_id":sid,"turn":1,"round":0,
+        "producer_scope":{"run_id":"run"},"tool_calls_returned":1,
+        "metadata":{"finish_reason":"superseded_by_runtime_input"}});
+    let terminal = json!({"type":"turn","ts":"t3","session_id":sid,"turn":1,
+        "producer_scope":{"run_id":"run"},"llm_rounds":2,"tool_count":2,"tool_calls":[edge],
+        "tool_outcomes":{"requested":2,"executed":2,"succeeded":2,"failed":0,
+            "started_unknown":0,"unknown":0,"rejected":0,"reused":0,"suppressed":0,"deferred":0}});
+    let mut child = call("child", "executed");
+    child["invocation_identity"]["run_id"] = json!("subrun");
+    child["ok"] = json!(false);
+    let child_round = json!({"type":"llm_round","ts":"t2","session_id":sid,"turn":1,"round":0,
+        "producer_scope":{"run_id":"subrun","agent_id":"worker"},"tool_calls_returned":1,"tool_calls":[child]});
+    let child_error = json!({"type":"tool_call_error","ts":"t2","session_id":sid,"turn":1,
+        "producer_scope":{"run_id":"subrun"},"tool_calls":[child]});
+    for (records, complete) in [
+        (json!([server, edge]), true),
+        (json!([server, server]), false),
+        (json!([edge, call("b", "rejected")]), false),
+    ] {
+        let round = json!({"type":"llm_round","ts":"t2","session_id":sid,"turn":1,"round":1,
+            "producer_scope":{"run_id":"run"},"tool_calls_returned":2,"tool_calls":records});
+        std::fs::write(
+            &path,
+            format!("{superseded}\n{round}\n{child_round}\n{child_error}\n{terminal}\n"),
+        )
+        .unwrap();
+        let digest = parse(&["digest", sid, "--format", "json"]);
+        let totals = &digest["aggregates"];
+        assert_eq!(totals["observed_root_tool_requests"], 3);
+        assert_eq!(totals["superseded_root_tool_requests"], 1);
+        assert_eq!(totals["root_tool_counts_complete"], complete);
+        assert_eq!(totals["root_tool_totals_complete"], complete);
+        assert_eq!(
+            totals["avg_tool_calls_per_round"],
+            json!(complete.then_some(1.0))
+        );
+    }
+
     for kind in ["turn", "turn_error"] {
         let event = json!({"type":kind,"ts":"t","session_id":sid,"turn":1,
             "producer_scope":{"run_id":"run"},"tool_count":0,"tool_outcomes":summary,
@@ -1985,24 +2185,29 @@ fn conflicting_invocation_dispositions_remain_unconfirmed() {
     assert_eq!(diff["a_tool_calls_executed"], 0, "{diff}");
 
     // Replayed safety-guard failures share one observation and one detail.
-    let mut guard = call("a", "executed");
-    guard["ok"] = json!(false);
+    let mut guard = call("a", "rejected");
+    guard["error_kind"] = json!("policy_denied");
     guard["error"] = json!("safety guard blocked command");
-    let failed_one = json!({"requested":1,"executed":1,"succeeded":0,"failed":1,
-        "started_unknown":0,"unknown":0,"rejected":0,"reused":0,"suppressed":0,"deferred":0});
     let first_guard = json!({"type":"turn","ts":"t1","session_id":sid,"turn":1,
-        "producer_scope":{"run_id":"run"},"tool_count":1,"tool_outcomes":failed_one,
+        "producer_scope":{"run_id":"run"},"tool_count":0,"tool_outcomes":summary,
         "tool_calls":[guard]});
     let mut second_guard = first_guard.clone();
     second_guard["turn"] = json!(2);
     second_guard["ts"] = json!("t2");
-    std::fs::write(&path, format!("{first_guard}\n{second_guard}\n")).unwrap();
+    let audit = json!({"type":"permission_audit","ts":"t0","session_id":sid,
+        "producer_scope":{"run_id":"run"},"metadata":{"kind":"evaluated","decision":"deny",
+        "source":{"step":"safety_middleware"},"correlation_id":"a","request_key":{"tool":"bash"}}});
+    std::fs::write(&path, format!("{first_guard}\n{second_guard}\n{audit}\n")).unwrap();
     let digest = parse(&["digest", sid, "--format", "json", "--focus", "all"]);
     assert_eq!(
         digest["aggregates"]["observed_root_tool_failures"], 1,
         "{digest}"
     );
     assert_eq!(digest["aggregates"]["safety_guard_blocks"], 1, "{digest}");
+    assert_eq!(
+        digest["failed_tool_calls"][0]["error_category"],
+        "safety_guard"
+    );
     assert_eq!(
         digest["failed_tool_calls"].as_array().unwrap().len(),
         1,

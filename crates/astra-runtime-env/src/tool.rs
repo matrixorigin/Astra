@@ -514,7 +514,7 @@ fn builtin_tool_specs() -> Vec<ToolSpec> {
             "propose_work_plan",
             ToolLoadPolicy::Deferred,
         ),
-        background_control("task_output", ToolLoadPolicy::Deferred),
+        background_control("task_output", ToolLoadPolicy::AlwaysLoad),
         background_control("task_stop", ToolLoadPolicy::Deferred),
         background_control("task_input", ToolLoadPolicy::Deferred),
         background_control("task_list", ToolLoadPolicy::Deferred),

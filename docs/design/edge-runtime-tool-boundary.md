@@ -111,7 +111,10 @@ source reads or `str_replace` with an exact anchor for a local change.
 positive but reversed, both local and Server executors read the ordered range;
 missing bounds and invalid values keep their usual meaning. Tool status and
 deduplication use the same ordered range while the original arguments remain
-available for audit.
+available for audit. The executor can cache source bytes and check freshness
+across requests. It does not infer which lines a particular model has seen
+from other reads on that executor. Identical reads return the same source
+under the same budget, including when several agents share the checkout.
 With `outline=true`, the same range selects declarations by their starting
 line. Parse the complete source to retain nesting and absolute line numbers.
 An empty selection reports no matches in that range. A paged outline keeps
@@ -151,13 +154,31 @@ under the existing retention budget or become unavailable after session close.
 When a different run queues independently executable work on the same stream,
 the CLI can release a retained foreground wait. The same rule applies when
 the work arrives in one read or during command preparation, including for
-child runs without foreground UI. A batch with multiple wait owners cannot
-be released as a group. The original command keeps its task ID, owner and
+child runs without foreground UI. The queued request must be independent of
+every waiting owner. Scheduler contention allows a new shell up to 150 ms
+from the start of its foreground wait to finish inline. Explicit yield,
+cancellation and user release still take priority. A detached shell reports
+a running result, which cannot resolve an earlier failed validation. A task
+ID alone may refer to retained output from a finished command.
+The original command keeps its task ID, owner and
 deadline. Each request still passes the ordinary approval
 and execution gates. A release never grants permission or cancels a command.
 Large task output previews put observation status, the cursor if available,
 and other control fields before a bounded log sample.
-A blocking `task_output` wait can time out while the shell keeps running.
+`task_output` returns a snapshot by default. `block=true` or a positive
+`timeout_ms` requests a bounded wait. Explicit `block=false`, pattern searches
+and historical reads keep snapshot semantics when given a timeout. A live
+fanout group and its child aliases wait on the same parent-run notification
+until attention, termination, release or deadline. Observing status never
+collects child results. A timeout or release leaves the task running.
+A read retains the status it sampled even if the producer finishes before
+the CLI attaches control information.
+Blocking observations use the smaller of the five-minute cap and any
+admitted command limit. With `block=true`, omitting `timeout_ms` requests
+30 seconds. When the cap shortens an explicit or default wait, the CLI
+reports `timeout_cap_ms` for shell and delegated tasks. A shorter enclosing
+deadline still applies. For an inconclusive shell result, check captured
+output before claiming that every step succeeded.
 When a live handle still reports a running or stopping process, the CLI
 returns that status and available controls even if it has no output snapshot.
 This status-only observation supplies no output offset or completion receipt.
@@ -330,9 +351,20 @@ The shared default file executor caps text inputs to `read_file` and `symbols`
 at 10 MiB. Range and outline reads through this executor use the complete bounded
 source for line numbering and redaction. For larger text files, use `grep` over
 a narrow scope or inspect a smaller source. Content-mode grep accepts
-`context_lines` from 0 to 10 on each side of a match, defaulting to 0.
-It keeps a bounded
-window around a match before applying the shared result budget. Both external
+`context_lines` per side, defaulting to 0. `before_context_lines` and
+`after_context_lines` override their respective sides, including with zero.
+Each effective request is capped at 10 with a notice when reduced. `offset` skips
+result lines and `head_limit` selects the page size (default 100). Zero removes
+the page limit without changing capture or delivery bounds. For both `grep`
+and `glob`, the executor fits whole records into a page of up to 10,000 bytes.
+The model budget includes room for the continuation offset and warnings so
+readers can page directly without artifact access. The offset counts records
+actually shown. If capture stops before ranking finishes, the first page may
+show a labeled sample without a continuation. An explicit sort, later page,
+unlimited request or empty sample requires narrowing the search. This also
+applies to file names and match counts. A bounded page from a complete index
+remains pageable.
+Grep keeps a bounded window around a match before applying the shared result budget. Both external
 backends preserve credential redaction across pipe reads and records. A record
 above 1 MiB includes an excerpt of its retained redacted prefix and a clipping
 notice. If the display matcher cannot locate a native match, grep keeps the
@@ -349,8 +381,7 @@ second scan returns the verified prefix of the page with its cancellation or
 timeout status. If a completed scan cannot verify the requested rows, grep
 marks the result inconclusive and offers a narrower search. When the body
 budget fills, grep returns the sorted prefix with a truncation notice.
-An incomplete index returns a resource-limit error with guidance to narrow
-the scope. Optional scope labels use the matched filename and line number,
+Optional scope labels use the matched filename and line number,
 the symbol reader's input limit, and the same output budget as the match.
 
 Missing relative paths can trigger a candidate search. An async invocation
@@ -365,7 +396,10 @@ Bash command time is carried by the Server's `command_timeout_cap_ms` request
 metadata. The separate delivery deadline includes callback settlement time and
 must not extend the command budget. Missing or invalid command authority rejects
 a Bash request. Model arguments remain unchanged for approval, invocation identity
-and journal evidence; runtime controls are never injected into those arguments.
+and journal evidence. Runtime controls are never injected into those arguments.
+Default duration hints interpret options in the context of each wrapper, so
+`timeout 5m env -i cargo test` retains the test workload budget. An explicit tool budget and the server cap
+still apply independently of the wrapper's own deadline.
 
 Ordinary shell execution uses the selected provider's permission, sandbox and
 process-coordination boundaries. Optional bounded observation is evidence, not
@@ -374,7 +408,9 @@ from started success, failure or cancellation; unavailable observation cannot
 turn either into a permission denial. A started command deadline carries typed
 `tool_timeout` evidence even after its process scope is settled. Cancellation,
 timeout and lost outcomes can leave partial effects and must not be replayed
-merely to obtain evidence.
+merely to obtain evidence. A successful `task_output` observation can describe
+a timed-out or cancelled command. Display and journal summaries use the typed
+process outcome even when stdout contains a conflicting exit-code string.
 
 Command output can establish a current state, including an already-satisfied
 request or an absent directory, without claiming this invocation changed it.
@@ -425,8 +461,15 @@ byte-length changes between edits. A failed preparation publishes no files.
 
 CLI same-file batches supply an authorized bound target and captured UTF-8
 preimage to the shared candidate owner. The physical target determines content
-normalization; the logical spelling is a display label. CLI publishes those
-candidate bytes exactly and records the committed bytes in its local journal.
+normalization. Before publishing a write or replacement, the CLI resolves
+the original path again under the current sandbox policy and checks the
+admitted target. For a multi-file edit this check follows preparation of
+all candidates. The CLI records the committed bytes in its local journal.
+
+File deletion binds the parent and reads the preimage at the admitted target.
+It rejects a symbolic link in the final path component and rechecks the target
+before removal. Script callbacks recheck the selected workspace after acquiring
+additional checkout leases.
 
 The shared `fs_ops::Prepared*` owner stages files using exclusive sibling
 creation and checks the captured preimage immediately before publication.
@@ -685,14 +728,27 @@ shell provider no longer has these generic repository/GitHub operations. Shell
 execution uses that provider's existing credential and isolation boundary; Server
 credentials are never implicitly copied into a local shell.
 
+For a confirmed nonzero shell exit, the journal keeps the executor's status
+and can quote a bounded diagnostic selected by the executor from stderr
+when the same text is visible in the governed result. Printed stream labels
+and error messages cannot establish a policy rejection or override the
+reported exit. A compound command's exit alone cannot establish the outcome
+of every step. CLI permission evaluations, resolutions and rule save attempts
+retain the invoking run and request ID, including queued approvals.
+
 The deferred `worktree(action=enter|exit)` tool owns session workspace switching
 on CLI and User Runner. It invokes the existing worktree lifecycle owner under
 the workspace writer lease. `enter` creates and selects a new
 worktree, or selects the existing linked worktree for the requested branch.
-Selecting an existing worktree does not take ownership of its branch; later
-removal of that checkout preserves the branch.
-If supplied for an existing worktree, `start_point` must match its current
-commit. Bash `workdir` selects
+Removing a newly created checkout always preserves Git branches, even when
+discarding changes. Re-entering a retained local branch creates a checkout at its current tip.
+Each new checkout gets a unique empty marker in its private Git administration
+directory. The session checks that marker on use, resume and before removal.
+Recreating the same branch and path cannot transfer removal authority. If proof
+is missing, including for older selections, leave with `exit_action=keep`.
+Selecting a pre-existing checkout creates no marker and never permits removal.
+Use Git explicitly for branch cleanup. For an existing branch, an explicit
+`start_point` must match its current commit. Bash `workdir` selects
 only one invocation's directory. Local CLI/User Runner calls can use an existing
 external directory under their current sandbox policy, including already granted
 temporary worktrees; the selected session workspace and command permissions stay
@@ -720,6 +776,24 @@ Ordinary shell commands return their execution outcome without scanning the
 workspace before and after execution. A changed snapshot cannot identify the
 writer when another session or editor is active; only explicitly requested
 verification uses a bounded workspace comparison.
+
+Selecting an existing checkout, including re-entering a kept checkout,
+allows only `exit_action=keep`. Discard permission applies only to a worktree
+created by the current selection. The CLI rejects an ineligible removal before
+waiting for either writer lease.
+
+For typed file edits, each per-edit path overrides the batch default. File
+rollback uses the same admission checks for the selected journal entries.
+The CLI binds the authorized destinations before admission and acquires one writer
+lease per distinct checkout, including nested worktrees. A workspace or grant
+limited to a subdirectory still shares the containing checkout's writer.
+Looking up the nearest `.git` marker for coordination grants no file access.
+The CLI checks destination, parent and checkout identities after the wait and
+before publication. A new file must still be absent. A replaced directory or
+busy checkout stops the batch before publication. Script callbacks inherit
+the primary writer and still coordinate additional checkouts.
+These leases coordinate participating Astra writers only. Shell-created
+worktrees remain under the caller's control.
 
 The session-selected worktree applies to file, search and shell tools across
 turns and local resume. If the saved checkout no longer belongs to the original
@@ -840,6 +914,12 @@ workspace boundary. Both paths share search arguments, ignore rules, pagination,
 bounded output, timeout and caller-owned cancellation. The CLI supplies its
 pressure-scaled output budget through the existing execution context. It preserves source
 error and exit metadata instead of reinterpreting result text.
+
+Grep accepts nonnegative context requests and caps them at ten lines per side.
+When the match index fills, a default first page can return a labeled sample
+of already captured, filtered matches without surrounding context. It carries
+no rank or continuation guarantee. Explicit ordering, unlimited output, a nonzero offset or
+no usable sample still requires a narrower query.
 
 When the search fallback must enumerate files, it bounds the candidate list
 at 8 MiB. A larger or incomplete listing returns an actionable error instead

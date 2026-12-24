@@ -723,6 +723,14 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             &execution,
             self.ctx.runtime_tool_executor,
         ) {
+            tracing::warn!(
+                target: "astra_runtime::headless_tool_match",
+                run_id = self.ctx.current_run_id,
+                tool_call_id = %execution.id,
+                tool_name = %execution.name,
+                reason = "runtime_binding_unavailable",
+                "tool rejected before execution"
+            );
             if !self.ctx.quiet {
                 self.ctx.term.emit_line(
                     HeadlessStderrStyle::Red,

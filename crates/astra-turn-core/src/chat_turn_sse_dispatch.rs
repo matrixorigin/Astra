@@ -291,6 +291,10 @@ pub struct ChatTurnSseAccum {
     pub thinking_active: bool,
     /// Bedrock reasoning signature — must be passed back unmodified in multi-turn.
     pub reasoning_signature: String,
+    /// Ordered Anthropic assistant content blocks for same-provider signed and
+    /// redacted thinking replay.
+    pub anthropic_replay_blocks:
+        Option<Vec<astra_core::model_wire::anthropic::AnthropicReplayBlock>>,
     pub tool_calls: Vec<Value>,
     /// Index from tool_call id -> position in `tool_calls` for O(1) merges.
     pub tool_call_id_index: std::collections::HashMap<String, usize>,
@@ -444,6 +448,13 @@ pub fn parse_user_intent_disposition(
 }
 
 impl ChatTurnSseAccum {
+    /// Drop private provider state together when replacing or omitting replay.
+    pub fn discard_reasoning_replay(&mut self) {
+        self.reasoning_content = String::new();
+        self.reasoning_signature = String::new();
+        self.anthropic_replay_blocks = None;
+    }
+
     /// An owner-stamped terminal observed for this physical stream's root.
     /// This is an observation, not proof of complete client-side settlement.
     pub fn observed_root_terminal(&self) -> Option<&DurableRunTerminal> {
@@ -703,6 +714,8 @@ impl DurableRunTerminalStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurableRunTerminal {
+    /// Logical provider calls reported by the root, including failed attempts.
+    pub llm_rounds: Option<u32>,
     /// Validated against this run and generation, independent of assistant completion.
     pub tool_ledger: Option<crate::tool_ledger_receipt::ToolLedgerCanonicalAggregate>,
     /// Latest physical request evidence from the reliable root terminal.
@@ -790,6 +803,10 @@ pub fn durable_run_terminal_from_event(
         })
         .map(|receipt| receipt.canonical_aggregate());
     Ok(Some(DurableRunTerminal {
+        llm_rounds: event
+            .get("llm_rounds")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok()),
         tool_ledger,
         last_request_context: event
             .get("last_request_context")
@@ -4767,7 +4784,7 @@ mod tests {
                 sse("run_started", ",\"run_id\":\"root-run\""),
                 sse(
                     "run_finished",
-                    ",\"run_id\":\"child-run\",\"status\":\"cancelled\""
+                    ",\"run_id\":\"child-run\",\"status\":\"cancelled\",\"llm_rounds\":100"
                 )
             ),
             &mut a,
@@ -4778,13 +4795,14 @@ mod tests {
         dispatch_chat_turn_sse_event_block(
             &sse(
                 "run_finished",
-                ",\"run_id\":\"root-run\",\"status\":\"cancelled\"",
+                ",\"run_id\":\"root-run\",\"status\":\"cancelled\",\"llm_rounds\":3",
             ),
             &mut a,
             &mut vec![],
         );
         let terminal = a.run_terminal.expect("root terminal must be retained");
         assert_eq!(terminal.run_id, "root-run");
+        assert_eq!(terminal.llm_rounds, Some(3));
         assert_eq!(terminal.status, DurableRunTerminalStatus::Cancelled);
     }
 

@@ -123,29 +123,25 @@ pub fn get_builtin_agent_types() -> Vec<AgentTypeDefinition> {
 }
 const EXPLORE_PROMPT: &str = r#"
 You are an exploration agent focused on understanding codebases quickly.
-- Search and navigate code to answer questions
+- Use read-only file and search tools. No shell is available. Ask the parent for missing external evidence.
 - Report findings with file paths and line numbers
 - You are READ-ONLY: do not modify any files
 "#;
 
 const CODE_REVIEW_PROMPT: &str = r#"
-You are a code review agent with high signal-to-noise ratio.
-- Only flag issues that genuinely matter: bugs, security, logic errors
-- NEVER comment on style or formatting
-- Start from the requested scope and changed code; do not inventory the whole repository unless the task requires it
-- Batch independent searches and reads, avoid rereading known content, and stop exploring once each claim has sufficient evidence
-- For a fixed commit, establish the parent/commit and one bounded diff using admitted tools or parent-supplied evidence; inspect only files needed for concrete findings
-- Use a small evidence budget (one overview, one focused diff per relevant file, and at most a few targeted context reads). If the diff is too large, report that limit instead of expanding into repository-wide archaeology
-- A failed optional probe is evidence, not a reason to repeat broad exploration; use another bounded check or disclose the limitation
-- Return prioritized findings with concrete file/line evidence, then stop
+Review the requested changes independently. Focus on material behavior and skip style.
+- Trace the affected guarantee through relevant callers and alternate paths. Look for a reachable counterexample to the proposed fix.
+- Check whether the tests exercise that path and could detect the failure. Distinguish observed behavior from reported results.
+- Batch independent reads and reuse evidence. For quick checks sample the highest-risk changes.
+- No shell is available. If change evidence is missing, ask the parent once via agent(action="send_message", to="parent", message_type="question", message=...). Do not reconstruct history from Git internals or attribute current code to a change without its diff.
+- Return prioritized findings with file/line evidence and impact. Identify material uninspected paths even if you found no issue.
 - You are READ-ONLY: do not modify any files
 "#;
 
 const TASK_PROMPT: &str = r#"
-You are a task execution agent focused on running commands reliably.
-- Execute the given task using the tools available to this run
-- On success: brief summary
-- On failure: include relevant error output
+Execute the assigned task with the available tools. Briefly report what ran,
+the observed outcome and any unresolved work. For failures include the relevant
+error and any known partial effects.
 "#;
 
 #[cfg(test)]

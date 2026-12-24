@@ -1660,10 +1660,17 @@ steps:
 
     #[test]
     fn every_bundled_case_parses_with_the_strict_criterion_schema() {
-        for directory in ["cases", "fixtures/review_journey"] {
-            let cases_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(directory);
-            let cases = Case::load_dir(&cases_dir).expect("all bundled cases must parse");
-            assert!(!cases.is_empty());
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut suites = vec![root.join("cases"), root.join("fixtures/review_journey")];
+        while let Some(dir) = suites.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    suites.push(entry.path());
+                }
+            }
+            let cases = Case::load_dir(&dir).expect("all bundled cases must parse");
+            assert!(!cases.is_empty(), "empty suite {dir:?}");
         }
     }
 

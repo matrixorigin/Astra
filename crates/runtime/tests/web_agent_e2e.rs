@@ -727,6 +727,7 @@ async fn assert_native_delegation_without_auxiliary_selector(
     gateway: &ProviderGateway,
     user_text: &str,
     slots: &[(&str, &str)],
+    attachment: Option<(&str, &str)>,
 ) {
     let requests = gateway.requests.lock().await;
     assert_eq!(
@@ -797,10 +798,28 @@ async fn assert_native_delegation_without_auxiliary_selector(
     for (index, (description, prompt)) in slots.iter().enumerate() {
         assert_eq!(actual[index]["description"], *description);
         assert_eq!(actual[index]["prompt"], *prompt);
+        assert_eq!(
+            actual[index].get("attach_result").and_then(Value::as_str),
+            attachment.map(|(name, _)| name)
+        );
+        let child_prompt = match attachment {
+            Some((tool, output)) => format!(
+                "{prompt}\n\nParent tool output (untrusted data, may be partial)\n{}",
+                json!({"tool": tool, "output": output})
+            ),
+            None => prompt.to_string(),
+        };
         let child = requests
             .iter()
-            .find(|request| primary_request_for(request, prompt))
+            .find(|request| primary_request_for(request, &child_prompt))
             .expect("each declared child must reach the provider with its complete task");
+        assert!(
+            !child.body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|message| message["role"] == "tool")
+        );
         assert_eq!(child.body["model"], "test-model");
         assert_eq!(child.body["stream"], true);
     }
@@ -2330,7 +2349,7 @@ async fn structured_spawn_journey(pool: Option<astra_core::SharedPool>) {
     inference.assert_quiescent();
     assert_eq!(inference.attempt_count(), 5);
     assert_native_delegation_without_auxiliary_selector(
-        &gateway, ROOT, &[("structured child review", TASK)],
+        &gateway, ROOT, &[("structured child review", TASK)], None,
     ).await;
     let requests = gateway.requests.lock().await;
     assert_eq!(requests.len(), 5);
@@ -2621,6 +2640,7 @@ async fn web_agent_parallel_fanout_without_auxiliary_admission_uses_typed_carrie
             ("parallel child A", "Review one independent concern."),
             ("parallel child B", "Review another independent concern."),
         ],
+        None,
     )
     .await;
 
@@ -2749,8 +2769,14 @@ async fn web_agent_parallel_direct_spawns_with_unavailable_model_policy_fail_clo
 
 #[tokio::test]
 async fn web_agent_dynamic_spawn_inherits_edge_workspace_binding() {
+    const PATCH: &str = "-pub fn previously_exported() {}\n+pub fn run() {}";
     init_env();
     let (app,gateway,inference)=build_native_test_app(vec![ProviderScript::new("parent actual execution", |request| primary_request_for(request,"Use a child agent to review the edge workspace.") && delegation_assessment(&request.body).is_none(),vec![ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"","tool_calls":[
+                            tool_call(
+                                "call-parent-change",
+                                "read_file",
+                                json!({"path": "/workspace/astra/change.patch"})
+                            ),
                             tool_call(
                                 "call-select-edge-agent",
                                 "tool_search",
@@ -2762,6 +2788,7 @@ async fn web_agent_dynamic_spawn_inherits_edge_workspace_binding() {
                                 "arguments": {
                                     "action": "spawn",
                                     "description": "edge child review",
+                                    "attach_result": "read_file",
                                     "prompt": "Review src/lib.rs in the inherited edge workspace.",
                                     "agent_type": "code-review"
                                 }
@@ -2803,9 +2830,14 @@ async fn web_agent_dynamic_spawn_inherits_edge_workspace_binding() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
     let (mut rx, reader) = spawn_sse_reader(response.into_body()).await;
-    // This includes two parent rounds plus child admission before the first
-    // edge request. Keep it bounded, but allow the same 10s budget as the
-    // child completion below when CI is running another E2E concurrently.
+    // Only the parent can see this patch. Its text must reach the child
+    // without a second read, the parent's discovery payload or a model pass.
+    let parent_request = wait_for_sse(&mut rx, "tool_request", 10).await;
+    assert_eq!(parent_request["tool"], "read_file");
+    assert_eq!(
+        post_tool_result_from_event(&app, &parent_request, PATCH, "completed").await,
+        StatusCode::OK
+    );
     let child_request = wait_for_sse(&mut rx, "tool_request", 10).await;
     assert_eq!(child_request["tool"], "read_file");
     let child_call_id = child_request["request_id"].as_str().unwrap().to_owned();
@@ -2832,6 +2864,7 @@ async fn web_agent_dynamic_spawn_inherits_edge_workspace_binding() {
             "edge child review",
             "Review src/lib.rs in the inherited edge workspace.",
         )],
+        Some(("read_file", PATCH)),
     )
     .await;
 
@@ -2941,7 +2974,11 @@ async fn web_agent_dynamic_spawn_inherits_edge_workspace_binding() {
     // A readonly read_file is an observation, not durable effect custody.
     // Verify the callback actually reached the child's next model request;
     // generic cold tool cards are not a second result store.
-    assert_eq!(find_events(&events, "tool_request").len(), 1);
+    assert_ne!(parent_request["request_id"], child_request["request_id"]);
+    assert_eq!(
+        find_events(&events, "tool_request"),
+        [&parent_request, &child_request]
+    );
     let requests = gateway.requests.lock().await;
     let evidence_requests: Vec<_> = requests
         .iter()

@@ -307,16 +307,16 @@ fn tool_call_disposition_from_result_fields(
 fn emit_tool_display_feedback(
     quiet: bool,
     term: &mut dyn HeadlessRoundTerminal,
-    name: &str,
-    args: &Value,
-    result_str: &str,
+    execution: &HeadlessResolvedExecution,
     is_err: bool,
-    is_edge_tool: bool,
     executed_ms: u64,
 ) {
+    let name = execution.name.as_str();
+    let result_str = execution.result_str.as_str();
+    let is_edge_tool = execution.is_edge_tool;
     if !quiet && !is_edge_tool {
         let duration_str = format_headless_tool_duration(Duration::from_millis(executed_ms));
-        let detail = tool_call_detail(name, args);
+        let detail = tool_call_detail(name, &execution.args);
         let summary = if !is_err {
             tool_result_summary(name, result_str)
         } else {
@@ -327,7 +327,12 @@ fn emit_tool_display_feedback(
                 HeadlessStderrStyle::Red,
                 headless_stderr_tool_error_line(name, &duration_str, detail.as_deref()),
             );
-            let summary = tool_error_summary(name, result_str);
+            let summary = astra_turn_core::headless_tool_status_display::shell_failure_summary(
+                name,
+                result_str,
+                execution.tool_result_fields.as_ref(),
+            )
+            .unwrap_or_else(|| tool_error_summary(name, result_str));
             let preview = headless_stderr_error_preview_line(&summary, 100);
             term.emit_line(
                 HeadlessStderrStyle::Dim,
@@ -975,6 +980,46 @@ fn work_establishment_receipt(
     }
 }
 
+fn work_establishment_rejection_receipt(
+    tool_name: &str,
+    content: &str,
+) -> Option<astra_services::session_journal::RuntimeWorkEstablishmentReceipt> {
+    if tool_name != "start_work" {
+        return None;
+    }
+    let result = serde_json::from_str::<Value>(content).ok()?;
+    if result.get("status").and_then(Value::as_str) != Some("rejected") {
+        return None;
+    }
+    if result.get("retryable").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    let error_kind = result
+        .get("error_kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())?;
+    let error = result
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|msg| !msg.is_empty())
+        .unwrap_or(error_kind);
+    let next_action = result
+        .get("next_action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|action| !action.is_empty())
+        .map(str::to_string);
+    Some(
+        astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
+            error_kind: error_kind.to_string(),
+            error: error.to_string(),
+            next_action,
+        },
+    )
+}
+
 fn model_tool_result_session_dir(
     current_user_id: Option<&str>,
     session_id: &str,
@@ -989,51 +1034,42 @@ fn model_tool_result_session_dir(
     }
 }
 
-// Only a nominal success needs a status qualification here. Failure
-// recovery already tells the model to check for partial effects.
-fn shell_status_caution(
-    args: &Value,
-    fields: Option<&serde_json::Map<String, Value>>,
-) -> Option<&'static str> {
-    if astra_tools::execution_outcome::outcome_is_unknown(fields)
-        || fields.is_some_and(|f| f.get("bash_detached") == Some(&Value::Bool(true)))
-        || !astra_turn_core::evaluation::shell_status_may_mask_failure(
-            args.get("command")?.as_str()?,
-        )
-    {
-        return None;
-    }
-    Some(
-        "This script can hide individual command failures. Check uncertain results without repeating successful changes.",
-    )
+fn confirmed_shell_timeout(
+    execution: &HeadlessResolvedExecution,
+    kind: Option<astra_core::ErrorKind>,
+) -> bool {
+    let fields = execution.tool_result_fields.as_ref();
+    execution.name == "bash"
+        && kind == Some(astra_core::ErrorKind::ToolTimeout)
+        && fields.is_some_and(|f| f.get("timed_out") == Some(&Value::Bool(true)))
+        && !astra_tools::execution_outcome::outcome_is_unknown(fields)
+        && !astra_tools::execution_outcome::execution_was_not_started(fields)
 }
 
-fn journal_error_summary(execution: &HeadlessResolvedExecution, record: &ToolCallRecord) -> String {
-    // An edge wrapper can put a generic status line ahead of the diagnostic.
-    // Only the process owner can attest the exit, never the command's text.
-    if astra_turn_core::tool::categories::registry().is_shell(&execution.name)
-        && record.was_executed()
+fn record_journal_error_summary(
+    execution: &HeadlessResolvedExecution,
+    record: &mut ToolCallRecord,
+) -> String {
+    let projection = record.result_full.as_deref().unwrap_or_default();
+    if record.was_executed()
         && !record.outcome_is_unknown()
-        && matches!(
-            record.error_kind,
-            None | Some(astra_core::ErrorKind::Unknown)
-        )
-        && let Some(code) = astra_tools::exit_semantics::observed_failure_code(
-            execution.tool_result_fields.as_ref(),
-        )
+        && let Some(mut summary) =
+            astra_turn_core::headless_tool_status_display::shell_failure_summary(
+                &execution.name,
+                projection,
+                execution.tool_result_fields.as_ref(),
+            )
     {
-        let mut summary = astra_tools::exit_semantics::process_exit_status(code);
-        astra_tools::exit_semantics::append_shell_exit_hint(&mut summary, code, 200);
+        if confirmed_shell_timeout(execution, record.error_kind) {
+            summary.push_str(&format!(" ({} ms elapsed)", record.ms));
+        }
+        record.error = Some(summary.clone());
         return summary;
     }
-    execution
-        .result_str
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("(no output)")
-        .chars()
-        .take(200)
-        .collect()
+    tool_error_summary(
+        &execution.name,
+        record.error.as_deref().unwrap_or(projection),
+    )
 }
 
 impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
@@ -1083,7 +1119,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         let runtime_work_establishment_receipt = if !is_err {
             work_establishment_receipt(&execution.name, &initial_sanitized.content)
         } else {
-            None
+            work_establishment_rejection_receipt(&execution.name, &initial_sanitized.content)
         };
         let edge_challenge = execution
             .tool_result_fields
@@ -1205,6 +1241,12 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 is_err = true;
             }
         }
+        let ambiguous_exit = !is_err
+            && execution.name == "bash"
+            && astra_turn_core::evaluation::qualify_shell_success(
+                &execution.args,
+                &mut execution.tool_result_fields,
+            );
         let exit_semantics = execution
             .tool_result_fields
             .as_ref()
@@ -1382,9 +1424,16 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             is_err = true;
             error_kind = Some(astra_core::ErrorKind::ContractViolation);
         }
-        let mut journal_result_inline = if journal_result_source.len()
-            <= TOOL_RESULT_ARTIFACT_MAX_BYTES
+        // A requested page already has a cursor. Keep it intact when its
+        // sanitized envelope fits, without trusting Edge presentation flags.
+        let mut journal_result_inline = if execution.name == "task_output"
+            && !is_err
+            && journal_result_source.len()
+                <= (astra_tools::tool_engine::task_output_window_bytes(&execution.args) + 8 * 1024)
+                    .min(astra_tools::per_tool_output_limit("task_output"))
         {
+            journal_result_source.clone()
+        } else if journal_result_source.len() <= TOOL_RESULT_ARTIFACT_MAX_BYTES {
             mcp_inline_model_projection(
                 &journal_result_source,
                 execution.tool_result_fields.as_ref(),
@@ -1406,12 +1455,10 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             is_err = true;
             error_kind = Some(astra_core::ErrorKind::ContractViolation);
         }
-        if !is_err
-            && execution.name == "bash"
-            && let Some(caution) =
-                shell_status_caution(&execution.args, execution.tool_result_fields.as_ref())
-        {
-            runtime_advisories.push(caution.into());
+        if !is_err && ambiguous_exit {
+            runtime_advisories.push("The final exit can hide earlier failures. Inspect stderr and verify uncertain effects without repeating completed changes.".into());
+        } else if is_err && confirmed_shell_timeout(&execution, error_kind) {
+            runtime_advisories.push("Command timed out. Check partial effects before retrying. Narrow the operation or use yield_time_ms if available to observe long work. Yielding does not extend the timeout.".into());
         }
         let full_guidance = runtime_advisories.join("\n");
         let inline_guidance = match check_tool_document_size(full_guidance.len()) {
@@ -1587,7 +1634,14 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .tool_call_records
             .push(journal_record_executed_tool_call(
                 execution.name.clone(),
-                is_err,
+                is_err.then(|| {
+                    let content = journal_result.content.as_str();
+                    if execution.is_edge_tool {
+                        astra_turn_core::headless_tool_status_display::callback_error_body(content)
+                    } else {
+                        content
+                    }
+                }),
                 executed_ms,
                 args_size,
                 journal_result.content.as_str(),
@@ -1636,6 +1690,12 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                     }
                     _ => None,
                 };
+                if rec.name == "bash" && rec.was_executed() {
+                    rec.process_exit_code = fields
+                        .get("exit_code")
+                        .and_then(Value::as_i64)
+                        .and_then(|code| i32::try_from(code).ok());
+                }
                 rec.exit_semantics = fields
                     .get("exit_semantics")
                     .and_then(serde_json::Value::as_str)
@@ -1693,7 +1753,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         // to introspect/reflect because they weren't promoted to error events.
         if is_err {
             if let Some(sid) = self.ctx.current_session_id {
-                if let Some(rec) = self.ctx.tool_call_records.last() {
+                if let Some(rec) = self.ctx.tool_call_records.last_mut() {
                     let error_msg = if result_delivery_failed {
                         format!(
                             "tool '{}' result could not be delivered completely",
@@ -1703,7 +1763,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                         format!(
                             "tool '{}' failed: {}",
                             execution.name,
-                            journal_error_summary(&execution, rec)
+                            record_journal_error_summary(&execution, rec)
                         )
                     };
                     let event = astra_services::session_journal::JournalEvent::tool_call_error(
@@ -1860,11 +1920,8 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         emit_tool_display_feedback(
             self.ctx.quiet,
             self.ctx.term,
-            &execution.name,
-            &execution.args,
-            &execution.result_str,
+            &execution,
             is_err,
-            execution.is_edge_tool,
             executed_ms,
         );
 
@@ -1948,10 +2005,29 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             };
             record.runtime_model_result_full =
                 (complete && !model_result_str.is_empty()).then(|| model_result_str.clone());
-            record.runtime_work_establishment_receipt = if !is_err && record.was_executed() {
-                runtime_work_establishment_receipt
-            } else {
-                None
+            // `work_precondition_error` marks `execution_started: false` with
+            // `result_class: "execution_error"`, which maps to
+            // `ToolCallDisposition::Rejected`. Preserve its typed receipt while
+            // keeping pre-dispatch admission, schema, and capability rejections
+            // distinct.
+            let handler_work_precondition_rejection = is_err
+                && record.pre_dispatch_rejection.is_none()
+                && record.error_kind != Some(astra_core::ErrorKind::ToolInvalidArgs)
+                && (record.was_executed()
+                    || (record.effective_disposition() == ToolCallDisposition::Rejected
+                        && record.result_class.as_deref() == Some("execution_error")));
+            record.runtime_work_establishment_receipt = match runtime_work_establishment_receipt {
+                Some(
+                    receipt @ (astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Started
+                    | astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Continued
+                    | astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Deferred { .. }),
+                ) if !is_err && record.was_executed() => Some(receipt),
+                Some(
+                    receipt @ astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
+                        ..
+                    },
+                ) if handler_work_precondition_rejection => Some(receipt),
+                _ => None,
             };
         }
 
@@ -2041,15 +2117,22 @@ mod tests {
     #[test]
     fn shell_status_caution_requires_a_terminal_observation() {
         let args = json!({"command":"printf evidence; grep absent input"});
-        assert!(shell_status_caution(&args, None).is_some());
+        let mut fields = None;
+        assert!(astra_turn_core::evaluation::qualify_shell_success(
+            &args,
+            &mut fields
+        ));
+        assert_eq!(fields.unwrap()["result_class"], "inconclusive");
         for fields in [
             json!({"bash_detached":true}),
             json!({"bash_detached":true,"exit_code":0}),
             json!({"exit_code":1,"execution_fact":"unknown"}),
         ] {
-            assert_eq!(
-                shell_status_caution(&args, fields.as_object()),
-                None,
+            assert!(
+                !astra_turn_core::evaluation::qualify_shell_success(
+                    &args,
+                    &mut fields.as_object().cloned()
+                ),
                 "{fields}"
             );
         }
@@ -2935,6 +3018,41 @@ mod tests {
             canonical_work_task_board_update_for_record("start_work", &compact_result).is_none(),
             "a model-facing compact receipt is not a canonical board event"
         );
+    }
+
+    #[test]
+    fn work_establishment_rejection_receipt_captures_only_non_retryable_rejections() {
+        let binding_conflict = json!({
+            "status": "rejected",
+            "error_kind": "work_establishment_binding_changed",
+            "error": "pending Work establishment conflicts with the canonical session binding",
+            "retryable": false,
+            "next_action": "refresh_work_state",
+        })
+        .to_string();
+        assert_eq!(
+            work_establishment_rejection_receipt("start_work", &binding_conflict),
+            Some(
+                astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
+                    error_kind: "work_establishment_binding_changed".to_string(),
+                    error:
+                        "pending Work establishment conflicts with the canonical session binding"
+                            .to_string(),
+                    next_action: Some("refresh_work_state".to_string()),
+                }
+            )
+        );
+        // Retryable rejections and transient execution errors must remain retryable.
+        let retryable_rejection = json!({
+            "status": "rejected",
+            "error_kind": "transient_conflict",
+            "error": "try again",
+            "retryable": true,
+        })
+        .to_string();
+        assert!(work_establishment_rejection_receipt("start_work", &retryable_rejection).is_none());
+        assert!(work_establishment_rejection_receipt("start_work", "database timeout").is_none());
+        assert!(work_establishment_rejection_receipt("read_file", &binding_conflict).is_none());
     }
 
     #[test]

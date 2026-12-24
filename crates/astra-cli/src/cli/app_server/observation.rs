@@ -74,12 +74,20 @@ impl Observation<'_> {
         // None means this item's preview has encountered markup whose final
         // interpretation requires the canonical output and tool facts.
         let mut preview = Some(String::new());
-        let mut delay = Duration::from_millis(250);
+        const INITIAL_DELAY: Duration = Duration::from_millis(250);
+        let mut delay = None;
         let mut misses = 0;
 
         loop {
             if misses >= (if stopping { 3 } else { 5 }) {
                 return Ok(TurnOutcome::Deferred("observation_unavailable"));
+            }
+            // Back off only between attempts. Once the budget is exhausted,
+            // report the deferred outcome immediately, including on auth misses.
+            if let Some(delay) = &mut delay {
+                wait(self.stop, stopping, delay).await;
+            } else {
+                delay = Some(INITIAL_DELAY);
             }
             misses += 1;
             stopping |= self.stop.is_cancelled();
@@ -94,7 +102,6 @@ impl Observation<'_> {
             };
             let Some(token) = result.ok().flatten() else {
                 self.problem(writer, &mut last_problem, "Sign in with the account that started this task to continue checking its status.").await?;
-                wait(self.stop, stopping, &mut delay).await;
                 continue;
             };
 
@@ -466,10 +473,9 @@ impl Observation<'_> {
                         misses = 0;
                     }
                     cursor = next;
-                    delay = Duration::from_millis(250);
+                    delay = Some(INITIAL_DELAY);
                 }
             }
-            wait(self.stop, stopping, &mut delay).await;
         }
     }
 

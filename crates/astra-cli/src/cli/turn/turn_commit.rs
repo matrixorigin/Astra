@@ -59,7 +59,10 @@ fn prepare_canonical_conversation_commit(
         .map_err(|error| error.to_string())
 }
 
-fn cache_pending_context_assembly_trace(state: &mut SessionState, trace_json: &serde_json::Value) {
+pub(super) fn cache_pending_context_assembly_trace(
+    state: &mut SessionState,
+    trace_json: &serde_json::Value,
+) {
     match serde_json::from_value::<astra_turn_core::context_assembly_trace::ContextAssemblyTrace>(
         trace_json.clone(),
     ) {
@@ -273,22 +276,23 @@ impl DeferredTurnSidecarWork {
         // derived projection. This worker owns only artifacts which may lag
         // without making a settled conversation disappear from Ctrl+O.
         let mut sidecar_events = Vec::new();
-        let latest_context_assembly_trace = result
+        let pending_trace = result
             .pending_context_assembly_trace
             .as_ref()
-            .and_then(|(_, trace_json)| {
-                serde_json::from_value::<
-                    astra_turn_core::context_assembly_trace::ContextAssemblyTrace,
-                >(trace_json.clone())
-                .map_err(|error| {
-                    astra_core::agent_warn!(
-                        "context_trace",
-                        "failed to prepare deferred context trace: {error}"
-                    );
-                })
-                .ok()
-            });
-        if let Some((_internal_turn, trace_json)) = &result.pending_context_assembly_trace {
+            .filter(|_| !session_journal::journal_content_redact_enabled());
+        let latest_context_assembly_trace = pending_trace.and_then(|(_, trace_json)| {
+            serde_json::from_value::<astra_turn_core::context_assembly_trace::ContextAssemblyTrace>(
+                trace_json.clone(),
+            )
+            .map_err(|error| {
+                astra_core::agent_warn!(
+                    "context_trace",
+                    "failed to prepare deferred context trace: {error}"
+                );
+            })
+            .ok()
+        });
+        if let Some((_internal_turn, trace_json)) = pending_trace {
             sidecar_events.push(session_journal::JournalEvent::context_assembly_recorded(
                 Some(&session_id),
                 state.turn,
@@ -416,6 +420,11 @@ impl DeferredTurnSidecarWork {
                         .checkpoints
                         .iter()
                         .position(|turn| *turn == self.turn);
+                    let recorded_tokens = workspace
+                        .total_tokens_in
+                        .saturating_add(workspace.total_cache_read_tokens)
+                        .saturating_add(workspace.total_cache_creation_tokens)
+                        .saturating_add(workspace.total_tokens_out);
                     let checkpoint = astra_services::session_checkpoint::Checkpoint {
                         number: existing_checkpoint
                             .map(|index| index as u32 + 1)
@@ -423,14 +432,15 @@ impl DeferredTurnSidecarWork {
                         turn: self.turn,
                         title: format!("Turn {} checkpoint", self.turn),
                         summary: format!(
-                            "Accumulated {} tokens ({} in, {} out). Tools: {}",
-                            workspace.total_tokens_in + workspace.total_tokens_out,
+                            "Recorded root usage (may be partial, excludes children): {} fresh input, {} cache read, {} cache write, {} output. Tools: {}",
                             workspace.total_tokens_in,
+                            workspace.total_cache_read_tokens,
+                            workspace.total_cache_creation_tokens,
                             workspace.total_tokens_out,
                             self.tools_used.join(", "),
                         ),
                         tools_used: self.tools_used.clone(),
-                        total_tokens: workspace.total_tokens_in + workspace.total_tokens_out,
+                        total_tokens: recorded_tokens,
                         had_stalls: false,
                         error_count: 0,
                     };
@@ -604,7 +614,7 @@ fn extend_runtime_sidecar_events(
 
 pub(crate) fn local_tool_observability_is_complete(result: &StreamResult) -> bool {
     !result.tool_record_coverage_partial
-        && (result.tool_calls_count == 0 || !result.tool_call_records.is_empty())
+        && result.tool_call_records.len() == result.tool_calls_count as usize
         && result
             .tool_call_records
             .iter()
@@ -940,6 +950,21 @@ pub(super) mod tests {
             })
         );
 
+        // Mixed Server and Edge runs can have a complete ledger but
+        // only a local subset of the per-call durations.
+        result
+            .tool_call_records
+            .push(session_journal::ToolCallRecord {
+                name: "bash".into(),
+                ok: true,
+                ms: 42,
+                ..Default::default()
+            });
+        let (mixed, _) = build_primary_turn_event(&state, "review", &mut result, Instant::now());
+        assert_eq!(mixed.total_tool_ms, None);
+        assert_eq!(mixed.tool_outcomes, event.tool_outcomes);
+        assert_eq!(mixed.tool_calls.unwrap().len(), 1);
+
         let mut sidecars = Vec::new();
         extend_runtime_sidecar_events(&mut sidecars, &state, &result);
         assert!(sidecars.iter().all(|event| {
@@ -1146,6 +1171,8 @@ pub(super) mod tests {
             session_id: Some(sid.into()),
             model: Some("test-model".into()),
             turn: 5,
+            total_cache_read_tokens: 7654,
+            total_cache_creation_tokens: 123,
             ..Default::default()
         };
         let mut result = crate::tests::stub_stream_result("done");
@@ -1187,6 +1214,13 @@ pub(super) mod tests {
             "owner-a-turn-5"
         );
         assert!(session_a.join("checkpoints/index.md").exists());
+        let checkpoint =
+            std::fs::read_to_string(session_a.join("checkpoints/001-turn-5-checkpoint.md"))
+                .unwrap();
+        assert!(
+            checkpoint.contains("7654 cache read, 123 cache write"),
+            "{checkpoint}"
+        );
         assert!(std::fs::read_dir(&session_a).unwrap().any(|entry| {
             entry
                 .unwrap()
@@ -1384,6 +1418,14 @@ pub(super) mod tests {
             .execute(false)
             .unwrap();
 
+        let (turn, recovered) =
+            crate::cli::session::session_runtime::latest_context_assembly_trace_from_journal(
+                &sid, None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn, 2);
+        assert_eq!(recovered.turn_id, "turn-2");
         let persisted = astra_services::session_workspace::read_workspace(&sid).unwrap();
         assert_eq!(persisted.turn_count, 2);
         assert_eq!(

@@ -1016,11 +1016,18 @@ const METRIC_LLM_MAIN_ATTEMPT_TOKENS_TOTAL: &str = "astra_llm_main_attempt_token
 /// every model tool batch while preserving one policy source of truth.
 static BUILTIN_TOOL_CONTRACTS: OnceLock<astra_runtime_env::ToolRegistry> = OnceLock::new();
 
-fn observed_ttft_ms(
-    first_stream_update_ms: Option<u64>,
-    first_visible_text_ms: Option<u64>,
-) -> Option<u64> {
-    first_stream_update_ms.or(first_visible_text_ms)
+/// The round duration sums provider attempts, excluding preparation, retry
+/// backoff and local work. Measure the first update on that same clock.
+fn record_provider_timing(
+    elapsed_ms: &mut u64,
+    first_update_ms: &mut Option<u64>,
+    attempt_ms: u64,
+    attempt_first_update_ms: Option<u64>,
+) {
+    if let Some(offset) = attempt_first_update_ms {
+        first_update_ms.get_or_insert(elapsed_ms.saturating_add(offset));
+    }
+    *elapsed_ms = elapsed_ms.saturating_add(attempt_ms);
 }
 
 /// Whether a root run that owns a canonical Work graph may perform this call
@@ -1506,7 +1513,7 @@ fn preserve_exhausted_output_cap_as_interruption(
 const MAX_OUTPUT_CAP_CONTINUATIONS: u8 = 1;
 
 fn output_cap_continuation_prompt() -> &'static str {
-    "The response reached its output limit. Continue from its last point using the available evidence. Choose the next concrete tool call or give a concise final result."
+    "The response reached its output limit. Continue from its last point without repeating text or completed actions. Choose the next concrete tool call or give a concise final result."
 }
 
 fn merge_output_cap_continuation(prefix: &str, continuation: &str) -> String {
@@ -1538,42 +1545,44 @@ fn merge_output_cap_continuation(prefix: &str, continuation: &str) -> String {
     format!("{prefix}\n{continuation}")
 }
 
-fn provider_retry_assistant(result: &LlmCallResult) -> Value {
+fn provider_retry_assistant(state: &AgenticLoopState, result: &LlmCallResult) -> Option<Value> {
     let mut assistant = json!({
         "role": "assistant",
         "content": result.full_text,
     });
-    let Some(object) = assistant.as_object_mut() else {
-        return assistant;
-    };
-    if !result.reasoning.is_empty() {
-        object.insert(
-            "reasoning_content".to_string(),
-            Value::String(result.reasoning.clone()),
-        );
-    }
-    if !result.reasoning_signature.is_empty() {
-        object.insert(
-            "reasoning_signature".to_string(),
-            Value::String(result.reasoning_signature.clone()),
-        );
+    // Attest the same representation that canonical history restores.
+    // Structured Anthropic blocks already carry the signed reasoning.
+    if let Some(blocks) = result
+        .anthropic_replay_blocks
+        .as_deref()
+        .and_then(astra_core::model_wire::anthropic::serialize_replay_blocks)
+    {
+        assistant[astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY] = blocks;
+    } else {
+        if !result.reasoning.is_empty() {
+            assistant["reasoning_content"] = Value::String(result.reasoning.clone());
+        }
+        if !result.reasoning_signature.is_empty() {
+            assistant["reasoning_signature"] = Value::String(result.reasoning_signature.clone());
+        }
     }
     if let Some(continuation) = &result.provider_continuation {
-        object.insert(
-            astra_core::model_wire::responses::CONTINUATION_KEY.to_string(),
-            continuation.clone(),
-        );
+        assistant[astra_core::model_wire::responses::CONTINUATION_KEY] = continuation.clone();
     }
-    assistant
-}
-
-fn provider_retry_has_replayable_response(result: &LlmCallResult) -> bool {
-    crate::turn::llm::client::text_has_actionable_content(&result.full_text)
+    if !crate::turn::agentic_loop::finalization::fit_assistant_message(state, &mut assistant) {
+        tracing::warn!("Provider retry response exceeds canonical history budget");
+        return None;
+    }
+    let usable = crate::turn::llm::client::text_has_actionable_content(&result.full_text)
+        || assistant
+            .get(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY)
+            .is_some()
         || result
             .provider_continuation
             .as_ref()
             .and_then(|continuation| continuation["items"].as_array())
-            .is_some_and(|items| !items.is_empty())
+            .is_some_and(|items| !items.is_empty());
+    usable.then_some(assistant)
 }
 
 fn output_cap_action_first_context() -> Option<Value> {
@@ -3386,6 +3395,13 @@ fn build_handoff_continuation(
 /// Web+Edge/server+edge runs execute workspace tools through the runtime
 /// executor transport. The browser ledger is reserved for thin clients that
 /// can execute local tools and post results to `POST /tools/result`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WorkEstablishmentRejection {
+    error_kind: String,
+    error: String,
+    next_action: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct PendingWorkEstablishment {
     /// The exact host- or provider-selected payload is retried through fresh
@@ -3399,6 +3415,10 @@ struct PendingWorkEstablishment {
     activation: astra_services::work::WorkEstablishmentActivation,
     control: WorkEstablishmentCarrierControl,
     attempts: u32,
+    /// Non-retryable typed rejection returned by `start_work` when the carrier
+    /// cannot recover automatically. Stops bounded retry and preserves the
+    /// original precondition error.
+    terminal_rejection: Option<WorkEstablishmentRejection>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7977,7 +7997,7 @@ impl ServerAgenticLoopHost {
         // including deferred carriers, before any delivery or tool side effect.
         let restricted = interaction_scoped_tool_restrictions(self.turn_interaction_mode());
         let mut admitted = Vec::with_capacity(admission.admitted.len());
-        for invocation in std::mem::take(&mut admission.admitted) {
+        for mut invocation in std::mem::take(&mut admission.admitted) {
             let name = astra_turn_core::tool::args::shape::tool_call_name(
                 invocation.logical_target_call(),
             )
@@ -7986,6 +8006,16 @@ impl ServerAgenticLoopHost {
                 admission.rejected.push(crate::turn::agentic_loop::host::RejectedToolCall {
                     invocation,
                     result: "The current permission interaction mode does not allow this user prompt; the tool was not executed.".into(),
+                });
+            } else if name == "agent"
+                && let Err(error) =
+                    invocation.bind_spawn_result(&state.messages, state.current_run_id.as_deref())
+            {
+                admission.rejected.push(crate::turn::agentic_loop::host::RejectedToolCall {
+                    invocation,
+                    result: json!({
+                        "status":"rejected", "executed":false, "error_kind":"invalid_arguments", "error":error
+                    }).to_string(),
                 });
             } else {
                 admitted.push(invocation);
@@ -10563,6 +10593,8 @@ impl ServerAgenticLoopHost {
             activation,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 0,
+
+            terminal_rejection: None,
         });
     }
 
@@ -10686,10 +10718,61 @@ impl ServerAgenticLoopHost {
         admission.admitted = retained;
     }
 
+    fn matching_non_retryable_work_establishment_rejection(
+        &self,
+        state: &AgenticLoopState,
+        call_id: &str,
+    ) -> Option<WorkEstablishmentRejection> {
+        state
+            .stall
+            .tool_call_records
+            .iter()
+            .rev()
+            .find_map(|record| {
+                // Handler-originated `work_precondition_error` results set
+                // `execution_started: false` with `result_class: "execution_error"`,
+                // which maps to `ToolCallDisposition::Rejected` rather than
+                // `Executed`. Match those typed receipts while keeping
+                // pre-dispatch admission/schema/capability rejections distinct.
+                let handler_rejection = record.pre_dispatch_rejection.is_none()
+                    && record.error_kind != Some(astra_core::ErrorKind::ToolInvalidArgs)
+                    && (record.was_executed()
+                        || (record.effective_disposition()
+                            == astra_services::session_journal::ToolCallDisposition::Rejected
+                            && record.result_class.as_deref() == Some("execution_error")));
+                if record.tool_call_id.as_deref() != Some(call_id)
+                    || record.name
+                        != astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind::WorkEstablishment
+                            .tool_name()
+                    || !handler_rejection
+                    || record.ok
+                {
+                    return None;
+                }
+                match record.runtime_work_establishment_receipt.as_ref() {
+                    Some(
+                        astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
+                            error_kind,
+                            error,
+                            next_action,
+                        },
+                    ) => Some(WorkEstablishmentRejection {
+                        error_kind: error_kind.clone(),
+                        error: error.clone(),
+                        next_action: next_action.clone(),
+                    }),
+                    _ => None,
+                }
+            })
+    }
+
     /// Reconcile the exact carrier's outcome. An unadmitted argument rejection
     /// retires only that invalid proposal; the model must submit a corrected
-    /// call through ordinary admission. Once an operation is admitted or Work
-    /// is bound, retain its recovery authority until a successful receipt.
+    /// call through ordinary admission. A non-retryable typed precondition
+    /// rejection stops bounded retry immediately, preserving any existing
+    /// canonical Work binding and durable operation. Once an operation is
+    /// admitted or Work is bound, transient failures retain recovery authority
+    /// until a successful receipt or bounded retry exhaustion.
     fn reconcile_pending_work_establishment(&mut self, state: &AgenticLoopState) -> bool {
         let Some(pending) = self.pending_work_establishment.as_ref() else {
             return false;
@@ -10713,6 +10796,45 @@ impl ServerAgenticLoopHost {
                 "retiring an unadmitted Work carrier rejected before execution"
             );
             self.pending_work_establishment = None;
+            return false;
+        }
+        if let Some(rejection) =
+            self.matching_non_retryable_work_establishment_rejection(state, &pending.call_id)
+        {
+            let recoverable_binding_conflict = pending.control
+                == WorkEstablishmentCarrierControl::Establish
+                && work_bound
+                && matches!(
+                    rejection.error_kind.as_str(),
+                    "work_establishment_binding_changed" | "work_already_bound"
+                );
+            if recoverable_binding_conflict {
+                tracing::info!(
+                    target: "astra::work",
+                    call_id = %pending.call_id,
+                    operation_id = ?pending.operation_id,
+                    error_kind = %rejection.error_kind,
+                    next_action = ?rejection.next_action,
+                    "retiring host-owned Work establishment after non-retryable binding conflict; preserving existing canonical Work binding"
+                );
+                self.pending_work_establishment = None;
+                self.work_establishment_hydrated = true;
+                if let Some(assessment) = self.pending_work_admission.as_mut() {
+                    assessment.work_handoff_pending = false;
+                }
+            } else {
+                tracing::warn!(
+                    target: "astra::work",
+                    call_id = %pending.call_id,
+                    operation_id = ?pending.operation_id,
+                    error_kind = %rejection.error_kind,
+                    next_action = ?rejection.next_action,
+                    "stopping Work establishment retries after non-retryable precondition rejection"
+                );
+                if let Some(pending_mut) = self.pending_work_establishment.as_mut() {
+                    pending_mut.terminal_rejection = Some(rejection);
+                }
+            }
             return false;
         }
         if pending.control == WorkEstablishmentCarrierControl::Establish && !work_bound {
@@ -10795,6 +10917,9 @@ impl ServerAgenticLoopHost {
         let _ = self.reconcile_pending_work_establishment(state);
 
         if let Some(pending) = self.pending_work_establishment.as_mut() {
+            if pending.terminal_rejection.is_some() {
+                return None;
+            }
             if pending.attempts == 0 {
                 pending.attempts = 1;
                 pending.call_id = pending.call.get("id")?.as_str()?.to_string();
@@ -10876,6 +11001,8 @@ impl ServerAgenticLoopHost {
             },
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 1,
+
+            terminal_rejection: None,
         });
         // Do not consume `pending_work_admission` here.  It is the recovery
         // authority until the exact lifecycle receipt commits successfully.
@@ -11140,6 +11267,8 @@ impl ServerAgenticLoopHost {
             activation,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 0,
+
+            terminal_rejection: None,
         });
     }
 
@@ -11305,6 +11434,8 @@ impl ServerAgenticLoopHost {
             activation,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 0,
+
+            terminal_rejection: None,
         });
         self.work_establishment_hydrated = true;
         Ok(())
@@ -14076,6 +14207,17 @@ impl ServerAgenticLoopHost {
         let Some(pending) = self.pending_work_establishment.as_ref() else {
             return;
         };
+        if pending.terminal_rejection.is_some() {
+            // A non-retryable precondition rejection (such as binding conflict
+            // or already-terminal operation) must not overwrite or cancel the
+            // durable operation or existing canonical Work binding.
+            self.pending_work_establishment = None;
+            self.work_establishment_hydrated = true;
+            if let Some(assessment) = self.pending_work_admission.as_mut() {
+                assessment.work_handoff_pending = false;
+            }
+            return;
+        }
         let should_close = match outcome {
             Ok(AgenticLoopOutcome::Delegated | AgenticLoopOutcome::Waiting(_)) => false,
             Ok(_) | Err(_) => true,
@@ -14724,13 +14866,11 @@ impl ServerAgenticLoopHost {
                 );
             }
         }
-        results.append(&mut delivered.results);
-        AdmittedToolCallOutcome {
-            results,
-            control: delivered.control,
-            edge_dispatches: delivered.edge_dispatches,
-            ..AdmittedToolCallOutcome::default()
+        if !results.is_empty() {
+            results.append(&mut delivered.results);
+            delivered.results = results;
         }
+        delivered
     }
 
     fn is_client_pipeline_tool_call(&self, state: &AgenticLoopState, tool_call: &Value) -> bool {
@@ -15764,6 +15904,7 @@ impl ServerAgenticLoopHost {
                 )
             });
         let mut edge_dispatches = HashMap::new();
+        let mut timing = crate::turn::agentic_loop::host::EdgeDeliveryTiming::default();
 
         // Registration is a durable truth phase, not an execution phase.
         // Persist and expose every approval item from the canonical provider
@@ -15823,6 +15964,7 @@ impl ServerAgenticLoopHost {
 
         let mut batches = batches.into_iter().enumerate();
         loop {
+            let drain_started = Instant::now();
             // Dropping `next()` leaves every in-flight receipt in its owning collection.
             while let Some(Some((tc, receipt, work, role))) =
                 disconnected.run_until_cancelled(waits.next()).await
@@ -15830,6 +15972,7 @@ impl ServerAgenticLoopHost {
                 let result = self.collected_edge_tool_result(run_id, tc, receipt, work, role);
                 results_by_id.insert(result.request_id.clone(), result);
             }
+            timing.receipt_drain += drain_started.elapsed();
             let Some((batch_number, batch)) = batches.next() else {
                 break;
             };
@@ -16275,8 +16418,12 @@ impl ServerAgenticLoopHost {
                 let callback_key = tool_callback_key(&identity);
                 // Persist the canonical request, not the host's later
                 // transient "already committed" projection marker.
-                let mut dispatch_event = tool_request_event.clone();
-                let Some(admission) = disconnected
+                let dispatch = self
+                    .edge_dispatch_service
+                    .as_ref()
+                    .map(|service| (service, tool_request_event.clone()));
+                let commit_started = Instant::now();
+                let admission = disconnected
                     .run_until_cancelled(interaction_sink.commit_guarded_tool_request(
                         GuardedToolRequestCommit {
                             action_id,
@@ -16285,10 +16432,9 @@ impl ServerAgenticLoopHost {
                             event: tool_request_event,
                         },
                     ))
-                    .await
-                else {
-                    break;
-                };
+                    .await;
+                timing.request_commit += commit_started.elapsed();
+                let Some(admission) = admission else { break };
                 // `commit_guarded_tool_request` is the durable linearization
                 // point for this dispatch. Release the policy lease only
                 // after it returns; otherwise a concurrent policy mutation
@@ -16319,7 +16465,6 @@ impl ServerAgenticLoopHost {
                     }
                     Ok(outcome)
                 });
-                dispatch_event["work_attribution"] = json!(frozen_work_attribution);
                 let mut committed_event = match admission {
                     Ok(
                         GuardedToolRequestCommitOutcome::Committed { event }
@@ -16343,6 +16488,7 @@ impl ServerAgenticLoopHost {
                                 tc,
                                 Ok(&frozen_work_attribution),
                             );
+                            let replay_started = Instant::now();
                             let (_, receipt, work, _) = wait_for_receipt(
                                 tc,
                                 identity,
@@ -16351,6 +16497,7 @@ impl ServerAgenticLoopHost {
                                 frozen_work_attribution.clone(),
                             )
                             .await;
+                            timing.receipt_drain += replay_started.elapsed();
                             possibly_dispatched.insert(request_id.clone());
                             if !receipt.receipt_missing {
                                 let result =
@@ -16452,8 +16599,10 @@ impl ServerAgenticLoopHost {
                 // durable proof. A configured durable owner may not silently
                 // downgrade to that mode after an admission failure.
                 if committed_event.is_some()
-                    && let Some(service) = self.edge_dispatch_service.as_ref()
+                    && let Some((service, mut dispatch_event)) = dispatch
                 {
+                    dispatch_event["work_attribution"] = json!(frozen_work_attribution);
+                    let dispatch_started = Instant::now();
                     use astra_services::multi_agent::{
                         EdgeDirectDispatchAdmission, EdgeDispatchAdmissionError,
                     };
@@ -16464,6 +16613,7 @@ impl ServerAgenticLoopHost {
                             &dispatch_event,
                         ))
                         .await;
+                    timing.dispatch_admission += dispatch_started.elapsed();
                     let dispatch_error = match dispatch_admission {
                         Some(Ok(EdgeDirectDispatchAdmission::Claimed)) => None,
                         None | Some(Ok(EdgeDirectDispatchAdmission::Observing)) => {
@@ -16574,10 +16724,12 @@ impl ServerAgenticLoopHost {
                 }
                 if let Some(event) = committed_event {
                     let started_at_ms = astra_pipeline::step_protocol::epoch_ms();
-                    match disconnected
+                    let projection_started = Instant::now();
+                    let projected_event = disconnected
                         .run_until_cancelled(self.project_committed_tool_request(event))
-                        .await
-                    {
+                        .await;
+                    timing.projection += projection_started.elapsed();
+                    match projected_event {
                         Some(Ok(())) => projected.push((request_id, started_at_ms)),
                         Some(Err(error)) => tracing::warn!(
                             target: "astra_runtime::server_loop_host",
@@ -16693,6 +16845,7 @@ impl ServerAgenticLoopHost {
             }
         }
 
+        let drain_started = Instant::now();
         while !waits.is_empty() {
             tokio::select! {
                 biased;
@@ -16703,6 +16856,7 @@ impl ServerAgenticLoopHost {
                 }
             }
         }
+        timing.receipt_drain += drain_started.elapsed();
         if approval_cleanup_unconfirmed {
             for item in &approval_items {
                 if !possibly_dispatched.contains(&item.request_id)
@@ -16722,6 +16876,7 @@ impl ServerAgenticLoopHost {
             results,
             control,
             edge_dispatches,
+            edge_timing: Some(timing),
             ..AdmittedToolCallOutcome::default()
         }
     }
@@ -18710,6 +18865,7 @@ impl ServerAgenticLoopHost {
             full_text: result.full_text.clone(),
             reasoning_content: result.reasoning.clone(),
             reasoning_signature: result.reasoning_signature.clone(),
+            anthropic_replay_blocks: result.anthropic_replay_blocks.clone(),
             tool_calls: result.tool_calls.clone(),
             has_tool_calls: !result.tool_calls.is_empty(),
             prompt_tokens,
@@ -18755,6 +18911,44 @@ impl ServerAgenticLoopHost {
             self.close_current_turn_effect_obligation_after_work_defer(state);
         }
         let Some(start_work) = self.take_admitted_work_establishment_call(state) else {
+            if let Some(rejection) = self
+                .pending_work_establishment
+                .as_ref()
+                .and_then(|pending| pending.terminal_rejection.clone())
+            {
+                // Retire the in-memory carrier without mutating any durable
+                // operation or existing canonical Work binding.
+                self.pending_work_establishment = None;
+                self.work_establishment_hydrated = true;
+                if let Some(assessment) = self.pending_work_admission.as_mut() {
+                    assessment.work_handoff_pending = false;
+                }
+                let message = match rejection.next_action.as_deref() {
+                    Some(next_action) => format!(
+                        "Work establishment rejected ({}): {}; next_action={}",
+                        rejection.error_kind, rejection.error, next_action
+                    ),
+                    None => format!(
+                        "Work establishment rejected ({}): {}",
+                        rejection.error_kind, rejection.error
+                    ),
+                };
+                return Err(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::ToolBinding,
+                    message,
+                )
+                .with_details_json(
+                    json!({
+                        "source": "work_establishment",
+                        "status": "rejected",
+                        "error_kind": rejection.error_kind,
+                        "error": rejection.error,
+                        "retryable": false,
+                        "next_action": rejection.next_action,
+                    })
+                    .to_string(),
+                ));
+            }
             if self
                 .pending_work_establishment
                 .as_ref()
@@ -18854,8 +19048,7 @@ impl ServerAgenticLoopHost {
         // load. Provisional prose/reasoning and tool calls remain suppressed.
         let mut accum = Self::result_to_accum_with_usage(provider_result, aggregate_usage);
         accum.full_text.clear();
-        accum.reasoning_content.clear();
-        accum.reasoning_signature.clear();
+        accum.discard_reasoning_replay();
         accum.tool_calls = vec![start_work];
         accum.has_tool_calls = true;
         Ok(Some(HostTurnResult {
@@ -21502,8 +21695,8 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         let mut physical_attempt_usage_reported = false;
         let mut streamed_text = String::new();
         let mut streamed_reasoning = String::new();
-        let mut first_stream_update_turn_ms: Option<u64> = None;
-        let mut first_visible_text_turn_ms: Option<u64> = None;
+        let mut provider_elapsed_ms = 0;
+        let mut ttft_ms = None;
         // The provider client owns the final metadata-stripping projection;
         // canonical tool results remain intact for budget and recovery logic.
         let mut llm_messages = canonical_llm_messages;
@@ -21880,8 +22073,8 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 }));
             }
             let mut attempt_first_stream_update_ms: Option<u64> = None;
-            let mut attempt_first_visible_text_ms: Option<u64> = None;
             state.pending_provider_continuation=None;
+            state.pending_anthropic_replay_blocks = None;
             let r = {
                 let mut attempt_text = String::new();
                 let mut attempt_reasoning = String::new();
@@ -21906,9 +22099,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                                 attempt_first_stream_update_ms.get_or_insert_with(|| {
                                     llm_round_start.elapsed().as_millis() as u64
                                 });
-                                first_stream_update_turn_ms.get_or_insert_with(|| {
-                                    turn_started.elapsed().as_millis() as u64
-                                });
                             }
                             attempt_text.push_str(&content);
                             if buffer_root_text_for_active_work {
@@ -21918,12 +22108,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                                 action_window_updates.push((self.current_model_item_id.clone(), LlmStreamUpdate::Text(content.clone())));
                                 if has_visible_text {
                                     self.terminal_handoff_window.close();
-                                    attempt_first_visible_text_ms.get_or_insert_with(|| {
-                                        llm_round_start.elapsed().as_millis() as u64
-                                    });
-                                    first_visible_text_turn_ms.get_or_insert_with(|| {
-                                        turn_started.elapsed().as_millis() as u64
-                                    });
                                     self.replay_action_window_updates(
                                         std::mem::take(&mut action_window_updates),
                                         &mut streamed_text,
@@ -21931,14 +22115,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                                     );
                                 }
                                 return;
-                            }
-                            if has_visible_text {
-                                attempt_first_visible_text_ms.get_or_insert_with(|| {
-                                    llm_round_start.elapsed().as_millis() as u64
-                                });
-                                first_visible_text_turn_ms.get_or_insert_with(|| {
-                                    turn_started.elapsed().as_millis() as u64
-                                });
                             }
                             if streamed_text.starts_with(&attempt_text) {
                                 return;
@@ -21963,9 +22139,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                             if !content.is_empty() {
                                 attempt_first_stream_update_ms.get_or_insert_with(|| {
                                     llm_round_start.elapsed().as_millis() as u64
-                                });
-                                first_stream_update_turn_ms.get_or_insert_with(|| {
-                                    turn_started.elapsed().as_millis() as u64
                                 });
                             }
                             attempt_reasoning.push_str(&content);
@@ -22072,6 +22245,14 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 provider_result
             };
             let llm_round_latency_ms = llm_round_start.elapsed().as_millis() as u64;
+            if r.is_ok() || provider_observer.dispatched() {
+                record_provider_timing(
+                    &mut provider_elapsed_ms,
+                    &mut ttft_ms,
+                    llm_round_latency_ms,
+                    attempt_first_stream_update_ms,
+                );
+            }
             let provider_attempts = provider_observer.facts();
             for attempt in &provider_attempts {
                 observed_input_tokens = observed_input_tokens.saturating_add(attempt.observed_input_tokens());
@@ -22501,9 +22682,10 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 &r.tool_calls,
                 canonical_work_establishment_retries,
             ) {
-                if !provider_retry_has_replayable_response(&r) {
-                    let error = reject_provider_completion_without_delivery(&r)
-                        .expect_err("a retry without replayable output has no delivery");
+                let Some(mut retry_assistant) = provider_retry_assistant(state, &r) else {
+                    let error = reject_provider_completion_without_delivery(&r).err().unwrap_or_else(|| astra_core::ClassifiedError::new(
+                        astra_core::ErrorKind::ContractViolation, "Work retry response exceeds the conversation history budget",
+                    ));
                     self.emit_progress_event(logical_request_usage_event(
                         physical_attempt_usage, &r, qualified_attempt_usage,
                     ));
@@ -22511,7 +22693,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                         error, &r, physical_attempt_usage_reported.then_some(physical_attempt_usage),
                         qualified_attempt_usage,
                     ));
-                }
+                };
                 canonical_work_establishment_retries += 1;
                 state
                     .hooks
@@ -22534,7 +22716,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                                 "canonical Work retry authority is missing content",
                             )
                         })?;
-                let mut retry_assistant = provider_retry_assistant(&r);
                 self.attest_current_model_message(state, &mut retry_assistant);
                 llm_messages = Self::project_provider_retry(
                     state,
@@ -22569,15 +22750,18 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 && r.tool_calls.is_empty()
                 && output_cap_continuations < MAX_OUTPUT_CAP_CONTINUATIONS
             {
-                let assistant = provider_retry_has_replayable_response(&r).then(|| {
-                    output_cap_partial_text = r.full_text.clone();
-                    output_cap_partial_reasoning = r.reasoning.clone();
-                    let mut reply = provider_retry_assistant(&r);
-                    self.attest_current_model_message(state, &mut reply);
-                    reply
-                });
-                let prompt = if assistant.is_some() {
+                let mut assistant = provider_retry_assistant(state, &r);
+                let prompt = if let Some(reply) = &mut assistant {
+                    self.attest_current_model_message(state, reply);
+                    output_cap_partial_text = std::mem::take(&mut r.full_text);
+                    output_cap_partial_reasoning = std::mem::take(&mut r.reasoning);
                     output_cap_continuation_prompt().to_owned()
+                } else if crate::turn::llm::client::text_has_actionable_content(&r.full_text)
+                    || r.provider_continuation.is_some()
+                {
+                    // A new attempt cannot continue an answer it cannot see.
+                    // Let normal output-limit settlement retain the physical reply.
+                    break r;
                 } else {
                     json!({
                         "schema": "output_cap_continuation.v1",
@@ -22645,7 +22829,21 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         if !output_cap_partial_text.is_empty() {
             result.full_text =
                 merge_output_cap_continuation(&output_cap_partial_text, &result.full_text);
-            if !output_cap_partial_reasoning.is_empty() {
+            if result.lifecycle_finish_reason() == Some("length")
+                && result.tool_calls.is_empty()
+                && result.full_text == output_cap_partial_text
+            {
+                tracing::warn!(
+                    partial_bytes = output_cap_partial_text.len(),
+                    "output cap continuation exhausted without new answer text"
+                );
+            }
+            // A signature authenticates only this physical response.
+            if !output_cap_partial_reasoning.is_empty()
+                && result.tool_calls.is_empty()
+                && result.anthropic_replay_blocks.is_none()
+                && result.reasoning_signature.is_empty()
+            {
                 result.reasoning =
                     merge_output_cap_continuation(&output_cap_partial_reasoning, &result.reasoning);
             }
@@ -22941,6 +23139,20 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 self.hydrate_pending_work_establishment(state).await?;
             }
         }
+        if let Some(pending) = self.pending_work_establishment.as_ref()
+            && self
+                .matching_non_retryable_work_establishment_rejection(state, &pending.call_id)
+                .is_some_and(|rejection| {
+                    matches!(
+                        rejection.error_kind.as_str(),
+                        "work_establishment_binding_changed" | "work_already_bound"
+                    )
+                })
+            && !self.work_lifecycle_is_bound(state)
+            && let Some(executor) = state.runtime_tool_executor.as_deref()
+        {
+            let _ = executor.resolve_work_binding().await;
+        }
         if !explicit_work_continuation
             && let Some(mut admitted_work) = self.admitted_work_turn_result(
                 state, &result, Some(physical_attempt_usage),
@@ -23033,8 +23245,8 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             );
         }
         if !suppress_source_projection && !result.full_text.is_empty() {
-            first_visible_text_turn_ms
-                .get_or_insert_with(|| turn_started.elapsed().as_millis() as u64);
+            // A non-streamed response first becomes available on completion.
+            ttft_ms.get_or_insert(provider_elapsed_ms);
         }
         self.record_terminal_control_outcome(&terminal_control_outcome);
 
@@ -23090,16 +23302,16 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         self.emit_progress_event(logical_request_usage_event(physical_attempt_usage, &result, qualified_attempt_usage));
 
         // ── 5. Build turn result ────────────────────────────────────────
-        let ttft_ms = observed_ttft_ms(
-            first_stream_update_turn_ms,
-            first_visible_text_turn_ms,
-        );
         // A scheduler dispatch replaces a tool-free provider reply. Its
         // private replay items cannot authenticate the host-created call.
         if scheduler_dispatched.is_none() {
             state.pending_provider_continuation = result.provider_continuation.clone();
+            state.pending_anthropic_replay_blocks = result.anthropic_replay_blocks.clone();
         }
         let mut accum = Self::result_to_accum_with_usage(&result, Some(physical_attempt_usage));
+        if scheduler_dispatched.is_some() {
+            accum.discard_reasoning_replay();
+        }
         accum.model_item_id = state.current_model_item_id.clone();
         accum.qualified_usage = qualified_attempt_usage;
         accum.tool_calls = canonical_tool_calls;
@@ -23272,14 +23484,13 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             })
             .collect::<Vec<_>>();
         let mut executable = tool_calls
-            .iter()
+            .into_iter()
             .filter(|call| {
                 !call
                     .get("id")
                     .and_then(Value::as_str)
                     .is_some_and(|id| blocked_ids.contains(id))
             })
-            .cloned()
             .collect::<Vec<_>>();
         let inbox_calls = invocations
             .iter()
@@ -31798,10 +32009,13 @@ mod tests {
     }
 
     #[test]
-    fn ttft_prefers_the_first_stream_update_including_reasoning() {
-        assert_eq!(observed_ttft_ms(Some(240), Some(900)), Some(240));
-        assert_eq!(observed_ttft_ms(None, Some(900)), Some(900));
-        assert_eq!(observed_ttft_ms(None, None), None);
+    fn ttft_and_duration_share_the_provider_clock_across_attempts() {
+        let (mut elapsed, mut first) = (0, None);
+        record_provider_timing(&mut elapsed, &mut first, 120, None);
+        assert_eq!(first, None);
+        record_provider_timing(&mut elapsed, &mut first, 556, Some(240));
+        record_provider_timing(&mut elapsed, &mut first, 900, Some(20));
+        assert_eq!((elapsed, first), (1576, Some(360)));
     }
 
     #[test]
@@ -35396,6 +35610,8 @@ mod tests {
             activation: astra_services::work::WorkEstablishmentActivation::Start,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 2,
+
+            terminal_rejection: None,
         });
         let retry_state = create_test_state();
         let retry_admitted = retrying_bound.admit_terminal_tool_calls(
@@ -36591,6 +36807,129 @@ mod tests {
         executor
     }
 
+    #[test]
+    fn spawn_shares_only_the_selected_visible_result_and_preserves_provider_replay() {
+        use crate::turn::agentic::tool_interception::{
+            admit_tool_calls, validate_tool_call_admission_partition,
+        };
+        use astra_turn_core::tool::args::shape::parse_tool_call_arguments;
+
+        let host = test_host_builder("user", "session").build();
+        let mut state = create_test_state();
+        state.current_run_id = Some("parent".into());
+        let result = json!({"role":"tool","tool_call_id":"a","_tool_name":"bash",
+            "_astra_tool_result_run_id":"parent","content":"-before\n+after",
+            "_astra_tool_result_advisories":["partial output"],"_private":"never forward"});
+        let other = json!({"role":"tool","tool_call_id":"b","_tool_name":"grep",
+            "_astra_tool_result_run_id":"parent","content":"unrelated result"});
+        let spawn = json!({"action":"spawn","description":"Compare","prompt":"Check behavior",
+            "agent_type":"code-review","attach_result":"bash"});
+        let call = json!({"id":"child","type":"function","function":{
+            "name":"agent","arguments":spawn.to_string()}});
+        let mut sibling = call.clone();
+        sibling["id"] = json!("sibling");
+        let calls = &[call.clone(), sibling];
+        let mut admit = |messages: Vec<Value>| {
+            state.messages = messages;
+            let admission = host.canonicalize_tool_admission_for_state(
+                &state,
+                admit_tool_calls(calls, Some("tool_calls")),
+            );
+            validate_tool_call_admission_partition(calls, &admission).unwrap();
+            admission
+        };
+        let admitted = admit(vec![result.clone(), other.clone()]);
+        let logical = admitted
+            .admitted
+            .iter()
+            .map(|call| call.logical_target_call().clone())
+            .collect::<Vec<_>>();
+        assert!(primary_explicit_parallel_children(&logical));
+        let invocation = &admitted.admitted[0];
+        assert_eq!(invocation.physical_provider_call(), &call);
+        let resolved = parse_tool_call_arguments(invocation.logical_target_call()).unwrap();
+        let brief =
+            crate::orchestration::agent_tool::canonical_delegation_slot_briefs("agent", &resolved)
+                .unwrap()
+                .remove(0);
+        assert!(brief.prompt.starts_with("Check behavior"));
+        assert!(brief.prompt.contains("+after") && brief.prompt.contains("partial output"));
+        assert!(!brief.prompt.contains("unrelated") && !brief.prompt.contains("never forward"));
+        for extra in [
+            json!({"execution":{"tool":"external"}}),
+            json!({"collaborator_id":"existing"}),
+            json!({"action":"wait"}),
+            json!({"prompt":" "}),
+        ] {
+            let mut args = spawn.clone();
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let mut external = call.clone();
+            external["function"]["arguments"] = json!(args.to_string());
+            let mut invocation =
+                astra_turn_core::tool::deferred_activation::CanonicalToolInvocation::ordinary(
+                    external,
+                );
+            assert!(
+                invocation
+                    .bind_spawn_result(std::slice::from_ref(&result), Some("parent"))
+                    .is_err()
+            );
+        }
+        let mut foreign = result.clone();
+        foreign["_astra_tool_result_run_id"] = json!("different-run");
+        let mut large = result.clone();
+        large["content"] = json!(format!("start{}end", "证据".repeat(4_000)));
+        let preview = admit(vec![large]);
+        assert_eq!(preview.admitted.len(), 2);
+        let args = parse_tool_call_arguments(preview.admitted[0].logical_target_call()).unwrap();
+        let text = args["prompt"].as_str().unwrap();
+        assert!(text.contains("start") && text.contains("end") && text.contains("Middle omitted"));
+        assert!(text.contains("partial output"));
+        assert!(text.len() < 17 * 1024);
+
+        let mut exact = call.clone();
+        exact["function"]["arguments"] =
+            json!(json!({"action":"spawn","prompt":"Check", "attach_result":"call:a"}).to_string());
+        let mut same_tool = other.clone();
+        same_tool["_tool_name"] = json!("bash");
+        let mut selected =
+            astra_turn_core::tool::deferred_activation::CanonicalToolInvocation::ordinary(
+                exact.clone(),
+            );
+        selected
+            .bind_spawn_result(&[result.clone(), same_tool], Some("parent"))
+            .unwrap();
+        let selected_args = parse_tool_call_arguments(selected.logical_target_call()).unwrap();
+        let prompt = selected_args["prompt"].as_str().unwrap();
+        assert!(prompt.contains("+after") && !prompt.contains("unrelated"));
+        assert_eq!(selected.physical_provider_call(), &exact);
+        for invalid in [vec![foreign.clone()], vec![result.clone(), result.clone()]] {
+            let mut invocation =
+                astra_turn_core::tool::deferred_activation::CanonicalToolInvocation::ordinary(
+                    exact.clone(),
+                );
+            assert!(
+                invocation
+                    .bind_spawn_result(&invalid, Some("parent"))
+                    .is_err()
+            );
+        }
+        for messages in [
+            vec![result.clone(), result.clone()],
+            vec![result, json!({"role":"assistant"}), other],
+            vec![foreign],
+        ] {
+            let rejected = admit(messages);
+            assert!(rejected.admitted.is_empty());
+            assert_eq!(rejected.rejected.len(), 2);
+            let error: Value = serde_json::from_str(&rejected.rejected[0].result).unwrap();
+            assert_eq!(error["executed"], false);
+            assert!(error["error"].as_str().unwrap().contains("attach_result"));
+        }
+    }
+
     #[tokio::test]
     async fn normal_edge_root_exposes_spawn_and_keeps_full_agent_discoverable() {
         let mut host = test_host_builder("u-agent-discovery", "s-agent-discovery")
@@ -36619,6 +36958,15 @@ mod tests {
                 .pointer("/function/parameters/properties/timeout_ms")
                 .is_some()
         );
+        astra_tools::schemas::validate_tool_arguments_against_schema(
+            "agent",
+            &json!({
+                "action":"spawn", "prompt":"Check behavior", "description":"Compare",
+                "agent_type":"code-review", "attach_result":"bash"
+            }),
+            resident,
+        )
+        .unwrap();
         assert!(!host.current_deferred_tool_names.contains("agent"));
         let result = executor
             .execute_with_metadata("tool_search", &json!({"names":["agent"]}))
@@ -38649,6 +38997,7 @@ mod tests {
             full_text: "Hello world".to_string(),
             reasoning: "thinking...".to_string(),
             reasoning_signature: String::new(),
+            anthropic_replay_blocks: None,
             tool_calls: vec![json!({"id": "tc1", "function": {"name": "bash"}})],
             usage: Map::from_iter([
                 ("input_tokens".to_string(), json!(100)),
@@ -39615,12 +39964,18 @@ mod tests {
     #[test]
     fn output_cap_continuation_is_a_typed_append_only_authority() {
         let mut messages = vec![json!({"role":"user", "content":"finish the task"})];
-        messages.push(provider_retry_assistant(&LlmCallResult {
-            full_text: "partial result".to_string(),
-            reasoning: "captured reasoning".to_string(),
-            reasoning_signature: "captured signature".to_string(),
-            ..Default::default()
-        }));
+        messages.push(
+            provider_retry_assistant(
+                &create_test_state(),
+                &LlmCallResult {
+                    full_text: "partial result".to_string(),
+                    reasoning: "captured reasoning".to_string(),
+                    reasoning_signature: "captured signature".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
         let capability = append_only_test_cache_capability();
         let (messages, frame) = ServerAgenticLoopHost::project_required_runtime_authority(
             messages.to_vec(),
@@ -39652,6 +40007,91 @@ mod tests {
     }
 
     #[test]
+    fn output_cap_retry_preserves_verified_anthropic_reasoning_across_restore() {
+        use crate::turn::llm::model_origin::{ReplayScope, attest, project};
+        use astra_core::model_wire::anthropic::{AnthropicReplayBlock, REPLAY_BLOCKS_KEY};
+        let key = mock_encryptor();
+        let scope = ReplayScope {
+            encryptor: &key,
+            user_id: "user",
+            session_id: "s",
+            allowed_session_ids: None,
+            run_id: "run",
+            selection_revision: None,
+            route: "route-a",
+        };
+        for block in [
+            AnthropicReplayBlock::RedactedThinking {
+                data: "opaque".into(),
+            },
+            AnthropicReplayBlock::Thinking {
+                thinking: "thought".into(),
+                signature: "sig".into(),
+            },
+            AnthropicReplayBlock::Thinking {
+                thinking: String::new(),
+                signature: "sig".into(),
+            },
+        ] {
+            let mut result = LlmCallResult {
+                finish_reason: Some("max_tokens".into()),
+                anthropic_replay_blocks: Some(vec![block.clone()]),
+                ..Default::default()
+            };
+            if let AnthropicReplayBlock::Thinking {
+                thinking,
+                signature,
+            } = &block
+            {
+                result.reasoning.clone_from(thinking);
+                result.reasoning_signature.clone_from(signature);
+            }
+            assert_eq!(result.lifecycle_finish_reason(), Some("length"));
+            let mut assistant = provider_retry_assistant(&create_test_state(), &result).unwrap();
+            attest(&scope, &mut assistant);
+            let history = vec![
+                json!({"role":"user","content":"goal"}),
+                assistant,
+                json!({"role":"user","content":"continue"}),
+            ];
+            let mut restored = astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics(history).unwrap();
+            assert_eq!(
+                project(&scope, &restored).unwrap()[1][REPLAY_BLOCKS_KEY],
+                json!([block])
+            );
+            restored[1][REPLAY_BLOCKS_KEY] = json!([{"type":"redacted_thinking","data":"changed"}]);
+            assert!(project(&scope, &restored).is_err());
+        }
+        let incomplete = LlmCallResult {
+            anthropic_replay_blocks: Some(vec![AnthropicReplayBlock::Thinking {
+                thinking: "unfinished".into(),
+                signature: String::new(),
+            }]),
+            ..Default::default()
+        };
+        assert!(provider_retry_assistant(&create_test_state(), &incomplete).is_none());
+    }
+
+    #[test]
+    fn provider_retry_omits_oversized_replay_without_fabricating_an_empty_message() {
+        use astra_core::model_wire::anthropic::{AnthropicReplayBlock, REPLAY_BLOCKS_KEY};
+        let state = create_test_state();
+        let mut result = LlmCallResult {
+            anthropic_replay_blocks: Some(vec![AnthropicReplayBlock::RedactedThinking {
+                data: "x".repeat(
+                    astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES as usize,
+                ),
+            }]),
+            ..Default::default()
+        };
+        assert!(provider_retry_assistant(&state, &result).is_none());
+        result.full_text = "keep partial answer".into();
+        let retry = provider_retry_assistant(&state, &result).unwrap();
+        assert_eq!(retry["content"], result.full_text);
+        assert!(retry.get(REPLAY_BLOCKS_KEY).is_none());
+    }
+
+    #[test]
     fn provider_retry_replays_completed_responses_reasoning_without_fabricating_empty_output() {
         use crate::turn::wire_assembly::RuntimeAuthorityKind;
         let result = LlmCallResult {
@@ -39663,8 +40103,7 @@ mod tests {
             })),
             ..Default::default()
         };
-        assert!(provider_retry_has_replayable_response(&result));
-        let assistant = provider_retry_assistant(&result);
+        let assistant = provider_retry_assistant(&create_test_state(), &result).unwrap();
         for kind in [
             RuntimeAuthorityKind::OutputCapContinuation,
             RuntimeAuthorityKind::CanonicalWorkEstablishmentRetry,
@@ -39692,21 +40131,31 @@ mod tests {
                 item["type"] == "reasoning" && item["encrypted_content"] == "opaque"
             }));
         }
-        assert!(!provider_retry_has_replayable_response(&LlmCallResult {
-            reasoning: "incomplete reasoning only".into(),
-            finish_reason: Some("length".into()),
-            ..Default::default()
-        }));
+        assert!(
+            provider_retry_assistant(
+                &create_test_state(),
+                &LlmCallResult {
+                    reasoning: "incomplete reasoning only".into(),
+                    finish_reason: Some("length".into()),
+                    ..Default::default()
+                }
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn non_append_retry_uses_required_system_wire_without_append_canonical_frame() {
         let messages = vec![
             json!({"role":"user", "content":"finish the task"}),
-            provider_retry_assistant(&LlmCallResult {
-                full_text: "partial result".to_string(),
-                ..Default::default()
-            }),
+            provider_retry_assistant(
+                &create_test_state(),
+                &LlmCallResult {
+                    full_text: "partial result".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
         ];
         let capability = astra_turn_core::cache_placement::CacheCapability {
             protocol: astra_turn_core::cache_placement::CacheProtocol::OpenAiAutoPrefix,
@@ -45027,6 +45476,7 @@ mod tests {
             let actor_ledger = ledger.clone();
             let actor_sink = sink.clone();
             let actor_ids = read_ids.clone();
+            let pause = Duration::from_millis(10);
             let actor = tokio::spawn(async move {
                 tokio::time::timeout(Duration::from_secs(10), async {
                     if let Some(allowed) = write_approval {
@@ -45035,6 +45485,7 @@ mod tests {
                             if approval { break; }
                             tokio::task::yield_now().await;
                         }
+                        tokio::time::sleep(pause).await;
                         let mut decision = approval_allow_entry("s-parallel", "w");
                         if !allowed { decision["body"]["decision"] = json!("deny"); decision["body"]["reason"] = json!("policy"); }
                         actor_ledger.lock().await.insert(test_approval_key("u-parallel", "s-parallel", "w"), decision);
@@ -45057,6 +45508,8 @@ mod tests {
                         if all_dispatched { break; }
                         tokio::task::yield_now().await;
                     }
+                    // Hold all concurrent reads together for one shared interval.
+                    tokio::time::sleep(pause).await;
                     for id in actor_ids.iter().skip(1).rev() {
                         actor_ledger.lock().await.insert(tool_callback_key("u-parallel", "s-parallel", id), json!({"body":{"request_id":id,"status":"ok","output":format!("file-{id}")}}));
                         tokio::task::yield_now().await;
@@ -45078,13 +45531,31 @@ mod tests {
                 }).await.expect("all requests dispatched before callbacks");
             });
             let context = test_edge_action_context("u-parallel", "test-run").await;
+            let started = Instant::now();
             let outcome = tokio::time::timeout(
                 Duration::from_secs(10),
                 host.deliver_edge_tools_via_ledger("test-run", "test-chain", &calls, &context),
             )
             .await
             .expect("mixed read batch settles");
+            let elapsed = started.elapsed();
             actor.await.expect("callback actor");
+            let timing = outcome.edge_timing.as_ref().expect("measured delivery");
+            let approval = if write_approval.is_some() {
+                pause
+            } else {
+                Duration::ZERO
+            };
+            assert!(timing.receipt_drain >= pause, "{timing:?}");
+            assert!(
+                timing.receipt_drain
+                    + timing.request_commit
+                    + timing.projection
+                    + timing.dispatch_admission
+                    + approval
+                    <= elapsed,
+                "{timing:?} elapsed={elapsed:?}"
+            );
             assert_eq!(outcome.control, AdmittedToolCallControl::Continue);
             assert_eq!(
                 outcome
@@ -46658,6 +47129,8 @@ mod tests {
             activation: astra_services::work::WorkEstablishmentActivation::Start,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 0,
+
+            terminal_rejection: None,
         });
         let mut state = create_test_state();
         state.current_run_id = Some(run_id.clone());
@@ -47060,6 +47533,8 @@ mod tests {
             activation: astra_services::work::WorkEstablishmentActivation::Start,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 0,
+
+            terminal_rejection: None,
         });
 
         host.prefer_explicit_work_carrier_over_unpersisted_sidecar(&[json!({
@@ -47413,6 +47888,8 @@ mod tests {
                 activation: astra_services::work::WorkEstablishmentActivation::Start,
                 control,
                 attempts: 1,
+
+                terminal_rejection: None,
             });
             state.stall.tool_call_records.push(ToolCallRecord {
                 tool_call_id: Some(receipt_id.into()),
@@ -47593,6 +48070,337 @@ mod tests {
             "settled Work must not discard the user's later delegation constraint"
         );
         assert!(host.pending_work_establishment.is_none());
+    }
+
+    #[test]
+    fn binding_conflict_stops_work_establishment_retry_and_preserves_existing_work_recovery() {
+        let mut host = ServerAgenticLoopHostBuilder::new(
+            mock_matrixone(),
+            mock_encryptor(),
+            "u-work-1735".to_string(),
+            "s-work-1735".to_string(),
+        )
+        .with_capabilities(crate::capabilities::lifecycle_server_capabilities(
+            true, false,
+        ))
+        .build();
+        let mut state = create_test_state();
+        host.initial_work_planning_bound = true;
+        host.pending_work_admission = Some(
+            astra_services::WorkAdmissionDecision::Required {
+                assessment: None,
+                domain: None,
+                workspace_mutation: astra_config::user_profile::WorkspaceMutationIntent::ReadOnly,
+                mutation_completion_scope:
+                    astra_config::user_profile::MutationCompletionScope::Unknown,
+                goal: "Work B goal".to_string(),
+                tasks: vec![astra_services::WorkAdmissionTask {
+                    after_initial_tasks: vec![],
+                    objective: "Execute Work B".to_string(),
+                    expected_result: "Work B output".to_string(),
+                }],
+                deferred_graph_mutations: Vec::new(),
+                activation: astra_services::WorkAdmissionActivation::Start,
+                execution_topology: astra_services::WorkExecutionTopology::Primary,
+                required_capabilities: Vec::new(),
+            }
+            .into(),
+        );
+        host.pending_work_establishment = Some(PendingWorkEstablishment {
+            call: json!({
+                "id": "server-work-admission-work-b",
+                "type": "function",
+                "function": {
+                    "name": "start_work",
+                    "arguments": "{\"activation\":\"start\",\"goal\":\"Work B goal\"}"
+                }
+            }),
+            call_id: "server-work-admission-work-b".to_string(),
+            operation_id: Some("op-work-b".to_string()),
+            activation: astra_services::work::WorkEstablishmentActivation::Start,
+            control: WorkEstablishmentCarrierControl::Establish,
+            attempts: 0,
+            terminal_rejection: None,
+        });
+
+        // First attempt dispatches start_work once.
+        let first_call = host
+            .take_admitted_work_establishment_call(&state)
+            .expect("first start_work attempt");
+        let first_call_id = first_call["id"].as_str().unwrap().to_string();
+        assert_eq!(first_call_id, "server-work-admission-work-b");
+
+        // Handler returns non-retryable binding conflict because Work A is bound.
+        state
+            .stall
+            .tool_call_records
+            .push(astra_services::session_journal::ToolCallRecord {
+            tool_call_id: Some(first_call_id),
+            name: "start_work".to_string(),
+            ok: false,
+            disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
+            runtime_work_establishment_receipt: Some(
+                astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
+                    error_kind: "work_establishment_binding_changed".to_string(),
+                    error:
+                        "pending Work establishment conflicts with the canonical session binding"
+                            .to_string(),
+                    next_action: Some("refresh_work_state".to_string()),
+                },
+            ),
+            ..Default::default()
+        });
+
+        // Host must stop retrying immediately and allow recovery on the bound Work
+        // instead of issuing a second start_work or throwing contract_violation.
+        assert!(
+            host.take_admitted_work_establishment_call(&state).is_none(),
+            "non-retryable binding conflict must not issue a second start_work"
+        );
+        assert!(
+            host.pending_work_establishment.is_none(),
+            "pending establishment carrier must retire while preserving existing binding"
+        );
+        assert!(host.initial_work_planning_bound);
+        assert!(host.pending_work_decision().is_none());
+
+        // Subsequent model turn calling run_next_work_item passes through without
+        // contract_violation or replacement by start_work.
+        let continuation = LlmCallResult {
+            tool_calls: vec![json!({
+                "id": "call-continue-work-a",
+                "type": "function",
+                "function": {"name": "run_next_work_item", "arguments": "{}"}
+            })],
+            ..Default::default()
+        };
+        let replacement = host
+            .admitted_work_turn_result(&mut state, &continuation, None)
+            .expect("binding conflict recovery must not raise contract_violation");
+        assert!(
+            replacement.is_none(),
+            "run_next_work_item continuation must proceed on the existing bound Work"
+        );
+    }
+
+    #[test]
+    fn non_retryable_work_establishment_rejection_stops_retry_and_preserves_reason() {
+        let mut host = ServerAgenticLoopHostBuilder::new(
+            mock_matrixone(),
+            mock_encryptor(),
+            "u-work-1735".to_string(),
+            "s-work-1735".to_string(),
+        )
+        .with_capabilities(crate::capabilities::lifecycle_server_capabilities(
+            true, false,
+        ))
+        .build();
+        let mut state = create_test_state();
+        host.pending_work_establishment = Some(PendingWorkEstablishment {
+            call: json!({
+                "id": "server-work-admission-terminal",
+                "type": "function",
+                "function": {
+                    "name": "start_work",
+                    "arguments": "{\"activation\":\"start\",\"goal\":\"Terminal op\"}"
+                }
+            }),
+            call_id: "server-work-admission-terminal".to_string(),
+            operation_id: Some("op-terminal".to_string()),
+            activation: astra_services::work::WorkEstablishmentActivation::Start,
+            control: WorkEstablishmentCarrierControl::Establish,
+            attempts: 0,
+            terminal_rejection: None,
+        });
+
+        let first_call = host
+            .take_admitted_work_establishment_call(&state)
+            .expect("first start_work attempt");
+        let first_call_id = first_call["id"].as_str().unwrap().to_string();
+
+        state
+            .stall
+            .tool_call_records
+            .push(astra_services::session_journal::ToolCallRecord {
+                tool_call_id: Some(first_call_id),
+                name: "start_work".to_string(),
+                ok: false,
+                disposition: Some(astra_services::session_journal::ToolCallDisposition::Rejected),
+                result_class: Some("execution_error".to_string()),
+                runtime_work_establishment_receipt: Some(
+                    astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
+                        error_kind: "work_establishment_terminal".to_string(),
+                        error: "this Work establishment operation is already terminal".to_string(),
+                        next_action: Some("inspect_work_plan".to_string()),
+                    },
+                ),
+                ..Default::default()
+            });
+
+        assert!(
+            host.take_admitted_work_establishment_call(&state).is_none(),
+            "retryable:false precondition rejection with Rejected disposition must never trigger a second start_work"
+        );
+        let err = host
+            .admitted_work_turn_result(&mut state, &LlmCallResult::default(), None)
+            .err()
+            .expect("unrecoverable non-retryable rejection must surface original error");
+        assert_eq!(err.kind, astra_core::ErrorKind::ToolBinding);
+        assert!(err.message.contains("work_establishment_terminal"));
+        assert!(err.message.contains("already terminal"));
+        assert!(err.message.contains("inspect_work_plan"));
+        assert!(
+            !err.message.contains("after the bounded retry"),
+            "must not mask original rejection as missing receipt after bounded retry"
+        );
+        let details: Value = serde_json::from_str(
+            err.details_json
+                .as_deref()
+                .expect("structured rejection details"),
+        )
+        .expect("valid details JSON");
+        assert_eq!(details["error_kind"], "work_establishment_terminal");
+        assert_eq!(details["retryable"], false);
+        assert_eq!(details["next_action"], "inspect_work_plan");
+        assert!(host.pending_work_establishment.is_none());
+    }
+
+    #[test]
+    fn transient_work_establishment_failure_still_retries_once_with_same_operation_id() {
+        let mut host = ServerAgenticLoopHostBuilder::new(
+            mock_matrixone(),
+            mock_encryptor(),
+            "u-work-1735".to_string(),
+            "s-work-1735".to_string(),
+        )
+        .with_capabilities(crate::capabilities::lifecycle_server_capabilities(
+            true, false,
+        ))
+        .build();
+        let mut state = create_test_state();
+        host.pending_work_establishment = Some(PendingWorkEstablishment {
+            call: json!({
+                "id": "server-work-admission-transient",
+                "type": "function",
+                "function": {
+                    "name": "start_work",
+                    "arguments": "{\"activation\":\"start\",\"goal\":\"Transient op\"}"
+                }
+            }),
+            call_id: "server-work-admission-transient".to_string(),
+            operation_id: Some("op-transient-stable".to_string()),
+            activation: astra_services::work::WorkEstablishmentActivation::Start,
+            control: WorkEstablishmentCarrierControl::Establish,
+            attempts: 0,
+            terminal_rejection: None,
+        });
+
+        let first = host
+            .take_admitted_work_establishment_call(&state)
+            .expect("first start_work attempt");
+        let first_id = first["id"].as_str().unwrap().to_string();
+
+        // Transient failure without a non-retryable rejection receipt.
+        state
+            .stall
+            .tool_call_records
+            .push(astra_services::session_journal::ToolCallRecord {
+                tool_call_id: Some(first_id.clone()),
+                name: "start_work".to_string(),
+                ok: false,
+                disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
+                runtime_work_establishment_receipt: None,
+                ..Default::default()
+            });
+
+        let retry = host
+            .take_admitted_work_establishment_call(&state)
+            .expect("transient failure must retain its bounded retry");
+        assert_ne!(retry["id"].as_str(), Some(first_id.as_str()));
+        assert_eq!(
+            host.pending_work_establishment
+                .as_ref()
+                .and_then(|pending| pending.operation_id.as_deref()),
+            Some("op-transient-stable"),
+            "bounded retry must keep the same stable operation_id"
+        );
+        assert!(
+            host.take_admitted_work_establishment_call(&state).is_none(),
+            "bounded retry stops after MAX_WORK_ESTABLISHMENT_ATTEMPTS"
+        );
+        let err = host
+            .admitted_work_turn_result(&mut state, &LlmCallResult::default(), None)
+            .err()
+            .expect("exhausted transient retries still fail with contract_violation");
+        assert_eq!(err.kind, astra_core::ErrorKind::ContractViolation);
+        assert!(err.message.contains("after the bounded retry"));
+    }
+
+    #[test]
+    fn pre_dispatch_work_rejection_is_not_matched_as_handler_precondition_failure() {
+        let host = ServerAgenticLoopHostBuilder::new(
+            mock_matrixone(),
+            mock_encryptor(),
+            "u-work-1735-predispatch".to_string(),
+            "s-work-1735-predispatch".to_string(),
+        )
+        .with_capabilities(crate::capabilities::lifecycle_server_capabilities(
+            true, false,
+        ))
+        .build();
+        let mut state = create_test_state();
+        let receipt = astra_services::session_journal::RuntimeWorkEstablishmentReceipt::Rejected {
+            error_kind: "work_establishment_binding_changed".to_string(),
+            error: "binding changed".to_string(),
+            next_action: Some("refresh_work_state".to_string()),
+        };
+
+        // Pre-dispatch schema/capability rejection or blocked_tool admission rejection
+        // must never be matched as a handler-originated precondition failure.
+        for (call_id, pre_dispatch, error_kind, result_class) in [
+            (
+                "call-schema",
+                Some(
+                    astra_services::session_journal::ToolPreDispatchRejection::ProviderSchemaValidation,
+                ),
+                Some(astra_core::ErrorKind::ToolInvalidArgs),
+                Some("execution_error"),
+            ),
+            (
+                "call-cap",
+                Some(
+                    astra_services::session_journal::ToolPreDispatchRejection::CapabilityUnavailable,
+                ),
+                Some(astra_core::ErrorKind::ToolUnavailable),
+                Some("execution_error"),
+            ),
+            (
+                "call-blocked",
+                None,
+                None,
+                Some(astra_services::session_journal::BLOCKED_TOOL_RESULT_CLASS),
+            ),
+        ] {
+            state
+                .stall
+                .tool_call_records
+                .push(astra_services::session_journal::ToolCallRecord {
+                    tool_call_id: Some(call_id.to_string()),
+                    name: "start_work".to_string(),
+                    ok: false,
+                    disposition: Some(astra_services::session_journal::ToolCallDisposition::Rejected),
+                    pre_dispatch_rejection: pre_dispatch,
+                    error_kind,
+                    result_class: result_class.map(str::to_string),
+                    runtime_work_establishment_receipt: Some(receipt.clone()),
+                    ..Default::default()
+                });
+            assert!(
+                host.matching_non_retryable_work_establishment_rejection(&state, call_id)
+                    .is_none(),
+                "pre-dispatch rejection {call_id} must stay distinct from handler precondition failure"
+            );
+        }
     }
 
     #[test]
@@ -48770,6 +49578,8 @@ mod tests {
             activation: astra_services::work::WorkEstablishmentActivation::Start,
             control: WorkEstablishmentCarrierControl::DeferPending,
             attempts: 1,
+
+            terminal_rejection: None,
         });
         let mut state = create_test_state();
         state.turn_intent = Some(astra_config::user_profile::TurnIntent {
@@ -49558,6 +50368,8 @@ mod tests {
             activation: astra_services::work::WorkEstablishmentActivation::Start,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 0,
+
+            terminal_rejection: None,
         });
         let defer_call = json!({
             "id": "provider-defer-1",
@@ -49603,6 +50415,8 @@ mod tests {
             activation: astra_services::work::WorkEstablishmentActivation::Defer,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 0,
+
+            terminal_rejection: None,
         });
         let provider_defer = json!({
             "id": "provider-plan-only",
@@ -49635,6 +50449,8 @@ mod tests {
             activation: astra_services::work::WorkEstablishmentActivation::Start,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 1,
+
+            terminal_rejection: None,
         });
         let mut state = create_test_state();
         state
@@ -51791,6 +52607,12 @@ mod tests {
             .collect();
         assert_eq!(request_ids, vec!["r1", "r1-peer", "w1", "r2", "w2"]);
         assert_eq!(results.edge_dispatches.len(), request_ids.len());
+        let timing = results
+            .edge_timing
+            .as_ref()
+            .expect("measured Edge delivery");
+        assert_eq!(timing.dispatch_admission, Duration::ZERO);
+        assert!(timing.receipt_drain > Duration::ZERO);
         for &id in &request_ids {
             let dispatch = results.edge_dispatches[id];
             assert!(dispatch.started_at_ms > 0);
@@ -54381,6 +55203,40 @@ mod tests {
 
     #[cfg(feature = "e2e-hooks")]
     #[tokio::test]
+    async fn output_cap_preserves_unreplayable_answer_without_a_blind_retry() {
+        use crate::server::provider_test_support::{
+            ProviderGateway, ProviderObservationsFixture, ProviderResponse, ProviderScript,
+            loop_state, server_host_builder,
+        };
+        let partial =
+            "x".repeat(astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES as usize);
+        let gateway = ProviderGateway::start(vec![ProviderScript::new(
+            "partial answer exceeds one canonical segment",
+            |request| request.body["model"] == "capped-model",
+            vec![ProviderResponse::OpenAi(json!({
+                "choices":[{"index":0,"message":{"role":"assistant","content":partial},"finish_reason":"length"}],
+                "usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}
+            }))],
+        )]).await;
+        let ledger = ProviderObservationsFixture::default();
+        let session = "session-capped";
+        let mut host =
+            server_host_builder(&gateway, &ledger, session, "openai", "capped-model", None).build();
+        let mut state = loop_state(session, Vec::new(), "Explain the result.");
+        let response = host.execute_turn(&mut state).await.unwrap();
+        assert_eq!(response.accum.full_text.len(), partial.len());
+        assert!(response.accum.full_text == partial);
+        assert!(state.interruption.is_some());
+        assert_eq!(
+            state.hooks.completion_settlement.output_cap_continuations,
+            0
+        );
+        gateway.assert_complete();
+        assert_eq!(gateway.requests.lock().await.len(), 1);
+    }
+
+    #[cfg(feature = "e2e-hooks")]
+    #[tokio::test]
     async fn provider_usage_is_counted_once_by_the_agentic_loop() {
         use crate::server::provider_test_support::{
             ProviderGateway, ProviderObservationsFixture, ProviderResponse, ProviderScript,
@@ -55930,6 +56786,8 @@ mod tests {
             activation: astra_services::work::WorkEstablishmentActivation::Start,
             control: WorkEstablishmentCarrierControl::Establish,
             attempts: 1,
+
+            terminal_rejection: None,
         });
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         host.set_event_tx(tx);
@@ -56017,6 +56875,8 @@ mod tests {
                 activation: astra_services::work::WorkEstablishmentActivation::Start,
                 control: WorkEstablishmentCarrierControl::Establish,
                 attempts: 1,
+
+                terminal_rejection: None,
             });
             let (tx, mut rx) = tokio::sync::mpsc::channel(32);
             host.set_event_tx(tx);

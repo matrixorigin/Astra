@@ -69,21 +69,16 @@ mod tests {
                 .await
                 .push((agent_id.clone(), send_result));
 
-            Ok(SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                result: AgentResult {
-                    agent_id,
-                    run_id,
-                    status: "completed".into(),
-                    output: Some("done".into()),
-                    error: None,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    tool_calls: 0,
-                },
-                committed_frontier: None,
-                applied_user_intents: Vec::new(),
-            })
+            Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                agent_id,
+                run_id,
+                status: "completed".into(),
+                output: Some("done".into()),
+                error: None,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                tool_calls: 0,
+            }))
         }
     }
 
@@ -440,21 +435,16 @@ mod tests {
                 .await
                 .push((agent_id.clone(), send_result));
 
-            Ok(SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                result: AgentResult {
-                    agent_id,
-                    run_id,
-                    status: "completed".into(),
-                    output: Some("done".into()),
-                    error: None,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    tool_calls: 0,
-                },
-                committed_frontier: None,
-                applied_user_intents: Vec::new(),
-            })
+            Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                agent_id,
+                run_id,
+                status: "completed".into(),
+                output: Some("done".into()),
+                error: None,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                tool_calls: 0,
+            }))
         }
     }
 
@@ -706,21 +696,16 @@ mod tests {
             // Ignore cancel_token — block on a channel that never sends.
             let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
             let _ = rx.await;
-            Ok(SubRunExecutionResult {
-                cancellation_origin: crate::orchestration::CancellationOrigin::Unverified,
-                result: AgentResult {
-                    agent_id,
-                    run_id,
-                    status: "completed".into(),
-                    output: None,
-                    error: None,
-                    prompt_tokens: 0,
-                    completion_tokens: 0,
-                    tool_calls: 0,
-                },
-                committed_frontier: None,
-                applied_user_intents: Vec::new(),
-            })
+            Ok(SubRunExecutionResult::uncommitted(AgentResult {
+                agent_id,
+                run_id,
+                status: "completed".into(),
+                output: None,
+                error: None,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                tool_calls: 0,
+            }))
         }
     }
 

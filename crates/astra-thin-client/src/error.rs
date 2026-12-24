@@ -24,6 +24,8 @@ pub enum ThinClientError {
         body: String,
         retry_after_seconds: Option<u64>,
     },
+    #[error("Work stream timed out waiting for response headers or a heartbeat")]
+    WorkStreamIdle,
     #[error("SSE parse error: {0}")]
     SseParse(String),
     #[error(

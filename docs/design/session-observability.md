@@ -39,6 +39,18 @@ and resolved. The bounded event window reports the number of individual
 per-event failure counts. Historical tool requests and approval requests
 carry identities without their input payloads. Neither proves execution.
 
+The run owner also retains up to four recent failed, rejected or uncertain
+tool observations in `run_finished.tool_failure_samples`. These can include
+attempts that later recovered. They carry a tool name, round and available
+typed failure facts, including a confirmed Bash exit code when available.
+They omit arguments, output and free-form errors. Missing samples leave the
+cause unknown. Use the ledger for totals.
+
+Background shell notifications report recorded start and finish times in
+Unix milliseconds when available. Delivery can lag completion. Use the task
+ID to correlate evidence across runs. Arrival order alone establishes
+neither task ownership nor whether a process was still running.
+
 ## Stream closure and execution outcome
 
 Only the run owner publishes a settled run outcome. A root-scoped
@@ -171,6 +183,8 @@ Pressure notices and mirrored step traces do not represent additional
 compactions. The digest shows the strategy, affected items and tokens freed
 when recorded. Its summary keeps separate bounded recent samples
 of tool failures, including child rounds, and conflicting terminal errors.
+The digest matches callbacks, rounds and terminal records by invocation,
+producer, outcome and full reason before taking the most recent four errors.
 Tool samples include names and explicit execution dispositions when known.
 Samples retain exact, bounded producer scope when available; inconsistent or
 oversized scope is marked as omitted. Omission counts identify truncation.
@@ -191,6 +205,16 @@ root terminal zero is authoritative for the root; it does not establish child
 usage or executions. Missing
 scalars contribute no known executions. Digest's outcome counts may also include
 rejected or reused requests, so they need not equal tree's execution count.
+The digest counts model proposals and the subset superseded before admission
+once per observed round, even if the run ends without a terminal. Conflicting
+finish reasons cannot establish supersession. Only execution evidence counts
+toward executed calls. When a terminal only has Edge details, it can recover missing Server
+calls from the same turn and run if unique invocation identities, local records
+and every ledger bucket agree. A conflicting round blocks reconstruction of
+that turn and run only. Both digest views resolve a child error's producer
+from the same invocation before sampling. Explicitly conflicting producers
+remain separate. A safety guard count requires a typed policy denial and
+a matching middleware audit for that run, invocation and tool.
 For a root error terminal, digest also shows unresolved tool calls observed in
 rounds for the same turn and run. A settled receipt in either carrier can resolve
 the other carrier's unknown outcome for the same canonical invocation. When
@@ -231,6 +255,13 @@ exit can lose diagnostics that have not yet been flushed.
 Compaction-cascade alerts describe the onset of sustained pressure; repeated
 feedback within the same cascade does not emit the same alert every round.
 Compactions recorded during feedback are evaluated with that feedback snapshot.
+Round TTFT measures the first text or reasoning update on the same cumulative
+provider clock as round duration. A completed non-streamed text response uses
+the provider completion time. Request preparation, local tool work and waits
+between provider attempts remain separate. The text journal digest shows
+observed child input by cache bucket, output tokens and cumulative model time.
+Parallel child durations can overlap and cannot be added to parent wall time.
+
 Delegation-group events are not sub-runs. Child model-round token observations
 are reported separately from qualified terminal totals; neither they nor
 model-returned tool requests establish billing or tool execution. Digest tool
@@ -262,6 +293,23 @@ Child round observations are attributed only when their asserted parent and
 agent agree with an unambiguous started run; missing optional scope does not
 by itself contradict a match. Digest groups child rounds by their recorded
 scope so conflicting producers are not silently combined.
+
+`journal digest` counts retained model rounds separately for the root and
+children, even in summary mode. The text view shows their sum as observed
+work. These counts reuse the same deduplicated observations as the tool
+request totals. A partial journal can undercount work. Tool proposals do
+not establish execution and parallel child durations can overlap.
+
+The digest reports `observed_child_tool_failures` from retained child
+rounds separately from root failures. It counts each known invocation once
+and excludes duplicate callback reports. Missing rounds can undercount
+failures. An error sample or an omission marker is not a failure count.
+
+An internal child reports completed loop iterations in its termination
+receipt when available. A replaced producer cannot contribute its count
+to a different committed run generation or event position. Retries within
+an iteration can produce multiple model observations. Do not derive the
+iteration count from model requests or tool calls.
 
 `journal diff` reports known executed tool calls from terminal `tool_count` or
 a consistent outcome summary, with unowned per-call execution evidence retained
@@ -458,6 +506,29 @@ It does not establish when the client started on the server clock.
 Summed tool durations may overlap, so neither subtracting them from elapsed
 time nor comparing them with it establishes the dominant phase. Missing or
 unknown execution durations remain unknown.
+
+When the server delivers Edge calls, the existing `tool_execution` span
+includes four elapsed totals in milliseconds. `edge_request_commit_ms`
+measures guarded request commits, `edge_dispatch_admission_ms` measures
+durable dispatch claims, and `edge_projection_ms` measures publication.
+`edge_receipt_drain_ms` covers collecting receipts, including replay waits.
+Concurrent waits share one interval. These totals cover selected server
+operations and do not attribute time to individual SQL queries or clients.
+A zero can mean no work or less than one millisecond. An absent breakdown
+means no measurement.
+
+For validated tool-result callbacks, `target_lookup_ms` measures the
+server lookup even when it fails. After a successful lookup the log
+includes the run and callback IDs, `tool_status`, `client_reported_ms`
+and the client's `execution_fact` when supplied. A preflight refusal can
+still have a client duration. Use the execution fact to distinguish it
+from work that started.
+
+`dispatch_delivery_ms` measures the durable delivery attempt, including
+failure and late delivery. An exact replay resolved locally has no such
+measurement. Success records the delivery route. A failure records the
+HTTP status and any structured error code. Callback processing can overlap
+the receipt wait. Do not add these times to the phase total.
 
 The turn journal keeps the opening input and applied guidance separately.
 History, timeline and digest order guidance by event index and deduplicate
@@ -756,6 +827,10 @@ interrupted request. If cleanup could not be confirmed or an older journal
 already contains malformed data, preserve the original files for inspection.
 Session writers refuse to append onto an unterminated tail, and local resume
 still requires a complete privacy-boundary check.
+
+Journal content redaction omits context assembly events on both successful
+and failed turns. These diagnostics can include message and memory previews.
+An in-memory trace may still be available during the live session.
 
 ## One-shot local content privacy
 

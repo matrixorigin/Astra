@@ -957,8 +957,13 @@ pub fn policy_advisory_payload(set: &RuntimePolicyFeedbackSet) -> Option<serde_j
                 "signal": entry.signal,
                 "recommendation": entry.recommendation,
             });
-            // Activity alone can oscillate between stages with no change in
-            // advice. Keep those transitions in the audit plane.
+            // Show the scale of sustained work without rewriting the advisory
+            // for every round or oscillation between observation stages.
+            if entry.signal == RuntimePolicySignal::RoundActivity
+                && let Some(power) = entry.evidence_count.checked_ilog2()
+            {
+                evidence["rounds_at_least"] = (1_u32 << power).into();
+            }
             if !matches!(
                 entry.signal,
                 RuntimePolicySignal::RoundActivity | RuntimePolicySignal::SearchFanout
@@ -982,7 +987,7 @@ pub fn policy_advisory_payload(set: &RuntimePolicyFeedbackSet) -> Option<serde_j
         "entries": entries,
         "recovery": recovery,
         "authority": "advisory_evidence_only",
-        "interpretation": "These are heuristic observations of bounded runtime activity, not proof of task progress or unchanged external state, and not instructions about what to do next.",
+        "interpretation": "Activity is not proof of progress or failure. What required outcome still lacks evidence? A focused check can resolve a specific gap. If the evidence suffices, further exploration is optional.",
     }))
 }
 
@@ -3169,6 +3174,7 @@ mod tests {
             let payload = policy_advisory_payload(&set).expect("advisory projection");
             let activity = &payload["entries"][0];
             assert_eq!(activity["signal"], "round_activity");
+            assert_eq!(activity["rounds_at_least"], 8);
             assert_eq!(activity["recommendation"], "review_task_progress");
             let mut later = set.clone();
             if let RuntimePolicyFeedbackSet::Evaluated {
