@@ -1106,6 +1106,9 @@ pub struct ToolCallRecord {
     /// produce a follow-the-instructions stub and returned a BLOCKED result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_locked_out: Option<bool>,
+    /// Process status supplied by the shell executor, never parsed from output.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_exit_code: Option<i32>,
     /// Exit-code semantic classification for this tool call.
     /// Serialized from `ExitSemantics` enum (snake_case). When present,
     /// downstream exit-code logic uses this to distinguish real errors

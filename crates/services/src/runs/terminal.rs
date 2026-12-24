@@ -88,6 +88,61 @@ pub struct ContextCompactionStats {
     pub messages_removed: usize,
 }
 
+/// Diagnostic observations only. Never include arguments, output or free-form errors.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolFailureSample {
+    pub round: Option<u32>,
+    pub tool: String,
+    pub disposition: crate::session_journal::ToolCallDisposition,
+    pub kind: Option<astra_core::ErrorKind>,
+    pub cause: Option<astra_core::ToolFailureCause>,
+    pub exit_code: Option<i32>,
+}
+
+impl ToolFailureSample {
+    const LIMIT: usize = 4;
+
+    pub fn recent(run_id: &str, records: &[crate::session_journal::ToolCallRecord]) -> Vec<Self> {
+        use crate::session_journal::ToolCallDisposition::{Executed, Rejected, Unknown};
+        let mut samples: Vec<_> = records
+            .iter()
+            .rev()
+            .filter_map(|call| {
+                if call
+                    .invocation_identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.run_id != run_id)
+                {
+                    return None;
+                }
+                let disposition = if call.outcome_is_unknown() {
+                    Unknown
+                } else {
+                    call.effective_disposition()
+                };
+                match disposition {
+                    Rejected | Unknown => (),
+                    Executed if !call.execution_succeeded() => (),
+                    _ => return None,
+                }
+                Some(Self {
+                    round: call.round,
+                    tool: call.name.chars().take(64).collect(),
+                    disposition,
+                    kind: call.error_kind,
+                    cause: call.recovery_evidence.as_ref().map(|e| e.cause),
+                    exit_code: call
+                        .process_exit_code
+                        .filter(|_| disposition == Executed && call.name == "bash"),
+                })
+            })
+            .take(Self::LIMIT)
+            .collect();
+        samples.reverse();
+        samples
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CanonicalRunTerminalReceipt {
@@ -118,6 +173,8 @@ pub struct CanonicalRunTerminalReceipt {
     pub llm_rounds: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_request_context: Option<TerminalRequestContext>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_failure_samples: Vec<ToolFailureSample>,
     pub tool_ledger: Option<ToolLedgerReceipt>,
 }
 
@@ -267,6 +324,9 @@ impl CanonicalRunTerminalReceipt {
                 data["tool_ledger_receipt"] =
                     serde_json::to_value(ledger).map_err(|error| error.to_string())?;
             }
+            if !self.tool_failure_samples.is_empty() {
+                data["tool_failure_samples"] = serde_json::json!(self.tool_failure_samples);
+            }
             push(offset, "run_finished", data);
         }
         Ok(events)
@@ -282,6 +342,14 @@ impl CanonicalRunTerminalReceipt {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if self.tool_failure_samples.len() > ToolFailureSample::LIMIT
+            || self
+                .tool_failure_samples
+                .iter()
+                .any(|sample| sample.tool.chars().count() > 64)
+        {
+            return Err("terminal tool samples exceed their budget".into());
+        }
         if self.schema_version != 1 {
             return Err("unsupported canonical terminal receipt schema".into());
         }
@@ -1324,6 +1392,7 @@ mod tests {
                 usage: None,
                 llm_rounds: None,
                 last_request_context: None,
+                tool_failure_samples: Vec::new(),
                 tool_ledger: None,
             },
             completion_first: 1,
@@ -1384,6 +1453,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn terminal_replay_keeps_only_bounded_failure_facts() {
+        use crate::session_journal::{ToolCallDisposition, ToolCallRecord};
+        let mut stored = failed_receipt();
+        let mut calls: Vec<_> = (1..=7)
+            .map(|round| ToolCallRecord {
+                round: Some(round),
+                name: "bash".into(),
+                process_exit_code: Some(3),
+                error: Some("private diagnostic".into()),
+                args_preview: Some("private command".into()),
+                ..Default::default()
+            })
+            .collect();
+        calls[5].disposition = Some(ToolCallDisposition::Rejected);
+        calls[6].execution_ok = Some(true);
+        stored.receipt.tool_failure_samples =
+            ToolFailureSample::recent(&stored.receipt.run_id, &calls);
+        let encoded = serde_json::to_string(&stored).unwrap();
+        assert!(!encoded.contains("private"));
+        let restored = CommittedRunTerminalReceipt::decode(&encoded, 2).unwrap();
+        let events = restored
+            .receipt
+            .completion_events(None, None, Some("Inference rejected"), Some(1), -1, 2)
+            .unwrap();
+        let public = transform_run_event_for_client(events.into_iter().last().unwrap());
+        let samples = public["tool_failure_samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 4);
+        assert_eq!(samples[0]["round"], 3);
+        assert_eq!(samples[0]["exit_code"], 3);
+        assert_eq!(samples[3]["round"], 6);
+        assert!(samples[3]["exit_code"].is_null());
     }
 
     #[test]

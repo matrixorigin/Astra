@@ -1328,7 +1328,8 @@ impl BackgroundTaskRegistry {
             .flatten()
             .map(|reason| astra_text_utils::credential_redaction::truncate_redacted_output(
                 astra_text_utils::credential_redaction::redact_credentials_for_display(reason).0, 1024));
-        let context = json!({"task_id":id,"kind":"shell","status":if handle.live_control == BgTaskLiveControl::StaleHandle && !status.is_terminal() {"unavailable"} else {status.as_str()},
+        let ended_at_ms = terminal.as_ref().map(|completion| completion.finished_at_ms).or(handle.ended_at_ms);
+        let context = json!({"task_id":id,"kind":"shell","started_at_ms":handle.started_at_ms,"ended_at_ms":ended_at_ms,"status":if handle.live_control == BgTaskLiveControl::StaleHandle && !status.is_terminal() {"unavailable"} else {status.as_str()},
             "controls":{"observe":true,"wait":handle.completion.is_some(),"stdin":handle.stdin_available(),
                 "stop":handle.live_control.is_available() && !status.is_terminal(),"resume":false},"execution":execution,"terminal_reason":terminal_reason});
         let terminal_observation = if status.is_terminal() {

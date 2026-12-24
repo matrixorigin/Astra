@@ -3795,6 +3795,12 @@ mod tests {
             }
             assert!(harness.pipeline().run_slot_with_control(0).await);
             let record = &harness.tool_call_records[0];
+            let samples = astra_services::runs::ToolFailureSample::recent(
+                "test-run",
+                &harness.tool_call_records,
+            );
+            assert_eq!(samples.len(), 1);
+            assert_eq!(samples[0].exit_code, Some(3));
             assert!(!record.ok);
             assert_eq!(record.result_full.as_deref(), Some(output));
             let effects: Vec<_> = record

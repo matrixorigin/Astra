@@ -39,6 +39,18 @@ and resolved. The bounded event window reports the number of individual
 per-event failure counts. Historical tool requests and approval requests
 carry identities without their input payloads. Neither proves execution.
 
+The run owner also retains up to four recent failed, rejected or uncertain
+tool observations in `run_finished.tool_failure_samples`. These can include
+attempts that later recovered. They carry a tool name, round and available
+typed failure facts, including a confirmed Bash exit code when available.
+They omit arguments, output and free-form errors. Missing samples leave the
+cause unknown. Use the ledger for totals.
+
+Background shell notifications report recorded start and finish times in
+Unix milliseconds when available. Delivery can lag completion. Use the task
+ID to correlate evidence across runs. Arrival order alone establishes
+neither task ownership nor whether a process was still running.
+
 ## Stream closure and execution outcome
 
 Only the run owner publishes a settled run outcome. A root-scoped

@@ -1690,6 +1690,12 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                     }
                     _ => None,
                 };
+                if rec.name == "bash" && rec.was_executed() {
+                    rec.process_exit_code = fields
+                        .get("exit_code")
+                        .and_then(Value::as_i64)
+                        .and_then(|code| i32::try_from(code).ok());
+                }
                 rec.exit_semantics = fields
                     .get("exit_semantics")
                     .and_then(serde_json::Value::as_str)
