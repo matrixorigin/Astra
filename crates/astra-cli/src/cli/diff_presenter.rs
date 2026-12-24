@@ -218,21 +218,21 @@ impl TerminalDiffSink {
 /// Scan unified diff text for `diff --git` and +/- line counts.
 pub(crate) fn summarize_unified_diff(text: &str) -> DiffStats {
     let mut stats = DiffStats::default();
+    let mut in_hunk = false;
     for line in text.lines() {
         if line.starts_with("diff --git ") {
             stats.files += 1;
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix('+') {
-            if rest.starts_with('+') || rest.starts_with("++") {
-                continue;
+            in_hunk = false;
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+        } else if in_hunk {
+            // File headers are outside hunks. Within a hunk, another '+' or
+            // '-' is part of the changed line's content, not a header.
+            if line.starts_with('+') {
+                stats.lines_added += 1;
+            } else if line.starts_with('-') {
+                stats.lines_removed += 1;
             }
-            stats.lines_added += 1;
-        } else if let Some(rest) = line.strip_prefix('-') {
-            if rest.starts_with('-') || rest.starts_with("-- ") {
-                continue;
-            }
-            stats.lines_removed += 1;
         }
     }
     stats
@@ -644,6 +644,7 @@ mod tests {
 diff --git a/y b/y
 --- a/y
 +++ b/y
+@@ -0,0 +1,2 @@
 +a
 +b
 ";
@@ -651,6 +652,65 @@ diff --git a/y b/y
         assert_eq!(s.files, 2);
         assert_eq!(s.lines_added, 3);
         assert_eq!(s.lines_removed, 1);
+    }
+
+    #[test]
+    fn summarize_counts_literal_signed_lines_inside_hunks() {
+        let u = r"diff --git a/notes b/notes
+--- a/notes
++++ b/notes
+@@ -1,4 +1,4 @@
+--- old separator
+--old flag
+-old normal
++new normal
+++new flag
++++ new separator
+ unchanged
+diff --git a/binary b/binary
+Binary files a/binary and b/binary differ
+diff --git a/next b/next
+--- a/next
++++ b/next
+@@ -1 +1 @@
+-old
++new
+";
+        assert_eq!(
+            summarize_unified_diff(u),
+            DiffStats {
+                files: 3,
+                lines_added: 4,
+                lines_removed: 4,
+            },
+        );
+    }
+
+    #[test]
+    fn summarize_counts_signed_lines_in_new_and_deleted_files() {
+        let u = r"diff --git a/new b/new
+new file mode 100644
+--- /dev/null
++++ b/new
+@@ -0,0 +1,2 @@
+++
++++ new heading
+diff --git a/old b/old
+deleted file mode 100644
+--- a/old
++++ /dev/null
+@@ -1,2 +0,0 @@
+--
+--- old heading
+";
+        assert_eq!(
+            summarize_unified_diff(u),
+            DiffStats {
+                files: 2,
+                lines_added: 2,
+                lines_removed: 2,
+            },
+        );
     }
 
     #[test]
