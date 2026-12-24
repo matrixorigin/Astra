@@ -22,6 +22,8 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
 
   useEffect(() => {
     if (!open) return;
+    // A new lookup invalidates selectable rows from the prior query.
+    setPage(null);
     let cancelled = false;
     searchWorkspace(debounced)
       .then((value) => {
