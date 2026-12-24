@@ -503,9 +503,10 @@ const EVERY_STEP_KIND: CoreSchemaMigration = CoreSchemaMigration {
         MigrationStep::DropTable {
             table: RETIRED_TABLE,
         },
-        MigrationStep::Sql {
-            statement: "UPDATE agent_sessions SET title = 'backfilled' \
-                        WHERE title IS NULL AND user_id = 'migration-owner'",
+        MigrationStep::Backfill {
+            table: "agent_sessions",
+            assignments: "title = 'backfilled'",
+            predicate: "title IS NULL AND user_id = 'migration-owner'",
         },
     ],
 };
@@ -671,8 +672,10 @@ async fn failed_final_validation_resumes_after_ledger_without_publishing_target(
 #[tokio::test]
 #[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
 async fn lease_takeover_stops_the_next_step_and_ledger_write() {
-    const TAKEOVER: MigrationStep = MigrationStep::Sql {
-        statement: "UPDATE astra_schema_contracts SET bootstrap_holder_id='replacement' WHERE component='astra-core'",
+    const TAKEOVER: MigrationStep = MigrationStep::Backfill {
+        table: "astra_schema_contracts",
+        assignments: "bootstrap_holder_id='replacement'",
+        predicate: "component='astra-core' AND bootstrap_holder_id <> 'replacement'",
     };
     for steps in [
         &[

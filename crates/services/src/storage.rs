@@ -735,9 +735,18 @@ async fn apply_core_schema_migration_step(
             .execute(pool)
             .await?;
         }
-        MigrationStep::Sql { statement } => {
+        MigrationStep::Backfill {
+            table,
+            assignments,
+            predicate,
+        } => {
+            validate_schema_identifier(table, "matrixone table")?;
             lease.ensure_owned().await?;
-            query(statement).execute(pool).await?;
+            query(sqlx::AssertSqlSafe(format!(
+                "UPDATE `{table}` SET {assignments} WHERE {predicate}"
+            )))
+            .execute(pool)
+            .await?;
         }
     }
     Ok(())

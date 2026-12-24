@@ -279,7 +279,8 @@ upgrade and the upgrade from the intermediate release against a fresh install.
 Each migration step runs as its own statement. Before reusing an existing
 column, bootstrap checks its catalog type, nullability and absence of a default.
 An index added with `AddIndex` must be non-unique and match the declared column
-order. A custom SQL step must be safe to repeat after an interrupted attempt.
+order. A `Backfill` step executes a single UPDATE with a required predicate.
+The predicate must exclude rows already migrated so replay is safe.
 
 Before each migration mutation, the owner checks the heartbeat task and the
 database lease. A statement already sent can still commit after lease loss.
@@ -307,8 +308,8 @@ Failure before publication leaves the previous version in place. Restart with
 the upgrading binary to finish validation and publication.
 
 MatrixOne rewrites the whole table for `ADD COLUMN` and `DROP COLUMN`, and a COPY
-ALTER can fail while other sessions write the table. Migrations with those steps
-or raw SQL (whose effects cannot be inferred) must be declared `Quiesce`.
+ALTER can fail while other sessions write the table. Column changes, table
+retirements and backfills require `Quiesce` so older writers cannot race them.
 Startup refuses pending `Quiesce` migrations unless
 `ASTRA_SCHEMA_QUIESCE_MIGRATIONS=allow` is set; operators stop every other
 Server replica and back up the database first. `Online` migrations run during a

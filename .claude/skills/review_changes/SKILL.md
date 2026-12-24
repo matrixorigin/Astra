@@ -51,7 +51,8 @@ legacy fallback decision paths.
 - Schema changes are the exception: require a forward migration in
   `crates/services/src/schema_migration.rs` for new or changed core tables
   or changes to `CORE_SCHEMA_CONTRACT_VERSION`, reject edits to shipped
-  migrations, and check that column rewrites are declared `Quiesce`.
+  migrations, and check that column rewrites, table retirements and backfills
+  are declared `Quiesce`.
 - A branch review stays local. Finding a related PR does not authorize posting
   a review there. A PR review preference applies only to a PR the user targets.
   Require authorization for publication, fixes, commits and pushes. Keep broader

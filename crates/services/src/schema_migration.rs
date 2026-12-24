@@ -71,15 +71,22 @@ pub enum MigrationStep {
     },
     /// Drop a retired table when it is present.
     DropTable { table: &'static str },
-    /// A statement that is safe to execute again, such as a guarded backfill.
-    Sql { statement: &'static str },
+    /// A single guarded UPDATE. The predicate must exclude already migrated rows.
+    Backfill {
+        table: &'static str,
+        assignments: &'static str,
+        predicate: &'static str,
+    },
 }
 
 impl MigrationStep {
     fn requires_quiesce(self) -> bool {
         matches!(
             self,
-            Self::AddColumn { .. } | Self::DropColumn { .. } | Self::Sql { .. }
+            Self::AddColumn { .. }
+                | Self::DropColumn { .. }
+                | Self::DropTable { .. }
+                | Self::Backfill { .. }
         )
     }
 
@@ -104,7 +111,11 @@ impl MigrationStep {
                 columns,
             } => format!("add_index\u{1f}{table}\u{1f}{index}\u{1f}{columns}"),
             Self::DropTable { table } => format!("drop_table\u{1f}{table}"),
-            Self::Sql { statement } => format!("sql\u{1f}{statement}"),
+            Self::Backfill {
+                table,
+                assignments,
+                predicate,
+            } => format!("backfill\u{1f}{table}\u{1f}{assignments}\u{1f}{predicate}"),
         }
     }
 }
@@ -184,6 +195,16 @@ impl<'a> MigrationChain<'a> {
             let mut created = std::collections::BTreeSet::new();
             for step in migration.steps {
                 match step {
+                    MigrationStep::Backfill {
+                        assignments,
+                        predicate,
+                        ..
+                    } if assignments.trim().is_empty() || predicate.trim().is_empty() => {
+                        return Err(format!(
+                            "empty backfill assignment or predicate in {}",
+                            migration.version
+                        ));
+                    }
                     MigrationStep::CreateTable { table, definition } => {
                         if definition.is_empty() || !created.insert(*table) {
                             return Err(format!("empty or duplicate CreateTable for {table}"));
@@ -206,7 +227,7 @@ impl<'a> MigrationChain<'a> {
                 && migration.steps.iter().any(|step| step.requires_quiesce())
             {
                 return Err(format!(
-                    "core schema migration {} contains a column rewrite or raw SQL and must be declared quiesce",
+                    "core schema migration {} contains a column rewrite, table retirement or backfill and must be declared quiesce",
                     migration.version
                 ));
             }
@@ -416,7 +437,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_duplicates_empty_steps_and_online_column_rewrites() {
+    fn validate_rejects_duplicates_empty_steps_and_unsafe_online_changes() {
         let duplicate = MigrationChain {
             baseline: "base",
             migrations: &[M1, M1],
@@ -446,8 +467,15 @@ mod tests {
 
         for steps in [
             &[ADD][..],
-            &[MigrationStep::Sql {
-                statement: "ALTER TABLE example ADD COLUMN note INT",
+            &[MigrationStep::DropColumn {
+                table: "example",
+                column: "note",
+            }][..],
+            &[MigrationStep::DropTable { table: "example" }][..],
+            &[MigrationStep::Backfill {
+                table: "example",
+                assignments: "note = 1",
+                predicate: "note IS NULL",
             }][..],
         ] {
             let migrations = [CoreSchemaMigration { steps, ..M2 }];
@@ -463,6 +491,29 @@ mod tests {
             );
         }
         CHAIN.validate().unwrap();
+    }
+
+    #[test]
+    fn backfill_requires_both_assignment_and_guard_before_execution() {
+        for steps in [
+            &[MigrationStep::Backfill {
+                table: "example",
+                assignments: "note = 1",
+                predicate: " ",
+            }][..],
+            &[MigrationStep::Backfill {
+                table: "example",
+                assignments: "",
+                predicate: "note IS NULL",
+            }][..],
+        ] {
+            let migrations = [CoreSchemaMigration { steps, ..M1 }];
+            let chain = MigrationChain {
+                baseline: "base",
+                migrations: &migrations,
+            };
+            assert!(chain.validate().unwrap_err().contains("empty backfill"));
+        }
     }
 
     #[test]

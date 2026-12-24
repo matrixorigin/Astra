@@ -51,9 +51,9 @@ behavior. A small diff is not a systemic fix by itself.
   the previous contract to the new shape. Use `CreateTable` in the introducing
   version so later steps work across skipped releases. Keep shipped migrations
   immutable and preserve the existing database. On MatrixOne,
-  adding or dropping a column rewrites the table, so those migrations are
-  `Quiesce`; prefer a companion table or an existing JSON column for large
-  tables such as `agent_events`.
+  adding or dropping a column rewrites the table. Use `Quiesce` for these changes,
+  table retirements and guarded backfills. Prefer a companion table or an
+  existing JSON column for large tables such as `agent_events`.
 - Consolidate or remove redundant implementations, tables, projections, and tests
   within the changed ownership boundary. Search callers and relevant recent main
   commits; do not expand into unrelated cleanup or optimize for lines deleted.
