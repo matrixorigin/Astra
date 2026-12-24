@@ -49,13 +49,7 @@ timeouts, and unavailable models follow each caller's bounded fallback rules.
 The runtime retains execution authority. An ordinary LLM can serve the same
 judgment role through the shared contract—Jev is optional.
 
-**[Configure Jev or another judgment model](docs/guides/memory-judgment-pilot.md)** ·
-**[Reproduce the memory evaluation](expriment/jev-memory/SKILL.md)** ·
-**[Read the results and evidence](expriment/jev-memory/results/README.md)**
-
-The evaluation compares No JEV, native JEV, and Flash JEV-like judgments for
-accuracy, relevance, latency, and cache-aware cost. It includes failures and
-optimization tradeoffs; it does not establish whole-agent cost savings.
+**[Configure Jev or another judgment model](docs/guides/memory-judgment-pilot.md)**
 
 ### Inspect context and execution
 

@@ -169,6 +169,10 @@ python3 scripts/load/extract_slow_sql.py --log api_server.log --start 2026-07-03
 python3 scripts/load/db_capacity_report.py --probe-summary tmp/capacity-probe/mock-strict-500/summary.json --slow-sql-summary tmp/capacity-probe/mock-strict-500/slow-sql-summary.json --format markdown
 ```
 
+The extractor compares inclusive time bounds and orders pool waits by UTC
+instant with nanosecond precision. Equal instants retain their input order.
+The report uses UTC bounds and preserves the original timestamps in TSV rows.
+
 `db_capacity_report.py` deliberately separates provider/harness failures,
 admission limits, DB pressure, and DB saturation. Do not treat slow SQL count
 alone as proof that production DB capacity is insufficient; a production claim

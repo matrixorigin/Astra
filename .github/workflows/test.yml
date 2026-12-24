@@ -96,7 +96,7 @@ jobs:
   cli-test-build:
     name: "Test: shared CLI executables"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true') }}
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli != 'false') }}
     runs-on: ubuntu-latest
     # This job also builds and exercises the fresh Server compatibility target;
     # cold builds can exhaust the old deadline after the CLI inventory passes.
@@ -184,33 +184,56 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
+  # A skipped matrix loses its per-segment names. Keep the five protected
+  # checks as named jobs so unrelated PRs can skip them before runner allocation.
   shard-a:
-    name: "Test: astra-cli (${{ matrix.segment }})"
+    name: "Test: astra-cli (non-edge)"
     needs: [scope, cli-test-build]
-    if: ${{ !cancelled() }}
+    if: &cli_gate ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    env:
-      RUN_TESTS: ${{ needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        segment: [non-edge, edge-shell, edge-fs-tools, edge-git-gix, edge-rest]
-
-    steps:
-      - name: Skip unaffected test segment
-        if: env.RUN_TESTS != 'true'
-        run: echo "No astra-cli test impact detected."
+    steps: &cli_steps
       - name: Require complete CLI test result
-        if: env.RUN_TESTS == 'true'
         env:
           TEST_RESULT: ${{ needs.cli-test-build.result }}
         run: test "$TEST_RESULT" = success
 
+  cli-edge-shell:
+    name: "Test: astra-cli (edge-shell)"
+    needs: [scope, cli-test-build]
+    if: *cli_gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps: *cli_steps
+
+  cli-edge-fs-tools:
+    name: "Test: astra-cli (edge-fs-tools)"
+    needs: [scope, cli-test-build]
+    if: *cli_gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps: *cli_steps
+
+  cli-edge-git-gix:
+    name: "Test: astra-cli (edge-git-gix)"
+    needs: [scope, cli-test-build]
+    if: *cli_gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps: *cli_steps
+
+  cli-edge-rest:
+    name: "Test: astra-cli (edge-rest)"
+    needs: [scope, cli-test-build]
+    if: *cli_gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps: *cli_steps
+
   shard-b:
     name: "Test: astra-runtime"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_runtime == 'true') }}
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_runtime != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -230,7 +253,7 @@ jobs:
   shard-c:
     name: "Test: turn-core + services + plan"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_services == 'true') }}
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_services != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -250,7 +273,7 @@ jobs:
   shard-d:
     name: "Test: core crates + bridge hooks"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_core == 'true') }}
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_core != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -292,7 +315,11 @@ jobs:
   vendored-terminal:
     name: "Test: vendored terminal (${{ matrix.os }})"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true' || needs.scope.outputs.test_core == 'true') }}
+    # The native macOS result also requires both portable Linux suites.
+    if: &terminal_gate >-
+      ${{ !cancelled() && (needs.scope.result != 'success' ||
+          needs.scope.outputs.test_cli != 'false' || needs.scope.outputs.test_core != 'false' ||
+          needs.scope.outputs.test_macos != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -315,7 +342,7 @@ jobs:
   terminal-pty:
     name: "Test: terminal PTY (${{ matrix.os }})"
     needs: [scope, terminal-pty-shards, terminal-pty-shards-macos]
-    if: ${{ !cancelled() }}
+    if: *terminal_gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
     strategy:
@@ -329,22 +356,15 @@ jobs:
           SHARDS_RESULT: ${{ needs.terminal-pty-shards.result }}
           MACOS_RESULT: ${{ needs.terminal-pty-shards-macos.result }}
           MACOS_REQUIRED: ${{ needs.scope.result != 'success' || needs.scope.outputs.test_macos != 'false' }}
-          SHARDS_REQUIRED: ${{ needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true' || needs.scope.outputs.test_core == 'true' }}
         run: |
           set -euo pipefail
-          for check in "$SHARDS_REQUIRED:$SHARDS_RESULT" "$MACOS_REQUIRED:$MACOS_RESULT"; do
-            result=${check#*:}
-            if [ "${check%%:*}" = true ]; then
-              test "$result" = success
-            else
-              case "$result" in success|skipped) ;; *) exit 1 ;; esac
-            fi
-          done
+          test "$SHARDS_RESULT" = success
+          [[ "$MACOS_RESULT" == success || ( "$MACOS_REQUIRED" == false && "$MACOS_RESULT" == skipped ) ]]
 
   terminal-pty-shards:
     name: "Terminal: ${{ matrix.segment }} (${{ matrix.os }})"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true' || needs.scope.outputs.test_core == 'true') }}
+    if: *terminal_gate
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -374,7 +394,7 @@ jobs:
   macos-workspace-coordination:
     name: "Test: macOS workspace coordination"
     needs: [scope, macos-workspace-coordination-tests, terminal-pty-shards, terminal-pty-shards-macos, vendored-terminal]
-    if: ${{ !cancelled() }}
+    if: *terminal_gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -386,16 +406,12 @@ jobs:
           MACOS_TERMINAL_RESULT: ${{ needs.terminal-pty-shards-macos.result }}
           VENDOR_RESULT: ${{ needs.vendored-terminal.result }}
           MACOS_REQUIRED: ${{ needs.scope.result != 'success' || needs.scope.outputs.test_macos != 'false' }}
-          SHARDS_REQUIRED: ${{ needs.scope.result != 'success' || needs.scope.outputs.test_core == 'true' || needs.scope.outputs.test_cli == 'true' }}
         run: |
           set -euo pipefail
-          for check in "$MACOS_REQUIRED:$COORDINATION_RESULT" "$MACOS_REQUIRED:$MACOS_TERMINAL_RESULT" "$SHARDS_REQUIRED:$TERMINAL_RESULT" "$SHARDS_REQUIRED:$VENDOR_RESULT"; do
-            result=${check#*:}
-            if [ "${check%%:*}" = true ]; then
-              test "$result" = success
-            else
-              case "$result" in success|skipped) ;; *) exit 1 ;; esac
-            fi
+          test "$TERMINAL_RESULT" = success
+          test "$VENDOR_RESULT" = success
+          for result in "$COORDINATION_RESULT" "$MACOS_TERMINAL_RESULT"; do
+            [[ "$result" == success || ( "$MACOS_REQUIRED" == false && "$result" == skipped ) ]]
           done
 
   macos-hosted:
@@ -587,12 +603,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [core-runtime, core-services, integration]
+        # The integration name is protected even when no online tests apply.
+        lane: ${{ fromJSON((needs.scope.result != 'success' || needs.scope.outputs.online_core != 'false') && '["core-runtime","core-services","integration"]' || '["integration"]') }}
     env:
       RUN_TESTS: >-
         ${{ needs.scope.result != 'success' ||
-            (matrix.lane != 'integration' && needs.scope.outputs.online_core == 'true') ||
-            (matrix.lane == 'integration' && needs.scope.outputs.online_integration == 'true') }}
+            (matrix.lane != 'integration' && needs.scope.outputs.online_core != 'false') ||
+            (matrix.lane == 'integration' && needs.scope.outputs.online_integration != 'false') }}
       MATRIXONE_HOST: localhost
       MATRIXONE_PORT: "6001"
       MATRIXONE_USER: root
