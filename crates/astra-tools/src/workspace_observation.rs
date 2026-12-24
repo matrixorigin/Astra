@@ -1858,8 +1858,9 @@ struct CrossProcessKernelLock {
 }
 
 #[derive(Debug, Clone)]
-struct WorkspacePathIdentity {
+pub struct WorkspacePathIdentity {
     path: PathBuf,
+    created: Option<std::time::SystemTime>,
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
@@ -1877,25 +1878,27 @@ const FILE_TYPE_MASK: u32 = libc::S_IFMT as u32;
 
 impl WorkspacePathIdentity {
     fn capture(path: PathBuf) -> Option<Self> {
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            Some(Self {
-                path,
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                file_type: metadata.mode() & FILE_TYPE_MASK,
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = metadata;
-            Some(Self { path })
-        }
+        Self::try_capture(path).ok()
     }
 
-    fn is_unchanged(&self) -> bool {
+    /// Record an existing directory entry without opening it or following its final symlink.
+    pub fn try_capture(path: PathBuf) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::symlink_metadata(&path)?;
+        Ok(Self {
+            path,
+            created: metadata.created().ok(),
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+            #[cfg(unix)]
+            file_type: metadata.mode() & FILE_TYPE_MASK,
+        })
+    }
+
+    pub fn is_unchanged(&self) -> bool {
         let Ok(metadata) = fs::symlink_metadata(&self.path) else {
             return false;
         };
@@ -1903,6 +1906,13 @@ impl WorkspacePathIdentity {
     }
 
     fn matches_metadata(&self, metadata: &fs::Metadata) -> bool {
+        // A removed entry's inode can be reused before the next observation.
+        if self
+            .created
+            .is_some_and(|created| metadata.created().ok() != Some(created))
+        {
+            return false;
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;

@@ -888,13 +888,13 @@ struct FanoutTaskOutputProjection {
 }
 
 #[derive(Debug, Clone)]
-pub struct BgTaskOutputSearchSnapshot {
-    pub kind: String,
-    pub output: String,
-    pub matching_lines: u64,
-    pub truncated: bool,
-    pub status: BgTaskOutputStatus,
-    pub output_complete: Option<bool>,
+struct BgTaskOutputSearchSnapshot {
+    output: String,
+    matching_lines: u64,
+    truncated: bool,
+    status: BgTaskOutputStatus,
+    output_complete: Option<bool>,
+    warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -940,25 +940,6 @@ async fn request_background_task_output_snapshot(
     Err(format_background_task_error(
         &BackgroundTaskError::not_found(task_id),
     ))
-}
-
-async fn request_background_task_output_search(
-    executor: &ToolExecutor,
-    task_id: &str,
-    pattern: &str,
-    context_lines: usize,
-    max_bytes: usize,
-) -> Result<BgTaskOutputSearchSnapshot, String> {
-    let mut tasks = executor.background_tasks.clone();
-    crate::tui::bg_task_proxy::background_task_output_search_snapshot(
-        &mut tasks,
-        task_id,
-        pattern,
-        context_lines,
-        max_bytes,
-    )
-    .await
-    .map_err(|error| format_background_task_error(&error))
 }
 
 async fn background_task_output_view(
@@ -1228,51 +1209,40 @@ fn format_background_task_output_search(
     context_lines: usize,
     snapshot: &BgTaskOutputSearchSnapshot,
 ) -> String {
-    let pattern = astra_text_utils::credential_redaction::redact_credentials_for_display(pattern).0;
-    let kind = snapshot.kind.trim();
-    let kind = if kind.is_empty() { "shell" } else { kind };
-    let status_label = match snapshot.status.as_str() {
-        "pending" => "pending",
-        "running" => "still running",
-        "waiting_for_input" => "needs input",
-        "completed" => "completed",
-        "failed" => "failed",
-        "cancelled" => "stopped",
-        other => other,
-    };
-    let truncation = if snapshot.truncated {
-        " · result_truncated true"
-    } else {
-        ""
-    };
-    let incomplete = if snapshot.output_complete == Some(false) {
-        " · output_complete false (search covers captured output only)"
-    } else {
-        ""
-    };
-    let header = format!(
-        "Search {kind} output {task_id}\npattern {pattern:?} · {} matching {} · context_lines {context_lines} · terminal {} · {status_label}{truncation}{incomplete}",
-        snapshot.matching_lines,
-        if snapshot.matching_lines == 1 {
-            "line"
-        } else {
-            "lines"
-        },
-        snapshot.status.is_terminal(),
-    );
-    let evidence_contract = "\nRetained output may expire.";
-    if snapshot.output.is_empty() {
-        let detail = if snapshot.matching_lines == 0 {
-            "No matching output lines for this literal."
-        } else {
-            "The match did not fit. Increase max_bytes to read it."
-        };
-        return format!("{header}\n{detail}{evidence_contract}");
+    // Keep matches in the same output field as ordinary reads so terminal
+    // execution facts and bounded previews follow the same delivery path.
+    let mut result = json!({
+        "ok": true,
+        "task_id": task_id,
+        "kind": "shell",
+        "status": snapshot.status.as_str(),
+        "terminal": snapshot.status.is_terminal(),
+        "pattern": pattern,
+        "context_lines": context_lines,
+        "matching_lines": snapshot.matching_lines,
+        "truncated": snapshot.truncated,
+        "output": snapshot.output,
+    });
+    if let Some(complete) = snapshot.output_complete {
+        result["output_complete"] = json!(complete);
     }
-    format!(
-        "{header}\nMatched output:\n{}{evidence_contract}",
-        snapshot.output.trim_end_matches('\n')
-    )
+    if !snapshot.status.is_terminal() {
+        result["output_note"] = json!(
+            "Live search covers only the latest bounded output. Use block=true without pattern to wait for completion."
+        );
+    } else if snapshot.status == BgTaskOutputStatus::Unavailable {
+        result["output_note"] =
+            json!("Only retained output is searchable. The execution outcome is unknown.");
+    } else if snapshot.output_complete == Some(false) {
+        result["output_note"] = json!("Search covers only the retained part of the output.");
+    }
+    if let Some(warning) = &snapshot.warning {
+        result["search_warning"] = json!(warning);
+    }
+    if snapshot.matching_lines > 0 && snapshot.output.is_empty() {
+        result["window_notice"] = json!("The match did not fit. Increase max_bytes.");
+    }
+    result.to_string()
 }
 
 /// A released or expired wait must not start another read. Only a live
@@ -1287,7 +1257,7 @@ fn format_unsampled_task_wait(
     let fields = tool_result_fields.get_or_insert_default();
     fields.insert("wait_result".into(), json!(reason));
     let notice = if reason == "released" {
-        "Observation released without a snapshot. The task was not stopped. Use task_output without block to inspect its current state."
+        "Observation released without a snapshot. The task was not stopped. Use task_output with block=false to inspect its current state."
     } else {
         "Observation deadline reached without a snapshot. The task was not stopped. Use block=true to continue waiting if needed."
     };
@@ -1381,10 +1351,11 @@ fn background_task_output_search_result_fields(
         "background_task_observation".to_string(),
         serde_json::json!({
             "task_id": task_id,
-            "task_kind": snapshot.kind,
+            "task_kind": "shell",
             "status": snapshot.status.as_str(),
             "terminal": snapshot.status.is_terminal(),
             "mode": "diagnostic",
+            "search_warning": snapshot.warning,
             "pattern": pattern,
             "matching_lines": snapshot.matching_lines,
             "truncated": snapshot.truncated,
@@ -3609,7 +3580,7 @@ impl ToolExecutor {
             Err(error) => return format_background_task_argument_error(error),
             Ok(None) => return format_background_task_argument_error("task_id is required"),
         };
-        let block = args.get("block").and_then(Value::as_bool).unwrap_or(false);
+        let block = astra_tools::tool_engine::task_output_waits(args);
         let wake_on_output = args
             .get("wake_on_output")
             .and_then(Value::as_bool)
@@ -3665,7 +3636,6 @@ impl ToolExecutor {
             BgTaskOutputReadMode::Current
         };
         let max_bytes = astra_tools::tool_engine::task_output_window_bytes(args);
-        let timeout_ms = astra_tools::tool_engine::task_output_timeout_ms(args);
         let context_lines = args
             .get("context_lines")
             .and_then(Value::as_u64)
@@ -3675,9 +3645,10 @@ impl ToolExecutor {
         // Match task_input and task_stop: a retained shell handle is authoritative.
         // A caller-chosen fanout name must not shadow it or force journal replay.
         let shell = self.background_tasks.get(&task_id);
-        let timeout = Duration::from_millis(timeout_ms);
-        let deadline =
-            observation_deadline.unwrap_or_else(|| tokio::time::Instant::now() + timeout);
+        let deadline = observation_deadline.unwrap_or_else(|| {
+            tokio::time::Instant::now()
+                + Duration::from_millis(astra_tools::tool_engine::task_output_timeout_ms(args))
+        });
         let mut wait = block.then(|| {
             self.foreground_wait_control
                 .begin_wait_from(foreground_wait_epoch)
@@ -3685,12 +3656,14 @@ impl ToolExecutor {
         if shell.is_none() && pattern.is_none() {
             // Resolving a journal alias can queue behind another reader. It is
             // part of the same observation as waiting for a live child.
+            let wait_for_group = block && !wake_on_output && requested_offset.is_none();
             let resolve = async {
                 let projection = self
                     .fanout_group_task_output_snapshot(
                         &task_id,
                         requested_offset.unwrap_or(0),
                         max_bytes,
+                        wait_for_group,
                     )
                     .await?;
                 if wake_on_output {
@@ -3735,6 +3708,7 @@ impl ToolExecutor {
                         &task_id,
                         requested_offset.unwrap_or(0),
                         read_mode,
+                        wait_for_group,
                         tool_result_fields,
                     );
                 }
@@ -3755,15 +3729,10 @@ impl ToolExecutor {
         }
 
         if let Some(pattern) = pattern {
-            return match request_background_task_output_search(
-                bg_commands,
-                &task_id,
-                pattern,
-                context_lines,
-                max_bytes,
-            )
-            .await
-            {
+            let Some(shell) = shell else {
+                return format_background_task_error(&BackgroundTaskError::not_found(&task_id));
+            };
+            return match shell.search_output(pattern, context_lines, max_bytes).await {
                 Ok(snapshot) => {
                     *tool_result_fields = Some(background_task_output_search_result_fields(
                         &task_id, pattern, &snapshot,
@@ -3775,7 +3744,7 @@ impl ToolExecutor {
                         &snapshot,
                     )
                 }
-                Err(error) => error,
+                Err(error) => format_background_task_error(&error),
             };
         }
         let Some(mut interrupted) = wait else {
@@ -3983,6 +3952,7 @@ impl ToolExecutor {
         task_id: &str,
         offset: u64,
         read_mode: BgTaskOutputReadMode,
+        block: bool,
         tool_result_fields: &mut Option<serde_json::Map<String, Value>>,
     ) -> String {
         // Journal evidence has no producer revision or live wake contract.
@@ -3991,14 +3961,28 @@ impl ToolExecutor {
         } else {
             BgTaskOutputReadMode::Historical
         };
-        let mut fields = background_task_output_result_fields(
-            &projection.group_id,
-            &projection.snapshot,
-            read_mode,
-            false,
-        );
+        let waiting = block && projection.live_revision.is_some();
+        let id = &projection.group_id;
+        let snapshot = &projection.snapshot;
+        let output = if waiting {
+            format_background_task_wait(
+                id,
+                offset,
+                snapshot,
+                read_mode,
+                "terminal",
+                tool_result_fields,
+            )
+        } else {
+            *tool_result_fields = Some(background_task_output_result_fields(
+                id, snapshot, read_mode, false,
+            ));
+            format_background_task_output(id, offset, snapshot, read_mode).to_string()
+        };
+        let fields = tool_result_fields.get_or_insert_default();
         if let Some(revision) = projection.live_revision {
             let observation_mode = match read_mode {
+                BgTaskOutputReadMode::Current if waiting => WorkUnitObservationMode::Wait,
                 BgTaskOutputReadMode::Current => WorkUnitObservationMode::Current,
                 BgTaskOutputReadMode::Historical => WorkUnitObservationMode::Historical,
             };
@@ -4011,20 +3995,10 @@ impl ToolExecutor {
             )
             .expect("fanout task projections have canonical identities and revisions")
             .with_wake_policy(WorkUnitWakePolicy::OnAttentionOrTerminal);
-            observation.insert_into(&mut fields);
+            observation.insert_into(fields);
         }
-        fields.insert(
-            "requested_task_output_id".to_string(),
-            Value::String(task_id.to_string()),
-        );
-        *tool_result_fields = Some(fields);
-        format_background_task_output(
-            &projection.group_id,
-            offset,
-            &projection.snapshot,
-            read_mode,
-        )
-        .to_string()
+        fields.insert("requested_task_output_id".into(), json!(task_id));
+        output
     }
 
     async fn fanout_group_task_output_snapshot(
@@ -4032,53 +4006,27 @@ impl ToolExecutor {
         task_id: &str,
         offset: u64,
         max_bytes: usize,
+        wait: bool,
     ) -> Result<Option<FanoutTaskOutputProjection>, String> {
         let group = if let Some(ctx) = &self.spawn_context {
-            // A rejected identity is not permission to search the journal.
-            match ctx
-                .spawner
-                .resolve_session_fanout_result(&ctx.fanout_admission, task_id)
-                .await
+            // Only a genuine miss may fall through to historical evidence.
+            let group = ctx.spawner.observe_fanout_task(&ctx.fanout_admission, task_id, wait)
+                .await.map_err(|reason| {
+                    astra_turn_core::orchestration::agent_result_wire::render_agent_tool_error_with_kind(
+                        None, reason, Some(astra_core::ErrorKind::ContractViolation),
+                    )
+                })?;
+            if group.is_none()
+                && ctx
+                    .spawner
+                    .child_status_snapshot(&ctx.agent_id)
+                    .await
+                    .iter()
+                    .any(|state| state.agent_id == task_id)
             {
-                Err(reason) => {
-                    return Err(astra_turn_core::orchestration::agent_result_wire::render_agent_tool_error_with_kind(
-                        None,
-                        reason,
-                        Some(astra_core::ErrorKind::ContractViolation),
-                    ));
-                }
-                Ok(Some((_, group))) => Some(group),
-                Ok(None) => {
-                    let mut aliases =
-                        ctx.spawner
-                            .list_fanout_groups()
-                            .await
-                            .into_iter()
-                            .filter(|group| {
-                                group.slots.iter().any(|slot| {
-                                    slot.agent_id.as_deref() == Some(task_id)
-                                        || slot.run_id.as_deref() == Some(task_id)
-                                })
-                            });
-                    let group = aliases.next();
-                    if aliases.next().is_some() {
-                        return Ok(None);
-                    }
-                    // Live group aliases win, but an ordinary direct child is
-                    // authoritative over historical aliases and needs no I/O.
-                    if group.is_none()
-                        && ctx
-                            .spawner
-                            .child_status_snapshot(&ctx.agent_id)
-                            .await
-                            .iter()
-                            .any(|state| state.agent_id == task_id)
-                    {
-                        return Ok(None);
-                    }
-                    group
-                }
+                return Ok(None);
             }
+            group
         } else {
             None
         };
@@ -4907,6 +4855,7 @@ impl ToolExecutor {
                 .flatten()
                 .and_then(|id| self.background_tasks.get(id));
             let mut fields = None;
+            let mut wait_cap_ms = None;
             let output = match name {
                 "task_output" => {
                     let now = std::time::Instant::now();
@@ -4928,6 +4877,14 @@ impl ToolExecutor {
                     }
                     let timeout_ms = astra_tools::tool_engine::task_output_timeout_ms(args)
                         .min(invocation.command_timeout_cap_ms.unwrap_or(u64::MAX));
+                    if args
+                        .get("timeout_ms")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|n| n > timeout_ms)
+                        && astra_tools::tool_engine::task_output_waits(args)
+                    {
+                        wait_cap_ms = Some(timeout_ms);
+                    }
                     let requested_deadline = now + std::time::Duration::from_millis(timeout_ms);
                     let deadline = tokio::time::Instant::from_std(
                         invocation
@@ -4967,6 +4924,9 @@ impl ToolExecutor {
                             fields.insert("stage".into(), json!("observation"));
                             fields.insert("side_effects_maybe".into(), json!(false));
                             fields.insert("retryable".into(), json!(true));
+                            if let Some(cap) = wait_cap_ms {
+                                fields.insert("timeout_cap_ms".into(), json!(cap));
+                            }
                             if let Some(id) = task_id.as_deref() {
                                 fields.insert("task_id".into(), json!(id));
                             }
@@ -4985,71 +4945,61 @@ impl ToolExecutor {
                     Value::Object(object) => Some(object),
                     _ => None,
                 });
-            if let Some(fields) = fields {
+            if let Some(mut fields) = fields {
                 if let Some(result) = snapshot.as_mut()
-                    && let Some(wait_result) = fields.get("wait_result")
+                    && fields.contains_key("wait_result")
+                    && let Some(cap) = wait_cap_ms
                 {
-                    result.insert("wait_result".into(), wait_result.clone());
+                    result.insert("timeout_cap_ms".into(), json!(cap));
+                    fields.insert("timeout_cap_ms".into(), json!(cap));
                 }
                 outcome
                     .tool_result_fields
                     .get_or_insert_default()
                     .extend(fields);
             }
-            let read_failed = snapshot.as_ref().is_some_and(|result| {
-                matches!(
-                    result.get("status").and_then(Value::as_str),
-                    Some("output_missing" | "output_unavailable")
-                )
-            });
+            let observed = snapshot
+                .as_ref()
+                .and_then(|result| result.get("status"))
+                .and_then(Value::as_str);
+            let read_failed = matches!(observed, Some("output_missing" | "output_unavailable"));
+            // A sampled observation stands on its own, even if its owner
+            // finishes or is evicted before the optional enrichment below.
+            if name == "task_output" && !outcome.is_error {
+                let class = match observed.and_then(WorkUnitStatus::parse) {
+                    Some(WorkUnitStatus::Running | WorkUnitStatus::Stopping) => Some("running"),
+                    Some(WorkUnitStatus::Completed) => None,
+                    _ => Some("inconclusive"),
+                };
+                if let Some(class) = class {
+                    outcome
+                        .tool_result_fields
+                        .get_or_insert_default()
+                        .insert("result_class".into(), json!(class));
+                }
+            }
             let include_preview = name != "task_output" || read_failed;
             if let Some(id) = task_id.as_deref()
                 && let Some((mut context, observation)) =
                     self.background_tasks.control_context(id, include_preview)
-                && (include_preview || {
-                    let observed = snapshot
-                        .as_ref()
-                        .and_then(|result| result.get("status"))
-                        .or_else(|| {
-                            outcome
-                                .tool_result_fields
-                                .as_ref()
-                                .and_then(|fields| fields.get("background_task_observation"))
-                                .and_then(|observation| observation.get("status"))
-                        })
-                        .and_then(Value::as_str);
-                    let current = context.get("status").and_then(Value::as_str);
-                    observed.is_some()
-                        && (observed == current
-                            || (observed == Some("cancelled") && current == Some("killed")))
-                })
+                && (include_preview
+                    || observed.is_some_and(|status| {
+                        let current = context["status"].as_str();
+                        current == Some(status)
+                            || (status == "cancelled" && current == Some("killed"))
+                    }))
             {
-                if name == "task_output" {
-                    // Output read failures and lifecycle are independent. Prefer
-                    // the producer's typed status in both success and error paths.
+                if let Some(result) = snapshot.as_mut() {
+                    // Only join lifecycle facts to a matching snapshot. A read
+                    // failure reports the owner's status separately.
                     if let Some(observation) = observation.as_ref() {
                         context["status"] = json!(observation.status.as_str());
-                    } else if !read_failed
-                        && let Some(status) = snapshot
-                            .as_ref()
-                            .and_then(|value| value.get("status"))
-                            .or_else(|| {
-                                outcome
-                                    .tool_result_fields
-                                    .as_ref()
-                                    .and_then(|fields| fields.get("background_task_observation"))
-                                    .and_then(|observation| observation.get("status"))
-                            })
-                    {
+                    } else if !read_failed && let Some(status) = result.get("status") {
                         context["status"] = status.clone();
                     }
-                    let unknown = ["execution_fact", "outcome_certainty"].iter().any(|key| {
-                        context
-                            .get("execution")
-                            .and_then(|facts| facts.get(*key))
-                            .and_then(Value::as_str)
-                            == Some("unknown")
-                    });
+                    let unknown = astra_tools::execution_outcome::outcome_is_unknown(
+                        context.get("execution").and_then(Value::as_object),
+                    );
                     // Keep the original uncertainty in the structured task.
                     // Only a terminal result warrants a cleanup notification.
                     let show_cleanup_notice = context["status"] != "unavailable"
@@ -5058,52 +5008,53 @@ impl ToolExecutor {
                             .and_then(|facts| facts.get("cleanup_unconfirmed"))
                             .and_then(Value::as_bool)
                             == Some(true);
-                    if let Some(result) = snapshot.as_mut() {
-                        if read_failed {
-                            // The read error and the owner's current state are
-                            // distinct facts; neither replaces the other.
-                            if self.background_tasks.get(id).is_some_and(|task| {
-                                task.live_control
-                                    == background_tasks::BgTaskLiveControl::StaleHandle
-                                    && task.status().is_terminal()
-                            }) {
-                                context["restored_output_unavailable"] = json!(true);
-                                result.insert("output_notice".into(), json!("The original output is unavailable; only the retained task status and reason can be shown."));
-                            }
-                            result.insert("task".into(), context.clone());
+                    if !outcome.is_error
+                        && !read_failed
+                        && (unknown
+                            || show_cleanup_notice
+                            || context["execution"]["result_class"] == "inconclusive")
+                    {
+                        outcome
+                            .tool_result_fields
+                            .get_or_insert_default()
+                            .insert("result_class".into(), json!("inconclusive"));
+                    }
+                    if read_failed {
+                        // The read error and the owner's current state are
+                        // distinct facts; neither replaces the other.
+                        if self.background_tasks.get(id).is_some_and(|task| {
+                            task.live_control == background_tasks::BgTaskLiveControl::StaleHandle
+                                && task.status().is_terminal()
+                        }) {
+                            context["restored_output_unavailable"] = json!(true);
+                            result.insert("output_notice".into(), json!("The original output is unavailable; only the retained task status and reason can be shown."));
                         }
-                        if let Some(controls) = context.get("controls") {
-                            result.insert("controls".into(), controls.clone());
-                        }
-                        if let Some(execution) =
-                            context.get("execution").filter(|value| !value.is_null())
-                        {
-                            if execution["error_kind"] == "tool_timeout" {
-                                result.insert(
-                                    "diagnosis".into(),
-                                    json!(
-                                        "The command timed out. Captured output may be incomplete."
-                                    ),
-                                );
-                            }
-                            result.insert("execution".into(), execution.clone());
-                        }
-                        if unknown {
-                            result.insert("execution_notice".into(), json!("The execution outcome is unknown and may have side effects. Inspect the resulting state before deciding whether to retry."));
-                        }
-                        if show_cleanup_notice {
+                        result.insert("task".into(), context.clone());
+                    }
+                    if let Some(controls) = context.get("controls") {
+                        result.insert("controls".into(), controls.clone());
+                    }
+                    if let Some(execution) =
+                        context.get("execution").filter(|value| !value.is_null())
+                    {
+                        if execution["error_kind"] == "tool_timeout" {
                             result.insert(
-                                "cleanup_notice".into(),
-                                json!("Process cleanup is unconfirmed."),
+                                "diagnosis".into(),
+                                json!("The command timed out. Captured output may be incomplete."),
                             );
                         }
-                    } else {
-                        if unknown {
-                            outcome.output.push_str("\nThe execution outcome is unknown and may have side effects. Inspect the resulting state before deciding whether to retry.");
-                        }
-                        if show_cleanup_notice {
-                            outcome.output.push_str("\nProcess cleanup is unconfirmed.");
-                        }
+                        result.insert("execution".into(), execution.clone());
+                    }
+                    if unknown {
+                        result.insert("execution_notice".into(), json!("The execution outcome is unknown and may have side effects. Inspect the resulting state before deciding whether to retry."));
+                    } else if context["execution"]["result_class"] == "inconclusive" {
+                        result.insert("execution_notice".into(), json!("Shell status alone cannot verify every step. Check the captured output before reporting success."));
+                    }
+                    if show_cleanup_notice {
+                        result.insert(
+                            "cleanup_notice".into(),
+                            json!("Process cleanup is unconfirmed."),
+                        );
                     }
                 }
                 let fields = outcome.tool_result_fields.get_or_insert_default();
@@ -5285,6 +5236,39 @@ impl ToolExecutor {
             && args.get("action").and_then(Value::as_str) == Some("exit")
             && (cfg!(target_os = "macos")
                 || args.get("exit_action").and_then(Value::as_str) != Some("remove"));
+        // Reject impossible removals under the transition guard, before either writer wait.
+        let removal = if name == "worktree"
+            && !keeping_worktree
+            && args["action"] == "exit"
+            && args["exit_action"] == "remove"
+        {
+            let Some(session) = self.get_worktree_session() else {
+                return EdgeToolRun::from_tool_result(
+                    astra_tools::ToolResult::error("Not in a worktree session".into())
+                        .with_execution_not_started(),
+                );
+            };
+            if let Err(reason) = session.removal_baseline() {
+                return EdgeToolRun::from_tool_result(
+                    astra_tools::ToolResult::error(reason.into()).with_execution_not_started(),
+                );
+            }
+            Some(session)
+        } else {
+            None
+        };
+        let edit_targets = if matches!(name, "write_file" | "str_replace" | "rollback_file_edits") {
+            match self.file_edit_targets(name, args, &execution_root) {
+                Ok(targets) => Some(targets),
+                Err(error) => {
+                    return EdgeToolRun::from_tool_result(
+                        error.into_tool_result().with_execution_not_started(),
+                    );
+                }
+            }
+        } else {
+            None
+        };
         let _workspace_mutation_lease = if name != "bash"
             && name != "run_script"
             && !keeping_worktree
@@ -5296,28 +5280,14 @@ impl ToolExecutor {
                 || targeted_observer)
             && !nested_run_script_callback
         {
-            // Worktree operations acquire checkout leases below. File
-            // rollback acquires its target scopes separately after admission.
-            let mut additional_roots = if matches!(name, "worktree" | "rollback_file_edits") {
+            // Worktree operations acquire checkout leases below.
+            let mut additional_roots = if name == "worktree" {
                 Vec::new()
             } else {
                 self.additional_workspace_paths()
             };
-            // A single-file operation only needs the extra roots containing
-            // its actual target. Opaque or multi-file operations retain the
-            // conservative all-root admission.
-            if matches!(
-                name,
-                "write_file" | "str_replace" | "multi_edit" | "delete_file"
-            ) && let Some(target) = args
-                .get("path")
-                .and_then(Value::as_str)
-                .and_then(|path| self.resolve_checked(path).ok())
-                .and_then(|path| self.bind_file_mutation_target(&path).ok())
-            {
-                additional_roots.retain(|root| {
-                    target.starts_with(root.canonicalize().unwrap_or_else(|_| root.clone()))
-                });
+            if let Some(targets) = &edit_targets {
+                additional_roots.retain(|root| targets.touches(root));
             }
             match self
                 .acquire_local_workspace_lease(
@@ -5353,15 +5323,42 @@ impl ToolExecutor {
         } else {
             None
         };
+        // Extra sandbox paths carry attribution only. Take the actual writer
+        // lease for other checkouts before publishing any part of an edit.
+        let mut edit_leases = Vec::new();
+        if let Some(targets) = &edit_targets {
+            use astra_tools::workspace_observation::{
+                acquire_workspace_mutation_lease_with_options,
+                acquire_workspace_mutation_lease_with_parent,
+            };
+            // Bound the whole batch, including reverse-order contention.
+            let limit = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            let deadline = invocation
+                .admission_deadline
+                .map_or(limit, |d| d.min(limit));
+            for root in targets.checkouts() {
+                let wait = deadline.saturating_duration_since(std::time::Instant::now());
+                let lease = if let Some(parent) = &_workspace_mutation_lease {
+                    acquire_workspace_mutation_lease_with_parent(root, parent, cancel_token, wait)
+                        .await
+                } else {
+                    // A script callback inherits only its outer writer's primary checkout.
+                    acquire_workspace_mutation_lease_with_options(root, cancel_token, wait).await
+                };
+                match lease {
+                    Ok(lease) => edit_leases.push(lease),
+                    Err(failure) => {
+                        return EdgeToolRun::from_tool_result(local_workspace_lease_failure(
+                            name, failure, root,
+                        ));
+                    }
+                }
+            }
+        }
         // Removing a linked checkout affects both the parent repository and
         // the checkout itself. An independent executor can own the latter,
         // so hold its existing cross-process lease until removal completes.
-        let _checkout_lease = if name == "worktree"
-            && !keeping_worktree
-            && args.get("action").and_then(Value::as_str) == Some("exit")
-            && args.get("exit_action").and_then(Value::as_str) == Some("remove")
-            && let Some(session) = self.get_worktree_session()
-        {
+        let _checkout_lease = if let Some(session) = removal {
             let checkout_lease = if let Some(parent) = _workspace_mutation_lease.as_ref() {
                 astra_tools::workspace_observation::acquire_workspace_mutation_lease_with_parent(
                     &session.worktree_path,
@@ -5439,7 +5436,9 @@ impl ToolExecutor {
         };
         // Admission can wait for a prior command or a user's confirmation.
         // Recheck the selected checkout after that wait, before dispatch.
-        if (_workspace_mutation_lease.is_some() || _recursive_writer_epoch.is_some())
+        if (_workspace_mutation_lease.is_some()
+            || _recursive_writer_epoch.is_some()
+            || !edit_leases.is_empty())
             && let Some(error) = self.worktree_recovery_error(name, args)
         {
             return EdgeToolRun::from_tool_result(
@@ -5451,6 +5450,7 @@ impl ToolExecutor {
         // Redact after its poll returns so first-use regex setup does not run
         // inside the dispatch stack frame.
         let raw_output = Box::pin(self.execute_raw(
+            edit_targets.as_ref(),
             name,
             args,
             invocation,
@@ -5474,18 +5474,17 @@ impl ToolExecutor {
             is_error: source_is_error,
             sandbox_approval_scope,
         } = facts;
-        let coordination_integrity_valid = _workspace_mutation_lease.as_ref().is_none_or(
-            astra_tools::workspace_observation::WorkspaceObservationLease::coordination_integrity_valid,
-        ) && _recursive_writer_epoch
-            .as_ref()
-            .is_none_or(astra_tools::workspace_observation::WorkspaceWriterGuard::coordination_integrity_valid);
+        let writer_leases = || _workspace_mutation_lease.iter().chain(&edit_leases);
+        let coordination_integrity_valid = writer_leases()
+            .all(|lease| lease.coordination_integrity_valid())
+            && _recursive_writer_epoch
+                .as_ref()
+                .is_none_or(|writer| writer.coordination_integrity_valid());
         let receipt_authority_valid = coordination_integrity_valid
-            && _workspace_mutation_lease.as_ref().is_none_or(
-                astra_tools::workspace_observation::WorkspaceObservationLease::receipt_authority_valid,
-            )
-            && _recursive_writer_epoch.as_ref().is_none_or(
-                astra_tools::workspace_observation::WorkspaceWriterGuard::receipt_authority_valid,
-            );
+            && writer_leases().all(|lease| lease.receipt_authority_valid())
+            && _recursive_writer_epoch
+                .as_ref()
+                .is_none_or(|writer| writer.receipt_authority_valid());
         if nested_run_script_callback && let Some(fields) = tool_result_fields.as_mut() {
             fields.remove("workspace_mutation_applied");
             astra_tools::workspace_observation::discard_workspace_desired_state_convergence_marker(
@@ -5496,6 +5495,9 @@ impl ToolExecutor {
             fields.remove(astra_tools::workspace_observation::RECEIPT_FIELD);
         }
         if !coordination_integrity_valid {
+            for lease in &edit_leases {
+                lease.mark_unsettled();
+            }
             if let Some(lease) = &_workspace_mutation_lease {
                 lease.mark_unsettled();
             } else if let Some(writer) = &_recursive_writer_epoch {
@@ -5686,6 +5688,7 @@ impl ToolExecutor {
     #[allow(clippy::too_many_arguments)]
     async fn execute_raw(
         &self,
+        edit_targets: Option<&fs_tools::FileEditTargets>,
         name: &str,
         args: &Value,
         invocation: astra_tools::tool_engine::ToolInvocationMetadata<'_>,
@@ -5738,10 +5741,11 @@ impl ToolExecutor {
                     // delete=true routes to delete_file handler
                     let (output, applied, already_desired) =
                         if args.get("delete").and_then(Value::as_bool).unwrap_or(false) {
-                            let (output, applied) = self.delete_file_with_applied(args);
+                            let (output, applied) =
+                                self.delete_file_with_applied(edit_targets, args);
                             (output, applied, false)
                         } else {
-                            self.write_file_with_applied(args)
+                            self.write_file_with_applied(edit_targets, args)
                         };
                     let mut output = output;
                     if applied {
@@ -5801,9 +5805,9 @@ impl ToolExecutor {
                     // wrapper so both same-file and per-edit path batches
                     // share one contract.
                     if args.get("edits").and_then(Value::as_array).is_some() {
-                        facts.absorb_tool_result(self.str_replace_batch_result(&args))
+                        facts.absorb_tool_result(self.str_replace_batch_result(edit_targets, &args))
                     } else {
-                        let (result, applied) = self.str_replace_with_applied(&args);
+                        let (result, applied) = self.str_replace_with_applied(edit_targets, &args);
                         *source_is_error = Some(result.is_error);
                         *tool_result_fields = result.metadata;
                         if applied {
@@ -5881,7 +5885,17 @@ impl ToolExecutor {
                 | "rollback_session_state" => {
                     let result = match name {
                         "rollback_database_snapshots" => self.rollback_database_snapshots(args),
-                        "rollback_file_edits" => self.rollback_file_edits(args).await,
+                        "rollback_file_edits" => {
+                            let Some(targets) = edit_targets else {
+                                return facts.absorb_tool_result(
+                                    astra_tools::ToolResult::error(
+                                        "File rollback requires bound edit targets.".into(),
+                                    )
+                                    .with_execution_not_started(),
+                                );
+                            };
+                            self.rollback_file_edits(targets, args)
+                        }
                         _ => self.rollback_session_state(args).await,
                     };
                     if let Some(success) = serde_json::from_str::<Value>(&result)
@@ -7061,7 +7075,7 @@ pub(crate) mod tests {
 
     use super::{
         BgTaskOutputReadMode, BgTaskOutputSnapshot, BgTaskOutputStatus, ToolExecutor,
-        WorkUnitObservation, WorkUnitStatus, all_tool_schemas,
+        WorkUnitObservation, WorkUnitObservationMode, WorkUnitStatus, all_tool_schemas,
         background_task_output_result_fields, cli_tool_output_is_error,
         embedded_work_unit_observation, file_checkpoint_dir_for, format_background_task_error,
         format_background_task_output, format_background_task_stop_error,
@@ -8465,15 +8479,33 @@ pub(crate) mod tests {
             .collect::<String>();
         std::fs::write(root.path().join("evidence.txt"), content).unwrap();
         executor.set_budget_pressure(1.0);
-        let result = executor
-            .execute_with_metadata(
-                "grep",
-                &serde_json::json!({"pattern":"needle", "head_limit":0}),
-            )
-            .await;
-        assert!(!result.is_error, "{result:?}");
-        assert!(result.output.len() < 4000, "pressure budget ignored");
-        assert!(result.output.contains("truncated"));
+        let mut seen = Vec::new();
+        loop {
+            let result = executor
+                .execute_with_metadata(
+                    "grep",
+                    &serde_json::json!({"pattern":"needle", "head_limit":0,"offset":seen.len()}),
+                )
+                .await;
+            assert!(!result.is_error, "{result:?}");
+            let before = seen.len();
+            let mut bytes = 0;
+            for row in result.output.lines().take_while(|row| !row.is_empty()) {
+                bytes += row.len() + 1;
+                let (_, record) = row.split_once("needle:").unwrap();
+                seen.push(record.split(':').next().unwrap().parse::<usize>().unwrap());
+            }
+            assert!(bytes <= astra_core::runtime_limits::SEARCH_PAGE_BYTES / 4 + 1);
+            assert!(seen.len() > before && seen.len() <= 200);
+            let Some((_, next)) = result.output.split_once("Continue with offset=") else {
+                break;
+            };
+            assert_eq!(
+                next.split('.').next().unwrap().parse::<usize>().unwrap(),
+                seen.len()
+            );
+        }
+        assert_eq!(seen, (0..200).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -9086,7 +9118,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn task_output_projects_fanout_group_when_registry_does_not_answer() {
-        let spawner = test_spawner();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let spawner = gated_test_spawner(release.clone());
         let ctx = fanout_test_context(spawner.clone());
         let parent = ctx.fanout_admission.clone();
         let executor = test_executor().with_spawn_context(ctx);
@@ -9110,12 +9143,65 @@ pub(crate) mod tests {
         let completed_value: serde_json::Value = serde_json::from_str(&completed).unwrap();
         assert!(!completed.contains("fanout-test-secret-987654321"));
         assert_eq!(completed_value["status"], "started", "{completed}");
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            spawner.wait_for_direct_children(&parent),
-        )
-        .await
-        .expect("fanout children must settle before reading terminal output");
+        // A group and its child alias share the same owner and wait contract.
+        let group = spawner
+            .fanout_group_for_parent_run_and_id("run-parent", "review-fanout")
+            .await
+            .unwrap();
+        let child = group.slots[0].agent_id.as_deref().unwrap();
+        let snapshot = executor
+            .execute_with_metadata(
+                "task_output",
+                &json!({"task_id":child,"block":false,"timeout_ms":420000}),
+            )
+            .await;
+        let fields = snapshot.tool_result_fields.unwrap();
+        assert_eq!(fields["result_class"], "running");
+        assert!(fields.get("wait_result").is_none());
+        assert!(fields.get("timeout_cap_ms").is_none());
+        assert!(!snapshot.output.contains("timeout_cap_ms"));
+
+        let timeout = executor
+            .execute_with_metadata(
+                "task_output",
+                &json!({"task_id":"review-fanout","timeout_ms":20}),
+            )
+            .await;
+        let fields = timeout.tool_result_fields.unwrap();
+        assert_eq!(fields["wait_result"], "timeout");
+        assert_eq!(fields["result_class"], "inconclusive");
+        assert!(parent.has_pending_direct_children());
+
+        let args = json!({"task_id":child, "block":true, "timeout_ms":420000});
+        let wait = executor.execute_with_metadata("task_output", &args);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        assert!(executor.foreground_wait_control.release());
+        let released = wait.await;
+        let body: Value = serde_json::from_str(&released.output).unwrap();
+        assert_eq!(body["timeout_cap_ms"], 300000);
+        assert_eq!(
+            released.tool_result_fields.unwrap()["wait_result"],
+            "released"
+        );
+        let wait = executor.execute_with_metadata("task_output", &args);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(wait.as_mut()).is_pending());
+        release.add_permits(1);
+        let settled = wait.await;
+        assert!(!settled.is_error, "{settled:?}");
+        let body: Value = serde_json::from_str(&settled.output).unwrap();
+        assert_eq!(body["timeout_cap_ms"], 300000);
+        let fields = settled.tool_result_fields.unwrap();
+        assert_eq!(fields["timeout_cap_ms"], 300000);
+        assert_eq!(fields["wait_result"], "terminal");
+        let observation = WorkUnitObservation::from_fields(&fields).unwrap();
+        assert_eq!(observation.status, WorkUnitStatus::Completed);
+        assert_eq!(observation.mode, WorkUnitObservationMode::Wait);
+        assert!(
+            parent.has_pending_direct_children(),
+            "a status wait cannot collect results"
+        );
         let group = spawner
             .fanout_group_for_parent_run_and_id("run-parent", "review-fanout")
             .await
@@ -11143,9 +11229,12 @@ pub(crate) mod tests {
         let (work, executor) = temp_executor();
         let executor = executor.with_active_session_id("private-file-edits");
         let path = executor.effective_project_root().join("result.txt");
-        let (_, applied, _) = executor.write_file_with_applied(&serde_json::json!({
-            "path": "result.txt", "content": "18\n"
-        }));
+        let (_, applied, _) = executor.write_file_with_applied(
+            None,
+            &serde_json::json!({
+                "path": "result.txt", "content": "18\n"
+            }),
+        );
         assert!(applied);
         assert_eq!(std::fs::read(&path).unwrap(), b"18\n");
         {
@@ -11164,9 +11253,12 @@ pub(crate) mod tests {
 
         std::fs::write(&path, b"private preimage\n").unwrap();
         executor.read_file(&serde_json::json!({"path": "result.txt"}));
-        let (_, applied, _) = executor.write_file_with_applied(&serde_json::json!({
-            "path": "result.txt", "content": "private replacement\n"
-        }));
+        let (_, applied, _) = executor.write_file_with_applied(
+            None,
+            &serde_json::json!({
+                "path": "result.txt", "content": "private replacement\n"
+            }),
+        );
         assert!(applied);
         {
             let journal = executor.file_journal.lock_recover();
@@ -11182,9 +11274,12 @@ pub(crate) mod tests {
 
         unsafe { crate::test_utils::set_var_serial("ASTRA_JOURNAL_CONTENT_REDACT", "0") };
         let executor = ToolExecutor::new(work.path()).with_active_session_id("normal-file-edits");
-        let (_, applied, _) = executor.write_file_with_applied(&serde_json::json!({
-            "path": "normal.txt", "content": "normal content\n"
-        }));
+        let (_, applied, _) = executor.write_file_with_applied(
+            None,
+            &serde_json::json!({
+                "path": "normal.txt", "content": "normal content\n"
+            }),
+        );
         assert!(applied);
         let stored = checkpoints
             .path()
@@ -11231,9 +11326,12 @@ pub(crate) mod tests {
                         .with_shared_file_journal(shared.clone())
                 };
                 assert!(shared.lock_recover().persist_dir().is_none());
-                let (_, applied, _) = executor.write_file_with_applied(&serde_json::json!({
-                    "path": "private.txt", "content": "private content\n"
-                }));
+                let (_, applied, _) = executor.write_file_with_applied(
+                    None,
+                    &serde_json::json!({
+                        "path": "private.txt", "content": "private content\n"
+                    }),
+                );
                 assert!(applied);
                 let journal = shared.lock_recover();
                 assert_eq!(journal.len(), usize::from(prebound) + 1);

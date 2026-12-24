@@ -1277,6 +1277,8 @@ impl BackgroundTaskRegistry {
                     "side_effects_maybe",
                     "disposition",
                     "exit_code",
+                    "timed_out",
+                    "cancelled",
                     "exit_semantics",
                     "result_class",
                     "error_kind",
@@ -1744,87 +1746,77 @@ impl BackgroundTaskRegistry {
         .await
         .map_err(|_| BackgroundTaskError::output_unavailable(&task_id, "local output unavailable"))
     }
+}
 
-    pub async fn search_combined_output_async(
-        &mut self,
-        id: &str,
+impl BackgroundTaskHandle {
+    /// Sample the scope and search the same pinned capture. An observation
+    /// that started live cannot certify the entire log if the task exits.
+    pub(super) async fn search_output(
+        &self,
         pattern: &str,
         context_lines: usize,
         max_bytes: usize,
-    ) -> Result<(String, u64, bool), BackgroundTaskError> {
-        self.drain_join_set();
-        let handle = self
-            .get(id)
-            .ok_or_else(|| BackgroundTaskError::not_found(id))?;
-        if handle.stdout_path.as_os_str().is_empty() || handle.stderr_path.as_os_str().is_empty() {
+    ) -> Result<super::BgTaskOutputSearchSnapshot, BackgroundTaskError> {
+        let id = &self.id;
+        if self.stdout_path.as_os_str().is_empty() || self.stderr_path.as_os_str().is_empty() {
             return Err(BackgroundTaskError::output_unavailable(
                 id,
                 "Private task output is no longer retained.",
             ));
         }
-        let settled = handle.output_tail_safe_for_display();
-        let capture_pin = handle.capture.clone();
-        let task_id = id.to_owned();
-        let pattern = pattern.to_owned();
-        let live_capture = (!handle.status().is_terminal())
-            .then(|| handle.capture.clone())
-            .flatten();
-        let stdout_source = OutputSource::new(&handle, CaptureStream::Stdout);
-        let stderr_source = OutputSource::new(&handle, CaptureStream::Stderr);
-        // Bound projection lifetimes as well as the search itself: waiters
-        // must not each pin a large cache entry while queued for search.
+        // Bound projection lifetimes as well as the search itself.
         let permit = OUTPUT_SEARCH_SLOTS
             .acquire()
             .await
             .expect("output search slots remain open");
-        if let Some(capture) = live_capture {
-            let projection = handle
+        let status = self.work_unit_status();
+        let pattern = pattern.to_owned();
+        let search = move |stdout: Option<&SafeOutputProjection>,
+                           stderr: Option<&SafeOutputProjection>,
+                           check: &dyn Fn() -> Result<(), String>| {
+            let _permit = permit;
+            search_projections(stdout, stderr, &pattern, context_lines, max_bytes, check)
+        };
+        let mut warning = None;
+        let result = if !status.is_terminal()
+            && let Some(capture) = &self.capture
+        {
+            let projection = self
                 .reads
                 .live_projection(capture.live_view())
                 .await
                 .map_err(|detail| BackgroundTaskError::output_unavailable(id, detail))?;
-            return blocking_output_read(move |check| {
-                let _permit = permit;
-                let note = "[Live search covers only the latest bounded output; earlier or incomplete content may be omitted.]\n".to_string();
-                let budget = max_bytes.checked_sub(note.len()).ok_or_else(|| {
-                    BackgroundTaskError::output_unavailable(&task_id, "max_bytes is too small to report a live search; increase it and search again")
-                })?;
-                let (output, matching, _) = search_projections(Some(&projection.stdout), Some(&projection.stderr), &pattern, context_lines, budget, check)
-                    .map_err(|detail| BackgroundTaskError::output_unavailable(&task_id, detail))?;
-                Ok((format!("{note}{output}"), matching, true))
-            }).await.map_err(|error| BackgroundTaskError::output_unavailable(id, error.to_string()))?;
-        }
-        let (stdout, stderr) = tokio::join!(
-            safe_projection_async(&stdout_source, settled),
-            safe_projection_async(&stderr_source, settled)
-        );
-        drop(capture_pin);
-        let (stdout, stderr, warning) = separate_stream_results(stdout, stderr)
+            blocking_output_read(move |check| {
+                search(Some(&projection.stdout), Some(&projection.stderr), check)
+            })
+            .await
+        } else {
+            let settled = self.output_tail_safe_for_display();
+            let stdout_source = OutputSource::new(self, CaptureStream::Stdout);
+            let stderr_source = OutputSource::new(self, CaptureStream::Stderr);
+            let (stdout, stderr) = tokio::join!(
+                safe_projection_async(&stdout_source, settled),
+                safe_projection_async(&stderr_source, settled)
+            );
+            let (stdout, stderr, missing) = separate_stream_results(stdout, stderr)
+                .map_err(|detail| BackgroundTaskError::output_unavailable(id, detail))?;
+            warning = missing;
+            blocking_output_read(move |check| search(stdout.as_deref(), stderr.as_deref(), check))
+                .await
+        };
+        let (output, matching_lines, truncated) = result
+            .map_err(|error| BackgroundTaskError::output_unavailable(id, error.to_string()))?
             .map_err(|detail| BackgroundTaskError::output_unavailable(id, detail))?;
-        blocking_output_read(move |check| {
-            let _permit = permit;
-            let warning = warning.map_or_else(String::new, |warning| {
-                format!("[{warning}; search results are incomplete]\n")
-            });
-            let budget = max_bytes.checked_sub(warning.len()).ok_or_else(|| {
-                BackgroundTaskError::output_unavailable(
-                    &task_id,
-                    "max_bytes is too small to report unavailable output; increase it and search again.",
-                )
-            })?;
-            let (output, matching, truncated) = search_projections(
-                stdout.as_deref(),
-                stderr.as_deref(),
-                &pattern,
-                context_lines,
-                budget,
-                check,
-            )
-            .map_err(|detail| BackgroundTaskError::output_unavailable(&task_id, detail))?;
-            Ok((format!("{warning}{output}"), matching, truncated))
+        Ok(super::BgTaskOutputSearchSnapshot {
+            output,
+            matching_lines,
+            truncated,
+            status,
+            warning,
+            output_complete: self
+                .output_complete()
+                .filter(|complete| !complete || status.is_terminal()),
         })
-        .await
-        .map_err(|error| BackgroundTaskError::output_unavailable(id, error.to_string()))?
     }
 }
 
@@ -4065,19 +4057,30 @@ mod tests {
         let tmp = crate::tests::test_temp_dir();
         let mut reg = BackgroundTaskRegistry::new(tmp.path().to_path_buf());
         let (mut handle, _dir) = test_handle_with_status(BgTaskStatus::Completed);
-        handle.id = "bg-shell-missing-output".to_string();
+        let id = "bg-shell-missing-output";
+        handle.id = id.to_string();
         reg.with_state(|state| state.tasks.insert(handle.id.clone(), handle));
 
         let err = reg
-            .get_combined_output_since_async("bg-shell-missing-output", 0, 1024)
+            .get_combined_output_since_async(id, 0, 1024)
             .await
             .expect_err("terminal task with missing stdout ref should be explicit");
 
         assert!(matches!(
             err,
             BackgroundTaskError::OutputArtifactMissing { task_id, .. }
-                if task_id == "bg-shell-missing-output"
+                if task_id == id
         ));
+
+        // A missing stream limits search scope but must not consume the
+        // other stream's match budget.
+        let task = reg.get(id).unwrap();
+        std::fs::write(&task.stderr_path, "one result\n").unwrap();
+        let search = task.search_output("result", 0, 48).await.unwrap();
+        assert_eq!(search.matching_lines, 1);
+        assert!(search.warning.as_deref().unwrap().contains("stdout"));
+        assert!(search.output.contains("one result"));
+        assert!(!search.truncated);
     }
 
     #[tokio::test]
@@ -4532,29 +4535,31 @@ mod tests {
         let executor =
             super::super::ToolExecutor::new(tmp.path()).with_background_tasks(registry.clone());
         let slots = SMALL_OUTPUT_READ_SLOTS.acquire_many(2).await.unwrap();
-        let outcome = executor
-            .execute_with_invocation_metadata_cancelable(
-                "task_output",
-                &json!({"task_id":task.id,"timeout_ms":5}),
-                astra_tools::tool_engine::ToolInvocationMetadata::default(),
-                None,
-            )
-            .await;
+        for args in [
+            json!({"task_id":task.id,"block":false,"timeout_ms":5}),
+            json!({"task_id":task.id,"timeout_ms":5}),
+        ] {
+            let outcome = executor
+                .execute_with_invocation_metadata_cancelable(
+                    "task_output",
+                    &args,
+                    astra_tools::tool_engine::ToolInvocationMetadata::default(),
+                    None,
+                )
+                .await;
+            let fields = outcome.tool_result_fields.as_ref().unwrap();
+            if outcome.is_error {
+                assert_eq!(fields["error_kind"], "tool_timeout");
+                assert_eq!(fields["stage"], "observation");
+            } else {
+                assert!(args.get("block").is_none(), "{outcome:?}");
+                assert_eq!(fields["wait_result"], "timeout");
+                assert_eq!(fields["result_class"], "inconclusive");
+            }
+            assert!(!fields.contains_key("task"));
+            executor.acknowledge_delivered_task_result("task_output", Some(fields));
+        }
         drop(slots);
-        assert!(
-            outcome.is_error && outcome.output.contains("observation timed out"),
-            "{outcome:?}"
-        );
-        assert!(
-            outcome
-                .tool_result_fields
-                .as_ref()
-                .unwrap()
-                .get("task")
-                .is_none()
-        );
-        executor
-            .acknowledge_delivered_task_result("task_output", outcome.tool_result_fields.as_ref());
         assert_eq!(
             registry
                 .kill_all_and_wait(Duration::from_secs(1))
@@ -4645,7 +4650,9 @@ mod tests {
         let result: Value = serde_json::from_str(&outcome.output).unwrap();
         assert!(!result["terminal"].as_bool().unwrap());
         assert!(result.get("execution").is_none(), "{result}");
-        assert!(outcome.tool_result_fields.unwrap().get("task").is_none());
+        let fields = outcome.tool_result_fields.unwrap();
+        assert!(fields.get("task").is_none());
+        assert_eq!(fields["result_class"], "running");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -7158,12 +7165,12 @@ mod concurrency_tests {
         );
         let search = tokio::time::timeout(
             Duration::from_secs(1),
-            registry.search_combined_output_async(&id, "short", 0, 1024),
+            registry.get(&id).unwrap().search_output("short", 0, 1024),
         )
         .await
         .expect("cached search must not queue behind cold scans")
         .unwrap();
-        assert_eq!(search.1, 1);
+        assert_eq!(search.matching_lines, 1);
 
         let (mut cold, _fixture) = super::tests::test_handle_with_status(BgTaskStatus::Completed);
         cold.id = "cold-small".into();
@@ -7232,7 +7239,10 @@ mod concurrency_tests {
             super::super::ToolExecutor::new(temp.path()).with_background_tasks(registry.clone());
         let permits = SMALL_OUTPUT_READ_SLOTS.acquire_many(2).await.unwrap();
         let result = executor
-            .execute_with_metadata("task_output", &json!({"task_id":id,"timeout_ms":25}))
+            .execute_with_metadata(
+                "task_output",
+                &json!({"task_id":id,"block":false,"timeout_ms":25}),
+            )
             .await;
         assert!(result.is_error, "{result:?}");
         let fields = result.tool_result_fields.unwrap();

@@ -94,6 +94,21 @@ pub fn task_output_window_bytes(args: &Value) -> usize {
         .clamp(1, 65_536) as usize
 }
 
+/// An explicit mode wins. A timeout alone requests a bounded wait, except
+/// for search and historical reads which always address a snapshot.
+#[must_use]
+pub fn task_output_waits(args: &Value) -> bool {
+    args.get("block")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| {
+            args.get("timeout_ms")
+                .and_then(Value::as_u64)
+                .is_some_and(|ms| ms > 0)
+                && args.get("pattern").is_none()
+                && args.get("offset").is_none()
+        })
+}
+
 /// Millisecond wait contract shared by task_output admission and execution.
 #[must_use]
 pub fn task_output_timeout_ms(args: &Value) -> u64 {

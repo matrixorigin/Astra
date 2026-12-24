@@ -24,6 +24,7 @@ pub const AGENT_SPAWN_FIELDS: &[&str] = &[
     "action",
     "description",
     "prompt",
+    "attach_result",
     "agent_type",
     "requested_model_policy",
     "reasoning",

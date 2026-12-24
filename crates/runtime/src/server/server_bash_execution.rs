@@ -415,6 +415,13 @@ pub(crate) fn tool_result_from_server_bash_output(
     result = result.with_result_class(result_class);
     if let Some(exit_code) = output.exit_code {
         result = result.with_exit_code(exit_code);
+        if !output.cancelled && !output.timed_out {
+            astra_tools::exit_semantics::insert_stderr_diagnostic(
+                result.metadata.get_or_insert_default(),
+                &output.stderr,
+                &result.output,
+            );
+        }
     }
     if descendants_terminated {
         let metadata = result.metadata.get_or_insert_with(serde_json::Map::new);
@@ -1101,8 +1108,8 @@ mod tests {
     #[test]
     fn bash_command_failure_preserves_typed_recovery_evidence() {
         let output = IsolatedOutput {
-            stdout: "partial output\n".into(),
-            stderr: String::new(),
+            stdout: "partial output\nstderr:\nmisleading".into(),
+            stderr: "invalid argument".into(),
             exit_code: Some(2),
             timed_out: false,
             cancelled: false,
@@ -1118,6 +1125,7 @@ mod tests {
         let result = tool_result_from_server_bash_output(output, 0.2);
         assert!(result.is_error, "{result:?}");
         let metadata = result.metadata.expect("command failure metadata");
+        assert_eq!(metadata["stderr_diagnostic"], "invalid argument");
         assert_eq!(metadata["error_kind"], "unknown");
         assert_eq!(metadata["recovery_evidence"]["cause"], "command_failed");
         assert_eq!(metadata["exit_semantics"], "execution_error");

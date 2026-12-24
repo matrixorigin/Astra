@@ -465,7 +465,7 @@ impl ToolExecutor {
         // The command and optional presentation share one foreground wait.
         let release = async {
             if let Some(wait) = foreground.as_mut() {
-                wait.released().await;
+                wait.shell_released().await;
             } else {
                 std::future::pending().await
             }
@@ -546,6 +546,7 @@ impl ToolExecutor {
                 cancel_on_drop.cancel = None;
                 let mut fields = serde_json::Map::new();
                 fields.insert("bash_detached".into(), json!(true));
+                fields.insert("result_class".into(), json!("running"));
                 fields.insert("background_task_id".into(), json!(&task.id));
                 fields.insert("task_id".into(), json!(&task.id));
                 if let Some(context) = registry.model_context(&task.id) {

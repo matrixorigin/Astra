@@ -1,3 +1,4 @@
+use crate::cli::permission_manager::ApprovalOrigin;
 use crate::cli::stream::streaming_md;
 use crate::cli::tool_result_status::{
     tool_result_status_icon, tool_result_status_is_failure, tool_result_status_is_skipped,
@@ -12,6 +13,7 @@ use astra_turn_core::orchestration::agent_result_wire::{
     AgentFanoutControlExecutionFact, AgentFanoutControlReceiptKind,
 };
 use astra_turn_core::orchestration_fanout_group::AgentFanoutSlotIdentity;
+use astra_turn_core::permission::audit::PersistTarget;
 use astra_turn_core::sse_stream_host::{
     EdgeApprovalResult, EdgeToolExecResult, NoopSseStreamHost, ScopedEdgeToolExecResult,
     SseEdgeWork, SseStreamHost, SseStreamObserver, ToolBatchRequest,
@@ -881,8 +883,7 @@ enum ApprovalMemoryAction {
     RecordAllowTurn,
     RecordAllowSession,
     RecordDenySession,
-    PersistProjectRule,
-    PersistUserRule,
+    Persist(PersistTarget),
 }
 
 fn approval_memory_action(
@@ -902,11 +903,11 @@ fn approval_memory_action(
         ApprovalResponse::AlwaysAllow => {
             let selected_scope = response.always_scope(always_scope).unwrap_or(always_scope);
             match selected_scope {
-                AllowScope::Project => ApprovalMemoryAction::PersistProjectRule,
+                AllowScope::Project => ApprovalMemoryAction::Persist(PersistTarget::Project),
                 AllowScope::RestOfSession => ApprovalMemoryAction::RecordAllowSession,
                 AllowScope::RestOfTurn => ApprovalMemoryAction::RecordAllowTurn,
                 AllowScope::OnceThisCall => ApprovalMemoryAction::None,
-                AllowScope::User => ApprovalMemoryAction::PersistUserRule,
+                AllowScope::User => ApprovalMemoryAction::Persist(PersistTarget::User),
             }
         }
         ApprovalResponse::Deny => ApprovalMemoryAction::None,
@@ -915,18 +916,16 @@ fn approval_memory_action(
 
 fn persist_scoped_allow_rule(
     pm: &mut crate::cli::permission_manager::PermissionManager,
-    target: astra_turn_core::permission::audit::PersistTarget,
+    target: PersistTarget,
     tool: &str,
     args: &Value,
-    match_target: Option<&astra_turn_core::permission::match_target::AllowMatchTarget>,
+    match_target: &astra_turn_core::permission::match_target::AllowMatchTarget,
     save_warning_tx: Option<&chat_stream::StreamEventTx>,
+    origin: ApprovalOrigin<'_>,
 ) {
-    let default_target =
-        astra_turn_core::permission::match_target::default_match_target(tool, args);
-    let match_target = match_target.unwrap_or(&default_target);
     let location = match target {
-        astra_turn_core::permission::audit::PersistTarget::Project => "in this workspace",
-        astra_turn_core::permission::audit::PersistTarget::User => "for this user",
+        PersistTarget::Project => "in this workspace",
+        PersistTarget::User => "for this user",
     };
     let remember_preview =
         astra_turn_core::permission::match_target::remember_preview(tool, args, location);
@@ -936,14 +935,11 @@ fn persist_scoped_allow_rule(
         args,
         match_target,
     );
-    match target {
-        astra_turn_core::permission::audit::PersistTarget::Project => pm.add_allow_rule(&rule),
-        astra_turn_core::permission::audit::PersistTarget::User => pm.add_user_allow_rule(&rule),
-    }
+    pm.persist_allow_rule(&rule, target, Some(origin), None);
     if let Some(err) = pm.take_last_save_error() {
         let target_label = match target {
-            astra_turn_core::permission::audit::PersistTarget::Project => ".astra/permissions.json",
-            astra_turn_core::permission::audit::PersistTarget::User => "~/.astra/permissions.json",
+            PersistTarget::Project => ".astra/permissions.json",
+            PersistTarget::User => "~/.astra/permissions.json",
         };
         astra_core::agent_warn!(
             "permission",
@@ -985,6 +981,7 @@ fn apply_approval_memory_action(
     args: &Value,
     match_target: Option<&astra_turn_core::permission::match_target::AllowMatchTarget>,
     save_warning_tx: Option<&chat_stream::StreamEventTx>,
+    origin: ApprovalOrigin<'_>,
 ) {
     let default_target =
         astra_turn_core::permission::match_target::default_match_target(tool, args);
@@ -1000,26 +997,15 @@ fn apply_approval_memory_action(
         ApprovalMemoryAction::RecordDenySession => {
             pm.record_approval(tool, Some(args), false);
         }
-        ApprovalMemoryAction::PersistProjectRule => {
-            persist_scoped_allow_rule(
-                pm,
-                astra_turn_core::permission::audit::PersistTarget::Project,
-                tool,
-                args,
-                Some(match_target),
-                save_warning_tx,
-            );
-        }
-        ApprovalMemoryAction::PersistUserRule => {
-            persist_scoped_allow_rule(
-                pm,
-                astra_turn_core::permission::audit::PersistTarget::User,
-                tool,
-                args,
-                Some(match_target),
-                save_warning_tx,
-            );
-        }
+        ApprovalMemoryAction::Persist(target) => persist_scoped_allow_rule(
+            pm,
+            target,
+            tool,
+            args,
+            match_target,
+            save_warning_tx,
+            origin,
+        ),
     }
 }
 
@@ -3662,7 +3648,7 @@ impl CliSseEdgeHost<'_> {
 
     async fn apply_confirmed_approval(
         &mut self,
-        session_id: &str,
+        origin: ApprovalOrigin<'_>,
         tool: &str,
         effect: Option<CloudApprovalEffect>,
     ) {
@@ -3680,11 +3666,12 @@ impl CliSseEdgeHost<'_> {
                         &args,
                         match_target.as_ref(),
                         self.shared.stream_event_tx.as_ref(),
+                        origin,
                     );
                 }
             }
             Some(CloudApprovalEffect::PlanReview { approved, mode })
-                if self.executor.active_session_id().as_deref() == Some(session_id) =>
+                if self.executor.active_session_id().as_deref() == Some(origin.session_id) =>
             {
                 self.executor.apply_remote_plan_review(approved, mode).await;
             }
@@ -3716,10 +3703,18 @@ impl CliSseEdgeHost<'_> {
             && approval_decision_matches(&queued.approval.decision, &receipt.decision)
         {
             if queued.approval.decision != astra_thin_client::ApprovalDecision::Deny {
-                self.cloud_pre_approved.insert(key);
+                self.cloud_pre_approved.insert(key.clone());
             }
-            self.apply_confirmed_approval(&queued.session_id, &queued.tool, queued.approval.effect)
-                .await;
+            self.apply_confirmed_approval(
+                ApprovalOrigin {
+                    session_id: &queued.session_id,
+                    run_id: &key.0,
+                    request_id: &key.1,
+                },
+                &queued.tool,
+                queued.approval.effect,
+            )
+            .await;
         }
     }
 
@@ -3994,9 +3989,12 @@ impl CliSseEdgeHost<'_> {
         if self.callback_tool_belongs_to_foreground(&req.request_id)
             && (self.stream_event_tx.is_some() || self.stream_event_sink.is_some())
         {
+            let diagnostic = astra_turn_core::headless_tool_status_display::shell_failure_summary(
+                &req.tool, output, fields,
+            );
             let output_summary = self
                 .render()
-                .format_output_summary(&req.tool, output, status)
+                .format_output_summary(&req.tool, diagnostic.as_deref().unwrap_or(output), status)
                 .map(|summary| summary.text)
                 .unwrap_or_default();
             let description = self
@@ -4113,13 +4111,14 @@ impl CliSseEdgeHost<'_> {
 
     async fn preflight_explicit_path_sandbox_expansion(
         &mut self,
-        tool: &str,
-        args: &serde_json::Value,
+        request: &ToolBatchRequest,
     ) -> Result<bool, String> {
         let mut expanded = false;
-        for target in crate::sandbox_retry::explicit_file_tool_path_targets(tool, args) {
+        for target in
+            crate::sandbox_retry::explicit_file_tool_path_targets(&request.tool, &request.args)
+        {
             expanded |= self
-                .preflight_explicit_path_sandbox_expansion_target(&target)
+                .preflight_explicit_path_sandbox_expansion_target(&target, request.into())
                 .await?;
         }
         Ok(expanded)
@@ -4149,6 +4148,7 @@ impl CliSseEdgeHost<'_> {
     async fn preflight_explicit_path_sandbox_expansion_target(
         &mut self,
         target: &crate::sandbox_retry::ExplicitPathPreflightTarget,
+        origin: ApprovalOrigin<'_>,
     ) -> Result<bool, String> {
         let tool = target.tool.as_str();
         let Err(resolve_error) = self.executor.resolve_checked(&target.path) else {
@@ -4169,7 +4169,7 @@ impl CliSseEdgeHost<'_> {
 
         let scope = astra_sandbox::SandboxApprovalScope::for_existing_path(&expand_dir)
             .map_err(|error| format!("Error: {sandbox_msg} ({error})"))?;
-        self.resolve_sandbox_expansion_approval(tool, &sandbox_msg, &scope)
+        self.resolve_sandbox_expansion_approval(tool, &sandbox_msg, &scope, origin)
             .await?;
         Ok(true)
     }
@@ -4179,6 +4179,7 @@ impl CliSseEdgeHost<'_> {
         tool: &str,
         sandbox_msg: &str,
         scope: &astra_sandbox::SandboxApprovalScope,
+        origin: ApprovalOrigin<'_>,
     ) -> Result<(), String> {
         if self.edge_stop.admission.is_cancelled()
             || self
@@ -4321,6 +4322,7 @@ impl CliSseEdgeHost<'_> {
                             &guard_args,
                             response.match_target(),
                             save_warning_tx.as_ref(),
+                            origin,
                         );
                         if matches!(
                             selected_scope,
@@ -4692,9 +4694,9 @@ impl CliSseEdgeHost<'_> {
             ApprovalResponse::AlwaysAllow => {
                 let action = approval_memory_action(&response, always_scope, true);
                 let decision = match action {
-                    ApprovalMemoryAction::RecordAllowSession
-                    | ApprovalMemoryAction::PersistProjectRule
-                    | ApprovalMemoryAction::PersistUserRule => ApprovalDecision::AllowSession,
+                    ApprovalMemoryAction::RecordAllowSession | ApprovalMemoryAction::Persist(_) => {
+                        ApprovalDecision::AllowSession
+                    }
                     _ => ApprovalDecision::Allow,
                 };
                 CloudApproval {
@@ -5892,6 +5894,7 @@ impl CliSseEdgeHost<'_> {
                     None => {
                         astra_turn_core::permission::audit::record_cloud_pre_approval(
                             &request.session_id,
+                            &request.run_id,
                             request_id,
                             tool,
                             args,
@@ -6150,6 +6153,7 @@ impl CliSseEdgeHost<'_> {
                             args,
                             response.match_target(),
                             save_warning_tx.as_ref(),
+                            request.into(),
                         );
                     }
                     // Use the same ID as the decision and the local execution receipt.
@@ -6191,6 +6195,7 @@ impl CliSseEdgeHost<'_> {
                         });
                         astra_turn_core::permission::audit::record_resolved_for_session(
                             Some(&request.session_id),
+                            Some(&request.run_id),
                             astra_turn_core::permission::audit::ApprovalResolvedEvent {
                                 timestamp_ms,
                                 correlation_id,
@@ -6222,7 +6227,7 @@ impl CliSseEdgeHost<'_> {
         };
         if allowed
             && let Err(error) = self
-                .preflight_explicit_path_sandbox_expansion(tool, args)
+                .preflight_explicit_path_sandbox_expansion(request)
                 .await
         {
             denied_output = Some(error);
@@ -6360,7 +6365,12 @@ impl CliSseEdgeHost<'_> {
                         self.sandbox_expansion_scope(tool, args, &sandbox_msg, &outcome)
                     {
                         match self
-                            .resolve_sandbox_expansion_approval(tool, &sandbox_msg, &scope)
+                            .resolve_sandbox_expansion_approval(
+                                tool,
+                                &sandbox_msg,
+                                &scope,
+                                request.into(),
+                            )
                             .await
                         {
                             Ok(())
@@ -6660,8 +6670,16 @@ impl SseEdgeWork for CliSseEdgeHost<'_> {
         }
         match &post_result {
             Ok(ApprovalAcknowledgement::Final) => {
-                self.apply_confirmed_approval(session_id, tool, approval.effect)
-                    .await;
+                self.apply_confirmed_approval(
+                    ApprovalOrigin {
+                        session_id,
+                        run_id,
+                        request_id,
+                    },
+                    tool,
+                    approval.effect,
+                )
+                .await;
             }
             Ok(ApprovalAcknowledgement::Queued) => {
                 self.queued_approvals.insert(
@@ -6906,7 +6924,7 @@ impl CliSseEdgeHost<'_> {
                 &req.args,
                 &envelope,
                 Some(&req.request_id),
-                None,
+                Some(&req.run_id),
             );
             if let Some(manager) = self.perm_manager.as_deref_mut() {
                 manager.record_rejection(&req.tool, reason);
@@ -7529,6 +7547,7 @@ impl CliSseEdgeHost<'_> {
                         &guard_args,
                         response.match_target(),
                         self.shared.stream_event_tx.as_ref(),
+                        req.into(),
                     );
                     if matches!(
                         response.always_scope(always_scope),
@@ -8335,6 +8354,11 @@ impl StreamRenderState {
         let mut description =
             self.format_tool_description_with_output(&req.tool, &req.args, Some((status, output)));
         if req.tool == "bash"
+            && !tool_result_status_is_failure(status)
+            && fields.is_some_and(|f| f.get("bash_detached") == Some(&Value::Bool(true)))
+        {
+            description.insert_str(0, "Running in background · ");
+        } else if req.tool == "bash"
             && fields
                 .and_then(|f| f.get("rtk_filtered"))
                 .and_then(Value::as_bool)
@@ -8358,6 +8382,10 @@ impl StreamRenderState {
         fields: Option<&Map<String, Value>>,
     ) {
         let description = self.edge_completion_description(req, status, output, fields);
+        let diagnostic = astra_turn_core::headless_tool_status_display::shell_failure_summary(
+            &req.tool, output, fields,
+        );
+        let output = diagnostic.as_deref().unwrap_or(output);
         if let Some(idx) = index {
             self.tool_done(idx, &req.tool, &description, status, duration_ms, output);
         } else {
@@ -8540,7 +8568,7 @@ impl StreamRenderState {
         let line_count = output.lines().count();
         let byte_size = output.len();
         match tool {
-            "tool_search" => {
+            "task_output" | "tool_search" => {
                 astra_turn_core::headless_tool_status_display::tool_result_summary(tool, output)
                     .map(structural)
             }
@@ -10723,6 +10751,12 @@ mod tests {
             let audit = astra_services::session_journal::read_journal("readonly-session").unwrap();
             let decision = audit
                 .iter()
+                .filter(|entry| {
+                    entry
+                        .producer_scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.run_id == "readonly-run")
+                })
                 .filter_map(|event| event.metadata.as_ref())
                 .rfind(|data| {
                     data["kind"] == "evaluated" && data["correlation_id"] == event["request_id"]
@@ -13907,6 +13941,7 @@ mod tests {
 
     #[test]
     fn test_approval_memory_action() {
+        use super::PersistTarget;
         use crate::cli::chat_stream::ApprovalResponse;
         use astra_turn_core::permission::scope::AllowScope;
 
@@ -13919,11 +13954,11 @@ mod tests {
         // AlwaysAllow mappings
         assert_eq!(
             approval_memory_action(&ApprovalResponse::AlwaysAllow, AllowScope::Project, true),
-            ApprovalMemoryAction::PersistProjectRule
+            ApprovalMemoryAction::Persist(PersistTarget::Project)
         );
         assert_eq!(
             approval_memory_action(&ApprovalResponse::AlwaysAllow, AllowScope::User, true),
-            ApprovalMemoryAction::PersistUserRule
+            ApprovalMemoryAction::Persist(PersistTarget::User)
         );
         assert_eq!(
             approval_memory_action(&ApprovalResponse::AlwaysAllow, AllowScope::RestOfTurn, true),
@@ -14369,10 +14404,12 @@ mod tests {
         ).is_none(), "neither prose nor serialized diagnostic paths can supply approval authority");
 
         let expanded = host
-            .preflight_explicit_path_sandbox_expansion(
+            .preflight_explicit_path_sandbox_expansion(&parallel_batch_request(
+                "preflight",
+                "file",
                 "read_file",
-                &serde_json::json!({"path": target.to_string_lossy()}),
-            )
+                serde_json::json!({"path": target.to_string_lossy()}),
+            ))
             .await
             .expect("auto should approve sandbox expansion");
 
@@ -14423,10 +14460,12 @@ mod tests {
         );
 
         let error = host
-            .preflight_explicit_path_sandbox_expansion(
+            .preflight_explicit_path_sandbox_expansion(&parallel_batch_request(
+                "preflight",
+                "file",
                 "read_file",
-                &serde_json::json!({"path": target.to_string_lossy()}),
-            )
+                serde_json::json!({"path": target.to_string_lossy()}),
+            ))
             .await
             .expect_err("deny mode should reject sandbox expansion");
 
@@ -14724,7 +14763,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bash_rtk_indicator_uses_execution_metadata_only() {
+    async fn bash_indicators_use_execution_metadata_only() {
         let (fixture, _) = ParallelBatchFixture::new().await;
         let workspace = tempdir().unwrap();
         let mut host = fixture.host(workspace.path(), None);
@@ -14747,6 +14786,11 @@ mod tests {
                 serde_json::json!({"rtk_filtered":true}),
                 "[RTK] $ cargo test",
             ),
+            (
+                serde_json::json!({"bash_detached":true}),
+                "Running in background · $ cargo test",
+            ),
+            (serde_json::json!({"task_id":"retained"}), "$ cargo test"),
             (serde_json::json!({}), "$ cargo test"),
         ] {
             let events =
@@ -20460,6 +20504,8 @@ mod tests {
                 true,
             ),
         ] {
+            let journal = tempdir().unwrap();
+            let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .and(path("/approval/respond"))
@@ -20582,6 +20628,24 @@ mod tests {
             };
 
             assert_eq!(decision.decision, if queued { "queued" } else { "allow" });
+
+            let events = astra_services::session_journal::read_journal("session").unwrap();
+            let saved_events = events
+                .iter()
+                .filter(|event| {
+                    event
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|m| m["kind"] == "persisted")
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(saved_events.len(), 1);
+            let saved_event = saved_events[0];
+            assert_eq!(saved_event.producer_scope.as_ref().unwrap().run_id, "run");
+            assert_eq!(
+                saved_event.metadata.as_ref().unwrap()["correlation_id"],
+                "approval"
+            );
 
             let saved: crate::cli::permission_manager::PermissionSettings = serde_json::from_slice(
                 &std::fs::read(temp.path().join(".astra/permissions.json"))

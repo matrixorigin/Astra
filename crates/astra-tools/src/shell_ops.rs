@@ -242,25 +242,60 @@ fn classify_single_segment(segment: &str) -> BashCommandClass {
             i += 1;
             continue;
         }
+        let program = t.rsplit('/').next().unwrap_or(t);
         if matches!(
-            t,
-            "sudo" | "time" | "nice" | "ionice" | "env" | "nohup" | "exec"
+            program,
+            "sudo" | "time" | "nice" | "ionice" | "env" | "nohup" | "exec" | "timeout"
         ) {
             i += 1;
-            // Skip any flags that belong to the wrapper (e.g. `nice -n 10`,
-            // `ionice -c 2`). A flag is any token starting with `-`; if it
-            // takes a value that doesn't start with `-` and isn't an env
-            // assignment, skip that too.
+            // Option arity belongs to the wrapper. Consuming the executable
+            // after e.g. `time -p` would classify `cargo test` as shell `test`.
             while i < tokens.len() && tokens[i].starts_with('-') {
-                let takes_value = matches!(tokens[i], "-n" | "-c" | "-p" | "-u" | "-i");
+                let flag = tokens[i];
                 i += 1;
-                if takes_value
-                    && i < tokens.len()
-                    && !tokens[i].starts_with('-')
-                    && !tokens[i].contains('=')
-                {
+                if flag == "--" {
+                    break;
+                }
+                if matches!(
+                    (program, flag),
+                    ("timeout", "-k" | "--kill-after" | "-s" | "--signal")
+                        | (
+                            "env",
+                            "-u" | "--unset" | "-C" | "--chdir" | "-a" | "--argv0"
+                        )
+                        | ("time", "-o" | "--output" | "-f" | "--format")
+                        | (
+                            "sudo",
+                            "-u" | "--user"
+                                | "-g"
+                                | "--group"
+                                | "-p"
+                                | "--prompt"
+                                | "-D"
+                                | "--chdir"
+                        )
+                        | ("nice", "-n" | "--adjustment")
+                        | ("ionice", "-c" | "--class" | "-n" | "--classdata")
+                        | ("exec", "-a")
+                ) {
                     i += 1;
                 }
+            }
+            // The wrapper enforces its own deadline. Only infer the workload
+            // behind it here. Explicit tool and server limits still apply.
+            if program == "timeout" {
+                let Some(duration) = tokens.get(i) else {
+                    return BashCommandClass::Unknown;
+                };
+                if !duration
+                    .strip_suffix(['s', 'm', 'h', 'd'])
+                    .unwrap_or(duration)
+                    .parse::<f64>()
+                    .is_ok_and(|n| n.is_finite() && n >= 0.0)
+                {
+                    return BashCommandClass::Unknown;
+                }
+                i += 1;
             }
             continue;
         }
@@ -275,7 +310,7 @@ fn classify_single_segment(segment: &str) -> BashCommandClass {
     if i >= tokens.len() {
         return BashCommandClass::Unknown;
     }
-    let prog = tokens[i];
+    let prog = tokens[i].rsplit('/').next().unwrap_or(tokens[i]);
     let sub = tokens.get(i + 1).copied().unwrap_or("");
     let rest = &tokens[i..];
 
@@ -1708,8 +1743,16 @@ async fn execute_bash_inner(
                 .with_result_class(classify_command_result(Some(exit_code)))
         }
     };
+    let mut result = result.with_exit_code(exit_code);
+    if exit_code != 0 && !output.timed_out && !output.cancelled && !output.scope_quarantined {
+        crate::exit_semantics::insert_stderr_diagnostic(
+            result.metadata.get_or_insert_default(),
+            &output.stderr,
+            &result.output,
+        );
+    }
     attach_scope_settled(
-        attach_source_preimage(result.with_exit_code(exit_code), source_preimages),
+        attach_source_preimage(result, source_preimages),
         output.scope_settled,
         output.scope_ownership,
         output.scope_quarantined,
@@ -2008,14 +2051,21 @@ async fn grep_at_authorized_path_with_rg(
         .get("word_match")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let context = |field: &str| {
-        args.get(field)
+    // Apply explicit side overrides before bounding and reporting the effective request.
+    let requested = |side: &str| {
+        args.get(side)
+            .or_else(|| args.get("context_lines"))
             .and_then(Value::as_u64)
-            .map(|lines| lines.min(MAX_GREP_CONTEXT_LINES) as usize)
     };
-    let context_lines = context("context_lines");
-    let before_context_lines = context("before_context_lines").or(context_lines);
-    let after_context_lines = context("after_context_lines").or(context_lines);
+    let before = requested("before_context_lines");
+    let after = requested("after_context_lines");
+    let context_limited = [before, after]
+        .into_iter()
+        .flatten()
+        .any(|n| n > MAX_GREP_CONTEXT_LINES);
+    let bounded = |n: u64| n.min(MAX_GREP_CONTEXT_LINES) as usize;
+    let before_context_lines = before.map(bounded);
+    let after_context_lines = after.map(bounded);
     let max_matches = args
         .get("max_matches")
         .and_then(|v| v.as_u64())
@@ -2084,7 +2134,7 @@ async fn grep_at_authorized_path_with_rg(
         multiline,
     };
 
-    let (lines, command_output) = match sorted_grep_page(
+    let (lines, command_output, partial_index) = match sorted_grep_page(
         ctx,
         program,
         &mut request,
@@ -2105,6 +2155,13 @@ async fn grep_at_authorized_path_with_rg(
         stdout_capped,
         ..
     } = command_output;
+    // Single-file content can skip records before capture. Directory content
+    // distinguishes a full location index from a limited page of bodies.
+    let partial_index =
+        partial_index || (stdout_capped && !native_content && !timed_out && !cancelled);
+    if partial_index && !sample_allowed(args, offset, lines.is_empty()) {
+        return search_page_resource_limit("grep");
+    }
     if offset >= lines.len() {
         let interrupted = timed_out || cancelled;
         let message = if lines.is_empty() || interrupted {
@@ -2120,15 +2177,10 @@ async fn grep_at_authorized_path_with_rg(
         return search_process_result(message, exit_code, timed_out, cancelled);
     }
     let paged_lines = &lines[offset..];
-    let was_truncated_by_limit = paged_lines.len() > page_size;
     let output_limit = per_tool_output_limit("grep").min(ctx.sandbox.max_output_bytes);
-    let mut pre_truncate_text = String::new();
     let display_regex = std::cell::OnceCell::new();
     let mut scopes = std::collections::HashMap::new();
-    for (index, record) in paged_lines.iter().take(page_size).enumerate() {
-        if index > 0 {
-            pre_truncate_text.push('\n');
-        }
+    let rows = paged_lines.iter().take(page_size).map(|record| {
         let rendered = render_grep_result_line(record, output_mode);
         let mut line = if rendered.chars().nth(GREP_MAX_RENDERED_LINE_CHARS).is_none() {
             rendered.into_owned()
@@ -2140,16 +2192,15 @@ async fn grep_at_authorized_path_with_rg(
         };
         if scope_context
             && output_mode == SearchOutputMode::Content
-            && pre_truncate_text.len() + line.len() < output_limit
+            && line.len() < output_limit
             && let Some(scope) = grep_match_scope(record, workspace_root, &mut scopes)
         {
             let end = line.find('\n').unwrap_or(line.len());
             line.insert_str(end, &format!("  // in {scope}"));
         }
-        pre_truncate_text.push_str(&line);
-    }
-    let was_truncated_by_output_limit = pre_truncate_text.len() > output_limit;
-    let mut result_text = truncate_output(pre_truncate_text, output_limit);
+        line
+    });
+    let (mut result_text, shown) = render_search_page(rows, output_limit);
 
     if cancelled {
         if !result_text.is_empty() {
@@ -2162,29 +2213,35 @@ async fn grep_at_authorized_path_with_rg(
     } else if timed_out {
         if !result_text.is_empty() {
             result_text.push_str(
-                "\n\n[grep timed out — showing partial results. Narrow the search with 'path', 'include'/'glob', or 'type'.]",
+                "\n\n[grep timed out — showing partial results. Narrow the search with 'path' or 'include'.]",
             );
         } else {
             result_text = "[grep timed out — no partial results captured]".into();
         }
     }
 
-    if was_truncated_by_limit && let Some(limit) = effective_limit {
+    if !partial_index && !cancelled && !timed_out && shown < paged_lines.len() {
+        append_search_continuation(&mut result_text, "lines", offset, shown);
+    }
+    if context_limited && !partial_index {
         result_text.push_str(&format!(
-            "\n\n[Results limited to {limit} lines. Use 'offset' to paginate or 'head_limit: 0' for unlimited.]"
+            "\n\n[Context limited to {MAX_GREP_CONTEXT_LINES} lines per side.]"
         ));
     }
-    if stdout_capped {
+    if partial_index {
+        if directory_content
+            && (before_context_lines.unwrap_or_default() > 0
+                || after_context_lines.unwrap_or_default() > 0)
+        {
+            result_text.insert_str(0, "[Context omitted from this sample.]\n");
+        }
+        result_text.insert_str(0, "[Partial grep sample: capture limit reached. Global order and offsets are unavailable. Narrow 'path' or 'include' for a complete search.]\n");
+    } else if stdout_capped {
         result_text.push_str(if directory_content {
             "\n\n[Sorted grep page capped at the capture budget. Use a smaller 'head_limit' and 'offset' to continue.]"
         } else {
-            "\n\n[grep backend output capped before pagination. Narrow 'path', 'include'/'glob', 'type', or 'head_limit' for complete results.]"
+            "\n\n[grep backend output capped before pagination. Narrow 'path' or 'include' for complete results.]"
         });
-    }
-    if was_truncated_by_output_limit {
-        result_text.push_str(
-            "\n\n[grep results truncated to the tool output limit. Narrow 'path' or lower 'head_limit' for complete output.]",
-        );
     }
     if !stderr.trim().is_empty() {
         result_text.push_str(&format!(
@@ -2203,7 +2260,7 @@ async fn sorted_grep_page(
     prefer_rg: bool,
     sort_mode: SearchSortMode,
     page: std::ops::Range<usize>,
-) -> Result<(Vec<String>, ReadOnlyCommandOutput), ToolResult> {
+) -> Result<(Vec<String>, ReadOnlyCommandOutput, bool), ToolResult> {
     let cancel_token = ctx.cancel_token.as_deref();
     let (mut command_output, backend) =
         run_grep_with_preferred_backend_program(program, request, cancel_token, prefer_rg)
@@ -2215,6 +2272,7 @@ async fn sorted_grep_page(
         group.path.as_deref()
     });
     let mut lines: Vec<_> = groups.into_iter().flat_map(|group| group.lines).collect();
+    let mut partial_index = false;
     if let grep_capture::Projection::Index(cache) = &request.projection {
         let offset = page.start;
         let page_size = page.len();
@@ -2227,10 +2285,20 @@ async fn sorted_grep_page(
                     command_output.cancelled,
                 ));
             }
-            // The last file seen could outrank every retained file.
-            return Err(grep_page_resource_limit());
+            // Only a first-page sample can use a partial index. Reuse already
+            // filtered, redacted matches without replaying an incomplete scan.
+            if page.start != 0 {
+                return Err(search_page_resource_limit("grep"));
+            }
+            partial_index = true;
         }
         let mut bodies = std::mem::take(&mut cache.lock().expect("grep cache lock").rows);
+        if partial_index {
+            lines.retain(|row| {
+                grep_capture::content_prefix(row)
+                    .is_some_and(|key| key.ends_with(':') && bodies.contains_key(key))
+            });
+        }
         let mut replay_paths = std::collections::BTreeSet::new();
         let mut used = 0;
         let mut end = offset.min(lines.len());
@@ -2248,7 +2316,7 @@ async fn sorted_grep_page(
             };
             if cost > RAW_GREP_OUTPUT_LIMIT - used {
                 if end == offset {
-                    return Err(grep_page_resource_limit());
+                    return Err(search_page_resource_limit("grep"));
                 }
                 break;
             }
@@ -2303,7 +2371,7 @@ async fn sorted_grep_page(
                 }
                 if command_output.stdout_capped {
                     if delivered == offset {
-                        return Err(grep_page_resource_limit());
+                        return Err(search_page_resource_limit("grep"));
                     }
                     break;
                 }
@@ -2321,7 +2389,7 @@ async fn sorted_grep_page(
             lines.truncate(delivered);
         }
     }
-    Ok((lines, command_output))
+    Ok((lines, command_output, partial_index))
 }
 
 fn unverified_grep_page() -> ToolResult {
@@ -2329,8 +2397,14 @@ fn unverified_grep_page() -> ToolResult {
         .with_result_class(CommandResultClass::Inconclusive)
 }
 
-fn grep_page_resource_limit() -> ToolResult {
-    ToolResult::error("Error: grep reached its capture limit before it could return a verified sorted row. Narrow the search scope.".into())
+// A capped scan is an unordered sample. Sorting that subset cannot make
+// its offsets reproducible when the backend enumerates files in parallel.
+fn sample_allowed(args: &Value, offset: usize, empty: bool) -> bool {
+    !empty && offset == 0 && args.get("sort_by").is_none() && args["head_limit"].as_u64() != Some(0)
+}
+
+fn search_page_resource_limit(tool: &str) -> ToolResult {
+    ToolResult::error(format!("Error: {tool} reached its capture limit before it could verify this page. Narrow the search scope."))
         .with_failure_evidence(astra_core::ToolFailureEvidence::new(
             astra_core::ErrorKind::ResourceLimit,
             astra_core::ToolFailureCause::ScopeTooBroad,
@@ -2643,6 +2717,10 @@ async fn glob_with_rg(
         Err(e) => return ToolResult::error(e),
     };
 
+    let partial_index = stdout_capped && !timed_out && !cancelled;
+    if partial_index && !sample_allowed(args, offset, stdout.is_empty()) {
+        return search_page_resource_limit("glob");
+    }
     if stdout.trim().is_empty() && exit_code == 1 && !timed_out && !cancelled {
         return search_process_result("No files found".into(), exit_code, false, false);
     }
@@ -2704,6 +2782,9 @@ async fn glob_with_rg(
     });
 
     if files.is_empty() {
+        if partial_index {
+            return search_page_resource_limit("glob");
+        }
         // `rg --files -g <pattern>` may report process success even when its
         // filtered output is empty.  The public tool contract still treats
         // that domain outcome as a typed empty result.
@@ -2742,19 +2823,12 @@ async fn glob_with_rg(
         Some(value) => Some(value),
         None => Some(GLOB_DEFAULT_HEAD_LIMIT),
     };
-    let (visible_files, was_truncated_by_limit) = if let Some(limit) = effective_limit {
-        if paged_files.len() > limit {
-            (&paged_files[..limit], true)
-        } else {
-            (paged_files, false)
-        }
-    } else {
-        (paged_files, false)
-    };
-
-    let pre_truncate_text = visible_files.join("\n");
-    let was_truncated_by_output_limit = pre_truncate_text.len() > per_tool_output_limit("glob");
-    let mut result_text = truncate_output(pre_truncate_text, per_tool_output_limit("glob"));
+    let (mut result_text, shown) = render_search_page(
+        paged_files
+            .iter()
+            .take(effective_limit.unwrap_or(usize::MAX)),
+        per_tool_output_limit("glob").min(ctx.sandbox.max_output_bytes),
+    );
 
     if cancelled {
         result_text.push_str(
@@ -2764,27 +2838,13 @@ async fn glob_with_rg(
         result_text.push_str(
             "\n\n[glob timed out after 15s — showing partial results. Narrow the search with 'path' or a more specific pattern.]",
         );
+    } else if partial_index {
+        result_text.insert_str(0, "[Partial glob sample: capture limit reached. Global order and offsets are unavailable. Narrow 'path' or 'pattern' for a complete search.]\n");
     } else {
-        result_text.push_str(&format!(
-            "\n(showing {} of {} files)",
-            visible_files.len(),
-            total_files
-        ));
-    }
-    if was_truncated_by_limit && let Some(limit) = effective_limit {
-        result_text.push_str(&format!(
-            "\n\n[Results limited to {limit} files. Use 'offset' to paginate or 'head_limit: 0' for unlimited.]"
-        ));
-    }
-    if stdout_capped {
-        result_text.push_str(
-            "\n\n[glob backend output capped before pagination. Narrow 'path' or use a more specific pattern for complete results.]",
-        );
-    }
-    if was_truncated_by_output_limit {
-        result_text.push_str(
-            "\n\n[glob results truncated to the tool output limit. Narrow 'path' or lower 'head_limit' for complete output.]",
-        );
+        result_text.push_str(&format!("\n(showing {} of {} files)", shown, total_files));
+        if shown < paged_files.len() {
+            append_search_continuation(&mut result_text, "files", offset, shown);
+        }
     }
     if !stderr.trim().is_empty() {
         result_text.push_str(&format!(
@@ -4460,6 +4520,51 @@ fn looks_like_rg_regex_error(stderr: &str) -> bool {
     lower.contains("regex parse error")
         || lower.contains("error parsing regex")
         || lower.contains("pcre2")
+}
+
+/// Offsets count source records, not rendered lines (a match can carry
+/// context). Never advance past a record cut by a byte or redaction limit.
+fn render_search_page(
+    rows: impl Iterator<Item = impl AsRef<str>>,
+    limit: usize,
+) -> (String, usize) {
+    let mut text = String::new();
+    let mut shown = 0;
+    for row in rows {
+        let row = row.as_ref();
+        if shown > 0 {
+            if text.len() + 1 + row.len() > limit {
+                break;
+            }
+            text.push('\n');
+        }
+        text.push_str(row);
+        if text.len() > limit {
+            break;
+        }
+        shown += 1;
+    }
+    let (safe, _) = astra_text_utils::credential_redaction::redact_credentials_for_display(&text);
+    if safe.len() > limit {
+        // Redaction markers can expand the page. The truncated suffix no
+        // longer has a reliable row count, so do not offer a skip offset.
+        return (
+            astra_text_utils::credential_redaction::truncate_redacted_output(safe, limit),
+            0,
+        );
+    }
+    (safe, shown)
+}
+
+fn append_search_continuation(text: &mut String, unit: &str, offset: usize, shown: usize) {
+    if shown == 0 {
+        text.push_str("\n\n[Output limit exceeded. Narrow the search.]");
+    } else {
+        text.push_str(&format!(
+            "\n\n[Results limited to {shown} {unit}. Continue with offset={}.]",
+            offset.saturating_add(shown)
+        ));
+    }
 }
 
 fn format_search_warning(stderr: &str) -> String {
@@ -6872,23 +6977,125 @@ printf 'probe.txt\0%s\n' '1:needle'
     }
 
     #[tokio::test]
-    async fn grep_context_lines_bound_neighboring_evidence_on_both_backends() {
+    async fn capped_file_lists_never_offer_offsets_into_an_unstable_sample() {
         let dir = tempdir().unwrap();
         let ctx = crate::ToolContext::test(dir.path());
-        let path = dir.path().join("sample.txt");
-        std::fs::write(&path, "zero\none\nneedle\ntwo\nthree\nfour\n").unwrap();
+        // Long paths hit the raw capture caps independently of enumeration order.
+        let prefix = "x".repeat(200);
+        for n in 0..=RAW_GLOB_OUTPUT_LIMIT / prefix.len() {
+            std::fs::write(dir.path().join(format!("{prefix}{n}.txt")), "needle\n").unwrap();
+        }
+        for mode in ["glob", "files_with_matches", "count"] {
+            let mut args = serde_json::json!({"head_limit": 2, "pattern":"*.txt"});
+            if mode != "glob" {
+                args["pattern"] = "needle".into();
+                args["output_mode"] = mode.into();
+            }
+            for offset in [0, 2] {
+                args["offset"] = offset.into();
+                let result = if mode == "glob" {
+                    glob(&ctx, &args).await
+                } else {
+                    grep(&ctx, &args).await
+                };
+                assert!(
+                    !result.output.contains("Continue with offset="),
+                    "{result:?}"
+                );
+                if offset == 0 {
+                    assert!(
+                        !result.is_error && result.output.contains(".txt"),
+                        "{result:?}"
+                    );
+                    assert!(result.output.contains("offsets are unavailable"));
+                } else {
+                    assert!(
+                        result.is_error && result.output.contains("capture limit"),
+                        "{result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_partial_index_exposes_only_matches_without_claiming_rank_or_page() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let name = format!("{}.txt", "long".repeat(36));
+        std::fs::write(dir.path().join(name), "neighbor\nneedle\n".repeat(350)).unwrap();
         for prefer_rg in [false, true] {
             if prefer_rg && !ripgrep_available() {
                 continue;
             }
-            for (mut args, visible) in [
-                (serde_json::json!({}), 3..=3),
-                (serde_json::json!({"context_lines":1}), 2..=4),
+            for strict in [
+                serde_json::json!({}),
+                serde_json::json!({"offset":1}),
+                serde_json::json!({"sort_by":"path"}),
+            ] {
+                let mut args = serde_json::json!({"pattern":"needle","path":".","context_lines":1,"head_limit":300});
+                args.as_object_mut()
+                    .unwrap()
+                    .extend(strict.as_object().unwrap().clone());
+                let result =
+                    grep_at_authorized_path_with_rg(&ctx, &args, dir.path(), "rg", prefer_rg).await;
+                if strict == serde_json::json!({}) {
+                    assert!(
+                        !result.is_error && result.output.contains(":needle"),
+                        "{}",
+                        result.output
+                    );
+                    assert!(result.output.contains("Partial grep sample"));
+                    assert!(result.output.contains("Context omitted"));
+                    assert!(
+                        !result.output.contains("neighbor") && !result.output.contains("paginate")
+                    );
+                } else {
+                    assert!(
+                        result.is_error && result.output.contains("capture limit"),
+                        "{}",
+                        result.output
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_context_lines_bound_neighboring_evidence_on_both_backends() {
+        let dir = tempdir().unwrap();
+        let ctx = crate::ToolContext::test(dir.path());
+        let path = dir.path().join("sample.txt");
+        let contents = (1..=25)
+            .map(|n| if n == 13 { "needle" } else { "context" })
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&path, contents).unwrap();
+        for prefer_rg in [false, true] {
+            if prefer_rg && !ripgrep_available() {
+                continue;
+            }
+            for (mut args, visible, limited) in [
+                (serde_json::json!({}), 13..=13, false),
+                (serde_json::json!({"context_lines":1}), 12..=14, false),
                 (
                     serde_json::json!({"before_context_lines":1, "after_context_lines":2}),
-                    2..=5,
+                    12..=15,
+                    false,
                 ),
-                (serde_json::json!({"context_lines":10}), 1..=6),
+                (serde_json::json!({"context_lines":10}), 3..=23, false),
+                (serde_json::json!({"context_lines":20}), 3..=23, true),
+                (serde_json::json!({"before_context_lines":11}), 3..=13, true),
+                (
+                    serde_json::json!({"context_lines":1, "after_context_lines":11}),
+                    12..=23,
+                    true,
+                ),
+                (
+                    serde_json::json!({"context_lines":20, "before_context_lines":2, "after_context_lines":0}),
+                    11..=13,
+                    false,
+                ),
             ] {
                 args["path"] = "sample.txt".into();
                 args["pattern"] = "needle".into();
@@ -6896,10 +7103,15 @@ printf 'probe.txt\0%s\n' '1:needle'
                     grep_at_authorized_path_with_rg(&ctx, &args, &path, "rg", prefer_rg).await;
                 let text = &result.output;
                 assert!(
-                    !result.is_error && text.contains("sample.txt:3:needle"),
+                    !result.is_error && text.contains("sample.txt:13:needle"),
                     "{text}"
                 );
-                for line in [1, 2, 4, 5, 6] {
+                assert_eq!(
+                    text.contains("Context limited to 10"),
+                    limited,
+                    "{args}: {text}"
+                );
+                for line in (1..=25).filter(|&n| n != 13) {
                     assert_eq!(
                         text.contains(&format!("sample.txt-{line}-")),
                         visible.contains(&line),
@@ -8732,6 +8944,7 @@ exec sleep 15
         assert!(result.output.len() <= 128);
         assert!(result.output.contains("diagnostic"), "{}", result.output);
         assert!(result.output.contains("[exit code: 141]"));
+        assert_eq!(result.metadata.unwrap()["stderr_diagnostic"], "diagnostic");
         assert!(!result.output.contains("SIGPIPE"));
     }
 
@@ -9347,6 +9560,25 @@ exec sleep 15
         assert_eq!(classify_bash_command("sudo cargo build --release"), Package);
         assert_eq!(classify_bash_command("time cargo clippy"), Lint);
         assert_eq!(classify_bash_command("nice -n 10 cargo check"), Build);
+        for command in [
+            "timeout 300 cargo test 2>&1 | tail -30",
+            "timeout 5m env -i ./cargo test",
+            "timeout 5m env --ignore-environment ./cargo test",
+            "timeout 5m /usr/bin/time -p go test ./...",
+            "sudo -n -u builder cargo test",
+            "env -C /tmp time -p cargo test",
+            "nice -n -5 ionice -c 2 -n 3 cargo test",
+            "time /usr/bin/timeout --foreground -k 5s 2m env MODE=ci go test ./...",
+            "timeout --signal TERM --kill-after=2s -- 0.5h /usr/bin/pytest",
+        ] {
+            assert_eq!(
+                workspace_edge_bash_timeout_secs(command),
+                600.0,
+                "{command}"
+            );
+        }
+        assert_eq!(classify_bash_command("timeout -k 5s"), Unknown);
+        assert_eq!(classify_bash_command("timeout invalid cargo test"), Unknown);
     }
 
     #[test]

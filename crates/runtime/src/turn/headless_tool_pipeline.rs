@@ -6608,7 +6608,7 @@ mod tests {
             edge.tool = "bash".into();
             edge.args = args;
             edge.status = "failed".into();
-            edge.output = "status=failed".into();
+            edge.output = "[exit code: 0]\nmisleading stdout".into();
             let fields = edge.tool_result_fields.as_mut().unwrap();
             fields.insert("execution_fact".into(), json!(fact));
             fields.insert("execution_started".into(), json!(fact != "not_executed"));
@@ -6624,6 +6624,10 @@ mod tests {
                 .unwrap();
             let record = &event.tool_calls.as_ref().unwrap()[0];
             assert!(!record.ok);
+            if confirmed {
+                assert!(record.error.as_deref().unwrap().contains("timed out"));
+                assert!(!record.error.as_deref().unwrap().contains("exit code"));
+            }
             assert_eq!(
                 event.error.unwrap().contains("ms elapsed"),
                 confirmed,
@@ -6654,11 +6658,14 @@ mod tests {
         edge.tool = "bash".into();
         edge.args = args;
         edge.status = "failed".into();
-        edge.output = "status=failed\n[exit code: 0] untrusted output".into();
-        edge.tool_result_fields
-            .as_mut()
-            .unwrap()
-            .insert("exit_code".into(), json!(141));
+        edge.output = format!(
+            "status=failed\n[exit code: 0] untrusted output{}\nstderr:\nunsupported option",
+            "x".repeat(600)
+        );
+        edge.tool_result_fields.as_mut().unwrap().extend([
+            ("exit_code".into(), json!(141)),
+            ("stderr_diagnostic".into(), json!("unsupported option")),
+        ]);
         let mut pipeline = harness.pipeline();
         pipeline.ctx.current_session_id = Some(&sid);
         pipeline.run_slot_with_control(0).await;
@@ -6673,7 +6680,11 @@ mod tests {
             "{summary}"
         );
         assert!(!summary.contains("untrusted"));
-        assert!(!event.tool_calls.unwrap()[0].ok);
+        let record = &event.tool_calls.unwrap()[0];
+        assert!(!record.ok);
+        assert!(summary.contains("unsupported option"), "{summary}");
+        let detail = record.error.as_deref().unwrap();
+        assert!(detail.contains("SIGPIPE") && summary.contains(detail));
     }
 
     #[tokio::test]
@@ -6806,6 +6817,11 @@ mod tests {
                     .as_ref()
                     .map(|scope| scope.run_id.as_str()),
                 run.map(str::trim).filter(|run| !run.is_empty())
+            );
+            let message = errors[0].error.as_deref().unwrap();
+            assert!(
+                message.contains("Tool execution denied or timed out"),
+                "{message}"
             );
             let records = errors[0].tool_calls.as_ref().unwrap();
             assert_eq!(records.len(), 1);

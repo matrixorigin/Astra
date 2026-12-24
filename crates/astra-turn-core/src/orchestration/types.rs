@@ -98,6 +98,34 @@ pub enum AgentStatus {
 }
 
 impl AgentStatus {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Initializing => "initializing",
+            Self::Running { .. } => "running",
+            Self::Idle => "idle",
+            Self::Waiting { .. } => "waiting",
+            Self::Paused { .. } => "paused",
+            Self::Completed { .. } => "completed",
+            Self::Interrupted { .. } => "interrupted",
+            Self::Failed { .. } => "failed",
+            Self::Cancelled { .. } => "cancelled",
+        }
+    }
+
+    /// A bounded live observation. Terminal text belongs to result delivery.
+    pub fn activity_preview(&self) -> Option<String> {
+        use astra_text_utils::credential_redaction::{
+            redact_credentials_for_display_bounded, truncate_redacted_output,
+        };
+        let text = match self {
+            Self::Running { activity } => activity,
+            Self::Waiting { reason } | Self::Paused { reason } => reason,
+            _ => return None,
+        };
+        let (safe, _) = redact_credentials_for_display_bounded(text, 4096).ok()?;
+        Some(truncate_redacted_output(safe, 160))
+    }
+
     /// Assistant output retained by its terminal owner, including partial work.
     /// Presence does not imply that execution completed successfully.
     pub fn retained_output(&self) -> Option<&str> {
@@ -291,6 +319,21 @@ pub fn random_edge_executor_instance_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_previews_are_bounded_and_exclude_terminal_results() {
+        let waiting = AgentStatus::Waiting {
+            reason: format!("password=example-value\n{}", "等".repeat(120)),
+        };
+        let preview = waiting.activity_preview().unwrap();
+        assert!(!preview.contains("example-value"));
+        assert!(preview.ends_with("[truncated]"));
+        let terminal = AgentStatus::Completed {
+            result: "retained by the result owner".into(),
+            finish_reason: None,
+        };
+        assert!(terminal.activity_preview().is_none());
+    }
 
     #[test]
     fn accounting_coverage_requires_provenance_even_for_zero_counters() {

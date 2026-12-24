@@ -420,6 +420,11 @@ impl DeferredTurnSidecarWork {
                         .checkpoints
                         .iter()
                         .position(|turn| *turn == self.turn);
+                    let recorded_tokens = workspace
+                        .total_tokens_in
+                        .saturating_add(workspace.total_cache_read_tokens)
+                        .saturating_add(workspace.total_cache_creation_tokens)
+                        .saturating_add(workspace.total_tokens_out);
                     let checkpoint = astra_services::session_checkpoint::Checkpoint {
                         number: existing_checkpoint
                             .map(|index| index as u32 + 1)
@@ -427,14 +432,15 @@ impl DeferredTurnSidecarWork {
                         turn: self.turn,
                         title: format!("Turn {} checkpoint", self.turn),
                         summary: format!(
-                            "Accumulated {} tokens ({} in, {} out). Tools: {}",
-                            workspace.total_tokens_in + workspace.total_tokens_out,
+                            "Recorded root usage (may be partial, excludes children): {} fresh input, {} cache read, {} cache write, {} output. Tools: {}",
                             workspace.total_tokens_in,
+                            workspace.total_cache_read_tokens,
+                            workspace.total_cache_creation_tokens,
                             workspace.total_tokens_out,
                             self.tools_used.join(", "),
                         ),
                         tools_used: self.tools_used.clone(),
-                        total_tokens: workspace.total_tokens_in + workspace.total_tokens_out,
+                        total_tokens: recorded_tokens,
                         had_stalls: false,
                         error_count: 0,
                     };
@@ -1165,6 +1171,8 @@ pub(super) mod tests {
             session_id: Some(sid.into()),
             model: Some("test-model".into()),
             turn: 5,
+            total_cache_read_tokens: 7654,
+            total_cache_creation_tokens: 123,
             ..Default::default()
         };
         let mut result = crate::tests::stub_stream_result("done");
@@ -1206,6 +1214,13 @@ pub(super) mod tests {
             "owner-a-turn-5"
         );
         assert!(session_a.join("checkpoints/index.md").exists());
+        let checkpoint =
+            std::fs::read_to_string(session_a.join("checkpoints/001-turn-5-checkpoint.md"))
+                .unwrap();
+        assert!(
+            checkpoint.contains("7654 cache read, 123 cache write"),
+            "{checkpoint}"
+        );
         assert!(std::fs::read_dir(&session_a).unwrap().any(|entry| {
             entry
                 .unwrap()

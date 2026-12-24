@@ -51,7 +51,7 @@ fn record_direct_child_barrier<H: AgenticLoopHost>(
     started: Instant,
     source_tool_call_id: Option<&str>,
 ) {
-    let children = children.as_array().cloned().unwrap_or_default();
+    let children = children.as_array().map(Vec::as_slice).unwrap_or_default();
     let identities: Vec<_> = children
         .iter()
         .map(|child| {
@@ -863,10 +863,6 @@ pub(crate) async fn await_runtime_activity<H: AgenticLoopHost>(
                         deadline = authority_deadline;
                         continue 'waiting;
                     }
-                    state.push_volatile_payload(
-                        super::host::VolatileKind::RuntimeInputBoundary,
-                        serde_json::json!({"agent_wait": "timed_out", "children_cancelled": false}),
-                    );
                     break 'waiting "observation_timed_out";
                 };
                 // The whole input transaction, including DB ACK/poll I/O, is
@@ -934,17 +930,41 @@ pub(crate) async fn await_runtime_activity<H: AgenticLoopHost>(
             }
         }
     };
+    let pending = owner
+        .as_ref()
+        .map(|owner| owner.pending_direct_children())
+        .unwrap_or_default();
+    if outcome == "observation_timed_out" {
+        // Use the trace snapshot. Neither probe the children nor adopt a
+        // completion which raced the observation deadline.
+        let children: Vec<_> = pending
+            .iter()
+            .take(8)
+            .map(|child| {
+                serde_json::json!({
+                    "agent_id": child.agent_id,
+                    "status": child.status.label(),
+                    "activity": child.status.activity_preview(),
+                })
+            })
+            .collect();
+        state.push_volatile_payload(
+            super::host::VolatileKind::RuntimeInputBoundary,
+            serde_json::json!({
+                "agent_wait": "timed_out", "children_cancelled": false,
+                "tool_call_id": observation_request.map(|request| &request.tool_call_id),
+                "waited_ms": started.elapsed().as_millis() as u64,
+                "pending_children": pending.len(), "children": children,
+                "pending_replies": state.messaging.question_correlations.pending(&run_id).len(),
+            }),
+        );
+    }
     record_direct_child_barrier(
         host,
         state,
         &run_id,
         outcome,
-        &serde_json::json!(
-            owner
-                .as_ref()
-                .map(|owner| owner.pending_direct_children())
-                .unwrap_or_default()
-        ),
+        &serde_json::json!(pending),
         started,
         observation_request.map(|request| request.tool_call_id.as_str()),
     );
@@ -2974,10 +2994,12 @@ pub(crate) async fn runtime_input_boundary<H: AgenticLoopHost>(
     // The receive batch is bounded; transport-specific ACK I/O remains in
     // the mailbox owner. Progress never changes model context.
     let message = super::lifecycle::drain_mailbox_model_context(host, state).await?;
+    // A child result adds evidence, not a new instruction. The existing
+    // completion owner retains it until the next request or settlement.
+    // User guidance and mailbox messages still fence stale tool proposals.
     let child = if matches!(
         boundary,
         RuntimeInputBoundary::Provider
-            | RuntimeInputBoundary::Action
             | RuntimeInputBoundary::Settlement
             | RuntimeInputBoundary::ChildReady
     ) {
@@ -4362,7 +4384,11 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
         }
     };
     // Reconcile newly accepted input before granting this response action authority.
-    let action_fence = inject_polled_user_intents_before_action(host, state).await;
+    let action_fence = if turn_result.accum.tool_calls.is_empty() {
+        inject_polled_user_intents_before_settlement(host, state).await
+    } else {
+        inject_polled_user_intents_before_action(host, state).await
+    };
     if !preparation_overflow
         && (action_fence.as_ref().is_ok_and(|applied| *applied) || action_fence.is_err())
     {
@@ -7366,11 +7392,20 @@ mod tests {
         assert!(owner.has_pending_direct_children());
         assert_eq!(state.final_text, "existing candidate");
         assert!(state.final_text_streamed);
-        assert!(
-            serde_json::to_string(&state.volatile_pending)
-                .unwrap()
-                .contains("timed_out")
-        );
+        let wait = &state
+            .volatile_pending
+            .iter()
+            .find(|entry| entry.payload["agent_wait"] == "timed_out")
+            .unwrap()
+            .payload;
+        assert_eq!(wait["children_cancelled"], false);
+        assert_eq!(wait["tool_call_id"], "wait-call");
+        assert_eq!(wait["pending_children"], 1);
+        assert_eq!(wait["children"][0]["agent_id"], "child-agent");
+        assert_eq!(wait["children"][0]["status"], "running");
+        assert_eq!(wait["children"][0]["activity"], "working");
+        assert_eq!(wait["pending_replies"], 0);
+        assert!(wait["children"][0].get("result").is_none());
     }
 
     #[tokio::test]
@@ -7713,6 +7748,54 @@ mod tests {
         let context = serde_json::to_string(&retained).unwrap();
         assert!(context.contains("message-0"));
         assert!(context.contains("message-64"));
+    }
+
+    #[tokio::test]
+    async fn sibling_completion_preserves_pending_tools_but_reaches_the_next_request_or_final_answer()
+     {
+        use crate::orchestration::spawner::DirectChildCompletion;
+        for next in [
+            RuntimeInputBoundary::Provider,
+            RuntimeInputBoundary::Settlement,
+        ] {
+            let owner = crate::orchestration::FanoutParentAdmission::consumed_direct_child_for_test(
+                "parent", "child",
+            );
+            let mut host = MockHost::new(vec![]);
+            host.direct_child_owner = Some(Arc::clone(&owner));
+            let mut state = make_state();
+            state.current_run_id = Some("parent".into());
+            owner.set_direct_child_for_test(DirectChildCompletion {
+                agent_id: "child".into(),
+                run_id: "child-run".into(),
+                parent_agent_id: "parent".into(),
+                applied_user_intents: Vec::new(),
+                status: crate::orchestration::AgentStatus::Completed {
+                    result: "child evidence".into(),
+                    finish_reason: None,
+                },
+            });
+            assert!(
+                !inject_polled_user_intents_before_action(&mut host, &mut state)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                runtime_input_boundary(&mut host, &mut state, next)
+                    .await
+                    .unwrap()
+                    .model_context_changed
+            );
+            assert!(!stage_direct_child_results(&mut host, &mut state).unwrap());
+            assert_eq!(
+                state
+                    .volatile_pending
+                    .iter()
+                    .filter(|entry| entry.payload["schema"] == DIRECT_CHILD_RESULT_SCHEMA)
+                    .count(),
+                1
+            );
+        }
     }
 
     #[tokio::test]

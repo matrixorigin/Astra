@@ -24,6 +24,10 @@ pub(crate) const DEFAULT_TOOL_OUTPUT_LIMIT: usize = 80_000;
 /// Shared default inline presentation budget at the model tool-result boundary.
 /// Tools may retain complete results outside the inline view.
 pub const DEFAULT_TOOL_RESULT_INLINE_CHARS: usize = 8_000;
+/// Search pages count complete rows in bytes. Leave room in the model
+/// projection for pagination, diagnostics and safety framing.
+pub const SEARCH_PAGE_BYTES: usize = 10_000;
+pub const SEARCH_RESULT_INLINE_CHARS: usize = SEARCH_PAGE_BYTES + 2_048;
 /// Model-visible shell output, including truncation and recovery notices.
 /// The executor may retain more evidence than it sends inline.
 pub const SHELL_INLINE_BYTES: usize = 16 * 1024;

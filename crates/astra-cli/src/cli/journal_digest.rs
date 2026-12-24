@@ -2,6 +2,7 @@
 
 use crate::cli::tool_call_groups;
 use astra_services::session_journal::{self, JournalEventType};
+use astra_turn_core::evaluation::has_observed_shell_exit;
 use astra_turn_core::token_accounting::TokenAccounting;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -166,6 +167,8 @@ pub struct Aggregates {
     pub root_tool_totals_complete: bool,
     /// Model-returned requests are not evidence that a tool executed.
     pub observed_root_tool_requests: u64,
+    /// Model proposals discarded before tool admission.
+    pub superseded_root_tool_requests: u64,
     /// Number of distinct child runs observed from producer-scoped LLM rounds.
     pub subrun_count: usize,
     /// Sum of child-run LLM token input. Duration is cumulative work, not wall time.
@@ -774,16 +777,7 @@ fn effective_error_text(c: &session_journal::ToolCallRecord) -> String {
 /// Classify a tool failure error message into a coarse category.
 fn classify_tool_error(error: &str) -> ErrorCategory {
     let lower = error.to_ascii_lowercase();
-    if lower.contains("safety guard") || lower.contains("shell_obfuscation") {
-        ErrorCategory::SafetyGuard
-    } else if lower.contains("dangerous command")
-        || lower.contains("dangerous pattern")
-        || lower.contains("permission denied")
-        || lower.contains("denied by rule")
-        || lower.contains("blocked by default")
-    {
-        ErrorCategory::PermissionDenied
-    } else if lower.contains("invalid input:")
+    if lower.contains("invalid input:")
         || lower.contains("missing field")
         || lower.contains("missing required")
         || lower.contains("is required")
@@ -802,18 +796,49 @@ fn classify_tool_error(error: &str) -> ErrorCategory {
     }
 }
 
-fn classify_tool_record(call: &session_journal::ToolCallRecord) -> ErrorCategory {
-    let text_category = classify_tool_error(&effective_error_text(call));
+/// Only a denied, correlated evaluation identifies which policy made the
+/// decision. The reason string can quote other tools or unrelated guards.
+fn safety_denial(event: &session_journal::JournalEvent) -> Option<(&str, &str, &str)> {
+    if event.event_type != JournalEventType::PermissionAudit {
+        return None;
+    }
+    let audit = event.metadata.as_ref()?;
+    if audit["kind"] != "evaluated"
+        || audit["decision"] != "deny"
+        || audit["source"]["step"] != "safety_middleware"
+    {
+        return None;
+    }
+    Some((
+        producer_run_id(event)?,
+        audit["correlation_id"].as_str()?,
+        audit["request_key"]["tool"].as_str()?,
+    ))
+}
+
+fn classify_tool_record(
+    call: &session_journal::ToolCallRecord,
+    guard_denied: bool,
+) -> ErrorCategory {
+    if has_observed_shell_exit(call) {
+        return ErrorCategory::ToolError;
+    }
+    // Only a typed denial establishes policy. Command output and sparse
+    // copies of a receipt may quote any guard message.
     match call.error_kind {
-        Some(astra_core::ErrorKind::PolicyDenied)
-            if text_category == ErrorCategory::SafetyGuard =>
-        {
-            ErrorCategory::SafetyGuard
-        }
+        Some(astra_core::ErrorKind::PolicyDenied) if guard_denied => ErrorCategory::SafetyGuard,
         Some(astra_core::ErrorKind::PolicyDenied) => ErrorCategory::PermissionDenied,
         Some(astra_core::ErrorKind::Cancelled) => ErrorCategory::Cancelled,
         Some(astra_core::ErrorKind::ToolOutcomeUnknown) => ErrorCategory::Unknown,
-        Some(astra_core::ErrorKind::Unknown) | None => text_category,
+        Some(astra_core::ErrorKind::Unknown) | None
+            if call.was_executed()
+                && astra_turn_core::tool::categories::registry().is_shell(&call.name) =>
+        {
+            ErrorCategory::ToolError
+        }
+        Some(astra_core::ErrorKind::Unknown) | None => {
+            classify_tool_error(&effective_error_text(call))
+        }
         Some(_) => ErrorCategory::ToolError,
     }
 }
@@ -825,6 +850,10 @@ fn richer_preview(current: &mut String, candidate: String) {
     {
         *current = candidate;
     }
+}
+
+fn round_finish_reason(ev: &session_journal::JournalEvent) -> Option<&str> {
+    ev.metadata.as_ref()?.get("finish_reason")?.as_str()
 }
 
 fn llm_round_row(ev: &session_journal::JournalEvent) -> LlmRoundRow {
@@ -840,10 +869,7 @@ fn llm_round_row(ev: &session_journal::JournalEvent) -> LlmRoundRow {
             .map(String::from),
         run_id: producer_run_id(ev).map(String::from),
         local_turn: scope.and_then(|scope| scope.local_turn),
-        finish_reason: meta
-            .and_then(|m| m.get("finish_reason"))
-            .and_then(|v| v.as_str())
-            .map(String::from),
+        finish_reason: round_finish_reason(ev).map(String::from),
         tool_calls_returned: ev.tool_calls_returned,
         tokens_in: ev.tokens_in,
         cache_read_tokens: ev.cache_read_tokens,
@@ -1274,6 +1300,7 @@ fn contributes_runtime_digest_detail(event_type: &JournalEventType) -> bool {
             | JournalEventType::PipelineCompactionAudit
             | JournalEventType::StallDetected
             | JournalEventType::InterruptionRecorded
+            | JournalEventType::PermissionAudit
             | JournalEventType::ToolCallError
             | JournalEventType::Error
     )
@@ -1474,6 +1501,10 @@ fn merge_attached_events(
     // comes from another authorized owner. Preserve the actual observations;
     // an event's type alone does not establish whether it contains tool facts.
     let includes = |event: &session_journal::JournalEvent| {
+        if event.event_type == JournalEventType::PermissionAudit {
+            // Do not copy and serialize every successful permission check.
+            return include(&event.event_type) && safety_denial(event).is_some();
+        }
         include(&event.event_type)
             || (is_child_producer(event)
                 && event
@@ -1481,16 +1512,9 @@ fn merge_attached_events(
                     .as_ref()
                     .is_some_and(|calls| !calls.is_empty()))
     };
-    type RoundScope<'a> = (
-        bool,
-        Option<&'a str>,
-        Option<&'a str>,
-        Option<&'a str>,
-        Option<&'a str>,
-    );
-    let mut known_rounds: std::collections::BTreeMap<_, (_, Option<u32>, RoundScope<'_>)> =
-        std::collections::BTreeMap::new();
-    let mut conflicts = std::collections::BTreeSet::new();
+    use std::collections::btree_map::Entry;
+    let mut known_rounds = std::collections::BTreeMap::new();
+    let mut conflicts = std::collections::BTreeMap::new();
     fn compatible_scope<'a>(seen: &mut Option<&'a str>, incoming: Option<&'a str>) -> bool {
         match (*seen, incoming) {
             (Some(previous), Some(current)) => previous == current,
@@ -1521,44 +1545,37 @@ fn merge_attached_events(
                     .and_then(|m| m.get("source"))
                     .and_then(serde_json::Value::as_str),
             );
-            let facts = (
-                event.model.clone(),
-                llm_round_row(event),
-                event
-                    .producer_scope
-                    .as_ref()
-                    .and_then(|scope| scope.agent_id.clone()),
-                event
-                    .producer_scope
-                    .as_ref()
-                    .and_then(|scope| scope.parent_run_id.clone()),
-                metadata
-                    .and_then(|m| m.get("purpose"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned),
-            );
-            if let Some((previous, count, seen)) = known_rounds.get_mut(&identity) {
-                if *previous != facts {
-                    conflicts.insert(identity.clone());
+            let facts = (event.model.as_deref(), llm_round_row(event), scope);
+            let mut entry = match known_rounds.entry(identity) {
+                Entry::Vacant(entry) => {
+                    entry.insert((facts, event.tool_calls_returned, scope));
+                    continue;
                 }
-                if *count != event.tool_calls_returned
-                    || seen.0 != scope.0
-                    || !compatible_scope(&mut seen.1, scope.1)
-                    || !compatible_scope(&mut seen.2, scope.2)
-                    || !compatible_scope(&mut seen.3, scope.3)
-                    || !compatible_scope(&mut seen.4, scope.4)
-                {
-                    *count = None;
-                }
-            } else {
-                known_rounds.insert(identity, (facts, event.tool_calls_returned, scope));
+                Entry::Occupied(entry) => entry,
+            };
+            let (previous, count, seen) = entry.get_mut();
+            if *count != event.tool_calls_returned
+                || seen.0 != scope.0
+                || !compatible_scope(&mut seen.1, scope.1)
+                || !compatible_scope(&mut seen.2, scope.2)
+                || !compatible_scope(&mut seen.3, scope.3)
+                || !compatible_scope(&mut seen.4, scope.4)
+            {
+                *count = None;
+            }
+            if *previous != facts {
+                // Timing can disagree while the finish reason is still known.
+                let disputed = previous.1.finish_reason != facts.1.finish_reason;
+                *conflicts.entry(entry.key().clone()).or_insert(false) |= disputed;
             }
         }
     }
     let agreed_requests: std::collections::BTreeMap<_, _> = known_rounds
         .into_iter()
         .filter_map(|(identity, (_, count, _))| {
-            conflicts.contains(&identity).then_some((identity, count))
+            conflicts
+                .contains_key(&identity)
+                .then_some((identity, count))
         })
         .collect();
     // Keep the conflicting request observations available without adding
@@ -1615,19 +1632,19 @@ fn merge_attached_events(
     let mut seen_exact = std::collections::BTreeSet::new();
     let mut primary = std::mem::take(events);
     primary.extend(supplemental.into_iter().filter(|event| includes(event)));
+    if !retain_conflicts {
+        reconcile_child_errors(&mut primary);
+    }
     primary.sort_by(|left, right| left.ts.cmp(&right.ts));
-    // Accounting merges compatible round projections and excludes conflicting
-    // terminals. Sample tool observations during the join, while their source
-    // order is intact and before their accounting carriers are merged or split.
-    let mut summary_tool_errors = Vec::new();
-    let mut omitted_tool_errors = 0;
+    // Keep additional replay calls at their source position until sampling.
+    let mut replays = std::collections::BTreeMap::new();
     let mut terminal_signatures = std::collections::HashSet::new();
     let mut terminal_attempts = std::collections::HashMap::new();
     let mut invalid_terminal_scope_count = 0;
     let mut merged: Vec<session_journal::JournalEvent> = Vec::new();
     for mut event in primary {
         if let Some(identity) = round_identity(&event) {
-            if conflicts.contains(&identity) {
+            if let Some(&disputed_finish) = conflicts.get(&identity) {
                 // Keep one round even without call detail; a count agreed by
                 // every compatible carrier remains an observation, not an
                 // execution. Other carriers retain only scoped call facts.
@@ -1646,6 +1663,14 @@ fn merge_attached_events(
                     event.tokens_out = None;
                     event.cache_read_tokens = None;
                     event.cache_creation_tokens = None;
+                    if disputed_finish
+                        && let Some(meta) = event
+                            .metadata
+                            .as_mut()
+                            .and_then(serde_json::Value::as_object_mut)
+                    {
+                        meta.remove("finish_reason");
+                    }
                     event.tool_calls_returned = if first {
                         agreed_requests.get(&identity).copied().flatten()
                     } else {
@@ -1656,13 +1681,6 @@ fn merge_attached_events(
                     if first {
                         seen_rounds.insert(identity, merged.len());
                     }
-                    if sample_tool_errors {
-                        record_summary_event(
-                            &event,
-                            &mut summary_tool_errors,
-                            &mut omitted_tool_errors,
-                        );
-                    }
                     merged.push(event);
                 }
                 continue;
@@ -1671,7 +1689,7 @@ fn merge_attached_events(
                 // A replay can carry additional tool observations even when
                 // its round telemetry is identical. Merge exact records once
                 // without manufacturing another model round.
-                if let Some(incoming) = event.tool_calls.take() {
+                if let Some(incoming) = &mut event.tool_calls {
                     let existing = merged[index].tool_calls.get_or_insert_with(Vec::new);
                     let seen: &mut std::collections::HashSet<String> =
                         seen_round_calls.entry(identity).or_insert_with(|| {
@@ -1680,30 +1698,23 @@ fn merge_attached_events(
                                 .filter_map(|call| serde_json::to_string(call).ok())
                                 .collect()
                         });
-                    for call in incoming {
-                        if serde_json::to_string(&call)
+                    incoming.retain(|call| {
+                        serde_json::to_string(call)
                             .map(|payload| seen.insert(payload))
                             .unwrap_or(true)
-                        {
-                            if sample_tool_errors && is_effective_failure(&call) {
-                                record_summary_tool_error(
-                                    &event,
-                                    Some(&call),
-                                    effective_error(&call),
-                                    &mut summary_tool_errors,
-                                    &mut omitted_tool_errors,
-                                );
-                            }
-                            existing.push(call);
+                    });
+                    if !incoming.is_empty() {
+                        if sample_tool_errors {
+                            replays.insert(merged.len(), index);
+                            merged.push(event);
+                        } else {
+                            existing.append(incoming);
                         }
                     }
                 }
                 continue;
             }
             seen_rounds.insert(identity, merged.len());
-            if sample_tool_errors {
-                record_summary_event(&event, &mut summary_tool_errors, &mut omitted_tool_errors);
-            }
             merged.push(event);
         } else if !includes(&event)
             || serde_json::to_string(&event)
@@ -1725,17 +1736,28 @@ fn merge_attached_events(
                 }
                 invalid_terminal_scope_count += usize::from(producer_scope_conflicts(&event));
             }
-            let sample = sample_tool_errors
-                && (terminal
-                    || matches!(
-                        event.event_type,
-                        JournalEventType::ToolCallError | JournalEventType::LlmRound
-                    ));
-            if sample {
-                record_summary_event(&event, &mut summary_tool_errors, &mut omitted_tool_errors);
-            }
             merged.push(event);
         }
+    }
+    let summary_tool_errors = if sample_tool_errors {
+        summarize_tool_errors(&merged)
+    } else {
+        Vec::new()
+    };
+    if !replays.is_empty() {
+        for (&from, &to) in &replays {
+            if let Some(calls) = merged[from].tool_calls.take() {
+                merged[to]
+                    .tool_calls
+                    .get_or_insert_with(Vec::new)
+                    .extend(calls);
+            }
+        }
+        merged = merged
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, event)| (!replays.contains_key(&i)).then_some(event))
+            .collect();
     }
     let mut conflicting_terminals = Vec::new();
     if retain_conflicts {
@@ -1757,21 +1779,13 @@ fn merge_attached_events(
                 events.push(event);
             }
         }
-    }
-    let mut summary_tool_errors: Vec<_> = summary_tool_errors
-        .into_iter()
-        .map(|sample| sample.event)
-        .collect();
-    if omitted_tool_errors > 0 {
-        summary_tool_errors.push(SideEvent {
-            ts: String::new(),
-            kind: "tool_error_observations_omitted".to_owned(),
-            turn: None,
-            agentic_step: None,
-            producer_scope: None,
-            source: None,
-            detail: json!({"omitted": omitted_tool_errors}),
-        });
+        // Ambiguous terminals are already excluded. A disputed round can
+        // invalidate reconstruction only for its own root attempt.
+        let disputed = conflicts
+            .keys()
+            .filter_map(|(run, turn, ..)| Some(((*turn)?, run.as_str())))
+            .collect();
+        reconcile_terminal_calls(events, &disputed);
     }
     AttachedMerge {
         conflicting_round_count: conflicts.len(),
@@ -1946,6 +1960,140 @@ fn read_attached_journal_sources_with_owners(
         });
     }
     Ok(sources)
+}
+
+const SUPERSEDED: &str = "superseded_by_runtime_input";
+
+/// Resolve the producer before sampling, so an error and its round share
+/// one identity in both the summary and the full digest.
+fn reconcile_child_errors(events: &mut [session_journal::JournalEvent]) {
+    use super::journal_diff::call_key;
+
+    let mut children = std::collections::HashMap::new();
+    let mut errors = Vec::new();
+    for event in events {
+        let Some(turn) = event.turn else { continue };
+        if event.event_type == JournalEventType::LlmRound && is_child_producer(event) {
+            let Some(scope) = &event.producer_scope else {
+                continue;
+            };
+            for call in event.tool_calls.iter().flatten() {
+                if let Some(key) = call_key(event, call) {
+                    let producer = Some((scope, call.name.as_str()));
+                    children
+                        .entry((turn, key))
+                        .and_modify(|known| {
+                            if *known != producer {
+                                *known = None;
+                            }
+                        })
+                        .or_insert(producer);
+                }
+            }
+        } else if event.event_type == JournalEventType::ToolCallError && !is_child_producer(event) {
+            errors.push((turn, event));
+        }
+    }
+    for (turn, event) in errors {
+        if let Some([call]) = event.tool_calls.as_deref()
+            && let Some(scope) = &event.producer_scope
+            && scope.agent_id.is_none()
+            && let Some(key) = call_key(event, call)
+            && let Some(&Some((child, tool))) = children.get(&(turn, key))
+            && call.name == tool
+            && scope
+                .local_turn
+                .is_none_or(|local| Some(local) == child.local_turn)
+        {
+            event.producer_scope = Some(child.clone());
+        }
+    }
+}
+
+fn reconcile_terminal_calls(
+    events: &mut [session_journal::JournalEvent],
+    disputed: &std::collections::HashSet<(u32, &str)>,
+) {
+    let mut rounds = std::collections::HashMap::new();
+    let mut terminals = Vec::new();
+    for event in events {
+        if is_root_terminal(event) {
+            terminals.push(event);
+        } else if event.event_type == JournalEventType::LlmRound
+            && !is_child_producer(event)
+            && let Some(key) = event.turn.zip(producer_run_id(event))
+            && !disputed.contains(&key)
+        {
+            rounds.entry(key).or_insert_with(Vec::new).push(&*event);
+        }
+    }
+    for source in rounds.values_mut() {
+        source.sort_by_key(|round| round.round);
+    }
+    for event in terminals {
+        if let Some((turn, run)) = event.turn.zip(terminal_run_id(event))
+            && let Some(source) = rounds.get(&(turn, run.as_str()))
+        {
+            complete_terminal_calls(event, source);
+        }
+    }
+}
+
+/// The CLI may only have Edge callbacks. Restore Server calls in round order
+/// when the callbacks form a consistent subsequence and every bucket agrees.
+fn complete_terminal_calls(
+    event: &mut session_journal::JournalEvent,
+    source: &[&session_journal::JournalEvent],
+) {
+    use super::journal_diff::call_key;
+    use session_journal::ToolOutcomeSummary;
+    use std::collections::HashSet;
+
+    let Some(ledger) = &event.tool_outcomes else {
+        return;
+    };
+    let local = event.tool_calls.as_deref().unwrap_or_default();
+    if ledger.requested as usize <= local.len() || !terminal_execution_consistent(event) {
+        return;
+    }
+    let mut seen = HashSet::new();
+    let mut remaining = local.iter().peekable();
+    let mut missing = Vec::new();
+    let calls = source
+        .iter()
+        .flat_map(|round| round.tool_calls.iter().flatten().map(|call| (*round, call)));
+    let valid = calls.enumerate().all(|(index, (round, call))| {
+        let Some(key) = call_key(round, call) else {
+            return false;
+        };
+        if round_finish_reason(round) == Some(SUPERSEDED) || !seen.insert(key) {
+            return false;
+        }
+        if let Some(existing) = remaining.next_if(|c| call_key(event, c) == Some(key)) {
+            return existing.name == call.name
+                && existing.effective_disposition() == call.effective_disposition()
+                && tool_call_groups::observed_outcome(existing)
+                    == tool_call_groups::observed_outcome(call);
+        }
+        missing.push((index, call));
+        true
+    });
+    if !valid
+        || remaining.next().is_some()
+        || seen.len() != ledger.requested as usize
+        || ToolOutcomeSummary::from_records(local.iter().chain(missing.iter().map(|(_, c)| *c)))
+            != *ledger
+    {
+        return;
+    }
+    let mut local = event.tool_calls.take().unwrap_or_default().into_iter();
+    let mut complete = Vec::with_capacity(seen.len());
+    for (index, call) in missing {
+        complete.extend(local.by_ref().take(index - complete.len()));
+        complete.push(call.clone());
+    }
+    complete.extend(local);
+    event.tool_calls = Some(complete);
 }
 
 fn read_linked_digest_journals(
@@ -2131,26 +2279,105 @@ fn bounded_producer_scope(
     })
 }
 
-struct SummaryToolError {
-    event: SideEvent,
-    identity: Option<astra_turn_types::ToolInvocationIdentity>,
-    tool: Option<String>,
-    disposition: Option<session_journal::ToolCallDisposition>,
-    error_kind: Option<astra_core::ErrorKind>,
-    reason: Option<String>,
-    reported: Option<String>,
-    scope_omitted: bool,
-    fallback: bool,
+struct ToolErrorObservation<'a> {
+    event: &'a session_journal::JournalEvent,
+    call: Option<&'a session_journal::ToolCallRecord>,
+    error: Option<&'a String>,
 }
 
-// The join visits observations in stable timestamp order, including ties.
-fn record_summary_tool_error(
-    event: &session_journal::JournalEvent,
-    call: Option<&session_journal::ToolCallRecord>,
-    error: Option<&String>,
-    errors: &mut Vec<SummaryToolError>,
-    omitted: &mut usize,
-) {
+/// Reconcile full observations before applying the display limit. Borrow
+/// journal fields throughout so a long session only renders its last errors.
+fn summarize_tool_errors(events: &[session_journal::JournalEvent]) -> Vec<SideEvent> {
+    use super::journal_diff::call_key;
+    let mut observations = Vec::new();
+    let mut seen = std::collections::HashMap::new();
+    for event in events {
+        let callback = event.event_type == JournalEventType::ToolCallError;
+        if !callback && event.event_type != JournalEventType::LlmRound && !is_root_terminal(event) {
+            continue;
+        }
+        let calls = event.tool_calls.as_deref().unwrap_or_default();
+        let single_report = callback && calls.len() == 1;
+        let reported = event.error.as_ref().filter(|text| !text.trim().is_empty());
+        let mut observed = false;
+        for call in calls {
+            if !single_report && !is_effective_failure(call) {
+                continue;
+            }
+            observed = true;
+            let error = if single_report {
+                call.error
+                    .as_ref()
+                    .filter(|text| !text.trim().is_empty())
+                    .or(reported)
+                    .or_else(|| effective_error(call))
+            } else {
+                effective_error(call)
+            };
+            if let Some(id) = call_key(event, call) {
+                let key = (
+                    id,
+                    event.turn,
+                    &event.producer_scope,
+                    &call.name,
+                    call.disposition,
+                    call.error_kind,
+                    error,
+                );
+                // Separate reports can carry different explanations. Every
+                // matching round or terminal is just a projection of the call.
+                let report = if single_report { reported } else { None };
+                if let Some(&(index, was_callback, previous_report)) = seen.get(&key) {
+                    if was_callback && !callback {
+                        continue;
+                    }
+                    if !was_callback || report == previous_report {
+                        observations[index] = None;
+                    }
+                }
+                seen.insert(key, (observations.len(), callback, report));
+            }
+            observations.push(Some(ToolErrorObservation {
+                event,
+                call: Some(call),
+                error,
+            }));
+        }
+        if callback && !single_report && (reported.is_some() || !observed) {
+            observations.push(Some(ToolErrorObservation {
+                event,
+                call: None,
+                error: reported,
+            }));
+        }
+    }
+    let mut recent = observations.into_iter().rev().flatten();
+    let mut summary_tool_errors: Vec<_> = recent
+        .by_ref()
+        .take(MAX_SUMMARY_ERRORS)
+        .map(|sample| render_tool_error(sample, events))
+        .collect();
+    summary_tool_errors.reverse();
+    let omitted_tool_errors = recent.count();
+    if omitted_tool_errors > 0 {
+        summary_tool_errors.push(SideEvent {
+            ts: String::new(),
+            kind: "tool_error_observations_omitted".to_owned(),
+            turn: None,
+            agentic_step: None,
+            producer_scope: None,
+            source: None,
+            detail: json!({"omitted": omitted_tool_errors}),
+        });
+    }
+    summary_tool_errors
+}
+
+fn render_tool_error(
+    sample: ToolErrorObservation<'_>,
+    events: &[session_journal::JournalEvent],
+) -> SideEvent {
+    let ToolErrorObservation { event, call, error } = sample;
     let run = producer_run_id(event);
     let scope = bounded_producer_scope(event);
     let scope_omitted = event.producer_scope.is_some() && scope.is_none();
@@ -2177,117 +2404,37 @@ fn record_summary_tool_error(
                     .filter(|error| !error.trim().is_empty())
             })
             .flatten();
-    let index = identity.and_then(|identity| {
-        errors.iter().position(|saved| {
-            saved.identity.as_ref() == Some(identity)
-                && saved.tool.as_deref() == tool
-                && saved.disposition == disposition
-                && saved.error_kind == error_kind
-                && saved.reason.as_deref() == reason
-                && saved.event.producer_scope.as_ref() == scope
-                && saved.scope_omitted == scope_omitted
-                && (saved.fallback || fallback || saved.reported.as_deref() == reported)
-        })
-    });
-    // An observation of a call and its separate error event are often the
-    // same evidence. Prefer the latter without counting it as an omission.
-    if fallback && index.is_some_and(|index| !errors[index].fallback) {
-        return;
-    }
-    if let Some(index) = index {
-        if !errors.remove(index).fallback {
-            *omitted += 1;
-        }
-    }
-    if errors.len() == MAX_SUMMARY_ERRORS {
-        errors.remove(0);
-        *omitted += 1;
-    }
-    errors.push(SummaryToolError {
-        event: SideEvent {
-            ts: preview(Some(&event.ts), 32),
-            kind: "observed_tool_error".to_owned(),
-            turn: event.turn,
-            agentic_step: event.agentic_step,
-            producer_scope: scope.cloned(),
-            source: None,
-            detail: json!({
-                "message": error.map(|error| preview(Some(error), 160)),
-                "message_truncated": error.is_some_and(|error| error.trim().chars().nth(160).is_some()),
-                "reported_message": reported.filter(|reported| Some(*reported) != reason)
-                    .map(|reported| reported.trim().chars().take(160).collect::<String>()),
-                "reported_message_truncated": reported.filter(|reported| Some(*reported) != reason)
-                    .is_some_and(|reported| reported.trim().chars().nth(160).is_some()),
-                "tool": tool.map(|tool| tool.trim().chars().take(80).collect::<String>()),
-                "tool_truncated": tool.is_some_and(|tool| tool.trim().chars().nth(80).is_some()),
-                "disposition": disposition,
-                "error_kind": error_kind,
-                "error_category": call.map(classify_tool_record),
-                "observations_may_overlap": true,
-                "run_id_preview": run.map(|run| run.chars().take(80).collect::<String>()),
-                "run_id_truncated": run.is_some_and(|run| run.chars().nth(80).is_some()),
-                "producer_scope_omitted": scope_omitted,
-            }),
-        },
-        identity: identity.cloned(),
-        tool: identity.and(tool).map(str::to_owned),
-        disposition,
-        error_kind,
-        reason: identity.and(reason).map(str::to_owned),
-        reported: identity.and(reported).map(str::to_owned),
-        scope_omitted,
-        fallback,
-    });
-}
-
-/// Collect the bounded diagnostic observations while their source order is intact.
-fn record_summary_event(
-    event: &session_journal::JournalEvent,
-    samples: &mut Vec<SummaryToolError>,
-    omitted: &mut usize,
-) {
-    if event.event_type == JournalEventType::ToolCallError {
-        let event_error = event
-            .error
-            .as_ref()
-            .filter(|error| !error.trim().is_empty());
-        match event.tool_calls.as_deref() {
-            Some([call]) => {
-                let error = call
-                    .error
-                    .as_ref()
-                    .filter(|error| !error.trim().is_empty())
-                    .or(event_error)
-                    .or_else(|| effective_error(call));
-                record_summary_tool_error(event, Some(call), error, samples, omitted);
-            }
-            Some(calls) if !calls.is_empty() => {
-                let mut observed = false;
-                for call in calls.iter().filter(|call| is_effective_failure(call)) {
-                    observed = true;
-                    record_summary_tool_error(
-                        event,
-                        Some(call),
-                        effective_error(call),
-                        samples,
-                        omitted,
-                    );
-                }
-                if event_error.is_some() || !observed {
-                    record_summary_tool_error(event, None, event_error, samples, omitted);
-                }
-            }
-            _ => record_summary_tool_error(event, None, event_error, samples, omitted),
-        }
-    } else if is_root_terminal(event) || event.event_type == JournalEventType::LlmRound {
-        for call in event
-            .tool_calls
-            .iter()
-            .flatten()
-            .filter(|call| is_effective_failure(call))
-        {
-            record_summary_tool_error(event, Some(call), effective_error(call), samples, omitted);
-        }
+    let safety_guard = error_kind == Some(astra_core::ErrorKind::PolicyDenied)
+        && identity.zip(tool).is_some_and(|(id, tool)| {
+            events
+                .iter()
+                .filter_map(safety_denial)
+                .any(|key| key == (id.run_id.as_str(), id.invocation_id.as_str(), tool))
+        });
+    SideEvent {
+        ts: preview(Some(&event.ts), 32),
+        kind: "observed_tool_error".to_owned(),
+        turn: event.turn,
+        agentic_step: event.agentic_step,
+        producer_scope: scope.cloned(),
+        source: None,
+        detail: json!({
+            "message": error.map(|error| preview(Some(error), 160)),
+            "message_truncated": error.is_some_and(|error| error.trim().chars().nth(160).is_some()),
+            "reported_message": reported.filter(|reported| Some(*reported) != reason)
+                .map(|reported| reported.trim().chars().take(160).collect::<String>()),
+            "reported_message_truncated": reported.filter(|reported| Some(*reported) != reason)
+                .is_some_and(|reported| reported.trim().chars().nth(160).is_some()),
+            "tool": tool.map(|tool| tool.trim().chars().take(80).collect::<String>()),
+            "tool_truncated": tool.is_some_and(|tool| tool.trim().chars().nth(80).is_some()),
+            "disposition": disposition,
+            "error_kind": error_kind,
+            "error_category": call.map(|record| classify_tool_record(record, safety_guard)),
+            "observations_may_overlap": true,
+            "run_id_preview": run.map(|run| run.chars().take(80).collect::<String>()),
+            "run_id_truncated": run.is_some_and(|run| run.chars().nth(80).is_some()),
+            "producer_scope_omitted": scope_omitted,
+        }),
     }
 }
 
@@ -2353,15 +2500,15 @@ fn build_digest_with_owners(
     let mut root_tool_counts_complete = root_tool_totals_complete;
     let mut saw_root_terminal = false;
     let mut observed_root_tool_requests = 0u64;
+    let mut superseded_root_tool_requests = 0u64;
     let mut reported_root_tool_outcomes_unknown: u64 = 0;
     let mut reported_root_fresh_tool_calls: u64 = 0;
     let mut reported_root_noop_or_cached_tool_calls: u64 = 0;
     let mut observed_root_tool_failures: u64 = 0;
     let mut seen_root_failed_invocations = std::collections::HashSet::new();
-    let mut guard_evidence = std::collections::HashMap::<
-        &astra_turn_types::ToolInvocationIdentity,
-        (bool, bool, bool),
-    >::new();
+    let guard_denials: std::collections::HashSet<_> =
+        events.iter().filter_map(safety_denial).collect();
+    let mut seen_guard_blocks = std::collections::HashSet::new();
     let mut seen_root_failure_details: std::collections::HashMap<
         &astra_turn_types::ToolInvocationIdentity,
         (usize, &session_journal::ToolCallRecord),
@@ -2399,6 +2546,13 @@ fn build_digest_with_owners(
     let mut llm_rounds_by_turn: std::collections::HashMap<u32, Vec<LlmRoundRow>> =
         std::collections::HashMap::new();
     for event in unique_llm_rounds(events.iter().filter(|event| !is_child_producer(event))) {
+        // The model's proposals and their supersession are round facts,
+        // including when an interruption leaves the attempt without a terminal.
+        let requests = u64::from(event.tool_calls_returned.unwrap_or(0));
+        observed_root_tool_requests += requests;
+        if round_finish_reason(event) == Some(SUPERSEDED) {
+            superseded_root_tool_requests += requests;
+        }
         if let Some(turn) = event.turn {
             llm_rounds_by_turn
                 .entry(turn)
@@ -2571,19 +2725,17 @@ fn build_digest_with_owners(
                 observed_root_tool_failures +=
                     u64::from(key.is_none_or(|key| seen_root_failed_invocations.insert(key)));
                 let error = effective_error_text(call);
-                let category = classify_tool_record(call);
-                if let Some(key) = key {
-                    let evidence = guard_evidence.entry(key).or_default();
-                    evidence.0 |= category == ErrorCategory::SafetyGuard;
-                    evidence.2 |= category == ErrorCategory::SafetyGuard
-                        && call.error_kind == Some(astra_core::ErrorKind::PolicyDenied);
-                    evidence.1 |= call.error_kind.is_some_and(|kind| {
-                        !matches!(
-                            kind,
-                            astra_core::ErrorKind::Unknown | astra_core::ErrorKind::PolicyDenied
-                        )
-                    });
-                } else if category == ErrorCategory::SafetyGuard {
+                let guard_denied = key.is_some_and(|id| {
+                    guard_denials.contains(&(
+                        id.run_id.as_str(),
+                        id.invocation_id.as_str(),
+                        call.name.as_str(),
+                    ))
+                });
+                let category = classify_tool_record(call, guard_denied);
+                if category == ErrorCategory::SafetyGuard
+                    && key.is_none_or(|key| seen_guard_blocks.insert(key))
+                {
                     safety_guard_blocks += 1;
                 }
                 if matches!(focus, DigestFocus::All) {
@@ -2617,21 +2769,14 @@ fn build_digest_with_owners(
                                 let guard = detail.error_category == ErrorCategory::SafetyGuard
                                     || category == ErrorCategory::SafetyGuard;
                                 if specific(prior_call.error_kind).is_none()
-                                    && specific(call.error_kind).is_some()
+                                    && (specific(call.error_kind).is_some()
+                                        || has_observed_shell_exit(call))
                                 {
                                     detail.error_category = category;
                                     detail.error_kind = call.error_kind;
                                     *prior = call;
-                                } else if specific(prior_call.error_kind).is_none() {
-                                    detail.error_category =
-                                        classify_tool_error(&detail.error_preview);
                                 }
-                                if guard
-                                    && matches!(
-                                        specific(prior.error_kind),
-                                        None | Some(astra_core::ErrorKind::PolicyDenied)
-                                    )
-                                {
+                                if guard {
                                     detail.error_category = ErrorCategory::SafetyGuard;
                                 }
                             } else {
@@ -2696,9 +2841,11 @@ fn build_digest_with_owners(
                         .iter()
                         .all(|round| round.round.is_none_or(|index| index < count))
             });
-            let observed_requests = rounds.iter().fold(0u64, |sum, round| {
-                sum.saturating_add(u64::from(round.tool_calls_returned.unwrap_or(0)))
-            });
+            let observed_requests: u64 = rounds
+                .iter()
+                .filter(|round| round.finish_reason.as_deref() != Some(SUPERSEDED))
+                .filter_map(|round| round.tool_calls_returned.map(u64::from))
+                .sum();
             if observed_requests > 0 {
                 root_request_observations_consistent &= ev
                     .tool_outcomes
@@ -3099,9 +3246,6 @@ fn build_digest_with_owners(
                     // Child evidence without its producer identity cannot be
                     // joined or counted as a complete child observation.
                     observed_child_round_buckets_complete = false;
-                } else {
-                    observed_root_tool_requests = observed_root_tool_requests
-                        .saturating_add(u64::from(ev.tool_calls_returned.unwrap_or(0)));
                 }
             }
             _ => {}
@@ -3249,11 +3393,6 @@ fn build_digest_with_owners(
         .saturating_add(subrun_total_cache_read_tokens)
         .saturating_add(subrun_total_cache_creation_tokens);
 
-    safety_guard_blocks += guard_evidence
-        .values()
-        .filter(|(guard, other_typed, typed_guard)| *typed_guard || (*guard && !*other_typed))
-        .count() as u64;
-
     Ok(JournalDigest {
         schema_version: SCHEMA_VERSION,
         session_id: session_id.to_string(),
@@ -3298,6 +3437,7 @@ fn build_digest_with_owners(
             root_tool_counts_complete,
             root_tool_totals_complete,
             observed_root_tool_requests,
+            superseded_root_tool_requests,
             subrun_count: subrun_ids.len(),
             subrun_total_tokens_in,
             subrun_total_cache_read_tokens,
@@ -3480,9 +3620,10 @@ pub fn print_text(d: &JournalDigest) {
         );
     }
     stdout_println!(
-        "  observed_model_tool_requests: root={} children={} (not execution counts){}",
+        "  observed_model_tool_requests: root={} children={} (not execution counts) superseded_root={}{}",
         a.observed_root_tool_requests,
         a.observed_child_tool_requests,
+        a.superseded_root_tool_requests,
         if !a.root_tool_counts_complete || d.conflicting_round_count > 0 {
             " (partial; see conflicts/coverage)"
         } else {
@@ -3515,6 +3656,14 @@ pub fn print_text(d: &JournalDigest) {
             a.total_provider_input_tokens,
             a.subrun_total_provider_input_tokens,
             a.subrun_count
+        );
+        stdout_println!(
+            "  observed child work: fresh={} cache_read={} cache_write={} output={} cumulative_model_ms={}",
+            a.subrun_total_tokens_in,
+            a.subrun_total_cache_read_tokens,
+            a.subrun_total_cache_creation_tokens,
+            a.subrun_total_tokens_out,
+            a.subrun_total_duration_ms
         );
     }
     stdout_println!("\n  {}", "Averages (per root attempt)".bold().magenta());
@@ -3760,6 +3909,42 @@ pub(crate) fn run_digest(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn disputed_round_only_blocks_reconstruction_of_its_own_attempt() {
+        use astra_services::session_journal::JournalEvent;
+        use serde_json::json;
+
+        let round: JournalEvent = serde_json::from_value(json!({
+            "type":"llm_round","ts":"t1","session_id":"s","turn":1,"round":0,
+            "producer_scope":{"run_id":"run"},"tokens_in":1,
+            "tool_calls":[{"name":"agent","ok":true,"ms":1,"tool_call_id":"c",
+                "disposition":"executed","invocation_identity":{"user_id":"u","session_id":"s",
+                    "run_id":"run","turn_chain_id":"chain","invocation_id":"c"}}]
+        }))
+        .unwrap();
+        let terminal: JournalEvent = serde_json::from_value(json!({
+            "type":"turn","ts":"t2","session_id":"s","turn":1,"producer_scope":{"run_id":"run"},
+            "tool_count":1,"tool_outcomes":{"requested":1,"executed":1,"succeeded":1,"failed":0,
+                "started_unknown":0,"unknown":0,"rejected":0,"reused":0,"suppressed":0,"deferred":0}
+        }))
+        .unwrap();
+        for (turn, expected) in [(1, 0), (2, 1)] {
+            let mut disputed = round.clone();
+            disputed.turn = Some(turn);
+            disputed.tool_calls = None;
+            let mut events = vec![round.clone(), terminal.clone(), disputed.clone()];
+            disputed.tokens_in = Some(2);
+            let joined =
+                super::merge_attached_events(&mut events, vec![disputed], |_| true, false, false);
+            assert_eq!(joined.conflicting_round_count, 1);
+            let saved = events.iter().find(|e| super::is_root_terminal(e)).unwrap();
+            assert_eq!(
+                saved.tool_calls.as_deref().unwrap_or_default().len(),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn conflicting_rounds_keep_tool_facts_but_one_timing_round() {
         use astra_services::session_journal::{JournalEvent, JournalEventType};
@@ -5277,6 +5462,12 @@ mod tests {
         );
     }
 
+    fn guard_audit(run: &str) -> serde_json::Value {
+        serde_json::json!({"type":"permission_audit","ts":"t0","producer_scope":{"run_id":run},
+            "metadata":{"kind":"evaluated","decision":"deny","source":{"step":"safety_middleware"},
+                "request_key":{"tool":"bash"},"correlation_id":"call"}})
+    }
+
     #[test]
     fn digest_surfaces_failed_tool_calls_with_categories() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -5284,35 +5475,29 @@ mod tests {
 
         let sid = "test-failed-tools-00000000-0000-0000-0000-000000000010";
         write_test_journal(journal_path_for_test(sid),
-            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"error":"Error: blocked by safety guard 'shell_obfuscation': shell command contains command substitution","args_preview":"node -e \"const x = hi\""},{"name":"bash","ok":false,"ms":0,"error":"Error: Dangerous command\nSafe alternative: ...","args_preview":"ls && grep file"},{"name":"read_file","ok":false,"ms":0,"error_kind":"cancelled","disposition":"rejected"},{"name":"list_dir","ok":false,"ms":5,"error_kind":"cancelled","disposition":"unknown"},{"name":"write_file","ok":true,"ms":5,"args_preview":"/tmp/out.txt"}]}"#,
+            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"disposition":"rejected","error_kind":"policy_denied","error":"Error: blocked by safety guard 'shell_obfuscation': shell command contains command substitution","args_preview":"node -e \"const x = hi\""},{"name":"bash","ok":false,"ms":0,"disposition":"rejected","error_kind":"policy_denied","error":"Error: Dangerous command\nSafe alternative: ...","args_preview":"ls && grep file"},{"name":"read_file","ok":false,"ms":0,"error_kind":"cancelled","disposition":"rejected"},{"name":"list_dir","ok":false,"ms":5,"error_kind":"cancelled","disposition":"unknown"},{"name":"write_file","ok":true,"ms":5,"args_preview":"/tmp/out.txt"}]}"#,
         )
         .expect("write journal");
 
         let d = build_digest(sid, DigestFocus::All).expect("digest");
         assert_eq!(d.aggregates.observed_root_tool_failures, 4);
-        assert_eq!(d.aggregates.safety_guard_blocks, 1);
+        // Even a typed policy rejection can quote a guard name. Without
+        // a matching evaluation both remain ordinary policy denials.
+        assert_eq!(d.aggregates.safety_guard_blocks, 0);
         assert_eq!(d.failed_tool_calls.len(), 4);
-
-        let safety = d
+        let denied: Vec<_> = d
             .failed_tool_calls
             .iter()
-            .find(|f| f.error_category == ErrorCategory::SafetyGuard)
-            .expect("safety_guard entry");
-        assert_eq!(safety.tool, "bash");
-        assert_eq!(safety.seq, 1);
-        assert!(safety.error_preview.contains("shell_obfuscation"));
+            .filter(|f| f.error_category == ErrorCategory::PermissionDenied)
+            .collect();
+        assert_eq!(denied.len(), 2);
+        assert_eq!(denied[0].seq, 1);
+        assert!(denied[0].error_preview.contains("shell_obfuscation"));
         assert_eq!(
-            safety.args_preview.as_deref(),
+            denied[0].args_preview.as_deref(),
             Some("node -e \"const x = hi\"")
         );
-
-        let perm = d
-            .failed_tool_calls
-            .iter()
-            .find(|f| f.error_category == ErrorCategory::PermissionDenied)
-            .expect("permission_denied entry");
-        assert_eq!(perm.tool, "bash");
-        assert!(perm.error_preview.contains("Dangerous command"));
+        assert!(denied[1].error_preview.contains("Dangerous command"));
         let cancelled: Vec<_> = d
             .failed_tool_calls
             .iter()
@@ -5412,7 +5597,7 @@ mod tests {
             }
             write_test_journal(
                 journal_path_for_test(sid),
-                format!("{error}\n{anchor}\n{terminal}\n"),
+                format!("{error}\n{anchor}\n{terminal}\n{}\n", guard_audit("run-a")),
             )
             .unwrap();
             let digest = build_digest(sid, DigestFocus::All).unwrap();
@@ -5483,10 +5668,13 @@ mod tests {
             let terminal = serde_json::json!({"type":"turn", "ts":"t2",
                 "session_id":sid, "turn":1, "producer_scope":{"run_id":"run"},
                 "tool_calls":[if reverse { typed.clone() } else { policy.clone() }]});
-            write_test_journal(journal_path_for_test(sid), format!("{error}\n{terminal}\n"))
-                .unwrap();
+            write_test_journal(
+                journal_path_for_test(sid),
+                format!("{}\n{error}\n{terminal}\n", guard_audit("other-run")),
+            )
+            .unwrap();
             let digest = build_digest(sid, DigestFocus::All).unwrap();
-            assert_eq!(digest.aggregates.safety_guard_blocks, 1);
+            assert_eq!(digest.aggregates.safety_guard_blocks, 0);
             let side = digest
                 .other_errors
                 .iter()
@@ -5611,6 +5799,34 @@ mod tests {
     }
 
     #[test]
+    fn command_output_cannot_turn_an_observed_exit_into_a_guard_block() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let sid = "observed-shell-exit";
+        let mut call = serde_json::json!({
+            "name":"bash", "ok":false, "ms":1, "disposition":"executed",
+            "result_class":"execution_error", "error_kind":"unknown",
+            "tool_call_id":"id", "error":"[exit code: 1] · stderr: safety guard test failed",
+            "invocation_identity":{"user_id":"owner","session_id":sid,"run_id":"run","turn_chain_id":"chain","invocation_id":"id"}
+        });
+        let sparse = call.clone();
+        call["recovery_evidence"] = serde_json::json!(
+            astra_tools::exit_semantics::command_exit_failure_evidence(Some(1))
+        );
+        for records in [[&call, &sparse], [&sparse, &call], [&sparse, &sparse]] {
+            let event = serde_json::json!({"type":"turn","ts":"t","session_id":sid,"turn":1,"producer_scope":{"run_id":"run"},"tool_calls":records});
+            write_test_journal(journal_path_for_test(sid), event.to_string()).unwrap();
+            let digest = build_digest(sid, DigestFocus::All).unwrap();
+            assert_eq!(digest.aggregates.safety_guard_blocks, 0);
+            assert_eq!(digest.failed_tool_calls.len(), 1);
+            assert_eq!(
+                digest.failed_tool_calls[0].error_category,
+                ErrorCategory::ToolError
+            );
+        }
+    }
+
+    #[test]
     fn digest_reports_producer_failure_and_ignores_failure_shaped_output() {
         let tmp = tempfile::tempdir().unwrap();
         let _guard = JournalDirGuard::new(tmp.path());
@@ -5694,7 +5910,7 @@ mod tests {
 
         let sid = "test-summary-focus-00000000-0000-0000-0000-000000000012";
         write_test_journal(journal_path_for_test(sid),
-            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"error":"Error: blocked by safety guard 'shell_obfuscation': test"}]}"#,
+            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"disposition":"rejected","error_kind":"policy_denied","error":"Error: blocked by safety guard 'shell_obfuscation': test"}]}"#,
         )
         .expect("write journal");
 
@@ -5841,10 +6057,16 @@ mod tests {
         let _g = JournalDirGuard::new(tmp.path());
 
         let sid = "test-summary-sgb-00000000-0000-0000-0000-000000000013";
-        write_test_journal(journal_path_for_test(sid),
-            r#"{"type":"turn","ts":"2026-01-01T00:00:00Z","session_id":"S","turn":1,"tool_calls":[{"name":"bash","ok":false,"ms":0,"error":"Error: blocked by safety guard 'shell_obfuscation': test"}]}"#,
+        let turn = serde_json::json!({"type":"turn","ts":"t1","turn":1,
+            "producer_scope":{"run_id":"run"}, "tool_calls":[{"name":"bash","ok":false,"ms":0,
+            "disposition":"rejected","error_kind":"policy_denied","error":"denied","tool_call_id":"call",
+            "invocation_identity":{"user_id":"owner","session_id":sid,"run_id":"run",
+                "turn_chain_id":"chain","invocation_id":"call"}}]});
+        write_test_journal(
+            journal_path_for_test(sid),
+            format!("{}\n{turn}\n", guard_audit("run")),
         )
-        .expect("write journal");
+        .unwrap();
 
         let d = build_digest(sid, DigestFocus::Summary).expect("digest");
         // safety_guard_blocks must be counted even in Summary focus

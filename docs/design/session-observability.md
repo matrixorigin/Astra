@@ -171,6 +171,8 @@ Pressure notices and mirrored step traces do not represent additional
 compactions. The digest shows the strategy, affected items and tokens freed
 when recorded. Its summary keeps separate bounded recent samples
 of tool failures, including child rounds, and conflicting terminal errors.
+The digest matches callbacks, rounds and terminal records by invocation,
+producer, outcome and full reason before taking the most recent four errors.
 Tool samples include names and explicit execution dispositions when known.
 Samples retain exact, bounded producer scope when available; inconsistent or
 oversized scope is marked as omitted. Omission counts identify truncation.
@@ -191,6 +193,16 @@ root terminal zero is authoritative for the root; it does not establish child
 usage or executions. Missing
 scalars contribute no known executions. Digest's outcome counts may also include
 rejected or reused requests, so they need not equal tree's execution count.
+The digest counts model proposals and the subset superseded before admission
+once per observed round, even if the run ends without a terminal. Conflicting
+finish reasons cannot establish supersession. Only execution evidence counts
+toward executed calls. When a terminal only has Edge details, it can recover missing Server
+calls from the same turn and run if unique invocation identities, local records
+and every ledger bucket agree. A conflicting round blocks reconstruction of
+that turn and run only. Both digest views resolve a child error's producer
+from the same invocation before sampling. Explicitly conflicting producers
+remain separate. A safety guard count requires a typed policy denial and
+a matching middleware audit for that run, invocation and tool.
 For a root error terminal, digest also shows unresolved tool calls observed in
 rounds for the same turn and run. A settled receipt in either carrier can resolve
 the other carrier's unknown outcome for the same canonical invocation. When
@@ -231,6 +243,13 @@ exit can lose diagnostics that have not yet been flushed.
 Compaction-cascade alerts describe the onset of sustained pressure; repeated
 feedback within the same cascade does not emit the same alert every round.
 Compactions recorded during feedback are evaluated with that feedback snapshot.
+Round TTFT measures the first text or reasoning update on the same cumulative
+provider clock as round duration. A completed non-streamed text response uses
+the provider completion time. Request preparation, local tool work and waits
+between provider attempts remain separate. The text journal digest shows
+observed child input by cache bucket, output tokens and cumulative model time.
+Parallel child durations can overlap and cannot be added to parent wall time.
+
 Delegation-group events are not sub-runs. Child model-round token observations
 are reported separately from qualified terminal totals; neither they nor
 model-returned tool requests establish billing or tool execution. Digest tool

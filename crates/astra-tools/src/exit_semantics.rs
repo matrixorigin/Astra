@@ -133,6 +133,38 @@ pub fn observed_failure_code(
     (code > 0).then_some(code)
 }
 
+/// Only the producer knows which bytes came from stderr. Quote a bounded
+/// line already visible in the rendered result. Never copy hidden output
+/// into a second channel or interpret a stdout label as a stream boundary.
+pub fn insert_stderr_diagnostic(
+    fields: &mut serde_json::Map<String, serde_json::Value>,
+    stderr: &str,
+    rendered: &str,
+) {
+    if observed_failure_code(Some(fields)).is_none() {
+        return;
+    }
+    let mut lines = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && line.len() <= 4096);
+    let Some(first) = lines.next() else { return };
+    let line = std::iter::once(first)
+        .chain(lines)
+        .take(64)
+        .find(|line| line.to_ascii_lowercase().contains("error:"))
+        .unwrap_or(first);
+    let (safe, _) = astra_text_utils::credential_redaction::redact_credentials_for_display(line);
+    let diagnostic: String = safe
+        .chars()
+        .take_while(|c| !c.is_control())
+        .take(150)
+        .collect();
+    if !diagnostic.is_empty() && rendered.contains(&diagnostic) {
+        fields.insert("stderr_diagnostic".into(), diagnostic.into());
+    }
+}
+
 /// Context for an observed shell status, without guessing which process failed.
 #[must_use]
 pub fn shell_exit_hint(exit_code: i32) -> Option<&'static str> {

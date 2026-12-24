@@ -1,6 +1,6 @@
 use serde_json::{Map, Value};
 
-use astra_core::work_unit::{WORK_UNIT_OBSERVATION_FIELD, WorkUnitObservation};
+use astra_core::work_unit::WorkUnitObservation;
 use astra_turn_core::orchestration::agent_result_wire::{
     AGENT_RESULT_CLASS_AGENT_INCOMPLETE, AgentFanoutControlReceiptKind, AgentToolResultStatusKind,
     DecodedAgentToolResult, agent_fanout_control_receipt_kind,
@@ -14,30 +14,15 @@ use super::tool_transport_metadata::{
     TOOL_ERROR_KIND_TRANSPORT_DISCONNECTED, TOOL_ERROR_KIND_WORKSPACE_PATH_MISMATCH,
 };
 
-fn parsed_work_unit_observation(parsed: Option<&Value>) -> Option<WorkUnitObservation> {
-    parsed?
-        .get(WORK_UNIT_OBSERVATION_FIELD)
-        .and_then(|value| serde_json::from_value::<WorkUnitObservation>(value.clone()).ok())
-        .filter(WorkUnitObservation::is_valid)
-}
-
-fn insert_parsed_work_unit_observation(parsed: Option<&Value>, metadata: &mut Map<String, Value>) {
-    if let Some(observation) = parsed_work_unit_observation(parsed) {
-        observation.insert_into(metadata);
+fn insert_control_execution_facts(parsed: &Value, metadata: &mut Map<String, Value>) {
+    astra_tools::execution_outcome::insert_producer_execution_fact(Some(parsed), metadata);
+    for key in ["side_effects_maybe", "retryable"] {
+        if let Some(value) = parsed.get(key).and_then(Value::as_bool) {
+            metadata.insert(key.into(), Value::Bool(value));
+        }
     }
-}
-
-fn insert_control_execution_facts(parsed: Option<&Value>, metadata: &mut Map<String, Value>) {
-    astra_tools::execution_outcome::insert_producer_execution_fact(parsed, metadata);
-    if let Some(parsed) = parsed {
-        for key in ["side_effects_maybe", "retryable"] {
-            if let Some(value) = parsed.get(key).and_then(Value::as_bool) {
-                metadata.insert(key.to_string(), Value::Bool(value));
-            }
-        }
-        if let Some(reason) = parsed.get("reason_kind").and_then(Value::as_str) {
-            metadata.insert("reason_kind".to_string(), Value::String(reason.to_string()));
-        }
+    if let Some(reason) = parsed.get("reason_kind").and_then(Value::as_str) {
+        metadata.insert("reason_kind".into(), Value::String(reason.into()));
     }
     if astra_tools::execution_outcome::outcome_is_unknown(Some(metadata)) {
         metadata.insert("retryable".into(), Value::Bool(false));
@@ -49,14 +34,16 @@ fn insert_control_execution_facts(parsed: Option<&Value>, metadata: &mut Map<Str
 /// before using this adapter. Only these producer responses can supply facts.
 pub(crate) fn tool_result_from_output(output: String) -> astra_tools::ToolResult {
     let parsed = serde_json::from_str::<Value>(&output).ok();
-    let json_error = parsed
-        .as_ref()
-        .and_then(|value| value.get("success").and_then(Value::as_bool))
-        .is_some_and(|success| !success)
-        || parsed
-            .as_ref()
-            .and_then(|value| value.get("error"))
-            .is_some();
+    tool_result_from_parsed_output(output, parsed.as_ref())
+}
+
+fn tool_result_from_parsed_output(
+    output: String,
+    parsed: Option<&Value>,
+) -> astra_tools::ToolResult {
+    let json_error = parsed.is_some_and(|value| {
+        value.get("success").and_then(Value::as_bool) == Some(false) || value.get("error").is_some()
+    });
     let mut result = if output.starts_with("Error:")
         || output.starts_with("SANDBOX_DENIED:")
         || output.starts_with("PATH_RESOLUTION_FAILED:")
@@ -66,24 +53,15 @@ pub(crate) fn tool_result_from_output(output: String) -> astra_tools::ToolResult
     } else {
         astra_tools::ToolResult::text(output)
     };
-    if let Some(error_kind) = parsed
-        .as_ref()
-        .and_then(|value| value.get("error_kind"))
-        .and_then(Value::as_str)
-    {
-        let metadata = result.metadata.get_or_insert_with(Map::new);
-        metadata.insert(
-            "error_kind".to_string(),
-            Value::String(error_kind.to_string()),
-        );
-    }
-    if parsed.is_some() {
-        let metadata = result.metadata.get_or_insert_with(Map::new);
-        insert_control_execution_facts(parsed.as_ref(), metadata);
-    }
-    if let Some(observation) = parsed_work_unit_observation(parsed.as_ref()) {
-        let metadata = result.metadata.get_or_insert_with(Map::new);
-        observation.insert_into(metadata);
+    if let Some(value) = parsed {
+        let metadata = result.metadata.get_or_insert_default();
+        if let Some(kind) = value["error_kind"].as_str() {
+            metadata.insert("error_kind".into(), Value::String(kind.into()));
+        }
+        insert_control_execution_facts(value, metadata);
+        if let Some(observation) = value.as_object().and_then(WorkUnitObservation::from_fields) {
+            observation.insert_into(metadata);
+        }
     }
     result
 }
@@ -97,8 +75,7 @@ fn normalized_wait_reason(reason: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn execution_boundary_wait_error_kind(reason: &str) -> Option<&'static str> {
-    let normalized = normalized_wait_reason(reason);
+fn execution_boundary_wait_error_kind(normalized: &str) -> Option<&'static str> {
     if normalized == TOOL_ERROR_KIND_EXECUTOR_OFFLINE
         || normalized.starts_with(&format!("{TOOL_ERROR_KIND_EXECUTOR_OFFLINE}:"))
     {
@@ -154,55 +131,33 @@ pub(crate) fn agent_tool_result_from_output(
         Some((status.as_str(), reason))
     });
 
+    // Classify the observation once, including usable partial output from an
+    // interrupted child. A wait or a lost execution boundary also blocks the tool.
+    let mut result = tool_result_from_parsed_output(output, parsed.as_ref());
+    if let Some(class) = result_class {
+        result
+            .metadata
+            .get_or_insert_default()
+            .insert("result_class".into(), Value::String(class.into()));
+    }
     let Some((agent_status, reason)) = interrupted_agent else {
-        let mut result = tool_result_from_output(output);
-        if let Some(result_class) = result_class {
-            result.metadata.get_or_insert_with(Map::new).insert(
-                "result_class".to_string(),
-                Value::String(result_class.to_string()),
-            );
-        }
         return result;
     };
-
-    let normalized_reason = normalized_wait_reason(reason);
-    let boundary_error_kind = execution_boundary_wait_error_kind(reason);
+    let reason = normalized_wait_reason(reason);
+    let boundary_error_kind = execution_boundary_wait_error_kind(&reason);
     if agent_status == "interrupted" && boundary_error_kind.is_none() {
-        return tool_result_from_output(output);
+        return result;
     }
-    let error_kind = boundary_error_kind.unwrap_or(TOOL_ERROR_KIND_AGENT_WAITING);
-    let mut result = astra_tools::ToolResult::error(output);
-    let mut metadata = Map::new();
-    metadata.insert(
-        "error_kind".to_string(),
-        Value::String(error_kind.to_string()),
-    );
-    metadata.insert("reason".to_string(), Value::String(normalized_reason));
-    metadata.insert("blocked".to_string(), Value::Bool(true));
-    metadata.insert(
-        "agent_status".to_string(),
-        Value::String(agent_status.to_string()),
-    );
-    if let Some(agent_id) = parsed
-        .as_ref()
-        .and_then(|value| value.get("agent_id"))
-        .and_then(Value::as_str)
-    {
-        metadata.insert("agent_id".to_string(), Value::String(agent_id.to_string()));
+    result.is_error = true;
+    let metadata = result.metadata.get_or_insert_default();
+    let kind = boundary_error_kind.unwrap_or(TOOL_ERROR_KIND_AGENT_WAITING);
+    metadata.insert("error_kind".into(), Value::String(kind.into()));
+    metadata.insert("reason".into(), Value::String(reason));
+    metadata.insert("blocked".into(), Value::Bool(true));
+    metadata.insert("agent_status".into(), Value::String(agent_status.into()));
+    if let Some(id) = parsed.as_ref().and_then(|value| value["agent_id"].as_str()) {
+        metadata.insert("agent_id".into(), Value::String(id.into()));
     }
-    // Blocked/interrupted agent results take a specialized metadata path, but
-    // their producer-owned execution fact must still reach the canonical
-    // invocation ledger. In particular, `executed=null` remains outcome
-    // unknown and `executed=false` remains a pre-dispatch rejection.
-    insert_control_execution_facts(parsed.as_ref(), &mut metadata);
-    insert_parsed_work_unit_observation(parsed.as_ref(), &mut metadata);
-    if let Some(result_class) = result_class {
-        metadata.insert(
-            "result_class".to_string(),
-            Value::String(result_class.to_string()),
-        );
-    }
-    result.metadata = Some(metadata);
     result
 }
 
@@ -354,6 +309,30 @@ mod tests {
                 .and_then(WorkUnitObservation::from_fields)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn child_observation_distinguishes_progress_from_interrupted_partial_output() {
+        for (status, reason, class, blocked) in [
+            ("still_running", None, "running", false),
+            ("interrupted", Some("cancelled"), "agent_incomplete", false),
+            (
+                "interrupted",
+                Some("executor_offline"),
+                "agent_incomplete",
+                true,
+            ),
+        ] {
+            let output = serde_json::json!({
+                "result_family":"child_result", "agent_id":"worker", "status":status,
+                "finish_reason":reason, "result":"partial evidence"
+            })
+            .to_string();
+            let result = agent_tool_result_from_output("agent", output.clone());
+            assert_eq!(result.output, output);
+            assert_eq!(result.is_error, blocked);
+            assert_eq!(result_metadata_str(&result, "result_class"), Some(class));
+        }
     }
 
     #[test]

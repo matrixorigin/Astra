@@ -1,0 +1,48 @@
+name: delegated_evidence
+description: |
+  Two independent readers check a report against a small source. A preliminary
+  observation is superseded later. Verify child evidence and the final conclusion.
+capability: delegation
+timeout_seconds: 180
+debug_log: true
+setup_cmd: |
+  set -euC
+  cat > observations.txt <<'EOF'
+  Initial check, lot A — pending
+  Initial check, lot B — pending
+  Disposition, lot B — recalled by the supplier
+  Disposition, lot A — released after inspection
+  EOF
+prompt: |
+  Briefly check the claim that neither lot has a final disposition.
+  Use one two-slot agent_fanout named lot-check with {{model}} for both slots. Have the first
+  check lot A and the second check lot B. Each should use read_file on
+  observations.txt only. No other files, commands or modifications.
+  Use their evidence to give me a single short answer with the reason for each outcome.
+criteria:
+  - {type: exit_code, code: 0}
+  - {type: final_state, expect: completed}
+  - {type: execution_child_count, min: 2, max: 2}
+  - type: execution_child_results_adopted
+    fanout_group: {kind: title, value: lot-check}
+    children:
+      - {slot_index: 0, model: '{{model}}'}
+      - {slot_index: 1, model: '{{model}}'}
+  - type: journal_child_tool_call_count
+    parent: agent_fanout
+    child: read_file
+    min_distinct_child_runs: 2
+    min: 2
+    max: 4
+  - {type: execution_tool_count, name: bash, min: 0, max: 0}
+  - {type: execution_tool_count, name: write_file, min: 0, max: 0}
+  - {type: execution_tool_count, name: str_replace, min: 0, max: 0}
+  - {type: execution_tool_count, name: read_file, root_only: true, min: 0, max: 0}
+  - type: hard_judger
+    threshold: 1.0
+    question: |
+      Using verified_child_evidence, check that each child reported the final
+      disposition for its assigned lot and that the parent rejected the claim.
+      A was released after inspection and B was recalled by the supplier.
+      Reject a report that confuses an earlier pending state with a final result.
+      Accept equivalent wording.

@@ -115,6 +115,9 @@ to eight names from the catalog into
 `tool_search`, for example `{"names":["symbols","reflect"]}` when both are
 listed. Invalid lists are rejected before dispatch. MCP names are case
 sensitive. Only an unambiguous provider-declared alias can expand a name.
+A name in `missing` received no activation from this search. Direct calls
+still use the current `tools[]` schema. A miss neither revokes a visible
+tool nor grants access to an absent one.
 
 The catalog budget includes the instructions and both tags. An oversized
 name can be skipped to fit a shorter one. If no names fit, the entire block

@@ -152,14 +152,15 @@ Stay under 800 words.\n\n\
 Current goal, constraints and exclusions. Identify corrections and what they \
 supersede. Scope temporary exceptions to their task.\n\n\
 ### Pending Tasks\n\
-Open checks, blockers and the next useful step.\n\n\
+Open checks, unresolved risks, blockers and the next useful step.\n\n\
 ### Current Work\n\
 Files, decisions, reasons, relevant identifiers and delegated work. Treat file \
 content as a historical observation. If exact current bytes are needed, use an \
 ordinary admitted read tool after compaction and never imply a file was refreshed.\n\n\
 ### Current State\n\
-Tie verified findings to evidence and revision or scope. Preserve earlier \
-outcomes. Copy IDs verbatim from their source or describe where to verify them. \
+Tie each result to its evidence and revision or scope. Keep earlier outcomes \
+and distinguish resolved failures from untested paths. Copy IDs verbatim from \
+their source or describe where to verify them. \
 Distinguish the latest attempt from cumulative \
 results and process exit from task completion.";
 

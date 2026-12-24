@@ -106,6 +106,7 @@ pub fn truncate_tool_result_for_model(tool_name: &str, sanitized_content: &str) 
 fn model_result_char_budget(tool_name: &str) -> usize {
     match tool_name {
         "read_file" => astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS,
+        "grep" | "glob" => astra_core::runtime_limits::SEARCH_RESULT_INLINE_CHARS,
         "introspect" => INTROSPECT_MODEL_RESULT_CHARS,
         "skill" => SKILL_MODEL_RESULT_CHARS,
         "str_replace" | "multi_edit" => HIGH_CHURN_DIFF_RESULT_CHARS,
@@ -377,6 +378,55 @@ mod tests {
         );
         assert!(receipt.len() <= astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS / 2);
         assert_eq!(tool_result_content_for_model("bash", &receipt), receipt);
+    }
+
+    #[tokio::test]
+    async fn search_pages_survive_the_model_boundary_and_resume_without_skipping_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = astra_tools::ToolContext::test(dir.path());
+        let mut names = Vec::new();
+        for n in 0..130 {
+            let name = format!("row_{n:03}_{}.txt", "x".repeat(90));
+            std::fs::write(dir.path().join(&name), "needle\n").unwrap();
+            names.push(name);
+        }
+        for tool in ["grep", "glob"] {
+            let mut seen = Vec::new();
+            let mut offset = 0;
+            loop {
+                let mut args = serde_json::json!({"path":".","sort_by":"path","offset":offset,"head_limit":200});
+                let result = if tool == "grep" {
+                    args["pattern"] = "needle".into();
+                    args["output_mode"] = "files_with_matches".into();
+                    astra_tools::shell_ops::grep(&ctx, &args).await
+                } else {
+                    args["pattern"] = "*.txt".into();
+                    astra_tools::shell_ops::glob(&ctx, &args).await
+                };
+                assert!(!result.is_error, "{}", result.output);
+                let page = tool_result_content_for_model(tool, &result.output);
+                assert_eq!(
+                    page, result.output,
+                    "{tool} must not need an artifact reader"
+                );
+                if offset == 0 {
+                    assert!(page.len() > MAX_TOOL_RESULT_CHARS);
+                }
+                seen.extend(
+                    page.lines()
+                        .filter(|line| line.starts_with("row_"))
+                        .map(str::to_owned),
+                );
+                let Some((_, next)) = page.split_once("Continue with offset=") else {
+                    break;
+                };
+                let next = next.split('.').next().unwrap().parse::<usize>().unwrap();
+                assert!(next > offset && next < names.len());
+                assert_eq!(next, seen.len());
+                offset = next;
+            }
+            assert_eq!(seen, names, "{tool}");
+        }
     }
 
     #[test]

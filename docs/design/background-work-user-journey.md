@@ -110,7 +110,11 @@ summary. A truncated preview is distinct from an incomplete capture.
 Literal searches preserve leading and trailing spaces in a nonblank,
 single-line pattern. They search the redacted output, reserve space for
 the match before optional context and count matching lines across both
-streams even when the returned page is truncated.
+streams even when the returned page is truncated. Searches use the same JSON
+observation as reads, including available execution facts even for zero
+matches. `matching_lines` counts matches in the searchable scope. `truncated`
+describes the returned excerpt. Live or incomplete capture notes and stream
+warnings stay outside the output byte budget.
 Shell output windows and literal searches omit the task title, which can
 contain the original command. The local task panel and `task_list`
 provide task labels. The tool observes a bounded snapshot or waits for a
@@ -132,7 +136,9 @@ uses the same command-class default at admission and execution, subject to
 resource limits. An explicit timeout overrides that default. Yielding and
 waiting do not extend it. A confirmed command timeout is reported separately
 from uncertain process cleanup and partial capture.
-For completion, use `block=true` alone. For interactive shells, a live
+For completion, use `block=true` or `timeout_ms`. For an immediate snapshot,
+omit both or set `block=false`. A successful read can report a failed task,
+an unknown outcome or unconfirmed cleanup. For interactive shells, a live
 activity preview defaults to 1 KiB. Explicit windows and completed output
 retain their ordinary budgets. A timeout waiting for a newer revision
 returns the status and revision without repeating the old output.
@@ -259,8 +265,10 @@ children, all descendants, durable Work, or complete historical runs. Its
 `coverage: "in_memory"` and observation timestamp describe that limited view.
 An absent or evicted entry yields no matching child; it remains unknown, not
 completed or cancelled. Status inspection neither stops a child nor consumes
-its result. Use `get_result` when the outcome is needed, not for busy-polling
-status; its bounded child wait does not bound any durable reconciliation I/O.
+its result. `get_result` and fanout `get_results` read snapshots without
+waiting for running children. Durable reconciliation may still require I/O.
+A live slot has no collection receipt and does not count as a terminal failure.
+Use `agent.wait` when no independent work remains.
 
 The full journey additionally requires semantic child messages and terminal
 outcomes to be shown promptly with their child identity and delivered to the

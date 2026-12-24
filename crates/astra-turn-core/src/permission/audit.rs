@@ -372,47 +372,59 @@ fn ring() -> &'static Mutex<PermissionAuditRing> {
 
 /// Append an [`PermissionEvaluatedEvent`] to the global ring.
 pub fn record_evaluated(event: PermissionEvaluatedEvent) {
-    record_evaluated_for_session(None, event);
+    record_evaluated_for_session(None, None, event);
 }
 
 /// Append a [`PermissionEvaluatedEvent`] to the global ring and, when a
 /// session id is available, to that session's durable JSONL journal.
-pub fn record_evaluated_for_session(session_id: Option<&str>, event: PermissionEvaluatedEvent) {
+pub fn record_evaluated_for_session(
+    session_id: Option<&str>,
+    run_id: Option<&str>,
+    event: PermissionEvaluatedEvent,
+) {
     let journal_event = PermissionAuditEvent::Evaluated(event.clone());
     if let Ok(mut r) = ring().lock() {
         r.push_evaluated(event);
     }
-    append_to_session_journal(session_id, &journal_event);
+    append_to_session_journal(session_id, run_id, &journal_event);
 }
 
 /// Append an [`ApprovalResolvedEvent`] to the global ring.
 pub fn record_resolved(event: ApprovalResolvedEvent) {
-    record_resolved_for_session(None, event);
+    record_resolved_for_session(None, None, event);
 }
 
 /// Append an [`ApprovalResolvedEvent`] to the global ring and, when a
 /// session id is available, to that session's durable JSONL journal.
-pub fn record_resolved_for_session(session_id: Option<&str>, event: ApprovalResolvedEvent) {
+pub fn record_resolved_for_session(
+    session_id: Option<&str>,
+    run_id: Option<&str>,
+    event: ApprovalResolvedEvent,
+) {
     let journal_event = PermissionAuditEvent::Resolved(event.clone());
     if let Ok(mut r) = ring().lock() {
         r.push_resolved(event);
     }
-    append_to_session_journal(session_id, &journal_event);
+    append_to_session_journal(session_id, run_id, &journal_event);
 }
 
 /// Append a [`RulePersistedEvent`] to the global ring.
 pub fn record_persisted(event: RulePersistedEvent) {
-    record_persisted_for_session(None, event);
+    record_persisted_for_session(None, None, event);
 }
 
 /// Append a [`RulePersistedEvent`] to the global ring and, when a session id
 /// is available, to that session's durable JSONL journal.
-pub fn record_persisted_for_session(session_id: Option<&str>, event: RulePersistedEvent) {
+pub fn record_persisted_for_session(
+    session_id: Option<&str>,
+    run_id: Option<&str>,
+    event: RulePersistedEvent,
+) {
     let journal_event = PermissionAuditEvent::Persisted(event.clone());
     if let Ok(mut r) = ring().lock() {
         r.push_persisted(event);
     }
-    append_to_session_journal(session_id, &journal_event);
+    append_to_session_journal(session_id, run_id, &journal_event);
 }
 
 /// Use the invocation ID shared with the executor receipt. Standalone checks
@@ -423,14 +435,14 @@ pub fn record_evaluated_envelope_for_session(
     args: &serde_json::Value,
     envelope: &DecisionEnvelope,
     request_id: Option<&str>,
-    source_agent: Option<String>,
+    run_id: Option<&str>,
 ) {
     record_admission(
         session_id,
         tool_name,
         args,
         request_id,
-        source_agent,
+        run_id,
         Admission::Local(envelope),
     );
 }
@@ -439,6 +451,7 @@ pub fn record_evaluated_envelope_for_session(
 /// local policy a second time or attributing the decision to a local rule.
 pub fn record_cloud_pre_approval(
     session_id: &str,
+    run_id: &str,
     request_id: &str,
     tool_name: &str,
     args: &serde_json::Value,
@@ -448,7 +461,7 @@ pub fn record_cloud_pre_approval(
         tool_name,
         args,
         Some(request_id),
-        None,
+        Some(run_id),
         Admission::CloudPreApproved,
     );
 }
@@ -463,7 +476,7 @@ fn record_admission(
     tool_name: &str,
     args: &serde_json::Value,
     request_id: Option<&str>,
-    source_agent: Option<String>,
+    run_id: Option<&str>,
     admission: Admission<'_>,
 ) {
     let timestamp_ms = std::time::SystemTime::now()
@@ -471,13 +484,8 @@ fn record_admission(
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let cwd = std::env::current_dir().unwrap_or_default();
-    let request_key = ApprovalRequestKey::new(
-        tool_name.to_string(),
-        cwd,
-        args,
-        source_agent,
-        uuid::Uuid::nil(),
-    );
+    let request_key =
+        ApprovalRequestKey::new(tool_name.to_string(), cwd, args, None, uuid::Uuid::nil());
     let (decision, source, risk_tags) = match admission {
         Admission::Local(envelope) => (
             &envelope.decision,
@@ -496,6 +504,7 @@ fn record_admission(
     };
     record_evaluated_for_session(
         session_id,
+        run_id,
         PermissionEvaluatedEvent {
             timestamp_ms,
             correlation_id: request_id
@@ -515,7 +524,11 @@ fn record_admission(
     );
 }
 
-fn append_to_session_journal(session_id: Option<&str>, event: &PermissionAuditEvent) {
+fn append_to_session_journal(
+    session_id: Option<&str>,
+    run_id: Option<&str>,
+    event: &PermissionAuditEvent,
+) {
     let Some(session_id) = session_id.filter(|value| !value.trim().is_empty()) else {
         return;
     };
@@ -527,7 +540,8 @@ fn append_to_session_journal(session_id: Option<&str>, event: &PermissionAuditEv
         Some(session_id),
         None,
         payload,
-    );
+    )
+    .with_producer_scope(run_id);
     match astra_services::session_journal::JournalWriter::new(session_id) {
         Ok(writer) => {
             if let Err(error) = writer.append(&journal_event) {
@@ -838,6 +852,7 @@ mod tests {
 
         record_evaluated_for_session(
             Some(&session_id),
+            None,
             PermissionEvaluatedEvent {
                 timestamp_ms: 1,
                 correlation_id: "c-journal".into(),

@@ -307,16 +307,16 @@ fn tool_call_disposition_from_result_fields(
 fn emit_tool_display_feedback(
     quiet: bool,
     term: &mut dyn HeadlessRoundTerminal,
-    name: &str,
-    args: &Value,
-    result_str: &str,
+    execution: &HeadlessResolvedExecution,
     is_err: bool,
-    is_edge_tool: bool,
     executed_ms: u64,
 ) {
+    let name = execution.name.as_str();
+    let result_str = execution.result_str.as_str();
+    let is_edge_tool = execution.is_edge_tool;
     if !quiet && !is_edge_tool {
         let duration_str = format_headless_tool_duration(Duration::from_millis(executed_ms));
-        let detail = tool_call_detail(name, args);
+        let detail = tool_call_detail(name, &execution.args);
         let summary = if !is_err {
             tool_result_summary(name, result_str)
         } else {
@@ -327,7 +327,12 @@ fn emit_tool_display_feedback(
                 HeadlessStderrStyle::Red,
                 headless_stderr_tool_error_line(name, &duration_str, detail.as_deref()),
             );
-            let summary = tool_error_summary(name, result_str);
+            let summary = astra_turn_core::headless_tool_status_display::shell_failure_summary(
+                name,
+                result_str,
+                execution.tool_result_fields.as_ref(),
+            )
+            .unwrap_or_else(|| tool_error_summary(name, result_str));
             let preview = headless_stderr_error_preview_line(&summary, 100);
             term.emit_line(
                 HeadlessStderrStyle::Dim,
@@ -1041,35 +1046,30 @@ fn confirmed_shell_timeout(
         && !astra_tools::execution_outcome::execution_was_not_started(fields)
 }
 
-fn journal_error_summary(execution: &HeadlessResolvedExecution, record: &ToolCallRecord) -> String {
-    if confirmed_shell_timeout(execution, record.error_kind) && record.was_executed() {
-        return format!("command timed out ({} ms elapsed)", record.ms);
-    }
-    // An edge wrapper can put a generic status line ahead of the diagnostic.
-    // Only the process owner can attest the exit, never the command's text.
-    if astra_turn_core::tool::categories::registry().is_shell(&execution.name)
-        && record.was_executed()
+fn record_journal_error_summary(
+    execution: &HeadlessResolvedExecution,
+    record: &mut ToolCallRecord,
+) -> String {
+    let projection = record.result_full.as_deref().unwrap_or_default();
+    if record.was_executed()
         && !record.outcome_is_unknown()
-        && matches!(
-            record.error_kind,
-            None | Some(astra_core::ErrorKind::Unknown)
-        )
-        && let Some(code) = astra_tools::exit_semantics::observed_failure_code(
-            execution.tool_result_fields.as_ref(),
-        )
+        && let Some(mut summary) =
+            astra_turn_core::headless_tool_status_display::shell_failure_summary(
+                &execution.name,
+                projection,
+                execution.tool_result_fields.as_ref(),
+            )
     {
-        let mut summary = astra_tools::exit_semantics::process_exit_status(code);
-        astra_tools::exit_semantics::append_shell_exit_hint(&mut summary, code, 200);
+        if confirmed_shell_timeout(execution, record.error_kind) {
+            summary.push_str(&format!(" ({} ms elapsed)", record.ms));
+        }
+        record.error = Some(summary.clone());
         return summary;
     }
-    execution
-        .result_str
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("(no output)")
-        .chars()
-        .take(200)
-        .collect()
+    tool_error_summary(
+        &execution.name,
+        record.error.as_deref().unwrap_or(projection),
+    )
 }
 
 impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
@@ -1634,7 +1634,14 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             .tool_call_records
             .push(journal_record_executed_tool_call(
                 execution.name.clone(),
-                is_err,
+                is_err.then(|| {
+                    let content = journal_result.content.as_str();
+                    if execution.is_edge_tool {
+                        astra_turn_core::headless_tool_status_display::callback_error_body(content)
+                    } else {
+                        content
+                    }
+                }),
                 executed_ms,
                 args_size,
                 journal_result.content.as_str(),
@@ -1740,7 +1747,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         // to introspect/reflect because they weren't promoted to error events.
         if is_err {
             if let Some(sid) = self.ctx.current_session_id {
-                if let Some(rec) = self.ctx.tool_call_records.last() {
+                if let Some(rec) = self.ctx.tool_call_records.last_mut() {
                     let error_msg = if result_delivery_failed {
                         format!(
                             "tool '{}' result could not be delivered completely",
@@ -1750,7 +1757,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                         format!(
                             "tool '{}' failed: {}",
                             execution.name,
-                            journal_error_summary(&execution, rec)
+                            record_journal_error_summary(&execution, rec)
                         )
                     };
                     let event = astra_services::session_journal::JournalEvent::tool_call_error(
@@ -1907,11 +1914,8 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         emit_tool_display_feedback(
             self.ctx.quiet,
             self.ctx.term,
-            &execution.name,
-            &execution.args,
-            &execution.result_str,
+            &execution,
             is_err,
-            execution.is_edge_tool,
             executed_ms,
         );
 
