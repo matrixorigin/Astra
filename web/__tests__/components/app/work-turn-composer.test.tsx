@@ -1806,3 +1806,31 @@ test.each(receiptCases)("Work SSE preserves root evidence for $name", async ({ e
     fetch.mockRestore();
   }
 });
+
+test("a damaged replay frame after the receipt cannot confirm Work delivery", async () => {
+  streamHarness.real = true;
+  const payload = [
+    JSON.stringify({ type: "work_turn_started", schema_version: 2, work_id: "work-1",
+      branch_id: "branch-1", run_id: "root", requires_turn_complete: false }),
+    JSON.stringify({ type: "text_delta", content: "partial" }),
+    JSON.stringify({ type: "run_finished", run_id: "root", owner_generation: 4, status: "completed" }),
+    '{"type":"error","code":"stream_observation_interrupted"',
+    "[DONE]",
+  ].map(frame => "data: " + frame + "\n\n").join("");
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+    new Response(payload, { headers: { "Content-Type": "text/event-stream" } }),
+  );
+  try {
+    render(<WorkTurnComposer workId="work-1" branchId="branch-1" attachmentId="attachment-1" />);
+    const draft = screen.getByRole("textbox", { name: "Guide this Work" });
+    fireEvent.change(draft, { target: { value: "Continue" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("response delivery is unconfirmed");
+    expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+    expect(draft).toBeDisabled();
+    expect(refresh).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledOnce();
+  } finally {
+    fetch.mockRestore();
+  }
+});

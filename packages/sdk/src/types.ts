@@ -1358,7 +1358,7 @@ export type SSEClientOptions = {
   retryDelayMs?: number;
   /** Bound idle waits for headers, a failed HTTP body, or SSE events. Defaults to disabled. */
   heartbeatTimeoutMs?: number;
-  /** Require the SSE [DONE] observation marker before accepting EOF. */
+  /** Require valid JSON data frames and the SSE [DONE] marker before accepting EOF. */
   requireTerminalEvent?: boolean;
   signal?: AbortSignal;
   /** HTTP method. Defaults to 'GET'. Use 'POST' for streaming chat endpoints. */

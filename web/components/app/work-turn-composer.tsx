@@ -609,6 +609,7 @@ export function WorkTurnComposer({
         message: turn.message,
       }),
       maxRetries: 0,
+      requireTerminalEvent: true,
       heartbeatTimeoutMs: ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS,
       decodeHttpError,
       onEvent: event => handleEvent(event, recovering, decode),

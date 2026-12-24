@@ -324,11 +324,15 @@ export class SSEClient {
 
   private async connectAttempt(): Promise<void> {
     if (this.closed || this.options.signal?.aborted) return;
-    this.sawStreamCompletion = false;
-    // Install this attempt's controller before invoking user code: the callback
-    // may close and immediately reopen the client before it returns.
+    // Abort listeners may reconnect synchronously. Install the replacement
+    // first so only the latest reader can notify consumers or schedule retries.
+    const previous = this.controller;
     const controller = new AbortController();
     this.controller = controller;
+    this.clearHeartbeatTimer();
+    previous?.abort();
+    if (controller.signal.aborted) return;
+    this.sawStreamCompletion = false;
     this.options.onStateChange?.('connecting');
     if (this.closed || controller.signal.aborted || this.options.signal?.aborted) return;
 
@@ -445,7 +449,7 @@ export class SSEClient {
       fetchSignal.dispose();
       linked.dispose();
     }
-    if (retry) await this.connectAttempt();
+    if (retry && !controller.signal.aborted) await this.connectAttempt();
   }
 
   close(): void {
@@ -474,45 +478,26 @@ export class SSEClient {
         }
       },
     );
-    let streamFailed = false;
-    let streamError: unknown;
-
     try {
-      while (!this.closed && !signal.aborted && !this.sawStreamCompletion) {
+      while (!signal.aborted && !this.sawStreamCompletion) {
         const { done, value } = await reader.read();
-        if (done) break;
-
+        if (signal.aborted) return;
+        if (done) {
+          // Only a clean EOF can complete an unterminated final frame.
+          parser.push(decoder.decode());
+          parser.finish();
+          break;
+        }
         parser.push(decoder.decode(value, { stream: true }));
       }
-    } catch (error) {
-      // Once the server has closed observation with [DONE], a trailing socket
-      // reset cannot replace the already selected observation closure.
-      // Execution outcomes remain with the event consumer.
-      if (!this.sawStreamCompletion) {
-        streamFailed = true;
-        streamError = error;
+      if (!signal.aborted && this.options.requireTerminalEvent && !this.sawStreamCompletion) {
+        throw new Error('SSE stream ended before its completion marker [DONE]');
       }
     } finally {
       signal.removeEventListener('abort', cancelRead);
-      // Only clean EOF may complete an unterminated tail. A reset or abort
-      // cannot promote partial bytes to a completion marker or owner projection.
-      if (!streamFailed && !signal.aborted && !this.closed) {
-        parser.push(decoder.decode());
-        parser.finish();
-      }
-      if (this.sawStreamCompletion) {
-        // DONE owns observation closure; release an otherwise open response body.
-        // A trailing reset/cancel error cannot replace the selected closure.
-        cancelRead();
-      }
+      // Release a still-open body on either [DONE] or a malformed frame.
+      cancelRead();
       reader.releaseLock();
-    }
-    if (signal.aborted) return;
-    if (streamFailed && !this.sawStreamCompletion) throw streamError;
-    if (this.options.requireTerminalEvent && !this.sawStreamCompletion) {
-      throw new Error(
-        'SSE stream ended before its completion marker [DONE]',
-      );
     }
   }
 
@@ -527,7 +512,10 @@ export class SSEClient {
       return;
     }
     const event = parseSseEvent(data);
-    if (event === undefined) return;
+    if (event === undefined) {
+      if (this.options.requireTerminalEvent) throw new TypeError("Invalid SSE event JSON");
+      return;
+    }
     try {
       // A parseable payload still reaches the consumer's protocol validator.
       if (isSseEventEnvelope(event)) this.heartbeatTimer?.progress();

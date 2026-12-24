@@ -747,3 +747,38 @@ test.each(["close", "abort", "heartbeat"])(
     }
   },
 );
+
+test("reconnecting replaces the active reader before new events or stale completion can escape", async () => {
+  const cancelled = vi.fn();
+  const first = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode(
+        'data: {"type":"text_delta","content":"first"}\n\ndata: {"type":"text_delta","content":"stale"}\n\ndata: [DONE]\n\n',
+      ));
+    },
+    cancel: cancelled,
+  });
+  const fetchMock = vi.fn()
+    .mockResolvedValueOnce(new Response(first))
+    .mockResolvedValueOnce(new Response('data: {"type":"text_delta","content":"second"}\n\ndata: [DONE]\n\n'));
+  const events: StreamEvent[] = [];
+  const done = vi.fn();
+  const states: ConnectionState[] = [];
+  let replacement: Promise<void> | undefined;
+  const stream = new SSEClient({
+    url: "http://localhost/stream", method: "POST", requireTerminalEvent: true,
+    transport: fetchMock,
+    onStateChange: state => states.push(state),
+    onDone: done,
+    onEvent: event => {
+      events.push(event);
+      if (events.length === 1) replacement = stream.connect();
+    },
+  });
+  await stream.connect();
+  await replacement;
+  expect(cancelled).toHaveBeenCalledOnce();
+  expect(events).toEqual([{ type: "text_delta", content: "first" }, { type: "text_delta", content: "second" }]);
+  expect(done).toHaveBeenCalledOnce();
+  expect(states.filter(state => state === "disconnected")).toHaveLength(1);
+});
