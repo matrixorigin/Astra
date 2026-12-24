@@ -175,7 +175,7 @@ def build_report(
     json_records = 0
     skipped = 0
     slow_rows: list[SlowSqlRow] = []
-    pool_rows: list[PoolWaitRow] = []
+    pool_rows: list[tuple[datetime, PoolWaitRow]] = []
     for record in iter_json_log_records(log_path):
         if record is None:
             skipped += 1
@@ -214,7 +214,8 @@ def build_report(
                 )
             )
         elif any(pattern in message for pattern in POOL_WAIT_PATTERNS):
-            pool_rows.append(
+            pool_rows.append((
+                parsed_ts,
                 PoolWaitRow(
                     timestamp=timestamp,
                     level=str(record.get("level") or ""),
@@ -226,13 +227,13 @@ def build_report(
                     request_id=span_value(record, "request_id"),
                     route=span_value(record, "http.route"),
                     message=message,
-                )
-            )
+                ),
+            ))
     slow_rows.sort(key=lambda row: row.elapsed_secs, reverse=True)
-    pool_rows.sort(key=lambda row: row.timestamp)
+    pool_rows.sort(key=lambda row: row[0])
     return SlowSqlReport(
         slow_sql_rows=slow_rows,
-        pool_wait_rows=pool_rows,
+        pool_wait_rows=[row for _, row in pool_rows],
         json_records=json_records,
         skipped_lines=skipped,
         start=start.isoformat().replace("+00:00", "Z") if start else None,
