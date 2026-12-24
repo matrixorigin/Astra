@@ -665,7 +665,7 @@ describe("web store user scoping", () => {
     const persisted = { ...runtimeSession("session-restart", "user-a", "Restart"),
       metadata: { source: "web_v1", web_chat_id: "web-stable" } };
     const projection = { kind: "conversation", session: persisted,
-      selected_root: { run_id: "root", status: "running", waiting_for: null },
+      selected_root: { run_id: "root", status: "waiting", waiting_for: " Waiting: executor_offline " },
       items: [{ kind: "opening", id: "input:root", run_id: "root", source_event_id: "source", content: " 你好\n ", created_at: "2026-10-25T03:00:00.123456Z" }],
       history_loaded: true, raw_page: { has_more: false, next_before_seq: null }, truncated: false };
     const fetchMock = globalThis.fetch as ReturnType<typeof vi.fn>;
@@ -676,7 +676,8 @@ describe("web store user scoping", () => {
     expect(second?.chat.id).toBe("web-stable");
     expect(second?.messages).toBe(first?.messages);
     expect(second?.messages[0].content).toBe(" 你好\n ");
-    expect(second?.activeRun?.nextEventIndex).toBe(0);
+    expect(first?.activeRun?.waitingFor).toBe("executor_offline");
+    expect(second?.activeRun).toMatchObject({ nextEventIndex: 0, waitingFor: "executor_offline" });
     expect(fetchMock.mock.calls.map(call => new URL(call[0]).pathname)).toEqual([
       "/sessions", "/sessions/session-restart/transcript", "/sessions/session-restart/transcript",
     ]);

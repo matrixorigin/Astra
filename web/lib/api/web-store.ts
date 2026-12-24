@@ -1,7 +1,7 @@
 import { WebApiError } from "@/lib/api/errors";
 import type { StreamEventState } from "@/lib/api/stream-event-handler";
 import { appendRunFailure, resumeStreamProjection } from "@/lib/api/stream-event-helpers";
-import { AstraApiError, isArtifactPublicationV1 } from "@astra/sdk";
+import { AstraApiError, isArtifactPublicationV1, normalizeRunWaitingFor } from "@astra/sdk";
 import { appendExplainFact, markExplainGap, beginExplainRepair, finishExplainRepair } from "@/lib/explain-analyze-observation";
 import type { RuntimeConfig } from "@/lib/runtime-config";
 import {
@@ -2198,7 +2198,7 @@ async function syncBackendTranscript(
   if (root && terminal) forgetLocallyStoppedRun(record, root.run_id);
   const active = root && runBlocksChatTurn(root.status) && !stopped
     ? makeActiveRunRecord({ runId: root.run_id, clientMessageId: root.client_message_id,
-        status: root.status, waitingFor: root.waiting_for }, "backend_poll")
+        status: root.status, waitingFor: normalizeRunWaitingFor(root.status, root.waiting_for) }, "backend_poll")
     : undefined;
   const reconciled = mergeActiveRunRecord({
     existing: root?.run_id === existing?.activeRun?.runId ? existing?.activeRun : undefined,

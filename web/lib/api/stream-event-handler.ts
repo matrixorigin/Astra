@@ -4,7 +4,7 @@ import type {
   RunFinishedEvent,
   StreamErrorEvent,
 } from "@astra/sdk";
-import { isExplainAnalyzeEventV1, isArtifactPublicationV1, cancelledContextObservation } from "@astra/sdk";
+import { normalizeRunWaitingFor, isExplainAnalyzeEventV1, isArtifactPublicationV1, cancelledContextObservation } from "@astra/sdk";
 import {
   setChatActiveRun,
   updateStreamingAssistantMessage,
@@ -462,7 +462,7 @@ export function applyStreamEvent(
         applyRunFailure((event as RunFinishedEvent).error);
         break;
       }
-      state.waitingFor = status === "paused" ? event.waiting_for ?? "user_resume" : undefined;
+      state.waitingFor = status === "paused" ? normalizeRunWaitingFor(status, event.waiting_for) : undefined;
       if (requiresRunCompletionProjection(event)) {
         state.runLifecycle = "running";
         state.lastStatus = "streaming";

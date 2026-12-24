@@ -415,6 +415,7 @@ errors and reconnect attempts.
 
 | Export | Description |
 |--------|-------------|
+| `normalizeRunWaitingFor(status, value)` | Trim a wire reason and remove its optional `waiting:` prefix. Empty reasons become `user_resume` for paused runs and `undefined` otherwise. Used by `getRunStatus` and `listRuns`. |
 | `parseSseDataEvents` | Parse full SSE text body into `StreamEvent[]` |
 | `buildQueryString` | Build `?a=1&b=2` from a params object (skips undefined/null) |
 | `PATH_*`, `joinApiPath`, `sessionClosePath`, `chatRunDelegatePath`, `eventsSessionPath`, … | Path constants and helpers aligned with Rust `astra-thin-client` |

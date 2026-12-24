@@ -128,13 +128,18 @@ function normalizeReason(value: unknown): string | undefined {
     : undefined;
 }
 
-export function runStatusReason(...values: unknown[]): string | undefined {
+function runStatusReason(...values: unknown[]): string | undefined {
   for (const value of values) {
     if (typeof value !== "string") continue;
     const reason = value.trim().replace(/^waiting:\s*/i, "");
     if (reason) return reason;
   }
   return undefined;
+}
+
+/** Normalize wire reasons without changing the server-owned Run status. */
+export function normalizeRunWaitingFor(status: string, value: unknown): string | undefined {
+  return runStatusReason(value) ?? (status === "paused" ? "user_resume" : undefined);
 }
 
 /**

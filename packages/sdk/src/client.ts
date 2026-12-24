@@ -1,3 +1,4 @@
+import { normalizeRunWaitingFor } from "./lifecycle-utils";
 import { isWorkTurnEventType } from "./types";
 import type {
   AstraClientConfig,
@@ -393,7 +394,7 @@ function normalizeRunStatus(w: RunStatusWire): RunStatus {
     depth: Number.isSafeInteger(w.depth) && Number(w.depth) >= 0 ? Number(w.depth) : 0,
     status: w.status as RunStatus["status"],
     eventsCount: w.events_count,
-    waitingFor: w.waiting_for ?? undefined,
+    waitingFor: normalizeRunWaitingFor(w.status, w.waiting_for),
     workspace: w.workspace,
     executor: w.executor,
     transport: w.transport ?? undefined,

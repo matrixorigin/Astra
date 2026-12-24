@@ -20,7 +20,7 @@ import {
   extractBlockedReason,
   planStepResultStatus,
   projectRunWaitingState,
-  runStatusReason,
+  normalizeRunWaitingFor,
   toolTerminalStatus,
   cancelledContextObservation,
 } from "./lifecycle-utils";
@@ -914,7 +914,7 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
               ? "cancelled"
               : (event.status ?? null),
           waitingFor: event.type === "run_finished" && event.status === "paused"
-            ? runStatusReason(event.waiting_for) ?? "user_resume" : null,
+            ? normalizeRunWaitingFor(event.status, event.waiting_for) ?? null : null,
         });
         if (event.type === "run_finished") dispatch({
           type: "SET_MESSAGES",

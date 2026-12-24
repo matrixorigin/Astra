@@ -613,7 +613,7 @@ describe("applyStreamEvent", () => {
       { owner_generation: 4,
         type: "run_finished",
         run_id: "run-1",
-        status: "paused",
+        waiting_for: "  ", status: "paused",
         interrupted: true,
         resumable: true,
       },

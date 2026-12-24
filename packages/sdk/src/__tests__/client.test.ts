@@ -448,12 +448,25 @@ describe("AstraClient — Runs", () => {
     await expect(createClient().listRuns()).rejects.toThrow("Invalid Run event watermark");
   });
 
+  test.each([
+    ["paused", "  ", "user_resume"],
+    ["paused", " Waiting: user_intervention ", "user_intervention"],
+    ["running", "waiting:", undefined],
+  ])("normalizes %s waiting reason %j on poll and list", async (status, waiting_for, expected) => {
+    const run = { run_id: "r1", session_id: "s1", status, waiting_for, events_count: 1 };
+    const client = createClient();
+    globalThis.fetch = mockFetch(200, run);
+    expect((await client.getRunStatus("r1")).waitingFor).toBe(expected);
+    globalThis.fetch = mockFetch(200, { runs: [run], limit: 10 });
+    expect((await client.listRuns()).runs[0]?.waitingFor).toBe(expected);
+  });
+
   test("getRunStatus normalizes blocked execution-boundary state", async () => {
     globalThis.fetch = mockFetch(200, {
       run_id: "r-blocked",
       session_id: "s1",
       status: "blocked",
-      waiting_for: "workspace_executor_unavailable",
+      waiting_for: " Waiting: workspace_executor_unavailable ",
       events_count: 7,
       workspace: {
         kind: "git_checkout",
