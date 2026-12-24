@@ -77,7 +77,10 @@ pub enum MigrationStep {
 
 impl MigrationStep {
     fn requires_quiesce(self) -> bool {
-        matches!(self, Self::AddColumn { .. } | Self::DropColumn { .. })
+        matches!(
+            self,
+            Self::AddColumn { .. } | Self::DropColumn { .. } | Self::Sql { .. }
+        )
     }
 
     fn canonical(self) -> String {
@@ -203,7 +206,7 @@ impl<'a> MigrationChain<'a> {
                 && migration.steps.iter().any(|step| step.requires_quiesce())
             {
                 return Err(format!(
-                    "core schema migration {} adds or drops a column and must be declared quiesce",
+                    "core schema migration {} contains a column rewrite or raw SQL and must be declared quiesce",
                     migration.version
                 ));
             }
@@ -410,21 +413,24 @@ mod tests {
         };
         assert!(empty.validate().unwrap_err().contains("no steps"));
 
-        let online_rewrite = MigrationChain {
-            baseline: "base",
-            migrations: &[CoreSchemaMigration {
-                version: "m1",
-                mode: MigrationMode::Online,
-                steps: &[ADD],
-            }],
-        };
-        assert!(
-            online_rewrite
-                .validate()
-                .unwrap_err()
-                .contains("must be declared quiesce")
-        );
-
+        for steps in [
+            &[ADD][..],
+            &[MigrationStep::Sql {
+                statement: "ALTER TABLE example ADD COLUMN note INT",
+            }][..],
+        ] {
+            let migrations = [CoreSchemaMigration { steps, ..M2 }];
+            let online_rewrite = MigrationChain {
+                baseline: "base",
+                migrations: &migrations,
+            };
+            assert!(
+                online_rewrite
+                    .validate()
+                    .unwrap_err()
+                    .contains("must be declared quiesce")
+            );
+        }
         CHAIN.validate().unwrap();
     }
 

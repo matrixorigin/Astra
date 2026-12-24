@@ -288,7 +288,9 @@ accepts a migration ledger row only from a valid holder.
 
 At startup, including a current-version restart, bootstrap checks recorded
 versions and checksums against the binary. A fresh install can have no ledger.
-During an upgrade only a contiguous completed prefix of the pending migrations
+Before an upgrade, bootstrap checks the published table manifest against the
+database. Missing tables block startup unless the upgrade explicitly retires
+them. During an upgrade only a contiguous completed prefix of the pending migrations
 can be skipped. Bootstrap publishes the target version, generated manifest and
 completion time together after all declarations and shape checks succeed.
 Failure before publication leaves the previous version in place. Restart with
@@ -296,7 +298,8 @@ the upgrading binary to finish validation and publication.
 
 MatrixOne rewrites the whole table for `ADD COLUMN` and `DROP COLUMN`, and a COPY
 ALTER can fail while other sessions write the table. Migrations with those steps
-must be declared `Quiesce`. Startup refuses pending `Quiesce` migrations unless
+or raw SQL (whose effects cannot be inferred) must be declared `Quiesce`.
+Startup refuses pending `Quiesce` migrations unless
 `ASTRA_SCHEMA_QUIESCE_MIGRATIONS=allow` is set; operators stop every other
 Server replica and back up the database first. `Online` migrations run during a
 normal start. Other replicas wait up to 120 seconds for the bootstrap lease and

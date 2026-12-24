@@ -109,6 +109,28 @@ async fn set_contract(db: &TestDatabase, version: &str) {
     .expect("set contract version");
 }
 
+// Synthetic older releases must publish the table set they actually owned.
+async fn edit_manifest(
+    db: &TestDatabase,
+    edit: impl FnOnce(&mut Vec<astra_services::storage::CoreSchemaTableSpec>),
+) {
+    let json: String = sqlx::query_scalar(
+        "SELECT table_manifest_json FROM astra_schema_contracts WHERE component = 'astra-core'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let mut tables = serde_json::from_str(&json).unwrap();
+    edit(&mut tables);
+    sqlx::query(
+        "UPDATE astra_schema_contracts SET table_manifest_json = ? WHERE component = 'astra-core'",
+    )
+    .bind(serde_json::to_string(&tables).unwrap())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+}
+
 async fn contract(db: &TestDatabase) -> String {
     sqlx::query_scalar(
         "SELECT contract_version FROM astra_schema_contracts WHERE component = 'astra-core'",
@@ -224,6 +246,25 @@ async fn upgrade_in_place_keeps_sessions_and_matches_fresh_schema() {
     let old = previous_release_database("old", true).await;
     let session_id = format!("migration-{}", uuid::Uuid::new_v4().simple());
     insert_session(&old, &session_id).await;
+
+    // Missing published data blocks the upgrade before any column rewrite.
+    sqlx::query("ALTER TABLE agent_sessions RENAME TO retained_sessions")
+        .execute(&old.pool)
+        .await
+        .unwrap();
+    let err =
+        ensure_core_schema_with_migrations(&old.settings, &bootstrap_catalog(), chain(), true)
+            .await
+            .unwrap_err();
+    assert!(err.to_string().contains("agent_sessions"), "{err}");
+    assert!(!table_present(&old, "agent_sessions").await);
+    assert!(!table_present(&old, "astra_schema_migrations").await);
+    assert!(!has_column(&old).await);
+    assert_eq!(contract(&old).await, TEST_BASELINE);
+    sqlx::query("ALTER TABLE retained_sessions RENAME TO agent_sessions")
+        .execute(&old.pool)
+        .await
+        .unwrap();
 
     // A quiesce migration never starts without the operator's opt-in.
     let refused =
@@ -481,6 +522,14 @@ async fn column_index_retirement_and_backfill_are_repeatable() {
                 .await
                 .unwrap();
         }
+        edit_manifest(&old, |tables| {
+            tables.push(astra_services::storage::CoreSchemaTableSpec {
+                name: RETIRED_TABLE.into(),
+                owner: "storage".into(),
+                ddl_sha256: "a".repeat(64),
+            })
+        })
+        .await;
         ensure_core_schema_with_migrations(
             &old.settings,
             &bootstrap_catalog(),
@@ -521,6 +570,7 @@ async fn column_index_retirement_and_backfill_are_repeatable() {
 #[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
 async fn failed_final_validation_resumes_after_ledger_without_publishing_target() {
     let db = previous_release_database("publish", true).await;
+    edit_manifest(&db, |tables| tables.retain(|t| t.name != "agent_bindings")).await;
     // Leave a malformed empty table for canonical bootstrap to reject after migration.
     for sql in [
         "DROP TABLE agent_bindings",
@@ -730,6 +780,9 @@ async fn skipped_release_creates_the_table_before_later_index_migration() {
         (MIDDLE, true),
     ] {
         let db = previous_release_database("fences", false).await;
+        if version == TEST_BASELINE {
+            edit_manifest(&db, |tables| tables.retain(|t| t.name != FENCES)).await;
+        }
         if !table_exists {
             sqlx::query("DROP TABLE agent_session_lifecycle_fences")
                 .execute(&db.pool)

@@ -875,7 +875,7 @@ async fn apply_core_schema_migrations(
     let quiesce = crate::schema_migration::quiesce_versions(pending);
     if !quiesce.is_empty() && !allow_quiesce {
         return Err(sqlx::Error::Protocol(format!(
-            "core schema migrations {} rewrite tables and need every Astra Server writer of this \
+            "core schema migrations {} require every Astra Server writer of this \
              database stopped. Stop the other replicas, back up the database, then start one \
              Server with {QUIESCE_MIGRATIONS_ENV}=allow",
             quiesce.join(", ")
@@ -922,12 +922,19 @@ async fn apply_core_schema_migrations(
 pub async fn load_core_schema_table_contracts(
     pool: &sqlx::Pool<MySql>,
 ) -> Result<Vec<CoreSchemaTableSpec>, sqlx::Error> {
+    schema_table_contracts_for(pool, CORE_SCHEMA_CONTRACT_VERSION).await
+}
+
+async fn schema_table_contracts_for(
+    pool: &sqlx::Pool<MySql>,
+    version: &str,
+) -> Result<Vec<CoreSchemaTableSpec>, sqlx::Error> {
     let manifest = sqlx::query_scalar::<_, Option<String>>(
         "SELECT table_manifest_json FROM astra_schema_contracts
          WHERE component = ? AND contract_version = ?",
     )
     .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
-    .bind(CORE_SCHEMA_CONTRACT_VERSION)
+    .bind(version)
     .fetch_optional(pool)
     .await?
     .flatten();
@@ -952,6 +959,7 @@ async fn inspect_core_schema_catalog(
     pool: &sqlx::Pool<MySql>,
     database: &str,
     contracts: &[CoreSchemaTableSpec],
+    version: &str,
 ) -> Result<CoreSchemaCatalogState, sqlx::Error> {
     let rows = query("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?")
         .bind(database)
@@ -963,17 +971,18 @@ async fn inspect_core_schema_catalog(
         .collect::<Result<BTreeSet<_>, _>>()?;
     if contracts.is_empty() {
         return Ok(CoreSchemaCatalogState::Invalid(
-            "core schema table authority is empty for the current contract".to_string(),
+            "core schema table authority is empty for the published contract".to_string(),
         ));
     }
     let model_hash = format!(
         "{:x}",
         sha2::Sha256::digest(USER_LLM_MODELS_CREATE_SQL.trim().as_bytes())
     );
-    if contracts
-        .iter()
-        .find(|table| table.name == "user_llm_models")
-        .is_none_or(|table| table.owner != "storage" || table.ddl_sha256 != model_hash)
+    if version == CORE_SCHEMA_CONTRACT_VERSION
+        && contracts
+            .iter()
+            .find(|table| table.name == "user_llm_models")
+            .is_none_or(|table| table.owner != "storage" || table.ddl_sha256 != model_hash)
     {
         return Ok(CoreSchemaCatalogState::Invalid(
             "invalid user_llm_models schema declaration; recreate the database".into(),
@@ -1012,11 +1021,12 @@ async fn verify_core_schema_catalog(
     pool: &sqlx::Pool<MySql>,
     database: &str,
     contracts: &[CoreSchemaTableSpec],
+    version: &str,
 ) -> Result<(), sqlx::Error> {
-    match inspect_core_schema_catalog(pool, database, contracts).await? {
+    match inspect_core_schema_catalog(pool, database, contracts, version).await? {
         CoreSchemaCatalogState::Ready => Ok(()),
         CoreSchemaCatalogState::Missing(missing) => Err(sqlx::Error::Protocol(format!(
-            "core schema catalog is incomplete after bootstrap: missing {}",
+            "core schema catalog is incomplete for {version}: missing {}",
             missing.join(", ")
         ))),
         CoreSchemaCatalogState::Invalid(message) => Err(sqlx::Error::Protocol(message)),
@@ -1078,7 +1088,9 @@ async fn verify_core_schema_visible(
     // list inevitably drifts whenever a new runtime table is added and can
     // report ready while a fresh connection still cannot see that table.
     let manifest = load_core_schema_table_contracts(pool).await?;
-    match inspect_core_schema_catalog(pool, database, &manifest).await? {
+    match inspect_core_schema_catalog(pool, database, &manifest, CORE_SCHEMA_CONTRACT_VERSION)
+        .await?
+    {
         CoreSchemaCatalogState::Ready => Ok(CoreSchemaVisibility::Visible),
         CoreSchemaCatalogState::Missing(missing) => Ok(CoreSchemaVisibility::Lag(format!(
             "canonical tables are not visible: {}",
@@ -3331,13 +3343,32 @@ async fn ensure_core_schema_while_leased(
     match plan {
         SchemaPlan::Current => {
             let manifest = load_core_schema_table_contracts(&pool).await?;
-            verify_core_schema_catalog(&pool, &settings.database, &manifest).await?;
+            verify_core_schema_catalog(
+                &pool,
+                &settings.database,
+                &manifest,
+                CORE_SCHEMA_CONTRACT_VERSION,
+            )
+            .await?;
             return verify_core_schema_shape(&pool, &settings.database).await;
         }
         SchemaPlan::Fresh => {}
         // Each version establishes its dependencies in order. The canonical
         // declarations below generate and validate the final manifest.
         SchemaPlan::Upgrade(pending) => {
+            use crate::schema_migration::MigrationStep;
+            let version = persisted
+                .as_deref()
+                .ok_or_else(|| sqlx::Error::Protocol("missing upgrade source version".into()))?;
+            let mut manifest = schema_table_contracts_for(&pool, version).await?;
+            // A retired table may already be gone after an interrupted upgrade,
+            // even when its ledger row has not yet been committed.
+            for step in pending.iter().flat_map(|migration| migration.steps) {
+                if let MigrationStep::DropTable { table } = step {
+                    manifest.retain(|spec| spec.name != *table);
+                }
+            }
+            verify_core_schema_catalog(&pool, &settings.database, &manifest, version).await?;
             apply_core_schema_migrations(
                 &pool,
                 &settings.database,
@@ -4802,7 +4833,13 @@ async fn ensure_core_schema_while_leased(
 
     verify_core_schema_shape(&pool, &settings.database).await?;
     let declarations = pool.authority.declarations()?;
-    verify_core_schema_catalog(&pool, &settings.database, &declarations).await?;
+    verify_core_schema_catalog(
+        &pool,
+        &settings.database,
+        &declarations,
+        CORE_SCHEMA_CONTRACT_VERSION,
+    )
+    .await?;
     lease.ensure_owned().await?;
     publish_core_schema_contract(&pool, lease.holder_id(), &declarations).await?;
     Ok(())
