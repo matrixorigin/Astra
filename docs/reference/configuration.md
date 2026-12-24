@@ -19,6 +19,7 @@ Use these files as the canonical configuration references:
 - `ASTRA_DATABASE_PREFIX` (optional) — effective name = `{PREFIX}{ASTRA_DATABASE}`
 - `ASTRA_AUTO_CREATE_DATABASE` — `1` to auto-create database at startup
 - `ASTRA_DATABASE_BOOTSTRAP_CATALOG` — catalog used for the auto-create step (default `mysql`)
+- `ASTRA_SCHEMA_QUIESCE_MIGRATIONS` (optional) — `allow` lets startup run pending core schema migrations that add or drop columns, retire tables or backfill data. Set it on one Server only, after stopping every other writer of the database and taking a backup; see [data and storage](../design/data-and-storage.md)
 
 ### Application
 

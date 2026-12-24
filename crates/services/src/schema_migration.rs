@@ -122,6 +122,68 @@ impl MigrationStep {
     }
 }
 
+/// A step that a removal in the same migration would break on replay.
+fn removal_conflict(steps: &[MigrationStep]) -> Option<String> {
+    for removal in steps {
+        for step in steps {
+            let conflict = match (*removal, *step) {
+                (MigrationStep::DropTable { table }, other)
+                    if other != *removal && step_table(other) == table =>
+                {
+                    Some(format!("uses {table} and also drops it"))
+                }
+                (
+                    MigrationStep::DropColumn { table, column },
+                    MigrationStep::AddIndex {
+                        table: index_table,
+                        columns,
+                        ..
+                    },
+                ) if index_table == table
+                    && columns.split(',').any(|indexed| indexed.trim() == column) =>
+                {
+                    Some(format!("indexes {table}.{column} and also drops it"))
+                }
+                (
+                    MigrationStep::DropColumn { table, column },
+                    MigrationStep::AddColumn {
+                        table: added_table,
+                        column: added,
+                        ..
+                    },
+                ) if added_table == table && added == column => {
+                    Some(format!("adds {table}.{column} and also drops it"))
+                }
+                (
+                    MigrationStep::DropColumn { table, column },
+                    MigrationStep::Backfill {
+                        table: filled_table,
+                        ..
+                    },
+                ) if filled_table == table => {
+                    Some(format!("backfills {table} and also drops {table}.{column}"))
+                }
+                _ => None,
+            };
+            if conflict.is_some() {
+                return conflict;
+            }
+        }
+    }
+    None
+}
+
+fn step_table(step: MigrationStep) -> &'static str {
+    match step {
+        MigrationStep::CreateTable { table, .. }
+        | MigrationStep::AddColumn { table, .. }
+        | MigrationStep::DropColumn { table, .. }
+        | MigrationStep::AddIndex { table, .. }
+        | MigrationStep::DropTable { table }
+        | MigrationStep::Backfill { table, .. } => table,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoreSchemaMigration {
     /// The version reached by this migration. Only the final target is published.
@@ -195,6 +257,15 @@ impl<'a> MigrationChain<'a> {
             // Replay starts at step zero. A later ALTER in the same version
             // would invalidate the CREATE postcondition on restart.
             let mut created = std::collections::BTreeSet::new();
+            // Replay after a committed removal reruns every earlier step, so
+            // no step in the same migration may depend on what it removes.
+            // Backfill predicates are opaque SQL and may read any column.
+            if let Some(conflict) = removal_conflict(migration.steps) {
+                return Err(format!(
+                    "core schema migration {} {conflict}; move the removal to a later migration",
+                    migration.version
+                ));
+            }
             for step in migration.steps {
                 match step {
                     MigrationStep::Backfill {
@@ -492,6 +563,74 @@ mod tests {
             );
         }
         CHAIN.validate().unwrap();
+    }
+
+    #[test]
+    fn a_removal_cannot_share_a_migration_with_steps_that_depend_on_it() {
+        const ADD_NEW: MigrationStep = MigrationStep::AddColumn {
+            table: "example",
+            column: "new_note",
+            sql_type: "VARCHAR(16)",
+            nullable: true,
+        };
+        const BACKFILL: MigrationStep = MigrationStep::Backfill {
+            table: "example",
+            column: "new_note",
+            value: "1",
+            predicate: "old_note = 'x'",
+        };
+        const DROP_OLD: MigrationStep = MigrationStep::DropColumn {
+            table: "example",
+            column: "old_note",
+        };
+        const INDEX_OLD: MigrationStep = MigrationStep::AddIndex {
+            table: "example",
+            index: "idx_example_note",
+            columns: "user_id, old_note",
+        };
+        const INDEX_OTHER: MigrationStep = MigrationStep::AddIndex {
+            table: "example",
+            index: "idx_example_other",
+            columns: "user_id, other",
+        };
+        const DROP_TABLE: MigrationStep = MigrationStep::DropTable { table: "example" };
+        const DROP_OTHER: MigrationStep = MigrationStep::DropColumn {
+            table: "example",
+            column: "other",
+        };
+        // A crash after the removal commits replays these earlier steps
+        // against a column or table that no longer exists.
+        for steps in [
+            &[ADD_NEW, BACKFILL, DROP_OLD][..],
+            &[INDEX_OLD, DROP_OLD][..],
+            &[BACKFILL, DROP_TABLE][..],
+        ] {
+            let migrations = [CoreSchemaMigration { steps, ..M1 }];
+            let chain = MigrationChain {
+                baseline: "base",
+                migrations: &migrations,
+            };
+            assert!(
+                chain
+                    .validate()
+                    .unwrap_err()
+                    .contains("move the removal to a later migration")
+            );
+        }
+        // Independent removals and steps on other columns or tables replay.
+        for steps in [
+            &[DROP_OLD, DROP_OTHER][..],
+            &[ADD, DROP_OLD][..],
+            &[INDEX_OTHER, DROP_OLD][..],
+        ] {
+            let migrations = [CoreSchemaMigration { steps, ..M1 }];
+            MigrationChain {
+                baseline: "base",
+                migrations: &migrations,
+            }
+            .validate()
+            .unwrap();
+        }
     }
 
     #[test]

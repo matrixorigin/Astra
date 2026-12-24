@@ -466,10 +466,16 @@ impl CoreSchemaDatabaseLease {
         let heartbeat_holder = holder_id.clone();
         let (stop_heartbeat, mut stop_rx) = tokio::sync::oneshot::channel();
         let heartbeat = tokio::spawn(async move {
+            // The database grants 30 seconds per renewal. A failed attempt
+            // keeps retrying within that term; authority ends only when the
+            // database denies ownership or the term has certainly passed.
+            const LEASE_TERM: std::time::Duration = std::time::Duration::from_secs(30);
+            let mut renewed_at = tokio::time::Instant::now();
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => break,
                     _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                        let attempted_at = tokio::time::Instant::now();
                         let renewal = query(
                             "UPDATE astra_schema_contracts
                              SET bootstrap_expires_at = DATE_ADD(NOW(6), INTERVAL 30 SECOND)
@@ -480,27 +486,31 @@ impl CoreSchemaDatabaseLease {
                         .bind(&heartbeat_holder)
                         .execute(&heartbeat_pool)
                         .await;
-                        match renewal {
-                            Ok(_) => {
-                                match Self::owns_lease(&heartbeat_pool, &heartbeat_holder).await {
-                                    Ok(true) => continue,
-                                    Ok(_) => tracing::error!(
-                                        holder_id = %heartbeat_holder,
-                                        "core schema bootstrap lease was lost before completion"
-                                    ),
-                                    Err(error) => tracing::error!(
-                                        holder_id = %heartbeat_holder,
-                                        error = %error,
-                                        "core schema bootstrap lease ownership check failed"
-                                    ),
-                                }
+                        let outcome = match renewal {
+                            Ok(_) => Self::owns_lease(&heartbeat_pool, &heartbeat_holder).await,
+                            Err(error) => Err(error),
+                        };
+                        match outcome {
+                            Ok(true) => renewed_at = attempted_at,
+                            Ok(false) => {
+                                tracing::error!(
+                                    holder_id = %heartbeat_holder,
+                                    "core schema bootstrap lease was lost before completion"
+                                );
                                 break;
+                            }
+                            Err(error) if renewed_at.elapsed() < LEASE_TERM => {
+                                tracing::warn!(
+                                    holder_id = %heartbeat_holder,
+                                    error = %error,
+                                    "core schema bootstrap lease renewal failed; retrying within its term"
+                                );
                             }
                             Err(error) => {
                                 tracing::error!(
                                     holder_id = %heartbeat_holder,
                                     error = %error,
-                                    "core schema bootstrap lease heartbeat failed"
+                                    "core schema bootstrap lease renewal failed for a whole term"
                                 );
                                 break;
                             }

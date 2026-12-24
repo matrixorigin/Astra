@@ -281,11 +281,18 @@ column, bootstrap checks its catalog type, nullability and absence of a default.
 An index added with `AddIndex` must be non-unique and match the declared column
 order. A `Backfill` assigns one bound value to a column, skipping rows already
 at that value. Its required selection predicate must remain stable on replay.
+An interrupted migration replays from its first step, so a removal cannot share
+a migration with a step that depends on it: dropping a column rejects an
+`AddColumn` or `AddIndex` of that column and any `Backfill` of its table, and
+dropping a table rejects every other step on it. Remove in a later migration.
 Every migration test must compare the upgraded database's live columns and
 indexes with a fresh installation using `schema_shape` in `schema_migration_db_it`.
 
 Before each migration mutation, the owner checks the heartbeat task and the
-database lease. A statement already sent can still commit after lease loss.
+database lease. The heartbeat renews the 30-second lease every 5 seconds and
+retries a failed renewal within the current term; it stops only when the
+database reports another holder or a whole term passes without a confirmed
+renewal. A statement already sent can still commit after lease loss.
 The next owner probes for committed changes before retrying. The database
 accepts a migration ledger row only from a valid holder.
 
