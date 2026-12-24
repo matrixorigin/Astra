@@ -860,6 +860,7 @@ describe("useAstraChat", () => {
       {
         type: "run_waiting",
         run_id: "run-edge-1",
+        waiting_for: "  ",
         reason: "waiting: executor_offline",
         workspace: {
           kind: "edge_workspace",
@@ -986,7 +987,7 @@ describe("useAstraChat", () => {
         transport: "server_local",
         fallback_policy: "disabled",
       } as StreamEvent,
-      { type: "run_finished", run_id: "run-paused-1", owner_generation: 4, status: "paused" },
+      { type: "run_finished", run_id: "run-paused-1", owner_generation: 4, status: "paused", waiting_for: "  " },
       { type: "turn_complete", continuation_owner: "server" },
     ]);
 

@@ -128,6 +128,15 @@ function normalizeReason(value: unknown): string | undefined {
     : undefined;
 }
 
+export function runStatusReason(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const reason = value.trim().replace(/^waiting:\s*/i, "");
+    if (reason) return reason;
+  }
+  return undefined;
+}
+
 /**
  * Extract a normalized waiting reason from a stream event.
  *
@@ -139,9 +148,7 @@ export function extractWaitingReason(event: {
   reason?: string;
   error_kind?: string;
 }): string {
-  const raw =
-    event.waiting_for ?? event.reason ?? event.error_kind ?? "waiting";
-  return raw.replace(/^waiting:\s*/i, "").trim() || "waiting";
+  return runStatusReason(event.waiting_for, event.reason, event.error_kind) ?? "waiting";
 }
 
 /**
@@ -155,13 +162,8 @@ export function extractBlockedReason(event: {
   error_kind?: string;
   blocked?: boolean;
 }): string | null {
-  if (event.type === "run_blocked") {
-    return event.reason ?? event.error_kind ?? "blocked";
-  }
-  if (event.blocked) {
-    return event.reason ?? event.error_kind ?? "blocked";
-  }
-  return null;
+  if (event.type !== "run_blocked" && !event.blocked) return null;
+  return runStatusReason(event.reason, event.error_kind) ?? "blocked";
 }
 
 export type RunWaitingProjection = {

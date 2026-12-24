@@ -1,11 +1,31 @@
 import { describe, expect, test } from "vitest";
 import {
+  extractBlockedReason,
+  projectRunWaitingState,
   normalizeToolStatus,
   planStepResultStatus,
   toolTerminalStatus,
 } from "../lifecycle-utils";
 
 describe("lifecycle utils", () => {
+  test.each([
+    [{ waiting_for: "  ", reason: "  Waiting: executor_offline " }, "executor_offline", true],
+    [{ waiting_for: "waiting:", reason: "", error_kind: "transport_disconnected" }, "transport_disconnected", true],
+    [{ waiting_for: "Model response", reason: "executor_offline" }, "Model response", false],
+    [{ waiting_for: null, error_kind: "waiting:  " }, "waiting", false],
+  ] as const)("projects the first usable waiting reason from %j", (event, waitingFor, blocked) => {
+    expect(projectRunWaitingState(event)).toEqual({
+      status: blocked ? "blocked" : "waiting", waitingFor, blocked,
+    });
+  });
+
+  test("requires a blocked signal and preserves the first usable diagnostic", () => {
+    const event = { reason: " ", error_kind: " executor_offline " };
+    expect(extractBlockedReason(event)).toBeNull();
+    expect(extractBlockedReason({ ...event, type: "run_blocked" })).toBe("executor_offline");
+    expect(extractBlockedReason({ blocked: true, reason: " " })).toBe("blocked");
+  });
+
   test("normalizes only known tool statuses", () => {
     expect(normalizeToolStatus("done")).toBe("done");
     expect(normalizeToolStatus("completed")).toBe("done");
