@@ -552,6 +552,20 @@ fn project_work_turn_events(
     events: Vec<serde_json::Value>,
     pending_run_error: &mut Option<String>,
 ) -> Vec<serde_json::Value> {
+    // Durable delta projection discards producer identity. Scope both
+    // stored and live text before normalizing the two wire shapes.
+    let mut events = events;
+    events.retain(|event| {
+        let kind = event
+            .get("event_type")
+            .or_else(|| event.get("type"))
+            .and_then(|v| v.as_str());
+        !matches!(kind, Some("text_delta" | "assistant_delta" | "text_done"))
+            || event
+                .get("run_id")
+                .or_else(|| event.get("data")?.get("run_id"))
+                .is_none_or(|producer| producer == run_id)
+    });
     let runtime_events =
         crate::server::run::handlers::transform_stream_run_events_for_client_with_pending(
             run_id,
@@ -572,15 +586,6 @@ fn project_work_turn_events(
         if let Some(object) = event.as_object_mut() {
             object.remove("session_id");
             if text_done {
-                // Work already binds the stream to the root Run. Keep
-                // provenance for filtering, then omit it from public text.
-                if object
-                    .get("run_id")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|producer| producer != run_id)
-                {
-                    continue;
-                }
                 object.remove("run_id");
             }
         }
@@ -7345,8 +7350,12 @@ mod tests {
         );
     }
     #[test]
-    fn work_turn_completion_text_is_scoped_before_public_projection() {
+    fn work_turn_text_is_scoped_before_public_projection() {
         let events = vec![
+            serde_json::json!({"event_type":"text_delta","run_id":"child","data":{"chunk":"child"}}),
+            serde_json::json!({"event_type":"assistant_delta","data":{"run_id":"child","text":"nested"}}),
+            serde_json::json!({"type":"text_delta","run_id":"child","content":"live child"}),
+            serde_json::json!({"event_type":"text_delta","run_id":"root","data":{"chunk":"root"}}),
             serde_json::json!({
                 "event_type": "text_done", "run_id": "child", "index": 1,
                 "data": {"full_text": "Stored child answer"}
@@ -7360,7 +7369,10 @@ mod tests {
         ];
         assert_eq!(
             project_work_turn_events("root", events, &mut None),
-            vec![serde_json::json!({"type": "text_done", "full_text": "Live Work answer"})]
+            vec![
+                serde_json::json!({"type":"text_delta","content":"root"}),
+                serde_json::json!({"type": "text_done", "full_text": "Live Work answer"})
+            ]
         );
     }
 

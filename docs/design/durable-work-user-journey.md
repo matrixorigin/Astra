@@ -514,6 +514,10 @@ even when no Controller writer lease exists.
   retain the latest applicable root receipt through the SSE `[DONE]` marker.
   A missing marker or interrupted observation leaves delivery unconfirmed
   even if the execution completed. Reconnect using the original request ID.
+  Replay starts at the beginning. Web keeps the previous preview until
+  the first replayed answer text replaces it. The Server filters child text
+  before projecting stored deltas. Finite Rust Work HTTP requests, including
+  controller cleanup, have a 30-second deadline per request.
   The Rust client and SDK allow five minutes for headers and between events.
   Heartbeats renew the idle window without limiting total execution time.
   For live execution, only a Server-owned `turn_complete` can replace the answer,

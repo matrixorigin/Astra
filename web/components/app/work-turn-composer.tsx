@@ -43,6 +43,7 @@ type PendingTurn = {
   message: string;
   mayHaveRun: boolean;
   requiresTurnComplete?: boolean;
+  replacePreview?: boolean;
   lastError?: string;
   completionStatus?: "completed" | "paused";
 };
@@ -399,10 +400,14 @@ export function WorkTurnComposer({
         setError(null);
         break;
       case isWorkTurnEventType(event, "text_delta"):
-        updateAssistant(event.content);
+        if (!pending.current || !event.content) break;
+        updateAssistant(event.content, pending.current.replacePreview);
+        pending.current.replacePreview = false;
         break;
       case isWorkTurnEventType(event, "text_done"):
+        if (!pending.current) break;
         updateAssistant(event.full_text, true);
+        pending.current.replacePreview = false;
         break;
       case isWorkTurnEventType(event, "run_paused"):
         if (pending.current?.requiresTurnComplete === false && event.run_id === rootRunId.current) {
@@ -582,6 +587,8 @@ export function WorkTurnComposer({
   function connect(turn: PendingTurn) {
     const recovering = turn.mayHaveRun;
     const decode = createWorkTurnDecoder({ workId, branchId, runId: rootRunId.current ?? undefined });
+    // Replay starts at zero. Keep the old preview until fresh text arrives.
+    turn.replacePreview = recovering;
     turn.mayHaveRun = true;
     delete turn.completionStatus;
     delete turn.requiresTurnComplete;

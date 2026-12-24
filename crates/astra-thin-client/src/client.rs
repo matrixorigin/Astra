@@ -1358,6 +1358,21 @@ impl ThinClient {
 
     // ── Work ───────────────────────────────────────────────────────────────
 
+    // Finite Work requests include admission, snapshots and cleanup. SSE
+    // has its own progress deadline and must not inherit a total timeout.
+    async fn work_request(
+        &self,
+        token: &str,
+        method: reqwest::Method,
+        url: Url,
+    ) -> Result<reqwest::RequestBuilder, ThinClientError> {
+        Ok(self
+            .http
+            .request(method, url)
+            .headers(self.work_api_headers(token).await?)
+            .timeout(authed_text_request_timeout()))
+    }
+
     /// Atomically create one Work with a server-owned branch and conversation.
     pub async fn post_work(
         &self,
@@ -1366,9 +1381,8 @@ impl ThinClient {
     ) -> Result<Value, ThinClientError> {
         let url = self.url(paths::WORKS)?;
         let response = self
-            .http
-            .post(url)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::POST, url)
+            .await?
             .json(request)
             .send()
             .await?;
@@ -1409,10 +1423,7 @@ impl ThinClient {
                 query.append_pair("before_work_id", &cursor.work_id);
             }
         }
-        let response = self
-            .http
-            .get(url)
-            .headers(self.work_api_headers(token).await?);
+        let response = self.work_request(token, reqwest::Method::GET, url).await?;
         let response = response.send().await?;
         let page: WorkCatalogPageV1 = Self::typed_json_or_error(response).await?;
         page.validate().map_err(|error| {
@@ -1426,9 +1437,8 @@ impl ThinClient {
         let path = paths::work(work_id)
             .ok_or_else(|| ThinClientError::InvalidInput("invalid work_id".into()))?;
         let response = self
-            .http
-            .get(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::GET, self.url(&path)?)
+            .await?
             .send()
             .await?;
         Self::json_or_error(response).await
@@ -1444,9 +1454,8 @@ impl ThinClient {
         let path = paths::work_branch_activity(work_id, branch_id)
             .ok_or_else(|| ThinClientError::InvalidInput("invalid Work branch identity".into()))?;
         let response = self
-            .http
-            .get(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::GET, self.url(&path)?)
+            .await?
             .send()
             .await?;
         Self::typed_json_or_error(response).await
@@ -1464,9 +1473,8 @@ impl ThinClient {
         let path = paths::work_branch_execution(work_id, branch_id)
             .ok_or_else(|| ThinClientError::InvalidInput("invalid Work branch identity".into()))?;
         let response = self
-            .http
-            .get(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::GET, self.url(&path)?)
+            .await?
             .send()
             .await?;
         let execution: WorkExecutionViewV1 = Self::typed_json_or_error(response).await?;
@@ -1492,9 +1500,8 @@ impl ThinClient {
         let path = paths::work_branch_execution_targets(work_id, branch_id)
             .ok_or_else(|| ThinClientError::InvalidInput("invalid Work branch identity".into()))?;
         let response = self
-            .http
-            .get(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::GET, self.url(&path)?)
+            .await?
             .send()
             .await?;
         let targets: WorkExecutionTargetPageV1 = Self::typed_json_or_error(response).await?;
@@ -1519,9 +1526,8 @@ impl ThinClient {
         let path = paths::work_session_binding(session_id)
             .ok_or_else(|| ThinClientError::InvalidInput("invalid session_id".into()))?;
         let response = self
-            .http
-            .get(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::GET, self.url(&path)?)
+            .await?
             .send()
             .await?;
         Self::typed_json_or_error(response).await
@@ -1539,9 +1545,8 @@ impl ThinClient {
         let path = paths::work_session_binding(session_id)
             .ok_or_else(|| ThinClientError::InvalidInput("invalid session_id".into()))?;
         let response = self
-            .http
-            .post(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::POST, self.url(&path)?)
+            .await?
             .json(request)
             .send()
             .await?;
@@ -1582,13 +1587,14 @@ impl ThinClient {
         if dependency_offset > 0 {
             query.push(("dependency_offset", dependency_offset.to_string()));
         }
-        let response = self.http.get(self.url(&path)?);
+        let response = self
+            .work_request(token, reqwest::Method::GET, self.url(&path)?)
+            .await?;
         let response = if query.is_empty() {
             response
         } else {
             response.query(&query)
         }
-        .headers(self.work_api_headers(token).await?)
         .send()
         .await?;
         let page: WorkTaskGraphPageV2 = Self::typed_json_or_error(response).await?;
@@ -1626,9 +1632,8 @@ impl ThinClient {
         let path = paths::work_branch_attachments(work_id, branch_id)
             .ok_or_else(|| ThinClientError::InvalidInput("invalid work_id or branch_id".into()))?;
         let response = self
-            .http
-            .post(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::POST, self.url(&path)?)
+            .await?
             .json(request)
             .send()
             .await?;
@@ -1646,9 +1651,8 @@ impl ThinClient {
         let path = paths::work_branch_control_operations(work_id, branch_id)
             .ok_or_else(|| ThinClientError::InvalidInput("invalid work_id or branch_id".into()))?;
         let response = self
-            .http
-            .post(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::POST, self.url(&path)?)
+            .await?
             .json(request)
             .send()
             .await?;
@@ -1669,9 +1673,8 @@ impl ThinClient {
                 ThinClientError::InvalidInput("invalid work_id, branch_id, or attachment_id".into())
             })?;
         let response = self
-            .http
-            .delete(self.url(&path)?)
-            .headers(self.work_api_headers(token).await?)
+            .work_request(token, reqwest::Method::DELETE, self.url(&path)?)
+            .await?
             .send()
             .await?;
         Self::text_or_api(response).await.map(|_| ())
@@ -4397,6 +4400,41 @@ mod tests {
                 matches!(events.as_slice(), [Err(ThinClientError::SseParse(_))]),
                 "{key}: {events:?}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn work_cleanup_bounds_stalled_headers_and_body() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            ThinClient::new(&format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        for partial_body in [false, true] {
+            let cleanup =
+                client.delete_work_branch_attachment("token", "work-1", "branch-1", "writer");
+            tokio::pin!(cleanup);
+            let mut socket = tokio::select! {
+                socket = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    assert_ne!(socket.read(&mut [0;1024]).await.unwrap(), 0);
+                    socket
+                } => socket,
+                result = &mut cleanup => panic!("unexpected early result: {result:?}"),
+            };
+            if partial_body {
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx")
+                    .await
+                    .unwrap();
+                assert!(futures_util::poll!(&mut cleanup).is_pending());
+            }
+            tokio::time::pause();
+            tokio::time::advance(authed_text_request_timeout() + Duration::from_secs(1)).await;
+            let result = tokio::time::timeout(Duration::from_secs(1), &mut cleanup)
+                .await
+                .unwrap();
+            tokio::time::resume();
+            assert!(matches!(result, Err(ThinClientError::Http(error)) if error.is_timeout()));
         }
     }
 

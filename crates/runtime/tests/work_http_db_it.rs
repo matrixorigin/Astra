@@ -164,6 +164,11 @@ impl RunLifecycleService for WorkTurnRecordingLifecycle {
                     "data": {"run_id": run_id, "session_id": session_id}
                 }),
                 serde_json::json!({
+                    "event_type": "assistant_delta",
+                    "run_id": "child",
+                    "data": {"text": "child preview"}
+                }),
+                serde_json::json!({
                     "event_type": "text_delta",
                     "data": {"chunk": "working"}
                 }),
@@ -3862,6 +3867,8 @@ async fn work_turn_route_binds_server_runtime_without_exposing_internal_session(
     assert_eq!(events[0]["branch_id"], branch_id);
     assert_eq!(events[1]["type"], "run_started");
     assert_eq!(events[2]["type"], "text_delta");
+    assert_eq!(events[2]["content"], "working");
+    assert!(!raw.contains("child preview"));
     assert_eq!(events[3]["type"], "run_finished");
     for event in &events {
         assert_field_absent(event, "session_id");
