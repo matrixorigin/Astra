@@ -478,6 +478,21 @@ Summed tool durations may overlap, so neither subtracting them from elapsed
 time nor comparing them with it establishes the dominant phase. Missing or
 unknown execution durations remain unknown.
 
+When the server delivers Edge calls, the existing `tool_execution` span
+includes four elapsed totals in milliseconds. `edge_request_commit_ms`
+measures guarded request commits, `edge_dispatch_admission_ms` measures
+durable dispatch claims, and `edge_projection_ms` measures publication.
+`edge_receipt_drain_ms` covers collecting receipts, including replay waits.
+Concurrent waits share one interval. These totals cover selected server
+operations and do not attribute time to individual SQL queries or clients.
+A zero can mean no work or less than one millisecond. An absent breakdown
+means no measurement.
+
+The normal tool-result callback log includes the run and request IDs,
+client-reported `executor_ms`, server `target_lookup_ms` and
+`dispatch_delivery_ms`, and the delivery route. Callback processing can
+overlap the receipt wait. Do not add these times to the phase total.
+
 The turn journal keeps the opening input and applied guidance separately.
 History, timeline and digest order guidance by event index and deduplicate
 by intent ID. The timeline shows each input. A bounded preview shows the

@@ -14866,13 +14866,11 @@ impl ServerAgenticLoopHost {
                 );
             }
         }
-        results.append(&mut delivered.results);
-        AdmittedToolCallOutcome {
-            results,
-            control: delivered.control,
-            edge_dispatches: delivered.edge_dispatches,
-            ..AdmittedToolCallOutcome::default()
+        if !results.is_empty() {
+            results.append(&mut delivered.results);
+            delivered.results = results;
         }
+        delivered
     }
 
     fn is_client_pipeline_tool_call(&self, state: &AgenticLoopState, tool_call: &Value) -> bool {
@@ -15906,6 +15904,7 @@ impl ServerAgenticLoopHost {
                 )
             });
         let mut edge_dispatches = HashMap::new();
+        let mut timing = crate::turn::agentic_loop::host::EdgeDeliveryTiming::default();
 
         // Registration is a durable truth phase, not an execution phase.
         // Persist and expose every approval item from the canonical provider
@@ -15965,6 +15964,7 @@ impl ServerAgenticLoopHost {
 
         let mut batches = batches.into_iter().enumerate();
         loop {
+            let drain_started = Instant::now();
             // Dropping `next()` leaves every in-flight receipt in its owning collection.
             while let Some(Some((tc, receipt, work, role))) =
                 disconnected.run_until_cancelled(waits.next()).await
@@ -15972,6 +15972,7 @@ impl ServerAgenticLoopHost {
                 let result = self.collected_edge_tool_result(run_id, tc, receipt, work, role);
                 results_by_id.insert(result.request_id.clone(), result);
             }
+            timing.receipt_drain += drain_started.elapsed();
             let Some((batch_number, batch)) = batches.next() else {
                 break;
             };
@@ -16417,8 +16418,12 @@ impl ServerAgenticLoopHost {
                 let callback_key = tool_callback_key(&identity);
                 // Persist the canonical request, not the host's later
                 // transient "already committed" projection marker.
-                let mut dispatch_event = tool_request_event.clone();
-                let Some(admission) = disconnected
+                let dispatch = self
+                    .edge_dispatch_service
+                    .as_ref()
+                    .map(|service| (service, tool_request_event.clone()));
+                let commit_started = Instant::now();
+                let admission = disconnected
                     .run_until_cancelled(interaction_sink.commit_guarded_tool_request(
                         GuardedToolRequestCommit {
                             action_id,
@@ -16427,10 +16432,9 @@ impl ServerAgenticLoopHost {
                             event: tool_request_event,
                         },
                     ))
-                    .await
-                else {
-                    break;
-                };
+                    .await;
+                timing.request_commit += commit_started.elapsed();
+                let Some(admission) = admission else { break };
                 // `commit_guarded_tool_request` is the durable linearization
                 // point for this dispatch. Release the policy lease only
                 // after it returns; otherwise a concurrent policy mutation
@@ -16461,7 +16465,6 @@ impl ServerAgenticLoopHost {
                     }
                     Ok(outcome)
                 });
-                dispatch_event["work_attribution"] = json!(frozen_work_attribution);
                 let mut committed_event = match admission {
                     Ok(
                         GuardedToolRequestCommitOutcome::Committed { event }
@@ -16485,6 +16488,7 @@ impl ServerAgenticLoopHost {
                                 tc,
                                 Ok(&frozen_work_attribution),
                             );
+                            let replay_started = Instant::now();
                             let (_, receipt, work, _) = wait_for_receipt(
                                 tc,
                                 identity,
@@ -16493,6 +16497,7 @@ impl ServerAgenticLoopHost {
                                 frozen_work_attribution.clone(),
                             )
                             .await;
+                            timing.receipt_drain += replay_started.elapsed();
                             possibly_dispatched.insert(request_id.clone());
                             if !receipt.receipt_missing {
                                 let result =
@@ -16594,8 +16599,10 @@ impl ServerAgenticLoopHost {
                 // durable proof. A configured durable owner may not silently
                 // downgrade to that mode after an admission failure.
                 if committed_event.is_some()
-                    && let Some(service) = self.edge_dispatch_service.as_ref()
+                    && let Some((service, mut dispatch_event)) = dispatch
                 {
+                    dispatch_event["work_attribution"] = json!(frozen_work_attribution);
+                    let dispatch_started = Instant::now();
                     use astra_services::multi_agent::{
                         EdgeDirectDispatchAdmission, EdgeDispatchAdmissionError,
                     };
@@ -16606,6 +16613,7 @@ impl ServerAgenticLoopHost {
                             &dispatch_event,
                         ))
                         .await;
+                    timing.dispatch_admission += dispatch_started.elapsed();
                     let dispatch_error = match dispatch_admission {
                         Some(Ok(EdgeDirectDispatchAdmission::Claimed)) => None,
                         None | Some(Ok(EdgeDirectDispatchAdmission::Observing)) => {
@@ -16716,10 +16724,12 @@ impl ServerAgenticLoopHost {
                 }
                 if let Some(event) = committed_event {
                     let started_at_ms = astra_pipeline::step_protocol::epoch_ms();
-                    match disconnected
+                    let projection_started = Instant::now();
+                    let projected_event = disconnected
                         .run_until_cancelled(self.project_committed_tool_request(event))
-                        .await
-                    {
+                        .await;
+                    timing.projection += projection_started.elapsed();
+                    match projected_event {
                         Some(Ok(())) => projected.push((request_id, started_at_ms)),
                         Some(Err(error)) => tracing::warn!(
                             target: "astra_runtime::server_loop_host",
@@ -16835,6 +16845,7 @@ impl ServerAgenticLoopHost {
             }
         }
 
+        let drain_started = Instant::now();
         while !waits.is_empty() {
             tokio::select! {
                 biased;
@@ -16845,6 +16856,7 @@ impl ServerAgenticLoopHost {
                 }
             }
         }
+        timing.receipt_drain += drain_started.elapsed();
         if approval_cleanup_unconfirmed {
             for item in &approval_items {
                 if !possibly_dispatched.contains(&item.request_id)
@@ -16864,6 +16876,7 @@ impl ServerAgenticLoopHost {
             results,
             control,
             edge_dispatches,
+            edge_timing: Some(timing),
             ..AdmittedToolCallOutcome::default()
         }
     }
@@ -23471,14 +23484,13 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             })
             .collect::<Vec<_>>();
         let mut executable = tool_calls
-            .iter()
+            .into_iter()
             .filter(|call| {
                 !call
                     .get("id")
                     .and_then(Value::as_str)
                     .is_some_and(|id| blocked_ids.contains(id))
             })
-            .cloned()
             .collect::<Vec<_>>();
         let inbox_calls = invocations
             .iter()
@@ -52539,6 +52551,12 @@ mod tests {
             .collect();
         assert_eq!(request_ids, vec!["r1", "r1-peer", "w1", "r2", "w2"]);
         assert_eq!(results.edge_dispatches.len(), request_ids.len());
+        let timing = results
+            .edge_timing
+            .as_ref()
+            .expect("measured Edge delivery");
+        assert_eq!(timing.dispatch_admission, Duration::ZERO);
+        assert!(timing.receipt_drain > Duration::ZERO);
         for &id in &request_ids {
             let dispatch = results.edge_dispatches[id];
             assert!(dispatch.started_at_ms > 0);

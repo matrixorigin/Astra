@@ -174,7 +174,8 @@ collects child results. A timeout or release leaves the task running.
 A read retains the status it sampled even if the producer finishes before
 the CLI attaches control information.
 Blocking observations use the smaller of the five-minute cap and any
-admitted command limit. When a requested wait exceeds that cap, the CLI
+admitted command limit. With `block=true`, omitting `timeout_ms` requests
+30 seconds. When the cap shortens an explicit or default wait, the CLI
 reports `timeout_cap_ms` for shell and delegated tasks. A shorter enclosing
 deadline still applies. For an inconclusive shell result, check captured
 output before claiming that every step succeeded.

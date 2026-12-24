@@ -507,30 +507,6 @@ fn resolve_headless_tool_execution<E: EdgeToolRoundRow>(
             .and_then(astra_thin_client::tool_result_status_is_error)
             .unwrap_or(true)
     });
-    if !is_edge_tool
-        && astra_tools::agent_tool_contract::is_agent_runtime_tool(&name)
-        && !edge_tool_round.is_empty()
-    {
-        let edge_candidates = edge_tool_round
-            .iter()
-            .map(|edge| {
-                format!(
-                    "{}:{}",
-                    edge.tool_call_id().unwrap_or("<missing>"),
-                    edge.tool_name()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        tracing::warn!(
-            target: "astra_runtime::headless_tool_match",
-            tool_name = %name,
-            tool_call_id = %id,
-            edge_round_len = edge_tool_round.len(),
-            edge_candidates = %edge_candidates,
-            "executor-gated tool had edge rows but no matching edge result; preserving runtime binding failure"
-        );
-    }
     let early_exit_ms = if is_edge_tool && edge_duration_ms > 0 {
         edge_duration_ms
     } else {
@@ -7147,6 +7123,36 @@ mod tests {
             astra_turn_core::evaluation::unresolved_tool_outcome_facts(&[fact]).is_empty(),
             "a pre-dispatch duplicate must not become an unresolved execution failure"
         );
+    }
+
+    #[test]
+    fn mixed_batch_does_not_warn_before_runtime_route_selection() {
+        use tracing_subscriber::prelude::*;
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(|| -> std::io::Sink {
+                    panic!("unexpected binding warning during matching");
+                })
+                .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
+                    meta.target() == "astra_runtime::headless_tool_match"
+                        && *meta.level() == tracing::Level::WARN
+                })),
+        );
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let harness = PipelineHarness::new();
+        assert!(!harness.edge_tool_round.is_empty());
+        let mut consumed = vec![false; harness.edge_tool_round.len()];
+        let (_, outcome) = resolve_headless_tool_execution(
+            HeadlessResolvedToolSlot {
+                id: "other".into(),
+                name: "agent".into(),
+                args: json!({"action":"wait"}),
+            },
+            &harness.edge_tool_round,
+            &mut consumed,
+        );
+        assert!(outcome.is_absent());
+        assert!(!consumed.contains(&true));
     }
 
     #[test]

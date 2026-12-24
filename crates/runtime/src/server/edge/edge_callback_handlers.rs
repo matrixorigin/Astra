@@ -328,11 +328,13 @@ pub(crate) async fn post_tool_result_handler(
     // the strongest durable ownership root available before touching either
     // delivery lane. Terminal callbacks may only settle an existing exact
     // durable dispatch; they must not reopen a local waiter or the run.
+    let lookup_started = std::time::Instant::now();
     let target = state
         .execution
         .run_lifecycle_service
         .get_tool_callback_run_target(&identity, &body.edge_agent_id)
         .await?;
+    let lookup_ms = lookup_started.elapsed().as_millis() as u64;
     if target.session_id != body.session_id {
         return Err(error_response(
             StatusCode::NOT_FOUND,
@@ -376,13 +378,13 @@ pub(crate) async fn post_tool_result_handler(
         "session_id": body.session_id.as_str(),
         "run_id": body.run_id.as_str(),
         "turn_chain_id": body.turn_chain_id.as_str(),
-        "body": serde_json::to_value(&body).map_err(|e| {
-            error_response(
-                StatusCode::BAD_REQUEST,
-                format!("failed to serialize tool_result body for ledger: {e}"),
-            )
-        })?,
     });
+    ledger_value["body"] = serde_json::to_value(&body).map_err(|e| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            format!("failed to serialize tool_result body for ledger: {e}"),
+        )
+    })?;
     // The runtime consumes the first callback from the active ledger. A
     // bounded receipt preserves the HTTP idempotency contract for an exact
     // retry that arrives after that consumption, without reopening delivery
@@ -500,6 +502,7 @@ pub(crate) async fn post_tool_result_handler(
         )
     })?;
     let edge_agent_id = body.edge_agent_id.as_str();
+    let delivery_started = std::time::Instant::now();
     let dispatch_delivered = match dispatch_svc
         .deliver_result(&identity, edge_agent_id, &result_json)
         .await
@@ -529,6 +532,7 @@ pub(crate) async fn post_tool_result_handler(
         }
     };
 
+    let delivery_ms = delivery_started.elapsed().as_millis() as u64;
     if dispatch_delivered {
         let reference =
             crate::server::tool_execution_service::edge_completion_reference(&identity, &body)
@@ -651,6 +655,11 @@ pub(crate) async fn post_tool_result_handler(
         edge_id = %safe_edge_id,
         callback_request_id = %body.request_id,
         kind = "tool_result",
+        run_id = %body.run_id,
+        executor_ms = body.duration_ms,
+        target_lookup_ms = lookup_ms,
+        dispatch_delivery_ms = delivery_ms,
+        delivery_route,
         "edge tool result callback recorded"
     );
     Ok(Json(serde_json::json!({

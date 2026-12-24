@@ -1701,6 +1701,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 .await;
             admitted_tool_call_control = delivered.control;
             delegation_model_admissions = delivered.delegation_model_admissions;
+            state.edge_delivery_timing = delivered.edge_timing;
             edge_dispatches = delivered.edge_dispatches;
             if !delivered.pre_execution_rejections.is_empty() {
                 let rejected_ids = delivered
