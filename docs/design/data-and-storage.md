@@ -279,8 +279,10 @@ upgrade and the upgrade from the intermediate release against a fresh install.
 Each migration step runs as its own statement. Before reusing an existing
 column, bootstrap checks its catalog type, nullability and absence of a default.
 An index added with `AddIndex` must be non-unique and match the declared column
-order. A `Backfill` step executes a single UPDATE with a required predicate.
-The predicate must exclude rows already migrated so replay is safe.
+order. A `Backfill` assigns one bound value to a column, skipping rows already
+at that value. Its required selection predicate must remain stable on replay.
+Every migration test must compare the upgraded database's live columns and
+indexes with a fresh installation using `schema_shape` in `schema_migration_db_it`.
 
 Before each migration mutation, the owner checks the heartbeat task and the
 database lease. A statement already sent can still commit after lease loss.

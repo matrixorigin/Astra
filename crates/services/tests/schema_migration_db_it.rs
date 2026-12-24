@@ -173,29 +173,39 @@ async fn ledger(db: &TestDatabase) -> Vec<(String, String, String)> {
     .collect()
 }
 
-/// Column definitions as MatrixOne reports them, in table order.
-async fn column_shape(db: &TestDatabase, table: &str) -> Vec<(String, String, String, String)> {
-    sqlx::query(
-        "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COALESCE(COLUMN_DEFAULT, '<null>') AS DEF
+// Compare live catalogs, independently of the generated manifest. AddColumn
+// can change physical column order, but index column order is significant.
+// MatrixOne exposes UUID-named index backing tables in COLUMNS. Compare their
+// logical definitions through STATISTICS instead.
+#[derive(Debug, PartialEq)]
+struct SchemaShape {
+    columns: Vec<(String, String, String, String, Option<String>)>,
+    indexes: Vec<(String, String, i64, String)>,
+}
+
+async fn schema_shape(db: &TestDatabase) -> SchemaShape {
+    let columns = sqlx::query_as(
+        "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
          FROM information_schema.COLUMNS
-         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
-         ORDER BY COLUMN_NAME",
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME <> 'astra_schema_migrations'
+           AND LEFT(TABLE_NAME, 11) <> '__mo_index_'
+         ORDER BY TABLE_NAME, COLUMN_NAME",
     )
     .bind(&db.settings.database)
-    .bind(table)
     .fetch_all(&db.pool)
     .await
-    .expect("read column shape")
-    .into_iter()
-    .map(|row| {
-        (
-            row.get::<String, _>("COLUMN_NAME"),
-            row.get::<String, _>("COLUMN_TYPE"),
-            row.get::<String, _>("IS_NULLABLE"),
-            row.get::<String, _>("DEF"),
-        )
-    })
-    .collect()
+    .expect("read column shapes");
+    let indexes = sqlx::query_as(
+        "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME
+         FROM information_schema.STATISTICS
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME <> 'astra_schema_migrations'
+         ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
+    )
+    .bind(&db.settings.database)
+    .fetch_all(&db.pool)
+    .await
+    .expect("read index shapes");
+    SchemaShape { columns, indexes }
 }
 
 async fn insert_session(db: &TestDatabase, session_id: &str) {
@@ -364,11 +374,7 @@ async fn upgrade_in_place_keeps_sessions_and_matches_fresh_schema() {
         Some(("kept across upgrade".to_string(), 7)),
         "existing sessions survive the upgrade"
     );
-    assert_eq!(
-        column_shape(&old, TABLE).await,
-        column_shape(&fresh, TABLE).await,
-        "the upgraded table must match a fresh bootstrap"
-    );
+    assert_eq!(schema_shape(&old).await, schema_shape(&fresh).await);
 
     // A fresh install may have no ledger. An upgraded database requires
     // a binary that recognizes its recorded migration, even when current.
@@ -505,7 +511,8 @@ const EVERY_STEP_KIND: CoreSchemaMigration = CoreSchemaMigration {
         },
         MigrationStep::Backfill {
             table: "agent_sessions",
-            assignments: "title = 'backfilled'",
+            column: "title",
+            value: "backfilled",
             predicate: "title IS NULL AND user_id = 'migration-owner'",
         },
     ],
@@ -610,16 +617,7 @@ async fn column_index_retirement_and_backfill_are_repeatable() {
         .await
         .expect("apply every step kind");
         assert_eq!(contract(&old).await, CORE_SCHEMA_CONTRACT_VERSION);
-        assert_eq!(
-            column_shape(&old, TABLE).await,
-            column_shape(&fresh, TABLE).await,
-            "DropColumn must restore the fresh column set"
-        );
-        assert_eq!(
-            index_columns(&old, TABLE, RESTORED_INDEX).await,
-            index_columns(&fresh, TABLE, RESTORED_INDEX).await,
-            "AddIndex must restore the fresh index"
-        );
+        assert_eq!(schema_shape(&old).await, schema_shape(&fresh).await);
         assert!(!table_present(&old, RETIRED_TABLE).await, "DropTable");
         assert_eq!(
             session_title(&old, &untitled).await.as_deref(),
@@ -674,8 +672,9 @@ async fn failed_final_validation_resumes_after_ledger_without_publishing_target(
 async fn lease_takeover_stops_the_next_step_and_ledger_write() {
     const TAKEOVER: MigrationStep = MigrationStep::Backfill {
         table: "astra_schema_contracts",
-        assignments: "bootstrap_holder_id='replacement'",
-        predicate: "component='astra-core' AND bootstrap_holder_id <> 'replacement'",
+        column: "bootstrap_holder_id",
+        value: "replacement",
+        predicate: "component='astra-core'",
     };
     for steps in [
         &[
@@ -823,8 +822,7 @@ async fn skipped_release_creates_the_table_before_later_index_migration() {
         migrations: &migrations,
     };
     let fresh = fresh_database("fresh_fences").await;
-    let columns = column_shape(&fresh, FENCES).await;
-    let index = index_columns(&fresh, FENCES, INDEX).await;
+    let expected = schema_shape(&fresh).await;
     drop_database(fresh).await;
     // A previous CREATE may have committed before the ledger write. A
     // same-name table with a missing non-indexed column is not that receipt.
@@ -871,8 +869,7 @@ async fn skipped_release_creates_the_table_before_later_index_migration() {
         ensure_core_schema_with_migrations(&db.settings, &bootstrap_catalog(), plan, false)
             .await
             .unwrap();
-        assert_eq!(column_shape(&db, FENCES).await, columns);
-        assert_eq!(index_columns(&db, FENCES, INDEX).await, index);
+        assert_eq!(schema_shape(&db).await, expected);
         assert_eq!(
             ledger(&db).await.len(),
             if version == TEST_BASELINE { 2 } else { 1 }

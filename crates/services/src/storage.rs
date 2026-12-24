@@ -737,14 +737,18 @@ async fn apply_core_schema_migration_step(
         }
         MigrationStep::Backfill {
             table,
-            assignments,
+            column,
+            value,
             predicate,
         } => {
             validate_schema_identifier(table, "matrixone table")?;
+            validate_schema_identifier(column, "matrixone column")?;
             lease.ensure_owned().await?;
             query(sqlx::AssertSqlSafe(format!(
-                "UPDATE `{table}` SET {assignments} WHERE {predicate}"
+                "UPDATE `{table}` SET `{column}` = ? WHERE (`{column}` IS NULL OR `{column}` <> ?) AND ({predicate})"
             )))
+            .bind(value)
+            .bind(value)
             .execute(pool)
             .await?;
         }

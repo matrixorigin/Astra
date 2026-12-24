@@ -71,10 +71,11 @@ pub enum MigrationStep {
     },
     /// Drop a retired table when it is present.
     DropTable { table: &'static str },
-    /// A single guarded UPDATE. The predicate must exclude already migrated rows.
+    /// Assign one bound value to matching rows, skipping rows already at that value.
     Backfill {
         table: &'static str,
-        assignments: &'static str,
+        column: &'static str,
+        value: &'static str,
         predicate: &'static str,
     },
 }
@@ -113,9 +114,10 @@ impl MigrationStep {
             Self::DropTable { table } => format!("drop_table\u{1f}{table}"),
             Self::Backfill {
                 table,
-                assignments,
+                column,
+                value,
                 predicate,
-            } => format!("backfill\u{1f}{table}\u{1f}{assignments}\u{1f}{predicate}"),
+            } => format!("backfill\u{1f}{table}\u{1f}{column}\u{1f}{value}\u{1f}{predicate}"),
         }
     }
 }
@@ -196,12 +198,10 @@ impl<'a> MigrationChain<'a> {
             for step in migration.steps {
                 match step {
                     MigrationStep::Backfill {
-                        assignments,
-                        predicate,
-                        ..
-                    } if assignments.trim().is_empty() || predicate.trim().is_empty() => {
+                        column, predicate, ..
+                    } if column.trim().is_empty() || predicate.trim().is_empty() => {
                         return Err(format!(
-                            "empty backfill assignment or predicate in {}",
+                            "empty backfill column or predicate in {}",
                             migration.version
                         ));
                     }
@@ -474,7 +474,8 @@ mod tests {
             &[MigrationStep::DropTable { table: "example" }][..],
             &[MigrationStep::Backfill {
                 table: "example",
-                assignments: "note = 1",
+                column: "note",
+                value: "1",
                 predicate: "note IS NULL",
             }][..],
         ] {
@@ -494,16 +495,18 @@ mod tests {
     }
 
     #[test]
-    fn backfill_requires_both_assignment_and_guard_before_execution() {
+    fn backfill_requires_both_column_and_guard_before_execution() {
         for steps in [
             &[MigrationStep::Backfill {
                 table: "example",
-                assignments: "note = 1",
+                column: "note",
+                value: "1",
                 predicate: " ",
             }][..],
             &[MigrationStep::Backfill {
                 table: "example",
-                assignments: "",
+                column: "",
+                value: "1",
                 predicate: "note IS NULL",
             }][..],
         ] {
