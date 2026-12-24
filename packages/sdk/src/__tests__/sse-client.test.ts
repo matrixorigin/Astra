@@ -342,6 +342,75 @@ describe("SSEClient — Event Parsing", () => {
   });
 });
 
+describe("SSEClient — Callback isolation", () => {
+  test.each(["connecting", "connected", "raw line", "done"])(
+    "a throwing %s callback preserves delivery and cleanup",
+    async (failure) => {
+      const failAt = (step: string) => {
+        if (step === failure) throw new Error("consumer failed");
+      };
+      const cancel = vi.fn();
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(
+            'data: {"type":"text_delta","content":"ok"}\n\ndata: [DONE]\n\n',
+          ));
+        },
+        cancel,
+      });
+      const transport = vi.fn().mockResolvedValue(new Response(body));
+      const states: ConnectionState[] = [];
+      const events: StreamEvent[] = [];
+      const onRawLine = vi.fn(() => failAt("raw line"));
+      const onDone = vi.fn(() => failAt("done"));
+      const client = new SSEClient({
+        url: "https://example.test/stream", method: "POST", requireTerminalEvent: true,
+        transport, onRawLine, onDone,
+        onStateChange(state) {
+          states.push(state);
+          failAt(state);
+        },
+        onEvent: event => events.push(event),
+      });
+
+      await client.connect();
+      expect(events).toEqual([{ type: "text_delta", content: "ok" }]);
+      expect(states).toEqual(["connecting", "connected", "disconnected"]);
+      expect(onRawLine).toHaveBeenCalledWith("data: [DONE]");
+      expect(onDone).toHaveBeenCalledOnce();
+      expect(transport).toHaveBeenCalledOnce();
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(body.locked).toBe(false);
+    },
+  );
+
+  test("throwing error callbacks preserve the parse error, retry and HTTP rejection", async () => {
+    const transport = vi.fn()
+      .mockResolvedValueOnce(new Response("data: {bad}\n\ndata: [DONE]\n\n"))
+      .mockResolvedValueOnce(new Response("denied", { status: 403 }));
+    const events: StreamEvent[] = [];
+    const client = new SSEClient({
+      url: "https://example.test/stream", transport, requireTerminalEvent: true,
+      maxRetries: 1, retryDelayMs: 0,
+      onStateChange(state) {
+        if (state === "error") throw new Error("state observer failed");
+      },
+      onEvent(event) {
+        events.push(event);
+        throw new Error("event observer failed");
+      },
+    });
+
+    await client.connect();
+    expect(transport).toHaveBeenCalledTimes(2);
+    expect(events).toMatchObject([
+      { type: "error", code: "stream_observation_interrupted", retryable: true,
+        message: expect.stringContaining("Invalid SSE event JSON") },
+      { type: "error", http_status: 403, message: "denied", retryable: false },
+    ]);
+  });
+});
+
 // ─── State Changes ─────────────────────────────────────────────────
 
 describe("SSEClient — State Changes", () => {
@@ -396,15 +465,15 @@ describe("SSEClient — State Changes", () => {
 // ─── Close / Abort ─────────────────────────────────────────────────
 
 describe("SSEClient — Close", () => {
-  test("close() fires disconnected state", () => {
-    const states: ConnectionState[] = [];
+  test("close() notifies disconnected even if the callback throws", () => {
+    const onStateChange = vi.fn(() => { throw new Error("consumer failed"); });
     const client = new SSEClient({
       url: "http://localhost/stream",
       onEvent: () => {},
-      onStateChange: (s) => states.push(s),
+      onStateChange,
     });
     client.close();
-    expect(states).toContain("disconnected");
+    expect(onStateChange).toHaveBeenCalledExactlyOnceWith("disconnected");
   });
 
   test("close() before connect is safe", () => {
