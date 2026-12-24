@@ -45,11 +45,12 @@ impl MigrationMode {
 /// be retried from the beginning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MigrationStep {
-    /// Add `column` with the given SQL column definition when it is absent.
+    /// A plain column without a default. Use the catalog type spelling, e.g. VARCHAR(16).
     AddColumn {
         table: &'static str,
         column: &'static str,
-        definition: &'static str,
+        sql_type: &'static str,
+        nullable: bool,
     },
     /// Drop `column` when it is present.
     DropColumn {
@@ -78,8 +79,9 @@ impl MigrationStep {
             Self::AddColumn {
                 table,
                 column,
-                definition,
-            } => format!("add_column\u{1f}{table}\u{1f}{column}\u{1f}{definition}"),
+                sql_type,
+                nullable,
+            } => format!("add_column\u{1f}{table}\u{1f}{column}\u{1f}{sql_type}\u{1f}{nullable}"),
             Self::DropColumn { table, column } => format!("drop_column\u{1f}{table}\u{1f}{column}"),
             Self::AddIndex {
                 table,
@@ -94,7 +96,7 @@ impl MigrationStep {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoreSchemaMigration {
-    /// The contract version published once this migration has completed.
+    /// The version reached by this migration. Only the final target is published.
     pub version: &'static str,
     pub mode: MigrationMode,
     pub steps: &'static [MigrationStep],
@@ -229,6 +231,22 @@ impl<'a> MigrationChain<'a> {
     }
 }
 
+/// A completed prefix may be durable even when final publication failed.
+pub(crate) fn remaining_migrations<'a>(
+    pending: &'a [CoreSchemaMigration],
+    applied: &std::collections::HashSet<String>,
+) -> Result<&'a [CoreSchemaMigration], String> {
+    let completed = pending
+        .iter()
+        .take_while(|m| applied.contains(m.version))
+        .count();
+    let pending = &pending[completed..];
+    if pending.iter().any(|m| applied.contains(m.version)) {
+        return Err("out-of-order core schema migration ledger".into());
+    }
+    Ok(pending)
+}
+
 /// Pending migrations that the operator must opt in to before they run.
 pub fn quiesce_versions(pending: &[CoreSchemaMigration]) -> Vec<&'static str> {
     pending
@@ -245,7 +263,8 @@ mod tests {
     const ADD: MigrationStep = MigrationStep::AddColumn {
         table: "agent_sessions",
         column: "example",
-        definition: "VARCHAR(16) NULL",
+        sql_type: "VARCHAR(16)",
+        nullable: true,
     };
     const INDEX: MigrationStep = MigrationStep::AddIndex {
         table: "agent_sessions",
@@ -287,6 +306,23 @@ mod tests {
             SchemaPlan::Upgrade(&[M1, M2])
         );
         assert_eq!(CHAIN.plan(Some("m1")).unwrap(), SchemaPlan::Upgrade(&[M2]));
+    }
+
+    #[test]
+    fn resume_skips_only_a_completed_prefix() {
+        let mut applied = std::collections::HashSet::from([String::from("m2")]);
+        assert!(remaining_migrations(CHAIN.migrations, &applied).is_err());
+        applied.insert("m1".into());
+        assert!(
+            remaining_migrations(CHAIN.migrations, &applied)
+                .unwrap()
+                .is_empty()
+        );
+        applied.remove("m2");
+        assert_eq!(
+            remaining_migrations(CHAIN.migrations, &applied).unwrap(),
+            &[M2]
+        );
     }
 
     #[test]
@@ -374,7 +410,8 @@ mod tests {
             steps: &[MigrationStep::AddColumn {
                 table: "agent_sessions",
                 column: "example",
-                definition: "VARCHAR(32) NULL",
+                sql_type: "VARCHAR(32)",
+                nullable: true,
             }],
             ..M1
         };

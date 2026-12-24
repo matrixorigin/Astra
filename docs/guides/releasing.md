@@ -291,6 +291,12 @@ Before deploying a release that contains migrations:
    After it reports ready, remove the setting and scale back up. Without the
    setting, startup fails and lists the pending `Quiesce` migrations.
 
+If startup stops mid-upgrade, keep other writers stopped and restart the
+upgrading binary. A committed change can precede publication of the new
+contract. The old version marker alone does not establish rollback safety.
+Investigate a checksum or shape mismatch before retrying. Keep the migration
+ledger intact.
+
 Databases published before `2026-12-16-v141` predate in-place upgrades and
 are refused.
 

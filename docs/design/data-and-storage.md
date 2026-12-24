@@ -255,7 +255,7 @@ Bootstrap supports a fresh database, the current schema contract, or an earlier
 contract on the in-place upgrade chain. Canonical CREATE declarations define the
 complete table shape of a fresh database. `crates/services/src/schema_migration.rs`
 declares the upgrade baseline (`2026-12-16-v141`) and the ordered, forward-only
-migrations after it; the last migration publishes `CORE_SCHEMA_CONTRACT_VERSION`.
+migrations after it. The last version must match `CORE_SCHEMA_CONTRACT_VERSION`.
 
 Under the existing database lease, startup reads the completion marker and:
 
@@ -267,13 +267,23 @@ Under the existing database lease, startup reads the completion marker and:
 - refuses any other contract, which is older than the baseline or was written by
   a newer binary, without changing the database.
 
-Migration steps (`AddColumn`, `DropColumn`, `AddIndex`, `DropTable`, `Sql`) probe
-the live catalog and skip work that is already present, and each runs as its own
-statement because MatrixOne executes column changes as COPY ALTER. After a
-migration completes, startup records its checksum in `astra_schema_migrations`
-and advances the completion marker, so an interrupted upgrade resumes from the
-last completed migration. A migration whose definition differs from its ledger
-checksum, or a ledger entry this binary does not know, stops startup.
+Each migration step runs as its own statement. Before reusing an existing
+column, bootstrap checks its catalog type, nullability and absence of a default.
+A secondary index must match the declared column order. A custom SQL step must
+be safe to repeat after an interrupted attempt.
+
+Before each migration mutation, the owner checks the heartbeat task and the
+database lease. A statement already sent can still commit after lease loss.
+The next owner probes for committed changes before retrying. The database
+accepts a migration ledger row only from a valid holder.
+
+At startup, including a current-version restart, bootstrap checks recorded
+versions and checksums against the binary. A fresh install can have no ledger.
+During an upgrade only a contiguous completed prefix of the pending migrations
+can be skipped. Bootstrap publishes the target version, generated manifest and
+completion time together after all declarations and shape checks succeed.
+Failure before publication leaves the previous version in place. Restart with
+the upgrading binary to finish validation and publication.
 
 MatrixOne rewrites the whole table for `ADD COLUMN` and `DROP COLUMN`, and a COPY
 ALTER can fail while other sessions write the table. Migrations with those steps

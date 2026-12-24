@@ -549,14 +549,7 @@ impl CoreSchemaDatabaseLease {
             .bind(&holder_id)
             .execute(pool)
             .await?;
-            let current_holder: Option<String> = sqlx::query_scalar::<_, Option<String>>(
-                "SELECT bootstrap_holder_id FROM astra_schema_contracts WHERE component = ?",
-            )
-            .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
-            .fetch_optional(pool)
-            .await?
-            .flatten();
-            if current_holder.as_deref() == Some(holder_id.as_str()) {
+            if Self::owns_lease(pool, &holder_id).await? {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -587,17 +580,8 @@ impl CoreSchemaDatabaseLease {
                         .await;
                         match renewal {
                             Ok(_) => {
-                                let still_owned: Result<i64, sqlx::Error> = sqlx::query_scalar(
-                                    "SELECT COUNT(*) FROM astra_schema_contracts
-                                     WHERE component = ? AND bootstrap_holder_id = ?
-                                       AND bootstrap_expires_at > NOW(6)",
-                                )
-                                .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
-                                .bind(&heartbeat_holder)
-                                .fetch_one(&heartbeat_pool)
-                                .await;
-                                match still_owned {
-                                    Ok(1) => continue,
+                                match Self::owns_lease(&heartbeat_pool, &heartbeat_holder).await {
+                                    Ok(true) => continue,
                                     Ok(_) => tracing::error!(
                                         holder_id = %heartbeat_holder,
                                         "core schema bootstrap lease was lost before completion"
@@ -633,6 +617,35 @@ impl CoreSchemaDatabaseLease {
 
     fn holder_id(&self) -> &str {
         &self.holder_id
+    }
+
+    async fn owns_lease(pool: &sqlx::Pool<MySql>, holder: &str) -> Result<bool, sqlx::Error> {
+        Ok(query(
+            "SELECT 1 FROM astra_schema_contracts WHERE component = ?
+             AND bootstrap_holder_id = ? AND bootstrap_expires_at > NOW(6)",
+        )
+        .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
+        .bind(holder)
+        .fetch_optional(pool)
+        .await?
+        .is_some())
+    }
+
+    // A heartbeat failure ends this holder's authority, even before expiry.
+    // A statement already dispatched may still commit. Never cancel it and
+    // assume rollback: the next holder checks the catalog before replay.
+    async fn ensure_owned(&self) -> Result<(), sqlx::Error> {
+        if Self::owns_lease(&self.pool, &self.holder_id).await?
+            && self
+                .heartbeat
+                .as_ref()
+                .is_some_and(|task| !task.is_finished())
+        {
+            return Ok(());
+        }
+        Err(sqlx::Error::Protocol(
+            "core schema bootstrap lost its lease".into(),
+        ))
     }
 
     async fn release(mut self) -> Result<(), sqlx::Error> {
@@ -699,6 +712,7 @@ const CORE_SCHEMA_MIGRATIONS_TABLE_SQL: &str =
 async fn apply_core_schema_migration_step(
     pool: &sqlx::Pool<MySql>,
     database: &str,
+    lease: &CoreSchemaDatabaseLease,
     step: crate::schema_migration::MigrationStep,
 ) -> Result<(), sqlx::Error> {
     use crate::schema_migration::MigrationStep;
@@ -710,18 +724,40 @@ async fn apply_core_schema_migration_step(
         MigrationStep::AddColumn {
             table,
             column,
-            definition,
+            sql_type,
+            nullable,
         } => {
+            validate_schema_identifier(table, "matrixone table")?;
             validate_schema_identifier(column, "matrixone column")?;
-            if !existing_table_columns(pool, database, table)
-                .await?
-                .contains(column)
+            let shape = || {
+                query("SELECT COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
+                FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?")
+                .bind(database).bind(table).bind(column)
+            };
+            let row = match shape().fetch_optional(pool).await? {
+                Some(row) => row,
+                None => {
+                    lease.ensure_owned().await?;
+                    let nullability = if nullable { "NULL" } else { "NOT NULL" };
+                    query(sqlx::AssertSqlSafe(format!(
+                        "ALTER TABLE `{table}` ADD COLUMN `{column}` {sql_type} {nullability}"
+                    )))
+                    .execute(pool)
+                    .await?;
+                    shape().fetch_one(pool).await?
+                }
+            };
+            let actual: String = row.try_get("COLUMN_TYPE")?;
+            let allows_null: String = row.try_get("IS_NULLABLE")?;
+            if !actual.eq_ignore_ascii_case(sql_type)
+                || !allows_null.eq_ignore_ascii_case(if nullable { "YES" } else { "NO" })
+                || row
+                    .try_get::<Option<String>, _>("COLUMN_DEFAULT")?
+                    .is_some()
             {
-                query(sqlx::AssertSqlSafe(format!(
-                    "ALTER TABLE `{table}` ADD COLUMN `{column}` {definition}"
-                )))
-                .execute(pool)
-                .await?;
+                return Err(sqlx::Error::Protocol(format!(
+                    "incompatible migration column {table}.{column}: expected {sql_type} nullable={nullable} without a default, found {actual} IS_NULLABLE={allows_null}"
+                )));
             }
         }
         MigrationStep::DropColumn { table, column } => {
@@ -730,6 +766,7 @@ async fn apply_core_schema_migration_step(
                 .await?
                 .contains(column)
             {
+                lease.ensure_owned().await?;
                 query(sqlx::AssertSqlSafe(format!(
                     "ALTER TABLE `{table}` DROP COLUMN `{column}`"
                 )))
@@ -742,28 +779,30 @@ async fn apply_core_schema_migration_step(
             index,
             columns,
         } => {
-            let columns = columns
-                .split(',')
-                .map(str::trim)
-                .map(|column| {
-                    validate_schema_identifier(column, "matrixone index column")
-                        .map(|()| format!("`{column}`"))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            if existing_index_columns(pool, database, table, index)
-                .await?
-                .is_empty()
-            {
+            let columns = columns.split(',').map(str::trim).collect::<Vec<_>>();
+            for column in &columns {
+                validate_schema_identifier(column, "matrixone index column")?;
+            }
+            let mut actual = existing_index_columns(pool, database, table, index).await?;
+            if actual.is_empty() {
+                lease.ensure_owned().await?;
                 query(sqlx::AssertSqlSafe(format!(
-                    "ALTER TABLE `{table}` ADD INDEX `{index}` ({})",
-                    columns.join(", ")
+                    "ALTER TABLE `{table}` ADD INDEX `{index}` (`{}`)",
+                    columns.join("`, `")
                 )))
                 .execute(pool)
                 .await?;
+                actual = existing_index_columns(pool, database, table, index).await?;
+            }
+            if actual != columns {
+                return Err(sqlx::Error::Protocol(format!(
+                    "incompatible migration index {table}.{index}: expected {columns:?}, found {actual:?}"
+                )));
             }
         }
         MigrationStep::DropTable { table } => {
             validate_schema_identifier(table, "matrixone table")?;
+            lease.ensure_owned().await?;
             query(sqlx::AssertSqlSafe(format!(
                 "DROP TABLE IF EXISTS `{table}`"
             )))
@@ -771,23 +810,44 @@ async fn apply_core_schema_migration_step(
             .await?;
         }
         MigrationStep::Sql { statement } => {
+            lease.ensure_owned().await?;
             query(statement).execute(pool).await?;
         }
     }
     Ok(())
 }
 
-/// Bring a database published at an earlier contract up to the chain's
-/// target. Every migration's progress is published before the next one
-/// starts, so an interrupted upgrade resumes from the last completed step.
+async fn verified_migration_versions(
+    pool: &sqlx::Pool<MySql>,
+    database: &str,
+    chain: crate::schema_migration::MigrationChain<'_>,
+) -> Result<HashSet<String>, sqlx::Error> {
+    // Fresh installs do not need a migration ledger.
+    if !table_exists(pool, database, "astra_schema_migrations").await? {
+        return Ok(HashSet::new());
+    }
+    let rows = sqlx::query_as::<_, (String, String)>(
+        "SELECT version, checksum FROM astra_schema_migrations WHERE component = ?",
+    )
+    .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
+    .fetch_all(pool)
+    .await?;
+    chain.verify_ledger(&rows).map_err(sqlx::Error::Protocol)?;
+    Ok(rows.into_iter().map(|(version, _)| version).collect())
+}
+
+/// The ledger records progress only. Keep the published contract and manifest
+/// together until the canonical declarations and final shape have passed.
 async fn apply_core_schema_migrations(
     pool: &sqlx::Pool<MySql>,
     database: &str,
-    holder_id: &str,
-    chain: crate::schema_migration::MigrationChain<'_>,
+    lease: &CoreSchemaDatabaseLease,
     pending: &[crate::schema_migration::CoreSchemaMigration],
     allow_quiesce: bool,
 ) -> Result<(), sqlx::Error> {
+    if pending.is_empty() {
+        return Ok(());
+    }
     let quiesce = crate::schema_migration::quiesce_versions(pending);
     if !quiesce.is_empty() && !allow_quiesce {
         return Err(sqlx::Error::Protocol(format!(
@@ -797,26 +857,10 @@ async fn apply_core_schema_migrations(
             quiesce.join(", ")
         )));
     }
+    lease.ensure_owned().await?;
     query(CORE_SCHEMA_MIGRATIONS_TABLE_SQL)
         .execute(pool)
         .await?;
-    let applied =
-        query("SELECT version, checksum FROM astra_schema_migrations WHERE component = ?")
-            .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
-            .fetch_all(pool)
-            .await?
-            .into_iter()
-            .map(|row| {
-                Ok((
-                    row.try_get::<String, _>("version")?,
-                    row.try_get::<String, _>("checksum")?,
-                ))
-            })
-            .collect::<Result<Vec<_>, sqlx::Error>>()?;
-    chain
-        .verify_ledger(&applied)
-        .map_err(sqlx::Error::Protocol)?;
-
     for migration in pending {
         tracing::info!(
             version = migration.version,
@@ -825,27 +869,19 @@ async fn apply_core_schema_migrations(
             "applying core schema migration"
         );
         for step in migration.steps {
-            apply_core_schema_migration_step(pool, database, *step).await?;
+            apply_core_schema_migration_step(pool, database, lease, *step).await?;
         }
-        let checksum = migration.checksum();
-        query(
-            "INSERT INTO astra_schema_migrations (component, version, checksum, mode)
-             VALUES (?, ?, ?, ?)
-             ON DUPLICATE KEY UPDATE checksum = checksum",
-        )
-        .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
-        .bind(migration.version)
-        .bind(&checksum)
-        .bind(migration.mode.as_str())
-        .execute(pool)
-        .await?;
+        lease.ensure_owned().await?;
         let progressed = query(
-            "UPDATE astra_schema_contracts SET contract_version = ?
+            "INSERT INTO astra_schema_migrations (component, version, checksum, mode)
+             SELECT component, ?, ?, ? FROM astra_schema_contracts
              WHERE component = ? AND bootstrap_holder_id = ? AND bootstrap_expires_at > NOW(6)",
         )
         .bind(migration.version)
+        .bind(migration.checksum())
+        .bind(migration.mode.as_str())
         .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
-        .bind(holder_id)
+        .bind(lease.holder_id())
         .execute(pool)
         .await?;
         if progressed.rows_affected() != 1 {
@@ -3218,7 +3254,7 @@ pub async fn ensure_core_schema_with_migrations(
     let schema_result = ensure_core_schema_while_leased(
         settings,
         pool.pool().clone(),
-        database_lease.holder_id(),
+        &database_lease,
         chain,
         allow_quiesce,
     )
@@ -3245,17 +3281,18 @@ pub async fn ensure_core_schema_with_migrations(
 async fn ensure_core_schema_while_leased(
     settings: &MatrixOneSettings,
     pool: sqlx::Pool<MySql>,
-    holder_id: &str,
+    lease: &CoreSchemaDatabaseLease,
     chain: crate::schema_migration::MigrationChain<'_>,
     allow_quiesce: bool,
 ) -> Result<(), sqlx::Error> {
     use crate::schema_migration::SchemaPlan;
 
     let persisted = persisted_core_schema_contract(&pool).await?;
-    match chain
+    let plan = chain
         .plan(persisted.as_deref())
-        .map_err(sqlx::Error::Protocol)?
-    {
+        .map_err(sqlx::Error::Protocol)?;
+    let applied = verified_migration_versions(&pool, &settings.database, chain).await?;
+    match plan {
         SchemaPlan::Current => {
             let manifest = load_core_schema_table_contracts(&pool).await?;
             verify_core_schema_catalog(&pool, &settings.database, &manifest).await?;
@@ -3269,15 +3306,16 @@ async fn ensure_core_schema_while_leased(
             apply_core_schema_migrations(
                 &pool,
                 &settings.database,
-                holder_id,
-                chain,
-                pending,
+                lease,
+                crate::schema_migration::remaining_migrations(pending, &applied)
+                    .map_err(sqlx::Error::Protocol)?,
                 allow_quiesce,
             )
             .await?;
         }
     }
 
+    lease.ensure_owned().await?;
     // The executor observes the exact CREATE TABLE statements that bootstrap
     // executes. This makes DDL the declaration and the ownership catalog its
     // generated contract, rather than maintaining a second list of names.
@@ -4730,7 +4768,8 @@ async fn ensure_core_schema_while_leased(
     verify_core_schema_shape(&pool, &settings.database).await?;
     let declarations = pool.authority.declarations()?;
     verify_core_schema_catalog(&pool, &settings.database, &declarations).await?;
-    publish_core_schema_contract(&pool, holder_id, &declarations).await?;
+    lease.ensure_owned().await?;
+    publish_core_schema_contract(&pool, lease.holder_id(), &declarations).await?;
     Ok(())
 }
 

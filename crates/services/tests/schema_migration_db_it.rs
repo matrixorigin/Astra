@@ -27,7 +27,8 @@ const RESTORE_COLUMN: CoreSchemaMigration = CoreSchemaMigration {
     steps: &[MigrationStep::AddColumn {
         table: TABLE,
         column: COLUMN,
-        definition: "VARCHAR(16) NULL",
+        sql_type: "VARCHAR(16)",
+        nullable: true,
     }],
 };
 
@@ -258,14 +259,18 @@ async fn upgrade_in_place_keeps_sessions_and_matches_fresh_schema() {
         "the upgraded table must match a fresh bootstrap"
     );
 
-    // The upgraded database is current for both the test chain and the
-    // shipped chain, and a repeated start does not re-run anything.
+    // A fresh install may have no ledger. An upgraded database requires
+    // a binary that recognizes its recorded migration, even when current.
+    ensure_core_schema_with_migrations(&fresh.settings, &bootstrap_catalog(), chain(), false)
+        .await
+        .expect("fresh current database needs no ledger");
     ensure_core_schema_with_migrations(&old.settings, &bootstrap_catalog(), chain(), false)
         .await
         .expect("current database needs no opt-in");
-    ensure_core_schema(&old.settings, &bootstrap_catalog())
+    let unknown = ensure_core_schema(&old.settings, &bootstrap_catalog())
         .await
-        .expect("shipped chain accepts the upgraded database");
+        .expect_err("shipped chain does not contain the synthetic migration");
+    assert!(unknown.to_string().contains("does not define"), "{unknown}");
     assert_eq!(ledger(&old).await.len(), 1);
 
     drop_database(old).await;
@@ -327,8 +332,8 @@ async fn startup_refuses_unknown_contracts_and_edited_migrations() {
         "refusal changes nothing"
     );
 
-    // A migration whose definition changed after it ran elsewhere.
-    set_contract(&db, TEST_BASELINE).await;
+    // Verify history on an ordinary restart without forcing another upgrade.
+    set_contract(&db, CORE_SCHEMA_CONTRACT_VERSION).await;
     sqlx::query("UPDATE astra_schema_migrations SET checksum = ? WHERE component = 'astra-core'")
         .bind("0".repeat(64))
         .execute(&db.pool)
@@ -340,7 +345,7 @@ async fn startup_refuses_unknown_contracts_and_edited_migrations() {
             .expect_err("edited migration")
             .to_string();
     assert!(edited.contains("changed after it was applied"), "{edited}");
-    assert_eq!(contract(&db).await, TEST_BASELINE);
+    assert_eq!(contract(&db).await, CORE_SCHEMA_CONTRACT_VERSION);
 
     drop_database(db).await;
 }
@@ -448,7 +453,14 @@ async fn every_step_kind_reaches_the_fresh_shape_and_is_repeatable() {
 
     // Run twice from the baseline: the second pass sees every change already
     // applied, as after an interruption between steps and the ledger write.
-    for _ in 0..2 {
+    for pass in 0..2 {
+        if pass == 1 {
+            set_contract(&old, TEST_BASELINE).await;
+            sqlx::query("DELETE FROM astra_schema_migrations WHERE component = 'astra-core'")
+                .execute(&old.pool)
+                .await
+                .unwrap();
+        }
         ensure_core_schema_with_migrations(
             &old.settings,
             &bootstrap_catalog(),
@@ -478,10 +490,118 @@ async fn every_step_kind_reaches_the_fresh_shape_and_is_repeatable() {
             Some("kept across upgrade"),
             "the backfill must not overwrite existing values"
         );
-        set_contract(&old, TEST_BASELINE).await;
     }
     assert_eq!(ledger(&old).await.len(), 1);
 
     drop_database(old).await;
     drop_database(fresh).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
+async fn failed_final_validation_resumes_after_ledger_without_publishing_target() {
+    let db = previous_release_database("publish", true).await;
+    // Leave a malformed empty table for canonical bootstrap to reject after migration.
+    for sql in [
+        "DROP TABLE agent_bindings",
+        "CREATE TABLE agent_bindings (id INT PRIMARY KEY)",
+    ] {
+        sqlx::query(sql).execute(&db.pool).await.unwrap();
+    }
+    let err = ensure_core_schema_with_migrations(&db.settings, &bootstrap_catalog(), chain(), true)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("agent_bindings"), "{err}");
+    assert_eq!(contract(&db).await, TEST_BASELINE);
+    assert_eq!(ledger(&db).await.len(), 1);
+    sqlx::query("DROP TABLE agent_bindings")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    // No opt-in: the rewrite has already committed. The new table still needs creation.
+    ensure_core_schema_with_migrations(&db.settings, &bootstrap_catalog(), chain(), false)
+        .await
+        .expect("resume canonical bootstrap");
+    assert!(table_present(&db, "agent_bindings").await);
+    assert_eq!(contract(&db).await, CORE_SCHEMA_CONTRACT_VERSION);
+    assert_eq!(ledger(&db).await.len(), 1);
+    drop_database(db).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
+async fn lease_takeover_stops_the_next_step_and_ledger_write() {
+    const TAKEOVER: MigrationStep = MigrationStep::Sql {
+        statement: "UPDATE astra_schema_contracts SET bootstrap_holder_id='replacement' WHERE component='astra-core'",
+    };
+    for steps in [
+        &[
+            TAKEOVER,
+            MigrationStep::DropTable {
+                table: "agent_bindings",
+            },
+        ][..],
+        &[TAKEOVER][..],
+    ] {
+        let db = previous_release_database("takeover", false).await;
+        let migrations = [CoreSchemaMigration {
+            steps,
+            ..RESTORE_COLUMN
+        }];
+        let plan = MigrationChain {
+            baseline: TEST_BASELINE,
+            migrations: &migrations,
+        };
+        let error =
+            ensure_core_schema_with_migrations(&db.settings, &bootstrap_catalog(), plan, true)
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("lost its lease"), "{error}");
+        assert!(table_present(&db, "agent_bindings").await);
+        assert!(ledger(&db).await.is_empty());
+        assert_eq!(contract(&db).await, TEST_BASELINE);
+        drop_database(db).await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
+async fn same_name_does_not_certify_column_or_index_shape() {
+    let db = previous_release_database("drift", true).await;
+    sqlx::query(
+        "ALTER TABLE user_llm_models ADD COLUMN responses_reasoning_history VARCHAR(12) NULL",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let error =
+        ensure_core_schema_with_migrations(&db.settings, &bootstrap_catalog(), chain(), true)
+            .await
+            .unwrap_err();
+    assert!(
+        error.to_string().contains("incompatible migration column"),
+        "{error}"
+    );
+    let migrations = [CoreSchemaMigration {
+        steps: &[MigrationStep::AddIndex {
+            table: TABLE,
+            index: RESTORED_INDEX,
+            columns: "is_active, is_default, user_id",
+        }],
+        ..RESTORE_COLUMN
+    }];
+    let plan = MigrationChain {
+        baseline: TEST_BASELINE,
+        migrations: &migrations,
+    };
+    let error = ensure_core_schema_with_migrations(&db.settings, &bootstrap_catalog(), plan, true)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("incompatible migration index"),
+        "{error}"
+    );
+    assert_eq!(contract(&db).await, TEST_BASELINE);
+    assert!(ledger(&db).await.is_empty());
+    drop_database(db).await;
 }
