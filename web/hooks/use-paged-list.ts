@@ -27,6 +27,9 @@ export function usePagedList<T extends { id: string }>(
     try {
       const result = await read(page?.cursor);
       if (request !== latest.current) return;
+      if (page && result.nextCursor === page.cursor) {
+        throw new Error('Pagination did not advance. Try again.');
+      }
       setItems(current => {
         // Activity can move an existing row onto another offset page.
         const rows = new Map((page ? current : []).map(item => [item.id, item]));
