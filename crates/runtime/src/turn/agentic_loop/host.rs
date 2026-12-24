@@ -2153,7 +2153,10 @@ pub struct TelemetryState {
     pub observability_hub: Option<std::sync::Arc<crate::observability::ObservabilityHub>>,
     /// Optional event persistence context for mirroring context traces into cloud events.
     pub context_trace_persistence: Option<ContextTracePersistenceContext>,
+    /// Cloud event sink. Tool call terminals always use it when present.
     pub trace_ingestion: Option<astra_services::event_ingestion::IngestionSender>,
+    /// Whether trace spans also go to `trace_ingestion` (explain runs only).
+    pub trace_span_ingestion: bool,
     /// Optional turn trace collector for detailed context assembly observability.
     /// When set, records system prompt, history, memory, and tool selection traces.
     /// Created at turn start, finalized at turn end.

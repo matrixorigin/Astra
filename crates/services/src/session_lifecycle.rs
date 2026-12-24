@@ -59,6 +59,11 @@ const SESSION_DELETE_AGENT_EVENT_EDGES_SQL: &str = "DELETE FROM agent_event_edge
          ORDER BY child_event_id ASC, parent_event_id ASC, relation_kind ASC
          LIMIT ?";
 
+const SESSION_DELETE_AGENT_TOOL_CALL_DETAILS_SQL: &str = "DELETE FROM agent_tool_call_details
+         WHERE session_id = ? AND user_id = ?
+         ORDER BY event_id ASC
+         LIMIT ?";
+
 const SESSION_DELETE_INFERENCE_SETTLEMENT_DEBTS_SQL: &str =
     "DELETE FROM inference_invocation_settlement_debts
          WHERE session_id = ? AND user_id = ?
@@ -318,6 +323,7 @@ const SESSION_DELETE_CORE_RESIDUAL_TABLES: &[(&str, &str)] = &[
     ("work_branch_control_operations", "owner_id"),
     ("agent_events", "user_id"),
     ("agent_event_edges", "user_id"),
+    ("agent_tool_call_details", "user_id"),
     ("agent_run_openings", "user_id"),
     ("agent_runs", "user_id"),
     ("inference_invocation_settlement_debts", "user_id"),
@@ -747,6 +753,15 @@ pub(crate) async fn hard_delete_session_rows(
     )
     .await?;
     record_table_delete(&mut outcome, "agent_event_edges", rows_deleted)?;
+    let rows_deleted = delete_session_rows_session_user_batched(
+        tx,
+        "agent_tool_call_details",
+        SESSION_DELETE_AGENT_TOOL_CALL_DETAILS_SQL,
+        session_id,
+        user_id,
+    )
+    .await?;
+    record_table_delete(&mut outcome, "agent_tool_call_details", rows_deleted)?;
 
     outcome.workspace_cleanup_debts_enqueued =
         enqueue_workspace_cleanup_debts_for_session_delete(tx, session_id, user_id).await?;
@@ -853,6 +868,15 @@ pub(crate) async fn hard_delete_session_rows(
     )
     .await?;
     record_table_delete(&mut outcome, "agent_event_edges", rows_deleted)?;
+    let rows_deleted = delete_session_rows_session_user_batched(
+        tx,
+        "agent_tool_call_details",
+        SESSION_DELETE_AGENT_TOOL_CALL_DETAILS_SQL,
+        session_id,
+        user_id,
+    )
+    .await?;
+    record_table_delete(&mut outcome, "agent_tool_call_details", rows_deleted)?;
 
     verify_core_session_tables_deleted(tx, session_id, user_id).await?;
 

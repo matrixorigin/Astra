@@ -76,6 +76,7 @@ pub(crate) mod tool_agent_runtime;
 pub(crate) mod tool_approval_preflight;
 pub(crate) mod tool_ask_user;
 pub(crate) mod tool_binding_projection;
+pub mod tool_call_detail_retention_sweeper;
 pub(crate) mod tool_database_snapshots;
 pub(crate) mod tool_edge_selection;
 pub(crate) mod tool_edge_transport;

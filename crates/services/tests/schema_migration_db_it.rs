@@ -381,11 +381,66 @@ async fn upgrade_in_place_keeps_sessions_and_matches_fresh_schema() {
     ensure_core_schema_with_migrations(&old.settings, &bootstrap_catalog(), chain(), false)
         .await
         .expect("current database needs no opt-in");
+    // The synthetic migration reuses the current contract version, which the
+    // shipped chain defines with a different definition.
     let unknown = ensure_core_schema(&old.settings, &bootstrap_catalog())
         .await
         .expect_err("shipped chain does not contain the synthetic migration");
-    assert!(unknown.to_string().contains("does not define"), "{unknown}");
+    assert!(
+        unknown
+            .to_string()
+            .contains("was changed after it was applied"),
+        "{unknown}"
+    );
     assert_eq!(ledger(&old).await.len(), 1);
+
+    drop_database(old).await;
+    drop_database(fresh).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
+async fn shipped_chain_upgrades_the_baseline_online_and_matches_fresh_schema() {
+    use astra_services::schema_migration::{CORE_SCHEMA_BASELINE_VERSION, core_schema_chain};
+
+    let fresh = fresh_database("ship_new").await;
+    let old = fresh_database("ship_old").await;
+    sqlx::query("DROP TABLE `agent_tool_call_details`")
+        .execute(&old.pool)
+        .await
+        .expect("drop the table the baseline does not have");
+    edit_manifest(&old, |tables| {
+        tables.retain(|table| table.name != "agent_tool_call_details")
+    })
+    .await;
+    set_contract(&old, CORE_SCHEMA_BASELINE_VERSION).await;
+    let session_id = format!("shipped-{}", uuid::Uuid::new_v4().simple());
+    insert_session(&old, &session_id).await;
+
+    // Creating a table is online: no operator opt-in is needed.
+    ensure_core_schema(&old.settings, &bootstrap_catalog())
+        .await
+        .expect("upgrade the baseline with the shipped chain");
+
+    assert_eq!(contract(&old).await, CORE_SCHEMA_CONTRACT_VERSION);
+    let shipped = core_schema_chain().migrations;
+    assert_eq!(
+        ledger(&old).await,
+        shipped
+            .iter()
+            .map(|migration| (
+                migration.version.to_string(),
+                migration.checksum(),
+                migration.mode.as_str().to_string()
+            ))
+            .collect::<Vec<_>>()
+    );
+    assert!(table_present(&old, "agent_tool_call_details").await);
+    assert_eq!(schema_shape(&old).await, schema_shape(&fresh).await);
+    assert_eq!(
+        session_events(&old, &session_id).await,
+        Some(("kept across upgrade".to_string(), 7)),
+    );
 
     drop_database(old).await;
     drop_database(fresh).await;

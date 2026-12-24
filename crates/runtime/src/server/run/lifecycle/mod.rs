@@ -4357,6 +4357,7 @@ fn flush_turn_observability(
     }
     let generation_matches = execution_generation.is_some()
         && state.current_run_owner_generation == execution_generation;
+    let trace_spans = state.telemetry.trace_span_ingestion;
     let Some(buf) = state.turn_event_buffer.as_mut() else {
         return;
     };
@@ -4367,7 +4368,7 @@ fn flush_turn_observability(
         && let (Some(sender), Some(generation)) = (ingestion, execution_generation)
     {
         if let Err(error) =
-            buf.bind_trace_ingestion(user_id, session_id, generation, sender.clone())
+            buf.bind_trace_ingestion(user_id, session_id, generation, sender.clone(), trace_spans)
         {
             tracing::warn!(error, "turn trace sink binding rejected");
         }
@@ -4398,8 +4399,10 @@ async fn configure_runtime_controllers(
     user_id: &str,
     session_id: &str,
     trace_ingestion: Option<astra_services::event_ingestion::IngestionSender>,
+    trace_spans: bool,
 ) {
     loop_state.telemetry.trace_ingestion = trace_ingestion;
+    loop_state.telemetry.trace_span_ingestion = trace_spans;
     let context_trace_persistence = shared_pool.map(|pool| ContextTracePersistenceContext {
         user_id: user_id.to_string(),
         artifact_store: astra_services::DatabaseSessionArtifactStore::new(matrixone.clone())
@@ -14721,7 +14724,7 @@ impl AgenticRunLifecycleService {
         let bg_workspace_provider_guard = self.selected_server_workspace_provider.clone();
         let bg_workspace_record_store = self.workspace_record_store.clone();
         let bg_shared_pool = self.shared_pool.clone();
-        let bg_trace_ingestion = explain.then(|| self.trace_ingestion.clone()).flatten();
+        let bg_trace_ingestion = self.trace_ingestion.clone();
         let bg_explain = explain;
         let missing_lifecycle_spawner = descendant_spawner;
         let bg_metrics_registry = self.metrics_registry.clone();
@@ -17307,7 +17310,8 @@ impl AgenticRunLifecycleService {
                 &mut state,
                 &user_id,
                 &session_id,
-                self.trace_ingestion.clone().filter(|_| request.explain),
+                self.trace_ingestion.clone(),
+                request.explain,
             )
             .await;
 
@@ -26926,7 +26930,8 @@ impl ServerSubRunExecutor {
             &mut loop_state,
             &config.user_id,
             &config.session_id,
-            None,
+            self.trace_ingestion.clone(),
+            false,
         )
         .await;
 

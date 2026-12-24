@@ -111,7 +111,33 @@ const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
 const SCHEMA_RECOVERY_GUIDANCE: &str = "keep the database: inspect its schema and the \
     astra_schema_migrations ledger, then follow \"Upgrade the database in place\" in \
     docs/guides/releasing.md";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-16-v141";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-24-v142";
+
+const AGENT_TOOL_CALL_DETAILS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_tool_call_details (
+            user_id VARCHAR(128) NOT NULL,
+            event_id VARCHAR(128) NOT NULL,
+            session_id VARCHAR(64) NOT NULL,
+            invocation_key VARCHAR(80) NULL,
+            provider_tool_call_id VARCHAR(512) NULL,
+            disposition VARCHAR(16) NOT NULL,
+            execution_ok BOOL NULL,
+            failure_stage VARCHAR(32) NULL,
+            error_kind VARCHAR(64) NULL,
+            error_message TEXT NULL,
+            arguments LONGTEXT NULL,
+            arguments_status VARCHAR(16) NOT NULL,
+            arguments_bytes BIGINT NULL,
+            result LONGTEXT NULL,
+            result_status VARCHAR(16) NOT NULL,
+            result_bytes BIGINT NULL,
+            batch_id VARCHAR(128) NULL,
+            dispatched_in_parallel BOOL NULL,
+            body_captured_at DATETIME(6) NULL,
+            created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+            PRIMARY KEY (user_id, event_id),
+            INDEX idx_agent_tool_call_details_owner_session (user_id, session_id),
+            INDEX idx_agent_tool_call_details_body_retention (body_captured_at)
+        )";
 
 /// Serialize text for durable storage without buffering beyond its byte budget.
 pub(crate) fn encode_bounded_json<T: serde::Serialize>(
@@ -1993,6 +2019,114 @@ pub struct AgentEventEdgeInsert<'a> {
     pub child_event_id: &'a str,
     pub primary_parent_event_id: Option<&'a str>,
     pub parent_event_ids: &'a [String],
+}
+
+pub struct AgentToolCallDetailInsert<'a> {
+    pub user_id: &'a str,
+    pub session_id: &'a str,
+    pub event_id: &'a str,
+    pub detail: &'a crate::event_ingestion::ToolCallDetail,
+}
+
+/// Insert the 1:1 detail rows of newly inserted tool terminal events.
+pub async fn insert_agent_tool_call_details_batch<T>(
+    tx: &mut T,
+    rows: &[AgentToolCallDetailInsert<'_>],
+) -> Result<(), sqlx::Error>
+where
+    T: TransactionConnection,
+{
+    const BINDS_PER_ROW: usize = 18;
+    const ROWS_PER_STATEMENT: usize = 65_535 / BINDS_PER_ROW;
+    for chunk in rows.chunks(ROWS_PER_STATEMENT) {
+        let mut builder = QueryBuilder::<MySql>::new(
+            "INSERT IGNORE INTO agent_tool_call_details \
+             (user_id, event_id, session_id, invocation_key, provider_tool_call_id, \
+              disposition, execution_ok, failure_stage, error_kind, error_message, \
+              arguments, arguments_status, arguments_bytes, \
+              result, result_status, result_bytes, \
+              batch_id, dispatched_in_parallel, body_captured_at, created_at) ",
+        );
+        builder.push_values(chunk, |mut row, insert| {
+            let detail = insert.detail;
+            row.push_bind(insert.user_id)
+                .push_bind(insert.event_id)
+                .push_bind(insert.session_id)
+                .push_bind(&detail.invocation_key)
+                .push_bind(&detail.provider_tool_call_id)
+                .push_bind(detail.disposition.as_str())
+                .push_bind(detail.execution_ok)
+                .push_bind(detail.failure_stage.map(|stage| stage.as_str()))
+                .push_bind(&detail.error_kind)
+                .push_bind(&detail.error_message)
+                .push_bind(&detail.arguments.text)
+                .push_bind(detail.arguments.status.as_str())
+                .push_bind(detail.arguments.bytes.map(|bytes| bytes as i64))
+                .push_bind(&detail.result.text)
+                .push_bind(detail.result.status.as_str())
+                .push_bind(detail.result.bytes.map(|bytes| bytes as i64))
+                .push_bind(&detail.batch_id)
+                .push_bind(detail.dispatched_in_parallel)
+                // Only rows that hold a body enter the retention window.
+                .push(if detail.holds_body() {
+                    "NOW(6)"
+                } else {
+                    "NULL"
+                })
+                .push("NOW(6)");
+        });
+        builder.push(astra_core::matrixone_null_shape_comment(
+            chunk.iter().flat_map(|insert| {
+                let detail = insert.detail;
+                [
+                    detail.invocation_key.is_some(),
+                    detail.provider_tool_call_id.is_some(),
+                    detail.execution_ok.is_some(),
+                    detail.failure_stage.is_some(),
+                    detail.error_kind.is_some(),
+                    detail.error_message.is_some(),
+                    detail.arguments.text.is_some(),
+                    detail.arguments.bytes.is_some(),
+                    detail.result.text.is_some(),
+                    detail.result.bytes.is_some(),
+                    detail.batch_id.is_some(),
+                    detail.dispatched_in_parallel.is_some(),
+                ]
+            }),
+        ));
+        builder.build().execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
+/// Clear the bodies of at most `limit` detail rows captured more than
+/// `retention_days` ago, oldest first. The cutoff uses the database clock that
+/// stamped `body_captured_at`. Execution facts and the terminal event stay.
+/// Returns the number of rows cleared; a full batch means more may be due.
+pub async fn expire_agent_tool_call_detail_bodies(
+    pool: &sqlx::Pool<MySql>,
+    retention_days: u32,
+    limit: u32,
+) -> Result<u64, sqlx::Error> {
+    let result = query(
+        "UPDATE agent_tool_call_details SET \
+             arguments = NULL, \
+             result = NULL, \
+             error_message = NULL, \
+             arguments_status = CASE WHEN arguments_status IN ('available', 'truncated') \
+                 THEN 'expired' ELSE arguments_status END, \
+             result_status = CASE WHEN result_status IN ('available', 'truncated') \
+                 THEN 'expired' ELSE result_status END, \
+             body_captured_at = NULL \
+         WHERE body_captured_at < DATE_SUB(NOW(6), INTERVAL ? DAY) \
+         ORDER BY body_captured_at \
+         LIMIT ?",
+    )
+    .bind(retention_days)
+    .bind(limit.max(1))
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
 }
 
 pub async fn insert_agent_event_edges_batch<T>(
@@ -4151,6 +4285,15 @@ fn core_schema_declarations() -> Result<CoreSchemaAuthority, sqlx::Error> {
             INDEX idx_agent_event_edges_owner_child (user_id, child_event_id, parent_order),
             INDEX idx_agent_event_edges_owner_parent (user_id, parent_event_id, parent_order)
         )",
+    )?;
+
+    // One row per tool terminal `agent_events` row, keyed by the same owner
+    // event identity. A companion table keeps the large event table free of
+    // COPY ALTERs and publishes every fact as a plain column.
+    schema.declare(
+        "storage",
+        "agent_tool_call_details",
+        AGENT_TOOL_CALL_DETAILS_DDL,
     )?;
 
     schema.declare(

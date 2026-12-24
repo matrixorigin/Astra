@@ -335,6 +335,16 @@ TABLE_METADATA: dict[str, TableMetadata] = {
         migration_owner="astra_services::storage",
         product_owner="event lineage, causal graph introspection, replay diagnostics",
     ),
+    "agent_tool_call_details": TableMetadata(
+        semantic_owner="astra_services::event_ingestion::ToolCallDetail",
+        state_class="durable tool call terminal fact",
+        primary_query="tool arguments, result and execution facts by user_id and the event_id of the tool terminal agent_events row",
+        retention_policy="retain with the tool terminal agent_events row; session hard delete prunes details in ordered bounded batches",
+        rebuildability="not rebuildable on Server; the local journal holds the only other copy",
+        merge_guidance="keep separate from agent_events; adding these columns to the large event table would require a quiesced COPY ALTER, and one row joins 1:1 on (user_id, event_id)",
+        migration_owner="astra_services::storage",
+        product_owner="MOI trace analysis, tool call replay and evaluation",
+    ),
     "agent_run_events": TableMetadata(
         semantic_owner="astra_services::runs::DatabaseRunStateStore",
         state_class="durable run replay fact",

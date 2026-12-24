@@ -325,6 +325,80 @@ fallback_available
 failed_at
 ```
 
+### Server tool call terminals and `agent_tool_call_details`
+
+Every Server tool call leaves exactly one terminal row in `agent_events`
+(`tool_call_completed`, `tool_call_failed`, `tool_call_rejected`,
+`tool_call_reused`, `tool_call_suppressed` or `tool_call_deferred`) and one
+`agent_tool_call_details` row with the same `(user_id, event_id)`. The turn
+buffer enqueues them when the tool round is recorded, so a turn that is later
+interrupted, or whose bounded event window evicts the round, still persists
+its completed calls. They do not depend on `explain`; trace spans still do.
+
+The terminal `event_id` is derived from the session and the canonical
+`tool_call_id`, which is already scoped to user, session, Run, turn chain and
+model round. A replay, recovery or duplicate delivery therefore resolves to the
+same row: an identical payload is a replay and a different one a collision.
+Neither adds a row, an edge, a detail or a session event count.
+
+| Column | Meaning |
+| --- | --- |
+| `invocation_key` | `ToolInvocationIdentity::storage_key()`, shared with the invocation ledger. NULL when the producer recorded no identity, such as a wire-schema rejection. |
+| `provider_tool_call_id` | The id the model sent. `agent_events.tool_call_id` is the canonical runtime id. NULL when unavailable. |
+| `disposition` | `executed`, `unknown`, `rejected`, `reused`, `suppressed` or `deferred`. |
+| `execution_ok` | Executor outcome for `executed` calls only, otherwise NULL. A delivery failure after a successful execution keeps `true`. |
+| `failure_stage` | `argument_validation`, `capability_unavailable`, `admission`, `dispatch`, `execution` or `delivery`; NULL when the call did not fail or never needed to run. Derived from typed producer facts only. |
+| `error_kind`, `error_message` | Typed `ErrorKind` (snake_case) and the producer error (at most 500 characters). The message is stored only with bodies enabled and is cleared with them. |
+| `arguments` | Credential-redacted arguments recorded in the journal. |
+| `result` | Governed result delivered to the model, not a raw executor payload. |
+| `*_status` | `available`, `truncated` (prefix of `TOOL_CALL_DETAIL_BODY_MAX_BYTES`, 256 KiB), `artifact` (out-of-line result), `disabled` (body capture off), `expired` (cleared by retention), `not_captured` or `not_applicable`. The body is non-NULL only for `available` and `truncated`. |
+| `*_bytes` | Original UTF-8 length when known; NULL when not captured. |
+| `batch_id`, `dispatched_in_parallel` | Scheduler batch facts; NULL when execution did not start. |
+| `body_captured_at` | Database time the bodies were stored; NULL when none were stored or after retention cleared them. |
+
+Bodies are stored verbatim, so an empty string, `[]` and JSON `null` remain
+distinct from a missing body. Execution facts are always recorded; bodies are
+opt-in:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `ASTRA_TRACE_TOOL_CALL_BODIES` | off | `1` or `true` stores arguments, result and error message. Any other value except `0`/`false`/empty is logged and treated as off. `redact_content` keeps governing only the `content` column. |
+| `ASTRA_TRACE_TOOL_CALL_BODY_RETENTION_DAYS` | 15 | Bodies captured longer ago are cleared, oldest first, by the leader-leased runtime sweeper (hourly, bounded batches). Their status becomes `expired`; the execution facts and the terminal event stay. A value that is not a positive integer is logged and uses the default. |
+
+The window is measured on the database clock that stamped `body_captured_at`.
+The terminal rows themselves follow `agent_events`: session hard delete and the
+single-event delete API remove the detail with its event. A QUERY publication
+reads the live rows, so a consumer that needs bodies beyond the window must
+copy them within it.
+
+A trace per Run joins the 1:1 row; no JSON functions are needed:
+
+```sql
+SELECT e.run_id, e.round_index, e.event_type, e.meta_tool_name,
+       e.tool_call_id, d.provider_tool_call_id, d.disposition,
+       d.execution_ok, d.failure_stage, d.error_kind,
+       d.arguments_status, d.arguments, d.result_status, d.result,
+       e.meta_duration_ms, e.created_at
+FROM agent_events e
+JOIN agent_tool_call_details d
+  ON d.user_id = e.user_id AND d.event_id = e.event_id
+WHERE e.user_id = ? AND e.session_id = ? AND e.run_id = ?
+ORDER BY e.round_index, e.created_at;
+```
+
+Failures by stage within completed Runs count each call once:
+
+```sql
+SELECT d.failure_stage, COUNT(*) AS calls
+FROM agent_events e
+JOIN agent_runs r
+  ON r.user_id = e.user_id AND r.session_id = e.session_id AND r.run_id = e.run_id
+JOIN agent_tool_call_details d
+  ON d.user_id = e.user_id AND d.event_id = e.event_id
+WHERE e.user_id = ? AND r.status = 'completed' AND d.failure_stage IS NOT NULL
+GROUP BY d.failure_stage;
+```
+
 ## Model request attribution and usage
 
 For local CLI child runs, the existing `agent_spawned` journal and Trace event

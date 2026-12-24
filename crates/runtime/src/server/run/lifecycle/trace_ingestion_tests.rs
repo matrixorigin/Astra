@@ -45,6 +45,8 @@ fn state_for(owner: &str, session: &str, run: &str, events: &[JournalEvent]) -> 
     state.turn_event_buffer = Some(buffer);
     state.current_run_owner_generation = Some(7);
     state.owner_user_id = Some(owner.into());
+    // These fixtures model an explain run, the only kind that uploads spans.
+    state.telemetry.trace_span_ingestion = true;
     state
 }
 
@@ -139,6 +141,50 @@ fn trace_flush_owner_session_scope_replay_and_local_independence() {
 
 #[test]
 #[serial_test::serial(session_journal_dir)]
+fn non_explain_flush_persists_tool_terminals_but_keeps_spans_local() {
+    use astra_services::event_ingestion::ToolCallBodyStatus;
+    use astra_services::session_journal::{LlmRoundRecord, ToolCallDisposition, ToolCallRecord};
+
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = astra_services::session_journal::JournalDirGuard::new(dir.path());
+    let (sender, mut receiver) = IngestionSender::for_tests(16);
+    let mut state = state_for("owner", "tools", "run", &[trace("tools", "run", "span")]);
+    state.telemetry.trace_span_ingestion = false;
+    let mut round = LlmRoundRecord::new(InferencePurpose::PrimaryAgent);
+    round.run_id = Some("run".into());
+    round.tool_calls = Some(vec![ToolCallRecord {
+        tool_call_id: Some("canonical-1".into()),
+        provider_tool_call_id: Some("call_1".into()),
+        name: "search".into(),
+        ok: true,
+        disposition: Some(ToolCallDisposition::Executed),
+        args_full: Some("{}".into()),
+        result_full: Some("[]".into()),
+        ..Default::default()
+    }]);
+    state
+        .turn_event_buffer
+        .as_mut()
+        .unwrap()
+        .record_llm_round(round);
+
+    flush_turn_observability(&mut state, "owner", "tools", false, Some(&sender), Some(7));
+
+    let terminal = receiver.try_recv().unwrap();
+    assert_eq!(terminal.event_type, "tool_call_completed");
+    assert_eq!(terminal.run_id.as_deref(), Some("run"));
+    let detail = terminal.tool_call_detail.unwrap();
+    assert_eq!(detail.provider_tool_call_id.as_deref(), Some("call_1"));
+    assert_eq!(detail.result.status, ToolCallBodyStatus::Disabled);
+    assert!(
+        receiver.try_recv().is_err(),
+        "trace spans stay local outside explain runs"
+    );
+    assert!(state.turn_event_buffer.as_ref().unwrap().is_empty());
+}
+
+#[test]
+#[serial_test::serial(session_journal_dir)]
 fn trace_flush_failed_local_write_keeps_batch_and_annotation_retry_is_not_exact_replay() {
     let blocked = tempfile::NamedTempFile::new().unwrap();
     let _guard = astra_services::session_journal::JournalDirGuard::new(blocked.path());
@@ -199,16 +245,16 @@ fn trace_flush_early_canonical_sink_preserves_historical_generation_and_generic_
     let (sender, mut receiver) = IngestionSender::for_tests(32);
     let mut buffer = TurnEventBuffer::begin_turn(Some("session"), 1);
     buffer
-        .bind_trace_ingestion("owner", "session", 7, sender.clone())
+        .bind_trace_ingestion("owner", "session", 7, sender.clone(), true)
         .unwrap();
     assert!(
         buffer
-            .bind_trace_ingestion("other", "session", 7, sender.clone())
+            .bind_trace_ingestion("other", "session", 7, sender.clone(), true)
             .is_err()
     );
     assert!(
         buffer
-            .bind_trace_ingestion("owner", "session", 8, sender)
+            .bind_trace_ingestion("owner", "session", 8, sender, true)
             .is_err()
     );
     let historical = trace("session", "old-run", "historical");

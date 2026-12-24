@@ -138,6 +138,42 @@ pub struct IngestionConfig {
     /// instead of the raw text. Default: `true` so cloud ingestion is
     /// privacy-safe unless a caller explicitly opts out.
     pub redact_content: bool,
+    /// When true, tool call terminals carry the governed arguments, result
+    /// and error message in `agent_tool_call_details`. Default: `false`;
+    /// execution facts are always recorded. Independent of `redact_content`,
+    /// which only governs the `content` column.
+    pub tool_call_bodies: bool,
+}
+
+/// Opt-in switch for [`IngestionConfig::tool_call_bodies`].
+pub const TOOL_CALL_BODIES_ENV: &str = "ASTRA_TRACE_TOOL_CALL_BODIES";
+
+impl IngestionConfig {
+    /// Read [`TOOL_CALL_BODIES_ENV`].
+    pub fn tool_call_bodies_from_env() -> bool {
+        tool_call_bodies_switch(std::env::var(TOOL_CALL_BODIES_ENV).ok().as_deref())
+    }
+}
+
+/// `1`/`true` enables; unset, empty, `0` or `false` disables. Any other value
+/// disables and is reported.
+fn tool_call_bodies_switch(value: Option<&str>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" => true,
+        "" | "0" | "false" => false,
+        other => {
+            tracing::error!(
+                target: "astra_services::event_ingestion",
+                env = TOOL_CALL_BODIES_ENV,
+                value = other,
+                "invalid tool call body switch; tool call bodies stay disabled"
+            );
+            false
+        }
+    }
 }
 
 impl Default for IngestionConfig {
@@ -156,6 +192,7 @@ impl Default for IngestionConfig {
             max_concurrent_session_flushes: DEFAULT_INGESTION_SESSION_CONCURRENCY,
             db_attempt_timeout_secs: DEFAULT_INGESTION_DB_ATTEMPT_TIMEOUT_SECS,
             redact_content: true,
+            tool_call_bodies: false,
         }
     }
 }
@@ -303,6 +340,219 @@ pub struct IngestionEvent {
     #[doc(hidden)]
     #[serde(skip)]
     pub ingestion_enqueued_at: Option<std::time::Instant>,
+    /// Publishable body and execution facts of one tool terminal event,
+    /// persisted 1:1 in `agent_tool_call_details` with the inserted event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_detail: Option<ToolCallDetail>,
+}
+
+/// Inline limit for each tool body. Two bodies plus metadata must stay below
+/// [`DEFAULT_INGESTION_MAX_EVENT_BYTES`] so a large result does not drop the
+/// whole terminal event at admission.
+pub const TOOL_CALL_DETAIL_BODY_MAX_BYTES: usize = 256 * 1024;
+
+/// Why a tool body column holds what it holds. `text` is NULL unless the
+/// status is `available` or `truncated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallBodyStatus {
+    /// The complete body is stored.
+    Available,
+    /// A prefix is stored; `bytes` is the original length.
+    Truncated,
+    /// The body lives in an out-of-line tool result artifact.
+    Artifact,
+    /// Body capture was not enabled when the call was recorded.
+    Disabled,
+    /// The body was stored and later cleared by the retention window.
+    Expired,
+    /// The producer did not record this body.
+    NotCaptured,
+    /// The call never produced this body.
+    NotApplicable,
+}
+
+impl ToolCallBodyStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Truncated => "truncated",
+            Self::Artifact => "artifact",
+            Self::Disabled => "disabled",
+            Self::Expired => "expired",
+            Self::NotCaptured => "not_captured",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallBody {
+    pub text: Option<String>,
+    pub status: ToolCallBodyStatus,
+    /// Original UTF-8 length when known.
+    pub bytes: Option<u64>,
+}
+
+impl ToolCallBody {
+    fn of(status: ToolCallBodyStatus, bytes: Option<u64>) -> Self {
+        Self {
+            text: None,
+            status,
+            bytes,
+        }
+    }
+
+    fn captured(text: &str, capture: bool) -> Self {
+        let bytes = Some(text.len() as u64);
+        if !capture {
+            return Self::of(ToolCallBodyStatus::Disabled, bytes);
+        }
+        if text.len() <= TOOL_CALL_DETAIL_BODY_MAX_BYTES {
+            return Self {
+                text: Some(text.to_owned()),
+                status: ToolCallBodyStatus::Available,
+                bytes,
+            };
+        }
+        let mut end = TOOL_CALL_DETAIL_BODY_MAX_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        Self {
+            text: Some(text[..end].to_owned()),
+            status: ToolCallBodyStatus::Truncated,
+            bytes,
+        }
+    }
+}
+
+/// Publishable facts of one tool call terminal. Arguments are the
+/// credential-redacted journal projection and the result is the governed
+/// result delivered to the model, so neither is a raw executor payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallDetail {
+    /// `ToolInvocationIdentity::storage_key`, shared with the invocation ledger.
+    pub invocation_key: Option<String>,
+    pub provider_tool_call_id: Option<String>,
+    pub disposition: crate::session_journal::ToolCallDisposition,
+    /// Executor outcome; only set for executed calls.
+    pub execution_ok: Option<bool>,
+    pub failure_stage: Option<ToolCallFailureStage>,
+    pub error_kind: Option<String>,
+    pub error_message: Option<String>,
+    pub arguments: ToolCallBody,
+    pub result: ToolCallBody,
+    pub batch_id: Option<String>,
+    pub dispatched_in_parallel: Option<bool>,
+}
+
+/// Where an unsuccessful call stopped. Derived only from typed producer facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallFailureStage {
+    /// The executor rejected the arguments before dispatch.
+    ArgumentValidation,
+    /// The executor reported the capability unavailable before dispatch.
+    CapabilityUnavailable,
+    /// Admission, permission, binding or policy rejected the call.
+    Admission,
+    /// Delivery was attempted but whether execution started is unknown.
+    Dispatch,
+    /// The executor ran and failed.
+    Execution,
+    /// The executor succeeded but its result was not delivered.
+    Delivery,
+}
+
+impl ToolCallFailureStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ArgumentValidation => "argument_validation",
+            Self::CapabilityUnavailable => "capability_unavailable",
+            Self::Admission => "admission",
+            Self::Dispatch => "dispatch",
+            Self::Execution => "execution",
+            Self::Delivery => "delivery",
+        }
+    }
+}
+
+impl ToolCallDetail {
+    /// Whether this row stores any body text that the retention window must
+    /// later clear.
+    pub fn holds_body(&self) -> bool {
+        self.arguments.text.is_some() || self.result.text.is_some() || self.error_message.is_some()
+    }
+
+    pub fn from_record(
+        record: &crate::session_journal::ToolCallRecord,
+        capture_bodies: bool,
+    ) -> Self {
+        use crate::session_journal::{ToolCallDisposition, ToolPreDispatchRejection};
+        let disposition = record.effective_disposition();
+        let executed = disposition == ToolCallDisposition::Executed;
+        let execution_ok = executed.then(|| record.execution_ok.unwrap_or(record.ok));
+        let failure_stage = match (record.pre_dispatch_rejection, disposition) {
+            (_, ToolCallDisposition::Reused)
+            | (_, ToolCallDisposition::Suppressed)
+            | (_, ToolCallDisposition::Deferred) => None,
+            (Some(ToolPreDispatchRejection::ProviderSchemaValidation), _) => {
+                Some(ToolCallFailureStage::ArgumentValidation)
+            }
+            (Some(ToolPreDispatchRejection::CapabilityUnavailable), _) => {
+                Some(ToolCallFailureStage::CapabilityUnavailable)
+            }
+            (None, ToolCallDisposition::Rejected) => Some(ToolCallFailureStage::Admission),
+            (None, ToolCallDisposition::Unknown) => Some(ToolCallFailureStage::Dispatch),
+            (None, ToolCallDisposition::Executed) if record.outcome_is_unknown() => {
+                Some(ToolCallFailureStage::Dispatch)
+            }
+            (None, ToolCallDisposition::Executed) => match (execution_ok, record.ok) {
+                (Some(false), _) => Some(ToolCallFailureStage::Execution),
+                (Some(true), false) => Some(ToolCallFailureStage::Delivery),
+                _ => None,
+            },
+        };
+        let arguments = match record.args_full.as_deref() {
+            Some(args) => ToolCallBody::captured(args, capture_bodies),
+            None => ToolCallBody::of(ToolCallBodyStatus::NotCaptured, None),
+        };
+        let result = match (&record.result_artifact, record.result_full.as_deref()) {
+            (Some(artifact), _) => {
+                ToolCallBody::of(ToolCallBodyStatus::Artifact, Some(artifact.byte_len))
+            }
+            (None, Some(result)) => ToolCallBody::captured(result, capture_bodies),
+            (None, None)
+                if matches!(
+                    disposition,
+                    ToolCallDisposition::Suppressed | ToolCallDisposition::Deferred
+                ) =>
+            {
+                ToolCallBody::of(ToolCallBodyStatus::NotApplicable, None)
+            }
+            (None, None) => ToolCallBody::of(ToolCallBodyStatus::NotCaptured, None),
+        };
+        Self {
+            invocation_key: record
+                .invocation_identity
+                .as_ref()
+                .map(astra_turn_types::ToolInvocationIdentity::storage_key),
+            provider_tool_call_id: record.provider_tool_call_id.clone(),
+            disposition,
+            execution_ok,
+            failure_stage,
+            error_kind: record
+                .error_kind
+                .and_then(|kind| serde_json::to_value(kind).ok())
+                .and_then(|kind| kind.as_str().map(str::to_owned)),
+            error_message: record.error.clone().filter(|_| capture_bodies),
+            arguments,
+            result,
+            batch_id: record.batch_id.clone(),
+            dispatched_in_parallel: record.parallel,
+        }
+    }
 }
 
 fn ingestion_queue_reservation(
@@ -645,7 +895,31 @@ impl IngestionEvent {
             causal_chain_id,
             history_work_queue_reservation: None,
             ingestion_enqueued_at: None,
+            tool_call_detail: None,
         })
+    }
+
+    /// The canonical tool terminal events of one `llm_round`, without the
+    /// round itself. Server runs persist every tool call this way; the round
+    /// event stays a local journal fact.
+    pub fn tool_call_terminals_from_llm_round(
+        event: &crate::session_journal::JournalEvent,
+        user_id: &str,
+        redact_content: bool,
+        capture_tool_bodies: bool,
+    ) -> Result<Vec<Self>, String> {
+        if event.event_type != crate::session_journal::JournalEventType::LlmRound
+            || event.tool_calls.as_ref().is_none_or(Vec::is_empty)
+        {
+            return Ok(Vec::new());
+        }
+        let mut events = Self::expand_journal_event_with_policy(
+            event,
+            user_id,
+            redact_content,
+            capture_tool_bodies,
+        )?;
+        Ok(events.split_off(1))
     }
 
     /// Expand a JournalEvent into one or more IngestionEvents.
@@ -669,6 +943,15 @@ impl IngestionEvent {
         event: &crate::session_journal::JournalEvent,
         user_id: &str,
         redact_content: bool,
+    ) -> Result<Vec<Self>, String> {
+        Self::expand_journal_event_with_policy(event, user_id, redact_content, !redact_content)
+    }
+
+    fn expand_journal_event_with_policy(
+        event: &crate::session_journal::JournalEvent,
+        user_id: &str,
+        redact_content: bool,
+        capture_tool_bodies: bool,
     ) -> Result<Vec<Self>, String> {
         let main_event = Self::from_journal_event_raw_with_redact(event, user_id, redact_content)?;
         let session_id = main_event.session_id.clone();
@@ -700,8 +983,13 @@ impl IngestionEvent {
                 let tool_call_id = producer_tool_call_id.map(str::to_owned).unwrap_or_else(|| {
                     stable_event_id(&["tool_call", &main_event_id, &index, &tool_name])
                 });
-                let tc_event_id =
-                    stable_event_id(&[event_type, &main_event_id, &index, &tool_name]);
+                // A producer id is already scoped to its run and round, so one
+                // call has one terminal row however often its journal event is
+                // replayed. Only synthetic ids depend on the journal digest.
+                let tc_event_id = match producer_tool_call_id {
+                    Some(id) => stable_event_id(&["tool_call_terminal", &session_id, id]),
+                    None => stable_event_id(&[event_type, &main_event_id, &index, &tool_name]),
+                };
                 let raw_content = match disposition {
                     crate::session_journal::ToolCallDisposition::Executed
                         if tc.outcome_is_unknown() =>
@@ -812,6 +1100,7 @@ impl IngestionEvent {
                     causal_chain_id: Some(main_event_id.clone()),
                     history_work_queue_reservation: None,
                     ingestion_enqueued_at: None,
+                    tool_call_detail: Some(ToolCallDetail::from_record(tc, capture_tool_bodies)),
                 });
             }
         }
@@ -850,6 +1139,11 @@ pub struct IngestionSender {
     pending_deferrals: Arc<AtomicUsize>,
     max_pending_deferrals: usize,
     scheduler_notify: Arc<tokio::sync::Notify>,
+    /// The worker's content privacy switch, applied by producers that expand
+    /// journal events before enqueueing them.
+    redact_content: bool,
+    /// The worker's [`IngestionConfig::tool_call_bodies`] switch.
+    tool_call_bodies: bool,
 }
 
 struct PendingDeferralGuard {
@@ -865,6 +1159,16 @@ impl Drop for PendingDeferralGuard {
 }
 
 impl IngestionSender {
+    /// Whether content bodies must be withheld from events sent here.
+    pub fn redact_content(&self) -> bool {
+        self.redact_content
+    }
+
+    /// Whether tool call terminals sent here may carry their bodies.
+    pub fn tool_call_bodies(&self) -> bool {
+        self.tool_call_bodies
+    }
+
     /// Handle with no worker: [`Self::enqueue`] is a no-op (disconnected channel). Tests only.
     pub fn disconnected() -> Self {
         let (tx, _rx) = mpsc::channel(1);
@@ -883,6 +1187,8 @@ impl IngestionSender {
             pending_deferrals: Arc::new(AtomicUsize::new(0)),
             max_pending_deferrals: DISCONNECTED_PENDING_DEFERRAL_LIMIT,
             scheduler_notify: Arc::new(tokio::sync::Notify::new()),
+            redact_content: config.redact_content,
+            tool_call_bodies: config.tool_call_bodies,
         }
     }
 
@@ -909,6 +1215,8 @@ impl IngestionSender {
                 pending_deferrals: Arc::new(AtomicUsize::new(0)),
                 max_pending_deferrals: capacity.max(1),
                 scheduler_notify: Arc::new(tokio::sync::Notify::new()),
+                redact_content: config.redact_content,
+                tool_call_bodies: config.tool_call_bodies,
             },
             rx,
         )
@@ -2154,6 +2462,8 @@ impl EventIngestionWorker {
             "event ingestion worker spawned"
         );
 
+        let redact_content = config.redact_content;
+        let tool_call_bodies = config.tool_call_bodies;
         let worker = Self {
             rx,
             pool,
@@ -2179,6 +2489,8 @@ impl EventIngestionWorker {
             pending_deferrals,
             max_pending_deferrals,
             scheduler_notify,
+            redact_content,
+            tool_call_bodies,
         };
         (sender, shutdown_handle, stats_clone, handle)
     }
@@ -2915,6 +3227,24 @@ impl EventIngestionWorker {
         crate::storage::insert_agent_event_edges_batch(&mut tx, &edges)
             .await
             .map_err(|error| format!("ingestion edge insert: {error}"))?;
+        // Details exist only for rows this transaction inserted; a replayed
+        // terminal already has its detail row.
+        let details = inserted_events
+            .iter()
+            .filter_map(|event| {
+                event.tool_call_detail.as_ref().map(|detail| {
+                    crate::storage::AgentToolCallDetailInsert {
+                        user_id: &event.user_id,
+                        session_id: &event.session_id,
+                        event_id: &event.event_id,
+                        detail,
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        crate::storage::insert_agent_tool_call_details_batch(&mut tx, &details)
+            .await
+            .map_err(|error| format!("ingestion tool call detail insert: {error}"))?;
         crate::storage::apply_ingestion_session_effects(&mut tx, &deltas)
             .await
             .map_err(|error| format!("ingestion session effects: {error}"))?;
@@ -2947,6 +3277,107 @@ impl EventIngestionWorker {
 mod tests {
     use super::*;
 
+    #[test]
+    fn tool_call_bodies_switch_is_off_unless_explicitly_enabled() {
+        assert!(!IngestionConfig::default().tool_call_bodies);
+        assert!(!tool_call_bodies_switch(None));
+        for enabled in ["1", "true", " TRUE "] {
+            assert!(tool_call_bodies_switch(Some(enabled)), "{enabled}");
+        }
+        for disabled in ["", "0", "false", "yes"] {
+            assert!(!tool_call_bodies_switch(Some(disabled)), "{disabled}");
+        }
+    }
+
+    #[test]
+    fn tool_call_detail_names_the_stage_and_body_source_from_typed_facts() {
+        use crate::session_journal::{
+            ToolCallDisposition, ToolCallRecord, ToolResultArtifactDescriptor,
+        };
+        let executed = |ok: bool| ToolCallRecord {
+            name: "write".into(),
+            ok,
+            disposition: Some(ToolCallDisposition::Executed),
+            ..Default::default()
+        };
+
+        let mut delivered_late = executed(false);
+        delivered_late.execution_ok = Some(true);
+        let detail = ToolCallDetail::from_record(&delivered_late, false);
+        assert_eq!(detail.execution_ok, Some(true));
+        assert_eq!(detail.failure_stage, Some(ToolCallFailureStage::Delivery));
+
+        let mut unknown = executed(false);
+        unknown.error_kind = Some(astra_core::ErrorKind::ToolOutcomeUnknown);
+        let detail = ToolCallDetail::from_record(&unknown, false);
+        assert_eq!(detail.failure_stage, Some(ToolCallFailureStage::Dispatch));
+        assert_eq!(detail.error_kind.as_deref(), Some("tool_outcome_unknown"));
+
+        let mut policy = executed(false);
+        policy.disposition = Some(ToolCallDisposition::Rejected);
+        let detail = ToolCallDetail::from_record(&policy, false);
+        assert_eq!(detail.execution_ok, None);
+        assert_eq!(detail.failure_stage, Some(ToolCallFailureStage::Admission));
+
+        let mut deferred = executed(false);
+        deferred.disposition = Some(ToolCallDisposition::Deferred);
+        let detail = ToolCallDetail::from_record(&deferred, false);
+        assert_eq!(detail.failure_stage, None);
+        assert_eq!(detail.result.status, ToolCallBodyStatus::NotApplicable);
+
+        let mut stored = executed(true);
+        stored.result_full = Some("see artifact".into());
+        stored.result_artifact = Some(ToolResultArtifactDescriptor {
+            document_kind: Default::default(),
+            version: 1,
+            call_id: "call".into(),
+            run_id: "run".into(),
+            byte_len: 9_000_000,
+            content_sha256: "0".repeat(64),
+        });
+        let detail = ToolCallDetail::from_record(&stored, false);
+        assert_eq!(detail.failure_stage, None);
+        assert_eq!(
+            detail.result,
+            ToolCallBody {
+                text: None,
+                status: ToolCallBodyStatus::Artifact,
+                bytes: Some(9_000_000),
+            }
+        );
+    }
+
+    #[test]
+    fn a_producer_call_id_gives_one_terminal_identity_per_session() {
+        use crate::session_journal::{JournalEvent, ToolCallDisposition, ToolCallRecord};
+        let record = ToolCallRecord {
+            tool_call_id: Some("canonical".into()),
+            name: "search".into(),
+            ok: true,
+            disposition: Some(ToolCallDisposition::Executed),
+            ..Default::default()
+        };
+        let round = |session: &str, ok: bool| {
+            let mut record = record.clone();
+            record.ok = ok;
+            JournalEvent::turn(Some(session), 1, None, "", "", 1, 0, 0, 1)
+                .with_tool_calls(vec![record])
+        };
+        let terminal_id = |event: &JournalEvent| {
+            IngestionEvent::expand_journal_event(event, "u1").unwrap()[1]
+                .event_id
+                .clone()
+        };
+        // A replay with another outcome or timestamp must collide, not add a row.
+        assert_eq!(
+            terminal_id(&round("s1", true)),
+            terminal_id(&round("s1", false))
+        );
+        assert_ne!(
+            terminal_id(&round("s1", true)),
+            terminal_id(&round("s2", true))
+        );
+    }
     #[test]
     fn journal_columns_keep_root_and_child_turn_namespaces_separate() {
         use crate::session_journal::{JournalEvent, JournalProducerScope};
@@ -3005,6 +3436,7 @@ mod tests {
             causal_chain_id: None,
             history_work_queue_reservation: None,
             ingestion_enqueued_at: None,
+            tool_call_detail: None,
         }
     }
 
@@ -3117,6 +3549,8 @@ mod tests {
             pending_deferrals: Arc::new(AtomicUsize::new(0)),
             max_pending_deferrals,
             scheduler_notify: Arc::new(tokio::sync::Notify::new()),
+            redact_content: true,
+            tool_call_bodies: false,
         }
     }
 
@@ -3856,6 +4290,8 @@ mod tests {
             pending_deferrals: Arc::new(AtomicUsize::new(0)),
             max_pending_deferrals: 4,
             scheduler_notify: Arc::new(tokio::sync::Notify::new()),
+            redact_content: true,
+            tool_call_bodies: false,
         };
 
         let mut oversized = test_event("oversized", "session", "turn");
@@ -5503,6 +5939,8 @@ mod tests {
             pending_deferrals,
             max_pending_deferrals: 1,
             scheduler_notify,
+            redact_content: true,
+            tool_call_bodies: false,
         };
 
         sender.enqueue(test_event("e1", "s1", "turn"));

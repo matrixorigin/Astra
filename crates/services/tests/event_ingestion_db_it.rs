@@ -395,6 +395,7 @@ fn test_event_for_user(
         causal_chain_id: None,
         history_work_queue_reservation: None,
         ingestion_enqueued_at: None,
+        tool_call_detail: None,
     }
 }
 

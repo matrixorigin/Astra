@@ -173,6 +173,7 @@ async fn persist_latest_context_trace_signal(
             causal_chain_id: Some(format!("{session_id}:context-trace:{turn_id}")),
             history_work_queue_reservation: None,
             ingestion_enqueued_at: None,
+            tool_call_detail: None,
         });
     }
 }

@@ -53,7 +53,10 @@ impl MatrixCloudRuntime {
             .unwrap_or_else(|_| "astra-server".into())
             .into();
         let pool = shared_pool.get().clone();
-        let ingestion_config = IngestionConfig::default();
+        let ingestion_config = IngestionConfig {
+            tool_call_bodies: IngestionConfig::tool_call_bodies_from_env(),
+            ..IngestionConfig::default()
+        };
         let (sender, ingestion_shutdown, ingestion_stats, ingestion_jh) =
             event_ingestion::EventIngestionWorker::spawn(pool.clone(), ingestion_config.clone());
         Self {

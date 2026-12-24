@@ -1459,6 +1459,20 @@ fn observed_tool_execution_ms(
     )
 }
 
+fn attach_provider_tool_call_id(
+    record: &mut ToolCallRecord,
+    provider_ids_by_call_id: &HashMap<String, String>,
+) {
+    if record.provider_tool_call_id.is_none()
+        && let Some(provider_id) = record
+            .tool_call_id
+            .as_deref()
+            .and_then(|id| provider_ids_by_call_id.get(id))
+    {
+        record.provider_tool_call_id = Some(provider_id.clone());
+    }
+}
+
 pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
     host: &'a mut H,
     state: &'a mut AgenticLoopState,
@@ -1744,6 +1758,18 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             &mut state.turn_guard,
         );
         let attempted_tool_count = attempted_logical_calls.len();
+        // Observation linkage back to the model's own ids; execution keeps
+        // using the canonical id on every record.
+        let provider_ids_by_call_id = admitted_tool_calls
+            .iter()
+            .chain(admission.rejected.iter().map(|call| &call.invocation))
+            .filter_map(|call| {
+                let provider_id = astra_turn_core::tool::args::shape::provider_tool_call_id(
+                    call.physical_provider_call(),
+                )?;
+                Some((call.provider_call_id()?.to_owned(), provider_id.to_owned()))
+            })
+            .collect::<HashMap<_, _>>();
 
         let valid_tool_names = host.valid_tool_names().clone();
         let deferred_tool_names = host.deferred_tool_names();
@@ -1829,6 +1855,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             if record.round.is_none() {
                 record.round = Some(obs_llm_round);
             }
+            attach_provider_tool_call_id(record, &provider_ids_by_call_id);
         }
         let transcript_append_start = state.messages.len();
         let edge_round_superseded = matches!(
@@ -2050,6 +2077,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 if rec.round.is_none() {
                     rec.round = Some(obs_llm_round);
                 }
+                attach_provider_tool_call_id(rec, &provider_ids_by_call_id);
                 if let Some(batch) = rec
                     .tool_call_id
                     .as_ref()

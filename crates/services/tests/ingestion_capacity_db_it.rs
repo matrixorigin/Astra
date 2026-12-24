@@ -210,6 +210,7 @@ fn probe_event(run: &str, index: u64, config: &ProbeConfig, epoch_micros: i64) -
         causal_chain_id: None,
         history_work_queue_reservation: None,
         ingestion_enqueued_at: None,
+        tool_call_detail: None,
     };
     let base_bytes = serde_json::to_vec(&event).unwrap().len();
     assert!(base_bytes <= target_bytes);

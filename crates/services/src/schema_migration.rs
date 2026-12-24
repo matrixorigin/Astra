@@ -17,7 +17,38 @@ pub const CORE_SCHEMA_BASELINE_VERSION: &str = "2026-12-16-v141";
 /// Migrations after [`CORE_SCHEMA_BASELINE_VERSION`], oldest first. The last
 /// entry's version must equal `storage::CORE_SCHEMA_CONTRACT_VERSION`; with no
 /// entries the baseline itself is the current contract.
-pub static CORE_SCHEMA_MIGRATIONS: &[CoreSchemaMigration] = &[];
+pub static CORE_SCHEMA_MIGRATIONS: &[CoreSchemaMigration] = &[CoreSchemaMigration {
+    version: "2026-12-24-v142",
+    mode: MigrationMode::Online,
+    steps: &[MigrationStep::CreateTable {
+        table: "agent_tool_call_details",
+        definition: &[
+            "`user_id` varchar(128) NOT NULL",
+            "`event_id` varchar(128) NOT NULL",
+            "`session_id` varchar(64) NOT NULL",
+            "`invocation_key` varchar(80) DEFAULT NULL",
+            "`provider_tool_call_id` varchar(512) DEFAULT NULL",
+            "`disposition` varchar(16) NOT NULL",
+            "`execution_ok` bool DEFAULT NULL",
+            "`failure_stage` varchar(32) DEFAULT NULL",
+            "`error_kind` varchar(64) DEFAULT NULL",
+            "`error_message` text DEFAULT NULL",
+            "`arguments` text DEFAULT NULL",
+            "`arguments_status` varchar(16) NOT NULL",
+            "`arguments_bytes` bigint DEFAULT NULL",
+            "`result` text DEFAULT NULL",
+            "`result_status` varchar(16) NOT NULL",
+            "`result_bytes` bigint DEFAULT NULL",
+            "`batch_id` varchar(128) DEFAULT NULL",
+            "`dispatched_in_parallel` bool DEFAULT NULL",
+            "`body_captured_at` datetime(6) DEFAULT NULL",
+            "`created_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)",
+            "PRIMARY KEY (`user_id`,`event_id`)",
+            "KEY `idx_agent_tool_call_details_owner_session` (`user_id`,`session_id`)",
+            "KEY `idx_agent_tool_call_details_body_retention` (`body_captured_at`)",
+        ],
+    }],
+}];
 
 /// How a migration may run relative to live Server traffic.
 ///
