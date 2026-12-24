@@ -49,12 +49,12 @@ impl Owner {
     async fn ingest_round(
         &self,
         pool: &sqlx::MySqlPool,
-        tool_call_bodies: bool,
+        trace_bodies: bool,
         records: Vec<ToolCallRecord>,
     ) {
         // Server keeps content redaction on; bodies have their own switch.
         let config = IngestionConfig {
-            tool_call_bodies,
+            trace_bodies,
             flush_interval_secs: 300,
             ..Default::default()
         };
@@ -303,7 +303,7 @@ async fn bodies_are_disabled_by_default_but_execution_facts_are_kept() {
     owner
         .ingest_round(
             &pool,
-            IngestionConfig::default().tool_call_bodies,
+            IngestionConfig::default().trace_bodies,
             mixed_round(),
         )
         .await;

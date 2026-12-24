@@ -14,35 +14,31 @@ const SWEEP_BATCH_ROWS: u32 = 1_000;
 const SWEEP_MAX_BATCHES: usize = 100;
 
 /// Days a stored tool call body is kept.
-pub const TOOL_CALL_BODY_RETENTION_DAYS_ENV: &str = "ASTRA_TRACE_TOOL_CALL_BODY_RETENTION_DAYS";
-pub const DEFAULT_TOOL_CALL_BODY_RETENTION_DAYS: u32 = 15;
+pub const TRACE_BODY_RETENTION_DAYS_ENV: &str = "ASTRA_TRACE_BODY_RETENTION_DAYS";
+pub const DEFAULT_TRACE_BODY_RETENTION_DAYS: u32 = 15;
 
-/// Read [`TOOL_CALL_BODY_RETENTION_DAYS_ENV`].
-pub(crate) fn tool_call_body_retention_days_from_env() -> u32 {
-    tool_call_body_retention_days(
-        std::env::var(TOOL_CALL_BODY_RETENTION_DAYS_ENV)
-            .ok()
-            .as_deref(),
-    )
+/// Read [`TRACE_BODY_RETENTION_DAYS_ENV`].
+pub(crate) fn trace_body_retention_days_from_env() -> u32 {
+    trace_body_retention_days(std::env::var(TRACE_BODY_RETENTION_DAYS_ENV).ok().as_deref())
 }
 
 /// Unset uses the default; a value that is not a positive integer is reported
 /// and uses the default.
-fn tool_call_body_retention_days(value: Option<&str>) -> u32 {
+fn trace_body_retention_days(value: Option<&str>) -> u32 {
     let Some(value) = value else {
-        return DEFAULT_TOOL_CALL_BODY_RETENTION_DAYS;
+        return DEFAULT_TRACE_BODY_RETENTION_DAYS;
     };
     match value.trim().parse::<u32>() {
         Ok(days) if days > 0 => days,
         _ => {
             tracing::error!(
                 target: "astra_runtime::tool_call_detail_retention_sweeper",
-                env = TOOL_CALL_BODY_RETENTION_DAYS_ENV,
+                env = TRACE_BODY_RETENTION_DAYS_ENV,
                 value,
-                default_days = DEFAULT_TOOL_CALL_BODY_RETENTION_DAYS,
+                default_days = DEFAULT_TRACE_BODY_RETENTION_DAYS,
                 "invalid tool call body retention; using the default"
             );
-            DEFAULT_TOOL_CALL_BODY_RETENTION_DAYS
+            DEFAULT_TRACE_BODY_RETENTION_DAYS
         }
     }
 }
@@ -83,7 +79,7 @@ pub(crate) fn spawn_tool_call_detail_retention_sweeper(
     lease: Arc<crate::server::sweeper_lease::SweeperLease>,
     cancel: tokio_util::sync::CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
-    let retention_days = tool_call_body_retention_days_from_env();
+    let retention_days = trace_body_retention_days_from_env();
     tokio::spawn(async move {
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(SWEEP_INTERVAL_SECS));
@@ -142,14 +138,10 @@ mod tests {
 
     #[test]
     fn retention_days_default_to_fifteen_and_reject_non_positive_values() {
-        assert_eq!(tool_call_body_retention_days(None), 15);
-        assert_eq!(tool_call_body_retention_days(Some(" 30 ")), 30);
+        assert_eq!(trace_body_retention_days(None), 15);
+        assert_eq!(trace_body_retention_days(Some(" 30 ")), 30);
         for invalid in ["0", "-1", "two", ""] {
-            assert_eq!(
-                tool_call_body_retention_days(Some(invalid)),
-                15,
-                "{invalid}"
-            );
+            assert_eq!(trace_body_retention_days(Some(invalid)), 15, "{invalid}");
         }
     }
 }

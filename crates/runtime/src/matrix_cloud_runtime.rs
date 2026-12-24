@@ -54,7 +54,7 @@ impl MatrixCloudRuntime {
             .into();
         let pool = shared_pool.get().clone();
         let ingestion_config = IngestionConfig {
-            tool_call_bodies: IngestionConfig::tool_call_bodies_from_env(),
+            trace_bodies: IngestionConfig::trace_bodies_from_env(),
             ..IngestionConfig::default()
         };
         let (sender, ingestion_shutdown, ingestion_stats, ingestion_jh) =

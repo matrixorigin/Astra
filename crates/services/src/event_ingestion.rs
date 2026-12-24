@@ -142,22 +142,22 @@ pub struct IngestionConfig {
     /// and error message in `agent_tool_call_details`. Default: `false`;
     /// execution facts are always recorded. Independent of `redact_content`,
     /// which only governs the `content` column.
-    pub tool_call_bodies: bool,
+    pub trace_bodies: bool,
 }
 
-/// Opt-in switch for [`IngestionConfig::tool_call_bodies`].
-pub const TOOL_CALL_BODIES_ENV: &str = "ASTRA_TRACE_TOOL_CALL_BODIES";
+/// Opt-in switch for [`IngestionConfig::trace_bodies`].
+pub const TRACE_BODIES_ENV: &str = "ASTRA_TRACE_BODIES";
 
 impl IngestionConfig {
-    /// Read [`TOOL_CALL_BODIES_ENV`].
-    pub fn tool_call_bodies_from_env() -> bool {
-        tool_call_bodies_switch(std::env::var(TOOL_CALL_BODIES_ENV).ok().as_deref())
+    /// Read [`TRACE_BODIES_ENV`].
+    pub fn trace_bodies_from_env() -> bool {
+        trace_bodies_switch(std::env::var(TRACE_BODIES_ENV).ok().as_deref())
     }
 }
 
 /// `1`/`true` enables; unset, empty, `0` or `false` disables. Any other value
 /// disables and is reported.
-fn tool_call_bodies_switch(value: Option<&str>) -> bool {
+fn trace_bodies_switch(value: Option<&str>) -> bool {
     let Some(value) = value else {
         return false;
     };
@@ -167,7 +167,7 @@ fn tool_call_bodies_switch(value: Option<&str>) -> bool {
         other => {
             tracing::error!(
                 target: "astra_services::event_ingestion",
-                env = TOOL_CALL_BODIES_ENV,
+                env = TRACE_BODIES_ENV,
                 value = other,
                 "invalid tool call body switch; tool call bodies stay disabled"
             );
@@ -192,7 +192,7 @@ impl Default for IngestionConfig {
             max_concurrent_session_flushes: DEFAULT_INGESTION_SESSION_CONCURRENCY,
             db_attempt_timeout_secs: DEFAULT_INGESTION_DB_ATTEMPT_TIMEOUT_SECS,
             redact_content: true,
-            tool_call_bodies: false,
+            trace_bodies: false,
         }
     }
 }
@@ -1142,8 +1142,8 @@ pub struct IngestionSender {
     /// The worker's content privacy switch, applied by producers that expand
     /// journal events before enqueueing them.
     redact_content: bool,
-    /// The worker's [`IngestionConfig::tool_call_bodies`] switch.
-    tool_call_bodies: bool,
+    /// The worker's [`IngestionConfig::trace_bodies`] switch.
+    trace_bodies: bool,
 }
 
 struct PendingDeferralGuard {
@@ -1165,8 +1165,8 @@ impl IngestionSender {
     }
 
     /// Whether tool call terminals sent here may carry their bodies.
-    pub fn tool_call_bodies(&self) -> bool {
-        self.tool_call_bodies
+    pub fn trace_bodies(&self) -> bool {
+        self.trace_bodies
     }
 
     /// Handle with no worker: [`Self::enqueue`] is a no-op (disconnected channel). Tests only.
@@ -1188,7 +1188,7 @@ impl IngestionSender {
             max_pending_deferrals: DISCONNECTED_PENDING_DEFERRAL_LIMIT,
             scheduler_notify: Arc::new(tokio::sync::Notify::new()),
             redact_content: config.redact_content,
-            tool_call_bodies: config.tool_call_bodies,
+            trace_bodies: config.trace_bodies,
         }
     }
 
@@ -1216,7 +1216,7 @@ impl IngestionSender {
                 max_pending_deferrals: capacity.max(1),
                 scheduler_notify: Arc::new(tokio::sync::Notify::new()),
                 redact_content: config.redact_content,
-                tool_call_bodies: config.tool_call_bodies,
+                trace_bodies: config.trace_bodies,
             },
             rx,
         )
@@ -2463,7 +2463,7 @@ impl EventIngestionWorker {
         );
 
         let redact_content = config.redact_content;
-        let tool_call_bodies = config.tool_call_bodies;
+        let trace_bodies = config.trace_bodies;
         let worker = Self {
             rx,
             pool,
@@ -2490,7 +2490,7 @@ impl EventIngestionWorker {
             max_pending_deferrals,
             scheduler_notify,
             redact_content,
-            tool_call_bodies,
+            trace_bodies,
         };
         (sender, shutdown_handle, stats_clone, handle)
     }
@@ -3278,14 +3278,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_call_bodies_switch_is_off_unless_explicitly_enabled() {
-        assert!(!IngestionConfig::default().tool_call_bodies);
-        assert!(!tool_call_bodies_switch(None));
+    fn trace_bodies_switch_is_off_unless_explicitly_enabled() {
+        assert!(!IngestionConfig::default().trace_bodies);
+        assert!(!trace_bodies_switch(None));
         for enabled in ["1", "true", " TRUE "] {
-            assert!(tool_call_bodies_switch(Some(enabled)), "{enabled}");
+            assert!(trace_bodies_switch(Some(enabled)), "{enabled}");
         }
         for disabled in ["", "0", "false", "yes"] {
-            assert!(!tool_call_bodies_switch(Some(disabled)), "{disabled}");
+            assert!(!trace_bodies_switch(Some(disabled)), "{disabled}");
         }
     }
 
@@ -3550,7 +3550,7 @@ mod tests {
             max_pending_deferrals,
             scheduler_notify: Arc::new(tokio::sync::Notify::new()),
             redact_content: true,
-            tool_call_bodies: false,
+            trace_bodies: false,
         }
     }
 
@@ -4291,7 +4291,7 @@ mod tests {
             max_pending_deferrals: 4,
             scheduler_notify: Arc::new(tokio::sync::Notify::new()),
             redact_content: true,
-            tool_call_bodies: false,
+            trace_bodies: false,
         };
 
         let mut oversized = test_event("oversized", "session", "turn");
@@ -5940,7 +5940,7 @@ mod tests {
             max_pending_deferrals: 1,
             scheduler_notify,
             redact_content: true,
-            tool_call_bodies: false,
+            trace_bodies: false,
         };
 
         sender.enqueue(test_event("e1", "s1", "turn"));

@@ -362,8 +362,8 @@ opt-in:
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `ASTRA_TRACE_TOOL_CALL_BODIES` | off | `1` or `true` stores arguments, result and error message. Any other value except `0`/`false`/empty is logged and treated as off. `redact_content` keeps governing only the `content` column. |
-| `ASTRA_TRACE_TOOL_CALL_BODY_RETENTION_DAYS` | 15 | Bodies captured longer ago are cleared, oldest first, by the leader-leased runtime sweeper (hourly, bounded batches). Their status becomes `expired`; the execution facts and the terminal event stay. A value that is not a positive integer is logged and uses the default. |
+| `ASTRA_TRACE_BODIES` | off | `1` or `true` stores arguments, result and error message. Any other value except `0`/`false`/empty is logged and treated as off. `redact_content` keeps governing only the `content` column. |
+| `ASTRA_TRACE_BODY_RETENTION_DAYS` | 15 | Bodies captured longer ago are cleared, oldest first, by the leader-leased runtime sweeper (hourly, bounded batches). Their status becomes `expired`; the execution facts and the terminal event stay. A value that is not a positive integer is logged and uses the default. |
 
 The window is measured on the database clock that stamped `body_captured_at`.
 The terminal rows themselves follow `agent_events`: session hard delete and the
@@ -371,7 +371,9 @@ single-event delete API remove the detail with its event. A QUERY publication
 reads the live rows, so a consumer that needs bodies beyond the window must
 copy them within it.
 
-A trace per Run joins the 1:1 row; no JSON functions are needed:
+A trace per Run joins the 1:1 row; no JSON functions are needed. Include
+`session_id` in the join so MatrixOne reads only that session's details
+through `idx_agent_tool_call_details_owner_session`:
 
 ```sql
 SELECT e.run_id, e.round_index, e.event_type, e.meta_tool_name,
@@ -381,10 +383,21 @@ SELECT e.run_id, e.round_index, e.event_type, e.meta_tool_name,
        e.meta_duration_ms, e.created_at
 FROM agent_events e
 JOIN agent_tool_call_details d
-  ON d.user_id = e.user_id AND d.event_id = e.event_id
+  ON d.user_id = e.user_id AND d.session_id = e.session_id
+ AND d.event_id = e.event_id
 WHERE e.user_id = ? AND e.session_id = ? AND e.run_id = ?
 ORDER BY e.round_index, e.created_at;
 ```
+
+A downstream projection can `LEFT JOIN` the details into its events
+projection or publish the details separately. Measured on MatrixOne
+`nightly-a310f816` with one workspace of 100k events and 30k details, read
+through a QUERY publication: a Run's trace took 8.5 ms with the join and
+11.8 ms with a subscriber-side join of two publications; a workspace-wide
+count over event columns rose from 21 ms to 34 ms with the join, because
+MatrixOne keeps an unused `LEFT JOIN` and reads every detail row; failures
+by stage took 24.5 ms through the join and 6.1 ms from a separate details
+publication.
 
 Failures by stage within completed Runs count each call once:
 
@@ -394,7 +407,8 @@ FROM agent_events e
 JOIN agent_runs r
   ON r.user_id = e.user_id AND r.session_id = e.session_id AND r.run_id = e.run_id
 JOIN agent_tool_call_details d
-  ON d.user_id = e.user_id AND d.event_id = e.event_id
+  ON d.user_id = e.user_id AND d.session_id = e.session_id
+ AND d.event_id = e.event_id
 WHERE e.user_id = ? AND r.status = 'completed' AND d.failure_stage IS NOT NULL
 GROUP BY d.failure_stage;
 ```

@@ -3505,7 +3505,7 @@ impl TurnEventBuffer {
             event,
             user,
             sender.redact_content(),
-            sender.tool_call_bodies(),
+            sender.trace_bodies(),
         ) {
             Ok(terminals) => {
                 for terminal in terminals {
