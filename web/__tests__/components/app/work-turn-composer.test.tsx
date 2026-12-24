@@ -1807,14 +1807,20 @@ test.each(receiptCases)("Work SSE preserves root evidence for $name", async ({ e
   }
 });
 
-test("a damaged replay frame after the receipt cannot confirm Work delivery", async () => {
+test.each([
+  { frame: '{"type":"error","code":"stream_observation_interrupted"', afterReceipt: true },
+  { frame: JSON.stringify({ type: "text_done", full_text: { bad: 1 } }), afterReceipt: false },
+  { frame: JSON.stringify({ type: "text_delta", content: null }), afterReceipt: false },
+  { frame: JSON.stringify({ type: "warning", message: [] }), afterReceipt: false },
+])("a damaged replay frame cannot confirm Work delivery: $frame", async ({ frame, afterReceipt }) => {
   streamHarness.real = true;
   const payload = [
     JSON.stringify({ type: "work_turn_started", schema_version: 2, work_id: "work-1",
       branch_id: "branch-1", run_id: "root", requires_turn_complete: false }),
     JSON.stringify({ type: "text_delta", content: "partial" }),
+    ...(!afterReceipt ? [frame] : []),
     JSON.stringify({ type: "run_finished", run_id: "root", owner_generation: 4, status: "completed" }),
-    '{"type":"error","code":"stream_observation_interrupted"',
+    ...(afterReceipt ? [frame] : []),
     "[DONE]",
   ].map(frame => "data: " + frame + "\n\n").join("");
   const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
@@ -1825,7 +1831,9 @@ test("a damaged replay frame after the receipt cannot confirm Work delivery", as
     const draft = screen.getByRole("textbox", { name: "Guide this Work" });
     fireEvent.change(draft, { target: { value: "Continue" } });
     fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("response delivery is unconfirmed");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      afterReceipt ? "response delivery is unconfirmed" : "invalid Work event",
+    );
     expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
     expect(draft).toBeDisabled();
     expect(refresh).not.toHaveBeenCalled();

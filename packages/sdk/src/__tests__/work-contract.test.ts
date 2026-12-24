@@ -2586,6 +2586,29 @@ test("public Work continuation accepts the canonical projector fixture without l
   }
 });
 
+test("a Work consumer exception does not turn a valid stream into a protocol error", async () => {
+  const start = { type: "work_turn_started", schema_version: 2, work_id: "work-1",
+    branch_id: "branch-1", run_id: "root", requires_turn_complete: false };
+  const events = [start, { type: "text_delta", content: "draft" },
+    { type: "text_done", full_text: "final" }, { type: "run_finished", run_id: "root", status: "completed" }];
+  globalThis.fetch = vi.fn().mockResolvedValue(streamResponse(events, true));
+  const received: unknown[] = [];
+  const stream = new AstraClient({ baseUrl: "https://example.test" }).continueWorkBranch(
+    "work-1", "branch-1", { requestId: "request-1", attachmentId: "attachment-1", message: "Continue" },
+    {
+      onEvent(event) {
+        received.push(event);
+        if (event.type === "text_delta") throw new Error("consumer failed");
+      },
+      onDone: () => received.push("[DONE]"),
+    });
+  try {
+    await vi.waitFor(() => expect(received).toEqual([...events, "[DONE]"]));
+  } finally {
+    stream.close();
+  }
+});
+
 test("public Work continuation stops on a second admission in the same SSE chunk", async () => {
   const start = { type: "work_turn_started", schema_version: 2, work_id: "work-1",
     branch_id: "branch-1", run_id: "root", requires_turn_complete: true };

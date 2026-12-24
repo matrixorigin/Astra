@@ -1909,11 +1909,9 @@ export class AstraClient {
         [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR,
       }),
       onEvent: (event) => {
+        let decoded: WorkTurnStreamEvent | undefined;
         try {
-          const decoded = decode(event);
-          if (!decoded) return;
-          if (isWorkTurnEventType(decoded, "work_turn_started")) runId = decoded.run_id;
-          callbacks.onEvent(decoded);
+          decoded = decode(event);
         } catch {
           client.close();
           callbacks.onEvent({
@@ -1922,7 +1920,11 @@ export class AstraClient {
             message: "Work stream protocol validation failed",
             retryable: false,
           });
+          return;
         }
+        if (!decoded) return;
+        if (isWorkTurnEventType(decoded, "work_turn_started")) runId = decoded.run_id;
+        callbacks.onEvent(decoded);
       },
       onDone: callbacks.onDone,
       onStateChange: state => {

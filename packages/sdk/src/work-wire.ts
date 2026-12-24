@@ -2831,6 +2831,13 @@ export function decodeWorkTurnStreamEventV2(
   if (type === "session_info") {
     throw new TypeError("work_turn_event exposes an internal session event");
   }
+  // These fields go straight to text renderers. Empty strings are valid.
+  const event = value as WireObject;
+  if ((type === "text_delta" && typeof event.content !== "string") ||
+      (type === "text_done" && typeof event.full_text !== "string") ||
+      (type === "warning" && typeof event.message !== "string")) {
+    throw new TypeError(`Invalid Work ${type} text`);
+  }
   return value as WorkTurnStreamEvent;
 }
 
@@ -2853,7 +2860,7 @@ export function createWorkTurnDecoder(expected: { workId: string; branchId: stri
     } else if (type === "text_delta" || type === "text_done" || type === "turn_complete") {
       if (run_id !== undefined && run_id !== root) return undefined;
       if (type === "text_delta" && textDone) return undefined;
-      if (type === "text_done" && typeof (event as WireObject).full_text === "string") textDone = true;
+      if (type === "text_done") textDone = true;
     }
     return event;
   };
