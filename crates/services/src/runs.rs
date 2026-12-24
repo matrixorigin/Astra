@@ -39485,6 +39485,131 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
+    async fn database_quiet_terminal_claim_rejects_a_tail_that_a_control_advanced() {
+        let (store, pool) = setup_database_run_state_store_it().await;
+        let suffix = Uuid::new_v4();
+        let user = format!("terminal-user-{suffix}");
+        let session = format!("terminal-session-{suffix}");
+        let run_id = format!("terminal-run-{suffix}");
+        insert_active_database_session_fixture(&pool, &user, &session).await;
+        let mut participant =
+            RunInputOpeningFixture::new(pool.clone(), &user, &session, &run_id, "input".into());
+        let mut run = durable_run_record(&run_id);
+        run.user_id = user.clone();
+        run.session_id = session.clone();
+        run.events = vec![json!({"event_type":"run_started", "data":{}})];
+        participant.capture_input(&mut run);
+        assert!(matches!(
+            store
+                .insert_run_with_participant(run, true, Some(&session), &mut participant)
+                .await
+                .unwrap(),
+            DurableRunStartClaim::Started { .. }
+        ));
+        let opened = store.load_run(&user, &run_id).await.unwrap().unwrap();
+        let receipt = CanonicalRunTerminalReceipt {
+            context_compaction: None,
+            schema_version: 1,
+            user_id: user.clone(),
+            session_id: session.clone(),
+            run_id: run_id.clone(),
+            generation: opened.run_generation,
+            opening_hash: opened.opening_hash.clone().unwrap(),
+            context_admission_hash: opened.context_admission_hash.clone(),
+            outcome: CanonicalTerminalOutcome::Failed,
+            error_hash: None,
+            error_code: Some("business_failure".into()),
+            error_kind: Some(astra_core::ErrorKind::Unknown),
+            error_metadata: None,
+            interruption: None,
+            context: CanonicalTerminalContext::Unchanged,
+            transcript: CanonicalTerminalTranscript {
+                item_count: 0,
+                digest: format!("{:x}", Sha256::digest([])),
+                assistant_source_event_id: None,
+            },
+            usage: None,
+            llm_rounds: None,
+            last_request_context: None,
+            tool_failure_samples: Vec::new(),
+            tool_ledger: None,
+        };
+        let request = CanonicalRunTerminalRequest {
+            user_id: &user,
+            run_id: &run_id,
+            expected_session_id: &session,
+            expected_statuses: &[STATUS_RUNNING],
+            expected_owner_generation: opened.run_generation,
+            status: STATUS_FAILED,
+            waiting_for: None,
+            error_message: None,
+            error_code: Some("business_failure"),
+            error_kind: Some(astra_core::ErrorKind::Unknown),
+            error_metadata: None,
+            interruption: None,
+            cancellation_origin: None,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            tool_calls: 0,
+        };
+        // Observe the quiet tail, then let a control commit before the claim.
+        let mut tx = pool.get().begin().await.unwrap();
+        let observed = store
+            .quiet_terminal_tail_tx(&mut tx, &user, &run_id)
+            .await
+            .unwrap()
+            .expect("a quiet root Run has a tail");
+        tx.rollback().await.unwrap();
+        store
+            .append_events_batch_for_user(
+                &user,
+                &session,
+                &run_id,
+                &[user_intent_event("steering")],
+            )
+            .await
+            .unwrap();
+        let mut tx = pool.get().begin().await.unwrap();
+        crate::storage::admit_session_execution_write(&mut tx, &session, &user)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .claim_quiet_terminal_at_tail_for_test(&mut tx, request, &receipt, observed)
+                .await
+                .unwrap()
+                .is_none(),
+            "a stale quiet tail must not settle the Run"
+        );
+        assert!(
+            store
+                .quiet_terminal_tail_tx(&mut tx, &user, &run_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "a fresh quiet read sees the control"
+        );
+        // The control is still handled by the locked owner, in this transaction.
+        let CanonicalTerminalClaim::Claimed {
+            control_events: controls,
+            ..
+        } = store
+            .claim_canonical_terminal_with_controls_in_transaction(&mut tx, request, &receipt)
+            .await
+            .unwrap()
+        else {
+            panic!("the locked owner must settle the Run and return the control");
+        };
+        assert_eq!(controls.len(), 1);
+        assert_eq!(controls[0]["event_type"], "user_intent_returned");
+        tx.commit().await.unwrap();
+        let settled = store.load_run(&user, &run_id).await.unwrap().unwrap();
+        assert_eq!(settled.status, STATUS_FAILED);
+        cleanup_database_run_fixture(&pool, &user, &run_id).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MatrixOne DB: run with ASTRA_TEST_DB_IT=1"]
     async fn database_canonical_terminal_claim_allocates_from_real_tail_and_fences_controls() {
         let (store, pool) = setup_database_run_state_store_it().await;
         let suffix = Uuid::new_v4();

@@ -538,6 +538,18 @@ struct TerminalControlRow {
     payload: serde_json::Value,
 }
 
+/// How a terminal claim proves that no interaction control raced it.
+#[derive(Clone, Copy)]
+enum TerminalClaimGuard<'a> {
+    /// The locked control owner already holds the Run row and its tail.
+    Locked(&'a DurableRunRecord),
+    /// Read the tail and control history in this transaction.
+    Quiet,
+    /// A tail observed earlier, used to exercise a control appended after it.
+    #[cfg(test)]
+    QuietAt(i64),
+}
+
 impl DatabaseRunStateStore {
     /// Quiet terminal claim under the caller's canonical Session fence. Real
     /// control history requires the existing locked control owner; unrelated
@@ -548,8 +560,27 @@ impl DatabaseRunStateStore {
         request: CanonicalRunTerminalRequest<'_>,
         receipt: &CanonicalRunTerminalReceipt,
     ) -> Result<Option<RunMutationAdmission>, String> {
-        self.claim_canonical_terminal_tx(tx, request, receipt, None, &[])
+        self.claim_canonical_terminal_tx(tx, request, receipt, TerminalClaimGuard::Quiet, &[])
             .await
+    }
+
+    /// Settle the quiet path from a tail observed before a concurrent append.
+    #[cfg(test)]
+    pub(super) async fn claim_quiet_terminal_at_tail_for_test(
+        &self,
+        tx: &mut Transaction<'_, MySql>,
+        request: CanonicalRunTerminalRequest<'_>,
+        receipt: &CanonicalRunTerminalReceipt,
+        tail: i64,
+    ) -> Result<Option<RunMutationAdmission>, String> {
+        self.claim_canonical_terminal_tx(
+            tx,
+            request,
+            receipt,
+            TerminalClaimGuard::QuietAt(tail),
+            &[],
+        )
+        .await
     }
 
     /// Genuine controls use the existing locked disposition planners. Quiet
@@ -664,7 +695,13 @@ impl DatabaseRunStateStore {
             })
             .collect::<Result<Vec<_>, String>>()?;
         let Some(admission) = self
-            .claim_canonical_terminal_tx(tx, request, receipt, Some(run), &rows)
+            .claim_canonical_terminal_tx(
+                tx,
+                request,
+                receipt,
+                TerminalClaimGuard::Locked(run),
+                &rows,
+            )
             .await?
         else {
             return Ok(CanonicalTerminalClaim::Conflict);
@@ -685,7 +722,7 @@ impl DatabaseRunStateStore {
 
     /// The tail that a quiet root Run may settle from, or `None` when the Run
     /// is not a quiet root Run or has interaction control history.
-    async fn quiet_terminal_tail_tx(
+    pub(super) async fn quiet_terminal_tail_tx(
         &self,
         tx: &mut Transaction<'_, MySql>,
         user_id: &str,
@@ -726,7 +763,7 @@ impl DatabaseRunStateStore {
         tx: &mut Transaction<'_, MySql>,
         request: CanonicalRunTerminalRequest<'_>,
         receipt: &CanonicalRunTerminalReceipt,
-        locked: Option<&DurableRunRecord>,
+        guard: TerminalClaimGuard<'_>,
         controls: &[RunEventInsertRow],
     ) -> Result<Option<RunMutationAdmission>, String> {
         receipt.validate()?;
@@ -801,15 +838,17 @@ impl DatabaseRunStateStore {
         // advances `last_event_idx` in its transaction, so pinning the tail read
         // here makes a concurrent control match no row; the caller then uses
         // the locked control path.
-        let quiet_tail = match locked {
-            Some(_) => None,
-            None => match self
+        let quiet_tail = match guard {
+            TerminalClaimGuard::Locked(_) => None,
+            TerminalClaimGuard::Quiet => match self
                 .quiet_terminal_tail_tx(tx, request.user_id, request.run_id)
                 .await?
             {
                 Some(tail) => Some(tail),
                 None => return Ok(None),
             },
+            #[cfg(test)]
+            TerminalClaimGuard::QuietAt(tail) => Some(tail),
         };
         let prompt =
             i64::try_from(request.prompt_tokens).map_err(|_| "prompt usage exceeds BIGINT")?;
@@ -837,7 +876,7 @@ impl DatabaseRunStateStore {
             states.push_bind(*status);
         }
         states.push_unseparated(")");
-        if locked.is_none() {
+        if !matches!(guard, TerminalClaimGuard::Locked(_)) {
             if matches!(
                 receipt.outcome,
                 CanonicalTerminalOutcome::Cancelled {
@@ -862,7 +901,7 @@ impl DatabaseRunStateStore {
                 update.push(" AND context_admission_hash IS NULL");
             }
         }
-        if let Some(run) = locked {
+        if let TerminalClaimGuard::Locked(run) = guard {
             update
                 .push(" AND last_event_idx = ")
                 .push_bind(run.last_event_idx);
