@@ -45442,6 +45442,7 @@ mod tests {
             let actor_ledger = ledger.clone();
             let actor_sink = sink.clone();
             let actor_ids = read_ids.clone();
+            let pause = Duration::from_millis(10);
             let actor = tokio::spawn(async move {
                 tokio::time::timeout(Duration::from_secs(10), async {
                     if let Some(allowed) = write_approval {
@@ -45450,6 +45451,7 @@ mod tests {
                             if approval { break; }
                             tokio::task::yield_now().await;
                         }
+                        tokio::time::sleep(pause).await;
                         let mut decision = approval_allow_entry("s-parallel", "w");
                         if !allowed { decision["body"]["decision"] = json!("deny"); decision["body"]["reason"] = json!("policy"); }
                         actor_ledger.lock().await.insert(test_approval_key("u-parallel", "s-parallel", "w"), decision);
@@ -45472,6 +45474,8 @@ mod tests {
                         if all_dispatched { break; }
                         tokio::task::yield_now().await;
                     }
+                    // Hold all concurrent reads together for one shared interval.
+                    tokio::time::sleep(pause).await;
                     for id in actor_ids.iter().skip(1).rev() {
                         actor_ledger.lock().await.insert(tool_callback_key("u-parallel", "s-parallel", id), json!({"body":{"request_id":id,"status":"ok","output":format!("file-{id}")}}));
                         tokio::task::yield_now().await;
@@ -45493,13 +45497,31 @@ mod tests {
                 }).await.expect("all requests dispatched before callbacks");
             });
             let context = test_edge_action_context("u-parallel", "test-run").await;
+            let started = Instant::now();
             let outcome = tokio::time::timeout(
                 Duration::from_secs(10),
                 host.deliver_edge_tools_via_ledger("test-run", "test-chain", &calls, &context),
             )
             .await
             .expect("mixed read batch settles");
+            let elapsed = started.elapsed();
             actor.await.expect("callback actor");
+            let timing = outcome.edge_timing.as_ref().expect("measured delivery");
+            let approval = if write_approval.is_some() {
+                pause
+            } else {
+                Duration::ZERO
+            };
+            assert!(timing.receipt_drain >= pause, "{timing:?}");
+            assert!(
+                timing.receipt_drain
+                    + timing.request_commit
+                    + timing.projection
+                    + timing.dispatch_admission
+                    + approval
+                    <= elapsed,
+                "{timing:?} elapsed={elapsed:?}"
+            );
             assert_eq!(outcome.control, AdmittedToolCallControl::Continue);
             assert_eq!(
                 outcome

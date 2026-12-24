@@ -333,14 +333,90 @@ pub(crate) async fn post_tool_result_handler(
         .execution
         .run_lifecycle_service
         .get_tool_callback_run_target(&identity, &body.edge_agent_id)
-        .await?;
-    let lookup_ms = lookup_started.elapsed().as_millis() as u64;
-    if target.session_id != body.session_id {
-        return Err(error_response(
-            StatusCode::NOT_FOUND,
-            "Tool result request not found in this session",
-        ));
+        .await;
+    let target_lookup_ms = lookup_started.elapsed().as_millis() as u64;
+    let target = target
+        .and_then(|target| {
+            if target.session_id == body.session_id {
+                Ok(target)
+            } else {
+                Err(error_response(
+                    StatusCode::NOT_FOUND,
+                    "Tool result request not found in this session",
+                ))
+            }
+        })
+        .inspect_err(|(status, Json(error))| {
+            tracing::warn!(
+                target: "astra_runtime::edge_callback",
+                request_id = %trace.log_id(),
+                target_lookup_ms,
+                http_status = status.as_u16(),
+                error_code = error.error_code.as_deref(),
+                "edge tool result target lookup failed"
+            );
+        })?;
+
+    let mut dispatch_delivery_ms = None;
+    let result = deliver_tool_result(
+        &state,
+        &mut body,
+        identity,
+        &target.status,
+        &mut dispatch_delivery_ms,
+    )
+    .await;
+    // A client can report elapsed time even for a preflight refusal.
+    // Keep the producer's explicit fact separate from that duration.
+    let execution_fact = body
+        .tool_result_fields
+        .as_ref()
+        .and_then(|fields| fields.get("execution_fact"))
+        .and_then(Value::as_str)
+        .filter(|fact| matches!(*fact, "executed" | "not_executed" | "unknown"));
+    match &result {
+        Ok(Json(receipt)) => tracing::info!(
+            target: "astra_runtime::edge_callback",
+            request_id = %trace.log_id(),
+            user_id = %user.user_id,
+            edge_id = %safe_edge_id,
+            callback_request_id = %body.request_id,
+            kind = "tool_result",
+            run_id = %body.run_id,
+            client_reported_ms = body.duration_ms,
+            tool_status = %body.status,
+            execution_fact,
+            target_lookup_ms,
+            dispatch_delivery_ms,
+            delivery_route = receipt["delivery_route"].as_str(),
+            "edge tool result callback recorded"
+        ),
+        Err((status, Json(error))) => tracing::warn!(
+            target: "astra_runtime::edge_callback",
+            request_id = %trace.log_id(),
+            user_id = %user.user_id,
+            callback_request_id = %body.request_id,
+            run_id = %body.run_id,
+            client_reported_ms = body.duration_ms,
+            tool_status = %body.status,
+            execution_fact,
+            target_lookup_ms,
+            dispatch_delivery_ms,
+            http_status = status.as_u16(),
+            error_code = error.error_code.as_deref(),
+            "edge tool result callback failed"
+        ),
     }
+    result
+}
+
+async fn deliver_tool_result(
+    state: &AppState,
+    body: &mut astra_thin_client::ToolResultRequest,
+    identity: astra_services::multi_agent::EdgeDispatchIdentity,
+    run_status: &str,
+    dispatch_delivery_ms: &mut Option<u64>,
+) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
     // The HTTP callback is itself a persistence boundary. Do not put the
     // caller's raw output into the process ledger or cross-pod dispatch before
     // the later model/journal sanitizer gets a chance to run. Edge-owned
@@ -374,12 +450,12 @@ pub(crate) async fn post_tool_result_handler(
     let key = tool_callback_key(&identity);
     let mut ledger_value = serde_json::json!({
         "kind": "tool_result",
-        "user_id": user.user_id,
+        "user_id": identity.user_id,
         "session_id": body.session_id.as_str(),
         "run_id": body.run_id.as_str(),
         "turn_chain_id": body.turn_chain_id.as_str(),
     });
-    ledger_value["body"] = serde_json::to_value(&body).map_err(|e| {
+    ledger_value["body"] = serde_json::to_value(&*body).map_err(|e| {
         error_response(
             StatusCode::BAD_REQUEST,
             format!("failed to serialize tool_result body for ledger: {e}"),
@@ -407,77 +483,90 @@ pub(crate) async fn post_tool_result_handler(
         }
         None => {}
     }
-    if astra_services::runs::durable_run_status_is_terminal(&target.status) {
-        let dispatch = &state.execution.edge_dispatch_service;
-        let serialized = serde_json::to_string(&body).map_err(|error| {
-            error_response(
-                StatusCode::BAD_REQUEST,
-                format!("invalid tool result: {error}"),
-            )
-        })?;
-        let accepted = match dispatch
+    let terminal = astra_services::runs::durable_run_status_is_terminal(run_status);
+    let dispatch = &state.execution.edge_dispatch_service;
+    let serialized = serde_json::to_string(body).map_err(|error| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            format!("invalid tool result: {error}"),
+        )
+    })?;
+    let delivery_started = std::time::Instant::now();
+    let delivery = if terminal {
+        dispatch
             .deliver_terminal_result(&identity, &body.edge_agent_id, &serialized)
             .await
+    } else {
+        dispatch
+            .deliver_result(&identity, &body.edge_agent_id, &serialized)
+            .await
+    };
+    *dispatch_delivery_ms = Some(delivery_started.elapsed().as_millis() as u64);
+    let dispatch_delivered = match delivery {
+        Ok(accepted) => accepted,
+        Err(astra_services::multi_agent::EdgeDispatchDeliveryError::Unconfigured)
+            if terminal && body.status == "cancelled" =>
         {
-            Ok(accepted) => accepted,
-            Err(astra_services::multi_agent::EdgeDispatchDeliveryError::Unconfigured)
-                if body.status == "cancelled" =>
-            {
-                let _ledger = state.edge_callback_ledger.lock().await;
-                let acknowledged =
-                    match ledger_replay_status(&state.edge_callback_ledger, &key, &ledger_value) {
-                        Some(true) => true,
-                        Some(false) => {
-                            return Err(ledger_insert_error_response(
-                                &key,
-                                LedgerInsertError::DuplicateKey,
-                            ));
-                        }
-                        None => {
-                            let accepted = take_cancelled_callback_ack_expectation(
+            let _ledger = state.edge_callback_ledger.lock().await;
+            let acknowledged =
+                match ledger_replay_status(&state.edge_callback_ledger, &key, &ledger_value) {
+                    Some(true) => true,
+                    Some(false) => {
+                        return Err(ledger_insert_error_response(
+                            &key,
+                            LedgerInsertError::DuplicateKey,
+                        ));
+                    }
+                    None => {
+                        let accepted = take_cancelled_callback_ack_expectation(
+                            &state.edge_callback_ledger,
+                            &key,
+                            &body.edge_agent_id,
+                        );
+                        if accepted {
+                            remember_acknowledged_ledger_entry(
                                 &state.edge_callback_ledger,
                                 &key,
-                                &body.edge_agent_id,
+                                &ledger_value,
                             );
-                            if accepted {
-                                remember_acknowledged_ledger_entry(
-                                    &state.edge_callback_ledger,
-                                    &key,
-                                    &ledger_value,
-                                );
-                            }
-                            accepted
                         }
-                    };
-                if acknowledged {
-                    return Ok(Json(serde_json::json!({
-                        "ok": true,
-                        "request_id": body.request_id,
-                        "ledger_enqueued": false,
-                        "dispatch_delivered": false,
-                        "delivery_route": "terminal_local_cancelled",
-                        "terminal_status": target.status,
-                    })));
-                }
-                return Err(error_response(
-                    StatusCode::CONFLICT,
-                    "No matching cancellation acknowledgement can accept this result",
-                ));
+                        accepted
+                    }
+                };
+            if acknowledged {
+                return Ok(Json(serde_json::json!({
+                    "ok": true,
+                    "request_id": body.request_id,
+                    "ledger_enqueued": false,
+                    "dispatch_delivered": false,
+                    "delivery_route": "terminal_local_cancelled",
+                    "terminal_status": run_status,
+                })));
             }
-            Err(astra_services::multi_agent::EdgeDispatchDeliveryError::PayloadConflict) => {
-                return Err(ledger_insert_error_response(
-                    &key,
-                    LedgerInsertError::DuplicateKey,
-                ));
-            }
-            Err(error) => {
-                return Err(dispatch_delivery_failure_response(
-                    &error,
-                    "Cannot retain the late tool result",
-                ));
-            }
-        };
-        if !accepted {
+            return Err(error_response(
+                StatusCode::CONFLICT,
+                "No matching cancellation acknowledgement can accept this result",
+            ));
+        }
+        Err(astra_services::multi_agent::EdgeDispatchDeliveryError::PayloadConflict) => {
+            return Err(ledger_insert_error_response(
+                &key,
+                LedgerInsertError::DuplicateKey,
+            ));
+        }
+        Err(error) => {
+            return Err(dispatch_delivery_failure_response(
+                &error,
+                if terminal {
+                    "Cannot retain the late tool result"
+                } else {
+                    "Cannot retain the tool result; retry the callback"
+                },
+            ));
+        }
+    };
+    if terminal {
+        if !dispatch_delivered {
             return Err(error_response(
                 StatusCode::CONFLICT,
                 "No matching unsettled tool dispatch can accept this result",
@@ -487,55 +576,14 @@ pub(crate) async fn post_tool_result_handler(
             "ok": true,
             "request_id": body.request_id,
             "ledger_enqueued": false,
-            "dispatch_delivered": accepted,
+            "dispatch_delivered": dispatch_delivered,
             "delivery_route": "terminal_dispatch",
-            "terminal_status": target.status,
+            "terminal_status": run_status,
         })));
     }
-    // Cross-pod: also call deliver_result so other pods' turn bridges
-    // waiting on wait_result() can see this result.
-    let dispatch_svc = &state.execution.edge_dispatch_service;
-    let result_json = serde_json::to_string(&body).map_err(|e| {
-        error_response(
-            StatusCode::BAD_REQUEST,
-            format!("failed to serialize tool_result for cross-pod delivery: {e}"),
-        )
-    })?;
-    let edge_agent_id = body.edge_agent_id.as_str();
-    let delivery_started = std::time::Instant::now();
-    let dispatch_delivered = match dispatch_svc
-        .deliver_result(&identity, edge_agent_id, &result_json)
-        .await
-    {
-        Ok(true) => true,
-        Ok(false) => false,
-        Err(astra_services::multi_agent::EdgeDispatchDeliveryError::PayloadConflict) => {
-            return Err(ledger_insert_error_response(
-                &key,
-                LedgerInsertError::DuplicateKey,
-            ));
-        }
-        Err(e) => {
-            tracing::warn!(
-                target: "astra_runtime::edge_callback",
-                trace_request_id = %trace.log_id(),
-                user_id = %user.user_id,
-                request_id = %body.request_id,
-                edge_agent_id = %edge_agent_id,
-                error = %e,
-                "Edge: failed to cross-pod deliver tool result"
-            );
-            return Err(dispatch_delivery_failure_response(
-                &e,
-                "Cannot retain the tool result; retry the callback",
-            ));
-        }
-    };
-
-    let delivery_ms = delivery_started.elapsed().as_millis() as u64;
     if dispatch_delivered {
         let reference =
-            crate::server::tool_execution_service::edge_completion_reference(&identity, &body)
+            crate::server::tool_execution_service::edge_completion_reference(&identity, body)
                 .map_err(|error| error_response(StatusCode::INTERNAL_SERVER_ERROR, error))?;
         ledger_value["execution_completion"] =
             serde_json::to_value(reference).map_err(|error| {
@@ -616,52 +664,18 @@ pub(crate) async fn post_tool_result_handler(
     };
 
     if ledger_capacity_exceeded && !dispatch_delivered && !local_cancelled_callback_ack {
-        tracing::warn!(
-            target: "astra_runtime::edge_callback",
-            user_id = %user.user_id,
-            session_id = %body.session_id,
-            run_id = %body.run_id,
-            turn_chain_id = %body.turn_chain_id,
-            request_id = %body.request_id,
-            edge_agent_id = %edge_agent_id,
-            "Edge: tool result could not be delivered through same-pod ledger or durable dispatch"
-        );
         return Err(ledger_insert_error_response(
             &key,
             LedgerInsertError::CapacityExceeded,
         ));
     }
     if !local_callback_accepted && !dispatch_delivered && !local_cancelled_callback_ack {
-        tracing::warn!(
-            target: "astra_runtime::edge_callback",
-            user_id = %user.user_id,
-            session_id = %body.session_id,
-            run_id = %body.run_id,
-            turn_chain_id = %body.turn_chain_id,
-            request_id = %body.request_id,
-            edge_agent_id = %edge_agent_id,
-            "Edge: rejected tool result without a matching local waiter or durable dispatch"
-        );
         return Err(error_response(
             StatusCode::NOT_FOUND,
             "Tool result request not found or no longer awaiting a result",
         ));
     }
 
-    tracing::info!(
-        target: "astra_runtime::edge_callback",
-        request_id = %trace.log_id(),
-        user_id = %user.user_id,
-        edge_id = %safe_edge_id,
-        callback_request_id = %body.request_id,
-        kind = "tool_result",
-        run_id = %body.run_id,
-        executor_ms = body.duration_ms,
-        target_lookup_ms = lookup_ms,
-        dispatch_delivery_ms = delivery_ms,
-        delivery_route,
-        "edge tool result callback recorded"
-    );
     Ok(Json(serde_json::json!({
         "ok": true,
         "request_id": body.request_id,
@@ -4005,6 +4019,17 @@ mod edge_callback_insert_tests {
         assert!(lifecycle.resolved.lock().unwrap().is_empty());
     }
 
+    fn capture_callback_logs() -> (tempfile::NamedTempFile, tracing::subscriber::DefaultGuard) {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let writer = file.reopen().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.try_clone().unwrap())
+            .finish();
+        (file, tracing::subscriber::set_default(subscriber))
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn tool_result_handler_uses_dispatch_when_local_ledger_is_full() {
         for rejected in [false, true] {
@@ -4034,6 +4059,7 @@ mod edge_callback_insert_tests {
                 }
             }
 
+            let (log, _guard) = capture_callback_logs();
             let response = post_tool_result_handler(
                 Extension(RequestTrace {
                     request_id: "trace-tool-dispatch".into(),
@@ -4065,6 +4091,13 @@ mod edge_callback_insert_tests {
             assert_eq!(response.0["ledger_enqueued"], false);
             assert_eq!(response.0["dispatch_delivered"], true);
             assert_eq!(response.0["delivery_route"], "durable_dispatch");
+
+            let logs = std::fs::read_to_string(log.path()).unwrap();
+            assert!(logs.contains("client_reported_ms=12"), "{logs}");
+            assert!(!logs.contains("executor_ms="));
+            assert_eq!(logs.contains("not_executed"), rejected);
+            assert!(logs.contains("durable_dispatch"));
+            assert!(!logs.contains("tool output"));
 
             let ledger = state.edge_callback_ledger.lock().await;
             assert_eq!(ledger.len(), LEDGER_MAX_ENTRIES);
@@ -4918,6 +4951,7 @@ mod edge_callback_insert_tests {
                     tool_result_fields: None,
                 },
             );
+            let (log, _guard) = capture_callback_logs();
             let error = post_tool_result_handler(
                 Extension(RequestTrace {
                     request_id: "trace-durable".into(),
@@ -4928,6 +4962,11 @@ mod edge_callback_insert_tests {
             )
             .await
             .expect_err("an uncertain or conflicting durable receipt cannot release a waiter");
+            let logs = std::fs::read_to_string(log.path()).unwrap();
+            assert!(logs.contains("target_lookup_ms="), "{logs}");
+            assert!(logs.contains("dispatch_delivery_ms="), "{logs}");
+            assert!(logs.contains(&format!("http_status={}", status.as_u16())));
+            assert!(!logs.contains("lost acknowledgement"));
             assert_eq!(error.0, status);
             assert_eq!(error.1.0.error_code.as_deref(), code);
             assert!(state.edge_callback_ledger.lock().await.is_empty());
@@ -5042,6 +5081,7 @@ mod edge_callback_insert_tests {
         .await;
         assert!(consumed.is_some());
 
+        let (log, _guard) = capture_callback_logs();
         let replay = post_tool_result_handler(
             Extension(RequestTrace {
                 request_id: "trace-edge-a-replay".into(),
@@ -5052,6 +5092,9 @@ mod edge_callback_insert_tests {
         )
         .await
         .expect("the selected executor's exact retry must remain idempotent");
+        let logs = std::fs::read_to_string(log.path()).unwrap();
+        assert!(logs.contains("idempotent_replay"), "{logs}");
+        assert!(!logs.contains("dispatch_delivery_ms="));
         assert_eq!(replay.0["delivery_route"], "idempotent_replay");
         assert!(state.edge_callback_ledger.lock().await.is_empty());
         let divergent = post_tool_result_handler(
@@ -5313,6 +5356,7 @@ mod edge_callback_insert_tests {
             .with_auth_service(Arc::new(StaticAuthService))
             .with_run_lifecycle_service(lifecycle);
 
+        let (log, _guard) = capture_callback_logs();
         let error = post_tool_result_handler(
             Extension(RequestTrace {
                 request_id: "trace-cross-session-tool-result".into(),
@@ -5336,6 +5380,10 @@ mod edge_callback_insert_tests {
         .await
         .expect_err("a run cannot receive a tool result through another session identity");
 
+        let logs = std::fs::read_to_string(log.path()).unwrap();
+        assert!(logs.contains("target_lookup_ms="), "{logs}");
+        assert!(!logs.contains("dispatch_delivery_ms="));
+        assert!(!logs.contains("req-forged"));
         assert_eq!(error.0, StatusCode::NOT_FOUND);
         assert!(state.edge_callback_ledger.lock().await.is_empty());
     }

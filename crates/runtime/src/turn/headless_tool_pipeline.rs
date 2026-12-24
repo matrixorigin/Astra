@@ -7126,36 +7126,6 @@ mod tests {
     }
 
     #[test]
-    fn mixed_batch_does_not_warn_before_runtime_route_selection() {
-        use tracing_subscriber::prelude::*;
-        let subscriber = tracing_subscriber::registry().with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(|| -> std::io::Sink {
-                    panic!("unexpected binding warning during matching");
-                })
-                .with_filter(tracing_subscriber::filter::filter_fn(|meta| {
-                    meta.target() == "astra_runtime::headless_tool_match"
-                        && *meta.level() == tracing::Level::WARN
-                })),
-        );
-        let _guard = tracing::subscriber::set_default(subscriber);
-        let harness = PipelineHarness::new();
-        assert!(!harness.edge_tool_round.is_empty());
-        let mut consumed = vec![false; harness.edge_tool_round.len()];
-        let (_, outcome) = resolve_headless_tool_execution(
-            HeadlessResolvedToolSlot {
-                id: "other".into(),
-                name: "agent".into(),
-                args: json!({"action":"wait"}),
-            },
-            &harness.edge_tool_round,
-            &mut consumed,
-        );
-        assert!(outcome.is_absent());
-        assert!(!consumed.contains(&true));
-    }
-
-    #[test]
     fn edge_timing_uses_only_the_executor_observation() {
         let mut harness = PipelineHarness::new();
         let mut pipeline = harness.pipeline();
@@ -8788,6 +8758,33 @@ mod tests {
         for (tool_name, args) in cases {
             let mut harness = PipelineHarness::new();
             harness.tool_calls.clear();
+            // A sibling receipt does not establish a binding error. Only the
+            // policy decision after matching may classify this stale call.
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let writer = log.reopen().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_writer(move || writer.try_clone().unwrap())
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let mut consumed = vec![false; harness.edge_tool_round.len()];
+            let (_, outcome) = resolve_headless_tool_execution(
+                HeadlessResolvedToolSlot {
+                    id: "other".into(),
+                    name: tool_name.into(),
+                    args: args.clone(),
+                },
+                &harness.edge_tool_round,
+                &mut consumed,
+            );
+            assert!(outcome.is_absent());
+            assert!(!consumed.contains(&true));
+            assert!(
+                !std::fs::read_to_string(log.path())
+                    .unwrap()
+                    .contains("astra_runtime::headless_tool_match")
+            );
             harness.edge_tool_round.clear();
             // Simulate stale resume or cached tool-surface state that
             // incorrectly carried an executor-gated tool into the validator
@@ -8808,6 +8805,13 @@ mod tests {
                 pipeline.validate_slot(0),
                 HeadlessPipelineStage::ShortCircuit
             ));
+            let logs = std::fs::read_to_string(log.path()).unwrap();
+            assert_eq!(
+                logs.matches("astra_runtime::headless_tool_match").count(),
+                1,
+                "{logs}"
+            );
+            assert!(logs.contains("runtime_binding_unavailable"));
             let body = pipeline
                 .ctx
                 .tool_results

@@ -488,10 +488,18 @@ operations and do not attribute time to individual SQL queries or clients.
 A zero can mean no work or less than one millisecond. An absent breakdown
 means no measurement.
 
-The normal tool-result callback log includes the run and request IDs,
-client-reported `executor_ms`, server `target_lookup_ms` and
-`dispatch_delivery_ms`, and the delivery route. Callback processing can
-overlap the receipt wait. Do not add these times to the phase total.
+For validated tool-result callbacks, `target_lookup_ms` measures the
+server lookup even when it fails. After a successful lookup the log
+includes the run and callback IDs, `tool_status`, `client_reported_ms`
+and the client's `execution_fact` when supplied. A preflight refusal can
+still have a client duration. Use the execution fact to distinguish it
+from work that started.
+
+`dispatch_delivery_ms` measures the durable delivery attempt, including
+failure and late delivery. An exact replay resolved locally has no such
+measurement. Success records the delivery route. A failure records the
+HTTP status and any structured error code. Callback processing can overlap
+the receipt wait. Do not add these times to the phase total.
 
 The turn journal keeps the opening input and applied guidance separately.
 History, timeline and digest order guidance by event index and deduplicate
