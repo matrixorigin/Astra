@@ -201,6 +201,10 @@ class ExtractSlowSqlTests(unittest.TestCase):
                 "2026-07-03T05:54:01Z",
                 "2026-07-03T07:54:01+02:00",
                 "2026-07-03T05:54:00.999Z",
+                "2026-07-03T05:54:01.123456999Z",
+                "2026-07-03T07:54:01.12345601+02:00",
+                "2026-07-03T05:54:01.123456Z",
+                "2026-07-03T05:54:01.123456010Z",
             ]
             rows = [
                 {
@@ -218,8 +222,9 @@ class ExtractSlowSqlTests(unittest.TestCase):
             report = json.loads(result.stdout)
             self.assertEqual(report["pool_wait_count"], len(times))
             fields = [line.split("\t") for line in (out / "db-pool-waits.tsv").read_text().splitlines()]
-            self.assertEqual([row[5] for row in fields], ["req-4", "req-2", "req-3", "req-0", "req-1"])
-            self.assertEqual([row[0] for row in fields], [times[i] for i in (4, 2, 3, 0, 1)])
+            # Equal instants retain input order even across offsets and precisions.
+            order = [4, 2, 3, 0, 7, 6, 8, 5, 1]
+            self.assertEqual([(row[5], row[0]) for row in fields], [(f"req-{i}", times[i]) for i in order])
 
     def test_parse_timestamp_rejects_invalid_input(self) -> None:
         self.assertIsNone(extractor.parse_timestamp("not-a-time"))

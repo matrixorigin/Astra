@@ -114,6 +114,14 @@ def parse_timestamp(value: str | None) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def pool_wait_order(entry: tuple[datetime, PoolWaitRow]) -> tuple[datetime, int]:
+    # datetime keeps microseconds. Preserve the remaining RFC 3339 digits
+    # without using the original zone or spelling to break equal-time ties.
+    instant, row = entry
+    tail = re.search(r":\d{2}[.,]\d{6}(\d{1,3})", row.timestamp)
+    return instant, int(tail[1].ljust(3, "0")) if tail else 0
+
+
 def normalize_sql(statement: str) -> str:
     return re.sub(r"[\n\t ]+", " ", statement).strip()
 
@@ -230,7 +238,7 @@ def build_report(
                 ),
             ))
     slow_rows.sort(key=lambda row: row.elapsed_secs, reverse=True)
-    pool_rows.sort(key=lambda row: row[0])
+    pool_rows.sort(key=pool_wait_order)
     return SlowSqlReport(
         slow_sql_rows=slow_rows,
         pool_wait_rows=[row for _, row in pool_rows],

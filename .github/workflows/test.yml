@@ -96,7 +96,7 @@ jobs:
   cli-test-build:
     name: "Test: shared CLI executables"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true') }}
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli != 'false') }}
     runs-on: ubuntu-latest
     # This job also builds and exercises the fresh Server compatibility target;
     # cold builds can exhaust the old deadline after the CLI inventory passes.
@@ -189,7 +189,7 @@ jobs:
   shard-a:
     name: "Test: astra-cli (non-edge)"
     needs: [scope, cli-test-build]
-    if: &cli_gate ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true') }}
+    if: &cli_gate ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps: &cli_steps
@@ -233,7 +233,7 @@ jobs:
   shard-b:
     name: "Test: astra-runtime"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_runtime == 'true') }}
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_runtime != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -253,7 +253,7 @@ jobs:
   shard-c:
     name: "Test: turn-core + services + plan"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_services == 'true') }}
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_services != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -273,7 +273,7 @@ jobs:
   shard-d:
     name: "Test: core crates + bridge hooks"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_core == 'true') }}
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_core != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -315,7 +315,7 @@ jobs:
   vendored-terminal:
     name: "Test: vendored terminal (${{ matrix.os }})"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true' || needs.scope.outputs.test_core == 'true') }}
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli != 'false' || needs.scope.outputs.test_core != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -340,7 +340,7 @@ jobs:
     needs: [scope, terminal-pty-shards, terminal-pty-shards-macos]
     if: >-
       ${{ !cancelled() && (needs.scope.result != 'success' ||
-          needs.scope.outputs.test_cli == 'true' || needs.scope.outputs.test_core == 'true' ||
+          needs.scope.outputs.test_cli != 'false' || needs.scope.outputs.test_core != 'false' ||
           needs.scope.outputs.test_macos != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -355,7 +355,7 @@ jobs:
           SHARDS_RESULT: ${{ needs.terminal-pty-shards.result }}
           MACOS_RESULT: ${{ needs.terminal-pty-shards-macos.result }}
           MACOS_REQUIRED: ${{ needs.scope.result != 'success' || needs.scope.outputs.test_macos != 'false' }}
-          SHARDS_REQUIRED: ${{ needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true' || needs.scope.outputs.test_core == 'true' }}
+          SHARDS_REQUIRED: ${{ needs.scope.result != 'success' || needs.scope.outputs.test_cli != 'false' || needs.scope.outputs.test_core != 'false' }}
         run: |
           set -euo pipefail
           for check in "$SHARDS_REQUIRED:$SHARDS_RESULT" "$MACOS_REQUIRED:$MACOS_RESULT"; do
@@ -370,7 +370,7 @@ jobs:
   terminal-pty-shards:
     name: "Terminal: ${{ matrix.segment }} (${{ matrix.os }})"
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli == 'true' || needs.scope.outputs.test_core == 'true') }}
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.test_cli != 'false' || needs.scope.outputs.test_core != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -402,7 +402,7 @@ jobs:
     needs: [scope, macos-workspace-coordination-tests, terminal-pty-shards, terminal-pty-shards-macos, vendored-terminal]
     if: >-
       ${{ !cancelled() && (needs.scope.result != 'success' ||
-          needs.scope.outputs.test_cli == 'true' || needs.scope.outputs.test_core == 'true' ||
+          needs.scope.outputs.test_cli != 'false' || needs.scope.outputs.test_core != 'false' ||
           needs.scope.outputs.test_macos != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -415,7 +415,7 @@ jobs:
           MACOS_TERMINAL_RESULT: ${{ needs.terminal-pty-shards-macos.result }}
           VENDOR_RESULT: ${{ needs.vendored-terminal.result }}
           MACOS_REQUIRED: ${{ needs.scope.result != 'success' || needs.scope.outputs.test_macos != 'false' }}
-          SHARDS_REQUIRED: ${{ needs.scope.result != 'success' || needs.scope.outputs.test_core == 'true' || needs.scope.outputs.test_cli == 'true' }}
+          SHARDS_REQUIRED: ${{ needs.scope.result != 'success' || needs.scope.outputs.test_core != 'false' || needs.scope.outputs.test_cli != 'false' }}
         run: |
           set -euo pipefail
           for check in "$MACOS_REQUIRED:$COORDINATION_RESULT" "$MACOS_REQUIRED:$MACOS_TERMINAL_RESULT" "$SHARDS_REQUIRED:$TERMINAL_RESULT" "$SHARDS_REQUIRED:$VENDOR_RESULT"; do
@@ -621,8 +621,8 @@ jobs:
     env:
       RUN_TESTS: >-
         ${{ needs.scope.result != 'success' ||
-            (matrix.lane != 'integration' && needs.scope.outputs.online_core == 'true') ||
-            (matrix.lane == 'integration' && needs.scope.outputs.online_integration == 'true') }}
+            (matrix.lane != 'integration' && needs.scope.outputs.online_core != 'false') ||
+            (matrix.lane == 'integration' && needs.scope.outputs.online_integration != 'false') }}
       MATRIXONE_HOST: localhost
       MATRIXONE_PORT: "6001"
       MATRIXONE_USER: root

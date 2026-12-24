@@ -96,7 +96,7 @@ sys.exit(17 if sys.argv[1] == os.environ["FAIL_COMMAND"] else 0)
         self.assertIn("if: &cli_gate ${{ !cancelled() &&", self.consumer)
         for section in (self.producer, self.consumer):
             self.assertIn("needs.scope.result != 'success'", section)
-            self.assertIn("needs.scope.outputs.test_cli == 'true'", section)
+            self.assertIn("needs.scope.outputs.test_cli != 'false'", section)
         for job in ("shard-b", "shard-c", "shard-d"):
             header = self.workflow.split(f"\n  {job}:\n", 1)[1].split("    steps:\n", 1)[0]
             self.assertIn("needs: scope", header)
@@ -248,6 +248,55 @@ class ParallelGateTests(unittest.TestCase):
                         }, capture_output=True, text=True)
                         self.assertEqual(result.returncode == 0, status == "success" and moi_status == expected)
 
+    def test_selected_jobs_and_online_lanes(self):
+        workflow = (ROOT / ".github/workflows/test.yml").read_text()
+
+        # These guards use the JS-compatible subset of Actions expressions.
+        # Exercise the actual operators and matrix selection with string outputs.
+        def expression(job, key="if"):
+            section = workflow.split(f"\n  {job}:\n", 1)[1]
+            field = section.split(f" {key}:", 1)[1]
+            return field.split("${{", 1)[1].split("}}", 1)[0].strip()
+
+        script = f"""
+        const cancelled = () => false, fromJSON = JSON.parse;
+        for (const scope of JSON.parse(process.argv[1])) {{
+          const needs = {{scope}};
+          const lanes = {expression("test-online", "lane")};
+          const active = lanes.filter(lane => {{
+            const matrix = {{lane}};
+            return ({expression("test-online", "RUN_TESTS")});
+          }});
+          console.log(JSON.stringify([{expression("cli-test-build")}, {expression("shard-a")},
+            {expression("terminal-pty")}, {expression("macos-workspace-coordination")}, lanes, active]));
+        }}
+        """
+        core = ["core-runtime", "core-services"]
+        integration = ["integration"]
+        cases = [
+            (["packages/sdk/src/index.ts", "web/lib/api/chats.ts"], False, False, []),
+            (["scripts/load/extract_slow_sql.py"], False, False, []),
+            (["crates/astra-cli/src/main.rs"], True, True, []),
+            (["crates/astra-core/tests/model.rs"], False, True, []),
+            (["crates/services/tests/storage.rs"], False, False, core),
+            (["web/e2e/browser-session-recovery.mjs"], False, False, integration),
+            (["web/app/page.tsx", "crates/runtime/src/lib.rs"], True, True, core + integration),
+        ]
+        inputs = [{"result": "success", "outputs": {k: str(v).lower() for k, v in classify(paths).items()}}
+                  for paths, *_ in cases]
+        inputs.extend([{"result": "failure", "outputs": inputs[0]["outputs"]},
+                       {"result": "success", "outputs": {}},
+                       {"result": "success", "outputs": {**inputs[0]["outputs"], "test_macos": "true"}}])
+        cases.extend([(["scope failure"], True, True, core + integration),
+                      (["missing outputs"], True, True, core + integration),
+                      (["macOS only"], False, True, [])])
+        results = subprocess.check_output(["node", "-e", script, json.dumps(inputs)], text=True).splitlines()
+        self.assertEqual(len(results), len(cases))
+        for (paths, cli, terminal, active), result in zip(cases, results):
+            with self.subTest(paths=paths):
+                lanes = core + integration if core[0] in active else integration
+                self.assertEqual(json.loads(result), [cli, cli, terminal, terminal, lanes, active])
+
     def test_parallel_jobs_depend_only_on_scope_and_gates_depend_on_shards(self):
         workflow = (ROOT / ".github/workflows/test.yml").read_text()
         for job in ("terminal-pty-shards", "test-online"):
@@ -258,8 +307,8 @@ class ParallelGateTests(unittest.TestCase):
         terminal = workflow.split("\n  terminal-pty:\n", 1)[1].split("\n  terminal-pty-shards:", 1)[0]
         self.assertIn("needs: [scope, terminal-pty-shards, terminal-pty-shards-macos]", terminal)
         self.assertIn("needs.scope.result != 'success'", terminal)
-        self.assertIn("needs.scope.outputs.test_cli == 'true'", terminal)
-        self.assertIn("needs.scope.outputs.test_core == 'true'", terminal)
+        self.assertIn("needs.scope.outputs.test_cli != 'false'", terminal)
+        self.assertIn("needs.scope.outputs.test_core != 'false'", terminal)
         self.assertIn("needs.terminal-pty-shards.result", terminal)
         coordination = workflow.split("\n  macos-workspace-coordination:\n", 1)[1].split("\n  macos-workspace-coordination-tests:", 1)[0]
         self.assertIn('name: "Test: macOS workspace coordination"', coordination)
@@ -274,12 +323,6 @@ class ParallelGateTests(unittest.TestCase):
         hosted = workflow.split("\n  macos-hosted:\n", 1)[1].split("    steps:\n", 1)[0]
         self.assertNotIn("terminal-pty-shards", hosted, "Actual Mac work starts independently; only adapters wait for portable coverage")
         online = workflow.split("\n  test-online:\n", 1)[1]
-        lanes = online.split("        lane: ", 1)[1].splitlines()[0]
-        self.assertIn("needs.scope.result != 'success' || needs.scope.outputs.online_core != 'false'", lanes)
-        self.assertEqual([json.loads(value) for value in re.findall(r"'(\[.*?\])'", lanes)],
-                         [["core-runtime", "core-services", "integration"], ["integration"]])
-        self.assertIn("matrix.lane != 'integration' && needs.scope.outputs.online_core == 'true'", online)
-        self.assertIn("matrix.lane == 'integration' && needs.scope.outputs.online_integration == 'true'", online)
         self.assertIn('ASTRA_ONLINE_LANE: ${{ matrix.lane }}', online)
         self.assertIn('ASTRA_TEST_DB_IT_TEST_THREADS: "1"', online)
         self.assertIn("run: make dev-deps-up", online)
