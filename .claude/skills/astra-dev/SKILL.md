@@ -45,11 +45,12 @@ behavior. A small diff is not a systemic fix by itself.
   contract and its constraint tests; never weaken them to pass a change. This is
   not permission to delete live data.
 - The core database schema is upgraded in place. A change to a canonical
-  `CREATE TABLE` declaration that alters an existing table, or a new
+  `CREATE TABLE` declaration that introduces or alters a table, or a new
   `CORE_SCHEMA_CONTRACT_VERSION`, must append a migration to
   `crates/services/src/schema_migration.rs` that brings a database published at
-  the previous contract to the new shape. Do not edit a migration after it has
-  shipped, and do not ask operators to create a new database. On MatrixOne,
+  the previous contract to the new shape. Use `CreateTable` in the introducing
+  version so later steps work across skipped releases. Keep shipped migrations
+  immutable and preserve the existing database. On MatrixOne,
   adding or dropping a column rewrites the table, so those migrations are
   `Quiesce`; prefer a companion table or an existing JSON column for large
   tables such as `agent_events`.

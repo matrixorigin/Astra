@@ -262,15 +262,21 @@ Under the existing database lease, startup reads the completion marker and:
 - runs the fresh bootstrap when no contract is published;
 - validates the catalog and shape when the contract is current;
 - applies the pending migrations in order when the contract is the baseline or
-  an earlier migration, then runs the canonical CREATE declarations for new
-  tables and the same shape validation as a fresh bootstrap;
+  an earlier migration, then runs the canonical declarations and the same
+  shape validation as a fresh bootstrap;
 - refuses any other contract, which is older than the baseline or was written by
   a newer binary, without changing the database.
 
+New tables require a `CreateTable` step in the release that introduces them.
+Freeze the original body in that migration. Keep the canonical declaration at
+the latest shape for fresh installs. A direct upgrade must create the table
+before any later migration indexes, alters or backfills it. Test the direct
+upgrade and the upgrade from the intermediate release against a fresh install.
+
 Each migration step runs as its own statement. Before reusing an existing
 column, bootstrap checks its catalog type, nullability and absence of a default.
-An index added with `AddIndex` must be non-unique and match the declared column order. A custom SQL step must
-be safe to repeat after an interrupted attempt.
+An index added with `AddIndex` must be non-unique and match the declared column
+order. A custom SQL step must be safe to repeat after an interrupted attempt.
 
 Before each migration mutation, the owner checks the heartbeat task and the
 database lease. A statement already sent can still commit after lease loss.
@@ -767,9 +773,9 @@ multiple evidence surfaces. For TaaS operations, use its committed
 These queries run on demand outside the conversation hot path.
 
 Schema contract `2026-10-24-v107` retires `run_display_projections`. Fresh schema
-creation and Session deletion do not reference it. Bootstrap never drops an
-existing table, upgrades a populated schema, or backfills a replacement. Older
-schema markers still fail the current-contract check. Runtime display reads
+creation and Session deletion do not reference it. This retirement predates the v141
+upgrade baseline. Startup refuses those older databases without dropping the
+table or backfilling a replacement. Runtime display reads
 use the captured Run/event watermark and independently read checkpoint metadata;
 a newer checkpoint summary during that read is accepted display inconsistency,
 never execution or resume authority.

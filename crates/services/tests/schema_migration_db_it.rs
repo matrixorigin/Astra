@@ -445,7 +445,7 @@ async fn session_title(db: &TestDatabase, session_id: &str) -> Option<String> {
 
 #[tokio::test]
 #[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
-async fn every_step_kind_reaches_the_fresh_shape_and_is_repeatable() {
+async fn column_index_retirement_and_backfill_are_repeatable() {
     let fresh = fresh_database("fresh_steps").await;
     let old = previous_release_database("steps", false).await;
     for statement in [
@@ -658,4 +658,71 @@ async fn same_columns_cannot_hide_an_unexpected_unique_constraint() {
     assert!(ledger(&db).await.is_empty());
     assert_eq!(contract(&db).await, TEST_BASELINE);
     drop_database(db).await;
+}
+
+#[tokio::test]
+#[ignore = "requires MatrixOne; run with ASTRA_TEST_DB_IT=1"]
+async fn skipped_release_creates_the_table_before_later_index_migration() {
+    const FENCES: &str = "agent_session_lifecycle_fences";
+    const INDEX: &str = "idx_agent_session_fences_pending_delete";
+    const MIDDLE: &str = "test-middle";
+    const CREATE: MigrationStep = MigrationStep::CreateTable {
+        table: FENCES,
+        definition: "session_id VARCHAR(64) NOT NULL,
+            user_id VARCHAR(128) NOT NULL,
+            delete_requested_at DATETIME(6) NULL,
+            database_deleted_at DATETIME(6) NULL,
+            created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+            PRIMARY KEY (user_id, session_id)",
+    };
+    let migrations = [
+        CoreSchemaMigration {
+            version: MIDDLE,
+            mode: MigrationMode::Online,
+            steps: &[CREATE],
+        },
+        CoreSchemaMigration {
+            version: CORE_SCHEMA_CONTRACT_VERSION,
+            mode: MigrationMode::Online,
+            steps: &[MigrationStep::AddIndex {
+                table: FENCES,
+                index: INDEX,
+                columns: "database_deleted_at, delete_requested_at, user_id, session_id",
+            }],
+        },
+    ];
+    let plan = MigrationChain {
+        baseline: TEST_BASELINE,
+        migrations: &migrations,
+    };
+    let fresh = fresh_database("fresh_fences").await;
+    let columns = column_shape(&fresh, FENCES).await;
+    let index = index_columns(&fresh, FENCES, INDEX).await;
+    drop_database(fresh).await;
+    for version in [TEST_BASELINE, MIDDLE] {
+        let db = previous_release_database("fences", false).await;
+        if version == TEST_BASELINE {
+            sqlx::query("DROP TABLE agent_session_lifecycle_fences")
+                .execute(&db.pool)
+                .await
+                .unwrap();
+        } else {
+            // Independently reconstruct a fresh install of the middle release.
+            sqlx::query("ALTER TABLE agent_session_lifecycle_fences DROP INDEX idx_agent_session_fences_pending_delete")
+                .execute(&db.pool).await.unwrap();
+            set_contract(&db, MIDDLE).await;
+        }
+        ensure_core_schema_with_migrations(&db.settings, &bootstrap_catalog(), plan, false)
+            .await
+            .unwrap();
+        assert_eq!(column_shape(&db, FENCES).await, columns);
+        assert_eq!(index_columns(&db, FENCES, INDEX).await, index);
+        assert_eq!(
+            ledger(&db).await.len(),
+            if version == TEST_BASELINE { 2 } else { 1 }
+        );
+        assert_eq!(contract(&db).await, CORE_SCHEMA_CONTRACT_VERSION);
+        drop_database(db).await;
+    }
 }

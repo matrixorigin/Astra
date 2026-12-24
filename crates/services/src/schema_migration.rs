@@ -45,6 +45,12 @@ impl MigrationMode {
 /// be retried from the beginning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MigrationStep {
+    /// The original table body at the version that introduced it. Later
+    /// migrations can depend on this even when releases are skipped.
+    CreateTable {
+        table: &'static str,
+        definition: &'static str,
+    },
     /// A plain column without a default. Use the catalog type spelling, e.g. VARCHAR(16).
     AddColumn {
         table: &'static str,
@@ -76,6 +82,9 @@ impl MigrationStep {
 
     fn canonical(self) -> String {
         match self {
+            Self::CreateTable { table, definition } => {
+                format!("create_table\u{1f}{table}\u{1f}{definition}")
+            }
             Self::AddColumn {
                 table,
                 column,

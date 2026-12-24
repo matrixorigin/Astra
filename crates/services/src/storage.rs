@@ -721,6 +721,15 @@ async fn apply_core_schema_migration_step(
     // column changes as COPY ALTER, and a later statement in the same
     // transaction can still resolve the replaced table by its old name.
     match step {
+        MigrationStep::CreateTable { table, definition } => {
+            validate_schema_identifier(table, "matrixone table")?;
+            lease.ensure_owned().await?;
+            query(sqlx::AssertSqlSafe(format!(
+                "CREATE TABLE IF NOT EXISTS `{table}` ({definition})"
+            )))
+            .execute(pool)
+            .await?;
+        }
         MigrationStep::AddColumn {
             table,
             column,
@@ -3314,9 +3323,8 @@ async fn ensure_core_schema_while_leased(
             return verify_core_schema_shape(&pool, &settings.database).await;
         }
         SchemaPlan::Fresh => {}
-        // After the migrations, the canonical CREATE declarations below add
-        // any new tables and the shape checks validate the upgraded result
-        // exactly as they validate a fresh database.
+        // Each version establishes its dependencies in order. The canonical
+        // declarations below generate and validate the final manifest.
         SchemaPlan::Upgrade(pending) => {
             apply_core_schema_migrations(
                 &pool,
