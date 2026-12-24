@@ -1,5 +1,5 @@
 import { vi } from 'vitest';
-import { firstName, greetingFor, relativeTime } from '@/lib/utils/time';
+import { compactRelativeTime, firstName, greetingFor, relativeTime } from '@/lib/utils/time';
 
 describe('time utilities', () => {
   it('selects greeting by local hour', () => {
@@ -37,5 +37,33 @@ describe('relativeTime across daylight-saving changes', () => {
     vi.setSystemTime(new Date(now));
 
     expect(relativeTime(event)).toBe(expected);
+  });
+});
+
+describe('compact relative-time labels', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllEnvs();
+  });
+
+  it.each([undefined, null, '', 'not-a-timestamp'])('omits unavailable dates (%s)', (value) => {
+    expect(compactRelativeTime(value)).toBe('');
+    expect(relativeTime(value)).toBe('unknown');
+  });
+
+  it.each([
+    ['2026-03-08T07:00:00Z', '2026-03-08T01:59:45-05:00', '15 seconds ago'],
+    ['2026-11-01T05:59:45Z', '2026-11-01T01:00:00-05:00', 'in 15 seconds'],
+    ['2026-03-08T07:00:00Z', '2026-03-08T01:30:00-05:00', '30 minutes ago'],
+    ['2026-11-01T05:30:00Z', '2026-11-01T01:00:00-05:00', 'in 30 minutes'],
+    ['2026-11-01T07:00:00Z', '2026-11-01T01:30:00-04:00', '2 hours ago'],
+    ['2026-03-08T05:30:00Z', '2026-03-08T03:00:00-04:00', 'in 2 hours'],
+  ])('uses strict elapsed labels across clock changes from %s to %s', (now, event, expected) => {
+    vi.stubEnv('TZ', 'America/New_York');
+    expect(new Date(now).getTimezoneOffset()).not.toBe(new Date(event).getTimezoneOffset());
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(now));
+
+    expect(compactRelativeTime(event)).toBe(expected);
   });
 });
