@@ -376,7 +376,7 @@ A trace per Run joins the 1:1 row; no JSON functions are needed. Include
 through `idx_agent_tool_call_details_owner_session`:
 
 ```sql
-SELECT e.run_id, e.round_index, e.event_type, e.meta_tool_name,
+SELECT e.run_id, e.event_type, e.meta_tool_name,
        e.tool_call_id, d.provider_tool_call_id, d.disposition,
        d.execution_ok, d.failure_stage, d.error_kind,
        d.arguments_status, d.arguments, d.result_status, d.result,
@@ -386,7 +386,7 @@ JOIN agent_tool_call_details d
   ON d.user_id = e.user_id AND d.session_id = e.session_id
  AND d.event_id = e.event_id
 WHERE e.user_id = ? AND e.session_id = ? AND e.run_id = ?
-ORDER BY e.round_index, e.created_at;
+ORDER BY e.created_at;
 ```
 
 A downstream projection can `LEFT JOIN` the details into its events
