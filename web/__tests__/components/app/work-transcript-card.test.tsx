@@ -101,6 +101,7 @@ test("prepends the next keyset page and advances its pagination fact", async () 
     beforeItemSeq: 4,
   });
   expect(screen.getAllByText("Recent answer")).toHaveLength(1);
+  expectTranscriptOrder(["Earlier question", "Recent answer"]);
   expect(screen.queryByRole("button", { name: "Earlier" })).not.toBeInTheDocument();
 });
 
@@ -235,4 +236,76 @@ test("keeps the incoming pagination cursor when a refresh fills an empty page", 
       beforeItemSeq: 51,
     }),
   );
+});
+
+function expectTranscriptOrder(contents: string[]) {
+  expect(screen.getAllByRole("article").map((article) => article.textContent))
+    .toEqual(contents.map((content) => expect.stringContaining(content)));
+}
+
+test("preserves earlier history and its cursor when a refreshed window overlaps it", async () => {
+  const item = (item_seq: number, content: string) => ({
+    ...initial.items[0]!,
+    item_seq,
+    content,
+    content_truncated: false,
+  });
+
+  loadEarlier.mockResolvedValueOnce({
+    ok: true,
+    page: {
+      ...initial,
+      items: [item(2, "Earlier question"), item(3, "Earlier answer")],
+      next_before_item_seq: 2,
+      has_more: true,
+    },
+  });
+  const { rerender } = render(
+    <WorkTranscriptCard workId="work-1" branchId="branch-1" initial={initial} />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Earlier" }));
+  await screen.findByText("Earlier question");
+  expectTranscriptOrder(["Earlier question", "Earlier answer", "Recent answer"]);
+
+  const refreshedHead = { ...head, completed_turn: 3, journal_event_seq: 3, conversation_seq: 3 };
+  rerender(
+    <WorkTranscriptCard
+      workId="work-1"
+      branchId="branch-1"
+      initial={{
+        ...initial,
+        sync: "current",
+        canonical_head: refreshedHead,
+        transcript_cursor: refreshedHead,
+        items: [item(4, "Refreshed recent answer"), item(5, "Newest answer")],
+      }}
+    />,
+  );
+
+  await screen.findByText("Newest answer");
+  expectTranscriptOrder(["Earlier question", "Earlier answer", "Refreshed recent answer", "Newest answer"]);
+
+  loadEarlier.mockResolvedValueOnce({
+    ok: true,
+    page: {
+      ...initial,
+      sync: "current",
+      canonical_head: refreshedHead,
+      transcript_cursor: refreshedHead,
+      items: [item(1, "First question")],
+      next_before_item_seq: null,
+      has_more: false,
+    },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Earlier" }));
+  await screen.findByText("First question");
+  expect(loadEarlier).toHaveBeenLastCalledWith({
+    workId: "work-1",
+    branchId: "branch-1",
+    beforeItemSeq: 2,
+  });
+  expectTranscriptOrder([
+    "First question", "Earlier question", "Earlier answer", "Refreshed recent answer", "Newest answer",
+  ]);
+  expect(screen.queryByRole("button", { name: "Earlier" })).not.toBeInTheDocument();
 });
