@@ -76,3 +76,43 @@ it('keeps the draft on failure and navigates once on a successful retry', async 
   expect(router.replace).toHaveBeenCalledOnce();
   expect(router.replace).toHaveBeenCalledWith('/projects/p1');
 });
+
+it('keeps a multiline description draft after a failed submission and trims only the submitted value', async () => {
+  const pending = Promise.withResolvers<typeof created>();
+  const create = vi.mocked(createProject);
+  create.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(created);
+
+  render(<CreateProjectForm />);
+  const name = screen.getByLabelText('Name');
+  const description = screen.getByLabelText('Description');
+  const rawName = '  Notes  ';
+  const rawDescription = '  季度计划\n  Milestones 📅  ';
+  fireEvent.change(name, { target: { value: rawName } });
+  fireEvent.change(description, { target: { value: rawDescription } });
+  fireEvent.click(screen.getByRole('button', { name: 'Create project' }));
+
+  expect(create).toHaveBeenCalledOnce();
+  expect(create).toHaveBeenLastCalledWith(expect.objectContaining({
+    name: 'Notes',
+    description: '季度计划\n  Milestones 📅',
+  }));
+  expect(description).toHaveAttribute('readonly');
+  expect(description).toHaveValue(rawDescription);
+  await act(async () => { pending.reject(new Error('Try again')); });
+
+  expect(screen.getByText('Try again')).toBeVisible();
+  expect(name).toHaveValue(rawName);
+  expect(description).toHaveValue(rawDescription);
+  expect(description).not.toHaveAttribute('readonly');
+  expect(router.replace).not.toHaveBeenCalled();
+
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Create project' })); });
+  expect(create).toHaveBeenCalledTimes(2);
+  expect(create).toHaveBeenLastCalledWith(expect.objectContaining({
+    name: 'Notes',
+    description: '季度计划\n  Milestones 📅',
+  }));
+  expect(description).toHaveValue('');
+  expect(screen.queryByText('Try again')).not.toBeInTheDocument();
+  expect(router.replace).toHaveBeenCalledOnce();
+});
