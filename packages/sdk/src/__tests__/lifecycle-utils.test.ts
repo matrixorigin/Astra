@@ -1,5 +1,7 @@
 import { describe, expect, test } from "vitest";
 import {
+  extractWaitingReason,
+  projectRunWaitingState,
   normalizeToolStatus,
   planStepResultStatus,
   toolTerminalStatus,
@@ -42,6 +44,41 @@ describe("lifecycle utils", () => {
     expect(toolTerminalStatus({ status: "skipped", success: false })).toBe(
       "skipped",
     );
+  });
+
+  test("uses the next nonblank reason when waiting_for is empty", () => {
+    expect(projectRunWaitingState({
+      waiting_for: "  ",
+      reason: "executor_offline",
+    })).toEqual({
+      status: "blocked",
+      waitingFor: "executor_offline",
+      blocked: true,
+    });
+  });
+
+  test("skips prefix-only aliases and retains infrastructure error_kind", () => {
+    expect(projectRunWaitingState({
+      waiting_for: "waiting:",
+      reason: "",
+      error_kind: "transport_disconnected",
+    })).toEqual({
+      status: "blocked",
+      waitingFor: "transport_disconnected",
+      blocked: true,
+    });
+  });
+
+  test("trims whitespace before removing a waiting prefix", () => {
+    expect(extractWaitingReason({ waiting_for: "  Waiting: executor_offline  " })).toBe("executor_offline");
+  });
+
+  test("retains explicit reason priority and the no-reason fallback", () => {
+    expect(extractWaitingReason({
+      waiting_for: "model_response",
+      reason: "executor_offline",
+    })).toBe("model_response");
+    expect(extractWaitingReason({ waiting_for: null, reason: "  ", error_kind: "waiting:" })).toBe("waiting");
   });
 
   test("projects failed plan step terminal aliases as errors", () => {

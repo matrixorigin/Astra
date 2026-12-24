@@ -139,9 +139,11 @@ export function extractWaitingReason(event: {
   reason?: string;
   error_kind?: string;
 }): string {
-  const raw =
-    event.waiting_for ?? event.reason ?? event.error_kind ?? "waiting";
-  return raw.replace(/^waiting:\s*/i, "").trim() || "waiting";
+  for (const raw of [event.waiting_for, event.reason, event.error_kind]) {
+    const reason = raw?.trim().replace(/^waiting:\s*/i, "").trim();
+    if (reason) return reason;
+  }
+  return "waiting";
 }
 
 /**
