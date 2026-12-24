@@ -282,6 +282,18 @@ agent agree with an unambiguous started run; missing optional scope does not
 by itself contradict a match. Digest groups child rounds by their recorded
 scope so conflicting producers are not silently combined.
 
+`journal digest` counts retained model rounds separately for the root and
+children, even in summary mode. The text view shows their sum as observed
+work. These counts reuse the same deduplicated observations as the tool
+request totals. A partial journal can undercount work. Tool proposals do
+not establish execution and parallel child durations can overlap.
+
+An internal child reports completed loop iterations in its termination
+receipt when available. A replaced producer cannot contribute its count
+to a different committed run generation or event position. Retries within
+an iteration can produce multiple model observations. Do not derive the
+iteration count from model requests or tool calls.
+
 `journal diff` reports known executed tool calls from terminal `tool_count` or
 a consistent outcome summary, with unowned per-call execution evidence retained
 separately. Its ordered tool

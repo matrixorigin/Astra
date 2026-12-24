@@ -326,19 +326,18 @@ including partial work and failures.
 
 ### Sharing a result with a child
 
-For an internal `agent` spawn, a parent can set `attach_result` to the name
-of a tool that returned a single result in its immediately preceding batch.
-For example, a parent with shell access can inspect a focused diff and set
-`attach_result` to `bash` for either or both read-only reviewers. It should
-identify the revisions in the brief. The local workspace snapshot includes
-cached remote default branches when available. These are hints and may be stale.
+An internal `agent` spawn can share one displayed tool result from the
+parent's immediately preceding batch. Set `attach_result` to a unique tool
+name, or use `call:<id>` to select one of several calls to the same tool.
+For example, a parent with shell access can share a focused diff with two
+read-only reviewers. Include the revisions in the brief. Cached remote
+branches and recent commit titles are hints and may be stale.
 
-Admission resolves the name against the current run's trailing tool messages
-before delegation. The original provider call stays intact for replay.
-The child receives the displayed text and its advisories as untrusted evidence
-(up to 16 KiB). It gains no access to the parent's history, artifacts or shell.
-A missing, ambiguous, oversized or foreign result rejects the launch with
-guidance to supply a focused excerpt. A preview remains a preview.
-The attachment is optional and does not apply to external collaborators.
+Admission verifies the current run and source before delegation. The original
+provider call stays intact for replay. The child receives up to 16 KiB of
+untrusted text including the original advisories. A long result keeps both
+ends with an explicit gap. A preview cannot prove absence. Empty, ambiguous
+or foreign results are rejected, as are attachments to external collaborators.
+The child gains no access to the parent's history, artifacts or shell.
 A child can request missing evidence using `agent(action="send_message")` with
 `to=parent` and `message_type=question`.

@@ -36880,12 +36880,46 @@ mod tests {
         let mut foreign = result.clone();
         foreign["_astra_tool_result_run_id"] = json!("different-run");
         let mut large = result.clone();
-        large["content"] = json!("x".repeat(16 * 1024 + 1));
+        large["content"] = json!(format!("start{}end", "证据".repeat(4_000)));
+        let preview = admit(vec![large]);
+        assert_eq!(preview.admitted.len(), 2);
+        let args = parse_tool_call_arguments(preview.admitted[0].logical_target_call()).unwrap();
+        let text = args["prompt"].as_str().unwrap();
+        assert!(text.contains("start") && text.contains("end") && text.contains("Middle omitted"));
+        assert!(text.contains("partial output"));
+        assert!(text.len() < 17 * 1024);
+
+        let mut exact = call.clone();
+        exact["function"]["arguments"] =
+            json!(json!({"action":"spawn","prompt":"Check", "attach_result":"call:a"}).to_string());
+        let mut same_tool = other.clone();
+        same_tool["_tool_name"] = json!("bash");
+        let mut selected =
+            astra_turn_core::tool::deferred_activation::CanonicalToolInvocation::ordinary(
+                exact.clone(),
+            );
+        selected
+            .bind_spawn_result(&[result.clone(), same_tool], Some("parent"))
+            .unwrap();
+        let selected_args = parse_tool_call_arguments(selected.logical_target_call()).unwrap();
+        let prompt = selected_args["prompt"].as_str().unwrap();
+        assert!(prompt.contains("+after") && !prompt.contains("unrelated"));
+        assert_eq!(selected.physical_provider_call(), &exact);
+        for invalid in [vec![foreign.clone()], vec![result.clone(), result.clone()]] {
+            let mut invocation =
+                astra_turn_core::tool::deferred_activation::CanonicalToolInvocation::ordinary(
+                    exact.clone(),
+                );
+            assert!(
+                invocation
+                    .bind_spawn_result(&invalid, Some("parent"))
+                    .is_err()
+            );
+        }
         for messages in [
             vec![result.clone(), result.clone()],
             vec![result, json!({"role":"assistant"}), other],
             vec![foreign],
-            vec![large],
         ] {
             let rejected = admit(messages);
             assert!(rejected.admitted.is_empty());

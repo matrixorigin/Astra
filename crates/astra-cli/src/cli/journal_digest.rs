@@ -167,6 +167,7 @@ pub struct Aggregates {
     pub root_tool_totals_complete: bool,
     /// Model-returned requests are not evidence that a tool executed.
     pub observed_root_tool_requests: u64,
+    pub observed_root_llm_rounds: u64,
     /// Model proposals discarded before tool admission.
     pub superseded_root_tool_requests: u64,
     /// Number of distinct child runs observed from producer-scoped LLM rounds.
@@ -179,6 +180,7 @@ pub struct Aggregates {
     pub subrun_total_tokens_out: u64,
     pub subrun_total_duration_ms: u64,
     pub observed_child_tool_requests: u64,
+    pub observed_child_llm_rounds: u64,
     /// Known root terminal usage plus observed child rounds. This is a mixed,
     /// potentially partial diagnostic total, never an authoritative bill.
     pub inclusive_total_tokens_in: u64,
@@ -2500,6 +2502,7 @@ fn build_digest_with_owners(
     let mut root_tool_counts_complete = root_tool_totals_complete;
     let mut saw_root_terminal = false;
     let mut observed_root_tool_requests = 0u64;
+    let mut observed_root_llm_rounds = 0u64;
     let mut superseded_root_tool_requests = 0u64;
     let mut reported_root_tool_outcomes_unknown: u64 = 0;
     let mut reported_root_fresh_tool_calls: u64 = 0;
@@ -2534,6 +2537,7 @@ fn build_digest_with_owners(
     let mut subrun_total_tokens_out = 0u64;
     let mut subrun_total_duration_ms = 0u64;
     let mut observed_child_tool_requests = 0u64;
+    let mut observed_child_llm_rounds = 0u64;
     let root_terminal_buckets_complete = root_usage.prompt_complete
         && root_usage.completion_complete
         && root_usage.cache_read_complete
@@ -2549,6 +2553,7 @@ fn build_digest_with_owners(
         // The model's proposals and their supersession are round facts,
         // including when an interruption leaves the attempt without a terminal.
         let requests = u64::from(event.tool_calls_returned.unwrap_or(0));
+        observed_root_llm_rounds += 1;
         observed_root_tool_requests += requests;
         if round_finish_reason(event) == Some(SUPERSEDED) {
             superseded_root_tool_requests += requests;
@@ -3223,6 +3228,7 @@ fn build_digest_with_owners(
                     subrun_total_cache_creation_tokens += ev.cache_creation_tokens.unwrap_or(0);
                     subrun_total_tokens_out += ev.tokens_out.unwrap_or(0);
                     subrun_total_duration_ms += ev.duration_ms.unwrap_or(0);
+                    observed_child_llm_rounds += 1;
                     observed_child_tool_requests += u64::from(ev.tool_calls_returned.unwrap_or(0));
                     if matches!(focus, DigestFocus::All) {
                         let mut round = llm_round_row(ev);
@@ -3437,6 +3443,7 @@ fn build_digest_with_owners(
             root_tool_counts_complete,
             root_tool_totals_complete,
             observed_root_tool_requests,
+            observed_root_llm_rounds,
             superseded_root_tool_requests,
             subrun_count: subrun_ids.len(),
             subrun_total_tokens_in,
@@ -3446,6 +3453,7 @@ fn build_digest_with_owners(
             subrun_total_tokens_out,
             subrun_total_duration_ms,
             observed_child_tool_requests,
+            observed_child_llm_rounds,
             inclusive_total_tokens_in: total_tokens_in + subrun_total_tokens_in,
             inclusive_total_cache_read_tokens: total_cache_read_tokens
                 .saturating_add(subrun_total_cache_read_tokens),
@@ -3619,6 +3627,12 @@ pub fn print_text(d: &JournalDigest) {
             a.reported_root_tool_outcomes_unknown
         );
     }
+    stdout_println!(
+        "  observed model rounds={} (root={} children={})",
+        a.observed_root_llm_rounds + a.observed_child_llm_rounds,
+        a.observed_root_llm_rounds,
+        a.observed_child_llm_rounds,
+    );
     stdout_println!(
         "  observed_model_tool_requests: root={} children={} (not execution counts) superseded_root={}{}",
         a.observed_root_tool_requests,
@@ -4428,6 +4442,8 @@ mod tests {
         );
         assert_eq!(digest.subruns.len(), 2);
         assert_eq!(digest.aggregates.subrun_count, 2);
+        assert_eq!(digest.aggregates.observed_root_llm_rounds, 1);
+        assert_eq!(digest.aggregates.observed_child_llm_rounds, 2);
         assert_eq!(digest.aggregates.subrun_total_tokens_in, 30);
         assert_eq!(digest.aggregates.subrun_total_tokens_out, 5);
         assert_eq!(digest.aggregates.subrun_total_duration_ms, 70);

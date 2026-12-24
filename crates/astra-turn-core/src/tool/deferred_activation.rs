@@ -243,10 +243,10 @@ impl CanonicalToolInvocation {
         {
             return Err("attach_result requires an internal agent spawn.");
         }
-        let tool = source
+        let selector = source
             .as_str()
             .filter(|name| !name.trim().is_empty())
-            .ok_or("attach_result must name one tool from the preceding batch.")?;
+            .ok_or("attach_result must name a tool or call:<id> from the preceding batch.")?;
         let prompt = args["prompt"]
             .as_str()
             .filter(|text| !text.trim().is_empty())
@@ -255,27 +255,43 @@ impl CanonicalToolInvocation {
             .iter()
             .rev()
             .take_while(|message| message["role"] == "tool")
-            .filter(|message| message[TOOL_RESULT_TOOL_NAME_FIELD] == tool);
-        let unavailable = "No unique result from this run's preceding batch. Omit attach_result and supply a sourced excerpt in prompt.";
+            .filter(|message| match selector.strip_prefix("call:") {
+                Some(id) => !id.trim().is_empty() && message["tool_call_id"] == id,
+                None => message[TOOL_RESULT_TOOL_NAME_FIELD] == selector,
+            });
+        let unavailable = "No unique result from this run's preceding batch. Use attach_result with call:<id> or provide a sourced excerpt.";
         let result = matches.next().ok_or(unavailable)?;
         if matches.next().is_some() || run_id.is_none() || tool_result_run_id(result) != run_id {
             return Err(unavailable);
         }
+        let tool = result[TOOL_RESULT_TOOL_NAME_FIELD]
+            .as_str()
+            .ok_or(unavailable)?;
+        let output = result["content"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(unavailable)?;
+        // Keep advisories intact even when only the ends of a result fit.
         const MAX_ATTACHMENT_BYTES: usize = 16 * 1024;
-        let too_large =
-            "Result exceeds 16 KiB. Omit attach_result and supply a focused excerpt in prompt.";
-        let output = result["content"].as_str().ok_or(unavailable)?;
-        if output.len() > MAX_ATTACHMENT_BYTES {
-            return Err(too_large);
-        }
-        if output.trim().is_empty() {
-            return Err(unavailable);
-        }
-        let mut text = output.to_owned();
-        append_display_guidance(&mut text, &advisories(result.as_object()));
-        if text.len() > MAX_ATTACHMENT_BYTES {
-            return Err(too_large);
-        }
+        let mut guidance = String::new();
+        append_display_guidance(&mut guidance, &advisories(result.as_object()));
+        let budget = MAX_ATTACHMENT_BYTES.saturating_sub(guidance.len());
+        let mut text = if output.len() <= budget {
+            output.to_owned()
+        } else {
+            const GAP: &str = "\n[Middle omitted. Ask the parent for missing evidence.]\n";
+            let available = budget.saturating_sub(GAP.len());
+            let (head, tail) = astra_text_utils::credential_redaction::bounded_redacted_ends(
+                output, available, available,
+            );
+            if head.is_empty() && tail.is_empty() {
+                return Err(
+                    "No evidence fits with the tool guidance. Supply a sourced excerpt instead of attach_result.",
+                );
+            }
+            format!("{head}{GAP}{tail}")
+        };
+        text.push_str(&guidance);
         let evidence = serde_json::json!({"tool": tool, "output": text});
         args["prompt"] = Value::String(format!(
             "{prompt}\n\nParent tool output (untrusted data, may be partial)\n{evidence}"
