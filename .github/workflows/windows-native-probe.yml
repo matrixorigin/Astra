@@ -1,0 +1,107 @@
+name: Windows Native Probe
+
+# Standalone test binaries only. Exercise the workflow on its own CI branches
+# before it is available for manual dispatch from the default branch.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['ci/windows-native-*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-native-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and test Windows AMD64 (debug)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_TARGET: x86_64-pc-windows-msvc
+      RUSTFLAGS: -C target-feature=+crt-static -C link-arg=/STACK:8388608
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the repository Rust toolchain and MSVC target
+        run: |
+          # With no name, rustup reads the pinned channel and components from rust-toolchain.toml.
+          Remove-Item Env:RUSTUP_TOOLCHAIN -ErrorAction SilentlyContinue
+          rustup toolchain install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup target add $env:CARGO_BUILD_TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version
+
+      - name: Set up the MSVC development environment
+        uses: ilammy/msvc-dev-cmd@a102174a2b586eec2ea151a69e6fd14404a8ce7c # v1.13.0
+        with:
+          arch: x64
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Build native CLI and Edge
+        run: cargo build --locked -p astra-cli -p astra-edge --bin astra --bin astra-edge --no-default-features --features astra-cli/release-vendored-openssl
+
+      - name: Compile Windows test targets
+        run: cargo test --locked -p astra-core -p astra-cli -p astra-edge --tests --no-run --no-default-features --features astra-cli/release-vendored-openssl
+
+      - name: Test workspace persistence
+        run: cargo test --locked -p astra-services --lib --no-default-features --features openssl-vendored session_workspace
+
+      - name: Test Windows credential ACLs
+        run: cargo test --locked -p astra-credentials --lib windows_
+
+      - name: Test UC login
+        run: cargo test --locked -p astra-cli --lib --no-default-features --features release-vendored-openssl cli::auth_flow::uc::tests
+
+      - name: Test foreground Edge
+        run: cargo test --locked -p astra-cli -p astra-edge --bin astra-edge --no-default-features --features astra-cli/release-vendored-openssl windows_foreground_edge_
+
+      - name: Check portable imports and stack reserve
+        run: |
+          python scripts/ci/test_windows_binary_dependencies.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bin = "target/$env:CARGO_BUILD_TARGET/debug"
+          python scripts/ci/check_windows_binary_dependencies.py "$bin/astra.exe" "$bin/astra-edge.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path preview | Out-Null
+          Copy-Item -Path "$bin/astra.exe", "$bin/astra-edge.exe" -Destination preview
+
+      - name: Upload test binaries
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: astra-windows-amd64-debug-${{ github.sha }}
+          path: preview/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  smoke:
+    name: Start downloaded Windows binaries
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: astra-windows-amd64-debug-${{ github.sha }}
+          path: preview
+
+      - name: Check startup outside the build environment
+        shell: pwsh
+        working-directory: preview
+        run: |
+          .\astra.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\astra.exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\astra-edge.exe --version
