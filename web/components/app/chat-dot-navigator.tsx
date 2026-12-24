@@ -117,6 +117,15 @@ export function ChatDotNavigator({ messages, scrollContainerRef }: ChatDotNaviga
     const maxScroll = Math.max(container.scrollHeight - container.clientHeight, 1);
     setProgress(Math.max(0, Math.min(1, container.scrollTop / maxScroll)));
 
+    // A short final message can remain below the 120px tracking line when
+    // the container reaches its scroll limit. In that case the final dot
+    // must still be active (including fractional browser scroll offsets).
+    if (container.scrollHeight > container.clientHeight && container.scrollTop > 0 &&
+        maxScroll - container.scrollTop <= 1) {
+      setActiveIndex(messageCount - 1);
+      return;
+    }
+
     const containerTop = container.getBoundingClientRect().top;
     let current = 0;
     for (let index = 0; index < messageCount; index += 1) {
