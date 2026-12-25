@@ -52,17 +52,18 @@ jobs:
       - name: Compile Windows test targets
         run: cargo test --locked -p astra-core -p astra-cli -p astra-edge --tests --no-run --no-default-features --features astra-cli/release-vendored-openssl
 
+      # Each focused step fails when its filter selects no tests.
       - name: Test workspace persistence
-        run: cargo test --locked -p astra-services --lib --no-default-features --features openssl-vendored session_workspace
+        run: python scripts/ci/run_cargo_test_filter.py session_workspace --locked -p astra-services --lib --no-default-features --features openssl-vendored
 
       - name: Test Windows credential ACLs
-        run: cargo test --locked -p astra-credentials --lib windows_
+        run: python scripts/ci/run_cargo_test_filter.py windows_ --locked -p astra-credentials --lib
 
       - name: Test UC login
-        run: cargo test --locked -p astra-cli --lib --no-default-features --features release-vendored-openssl cli::auth_flow::uc::tests
+        run: python scripts/ci/run_cargo_test_filter.py 'cli::auth_flow::uc::' --locked -p astra-cli --lib --no-default-features --features release-vendored-openssl
 
       - name: Test foreground Edge
-        run: cargo test --locked -p astra-cli -p astra-edge --bin astra-edge --no-default-features --features astra-cli/release-vendored-openssl windows_foreground_edge_
+        run: python scripts/ci/run_cargo_test_filter.py windows_foreground_edge_ --locked -p astra-cli -p astra-edge --bin astra-edge --no-default-features --features astra-cli/release-vendored-openssl
 
       - name: Check portable imports and stack reserve
         run: |
