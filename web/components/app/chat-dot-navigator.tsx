@@ -13,6 +13,9 @@ type ChatDotNavigatorProps = {
 const FULL_ANCHOR_MESSAGE_LIMIT = 6;
 const FIRST_NAVIGABLE_MESSAGE_COUNT = FULL_ANCHOR_MESSAGE_LIMIT + 1;
 const USER_INPUT_PREVIEW_LIMIT = 80;
+const graphemeSegmenter = typeof Intl.Segmenter === 'function'
+  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
+  : null;
 
 function computeStep(total: number) {
   if (total <= FULL_ANCHOR_MESSAGE_LIMIT) {
@@ -49,7 +52,16 @@ function compactUserInput(input: string) {
   if (compact.length <= USER_INPUT_PREVIEW_LIMIT) {
     return compact;
   }
-  const preview = compact.slice(0, USER_INPUT_PREVIEW_LIMIT - 3);
+  const previewLimit = USER_INPUT_PREVIEW_LIMIT - 3;
+  const segments = graphemeSegmenter?.segment(compact) ?? compact;
+  let preview = '';
+  for (const item of segments) {
+    const segment = typeof item === 'string' ? item : item.segment;
+    if (preview.length + segment.length > previewLimit) {
+      break;
+    }
+    preview += segment;
+  }
   const lastSpace = preview.lastIndexOf(' ');
   const minWordBoundary = Math.floor((USER_INPUT_PREVIEW_LIMIT - 3) * 0.6);
   const prefix = lastSpace >= minWordBoundary ? preview.slice(0, lastSpace) : preview.trimEnd();

@@ -106,6 +106,44 @@ describe('ChatDotNavigator', () => {
     expect(screen.getByText('Msg 1: Summarize this long request with multiple spaces and enough extra words to...')).toBeInTheDocument();
   });
 
+  it.each([
+    ['surrogate pair', '中'.repeat(76), '😀'],
+    ['combining mark', '中'.repeat(76), 'e\u0301'],
+    ['emoji ZWJ sequence', '中'.repeat(75), '👩🏽‍💻'],
+  ])('does not split a %s when compacting its preview', (_kind, prefix, grapheme) => {
+    renderNavigator([
+      message('user', prefix + grapheme + '文'.repeat(8)),
+      ...longConversation().slice(1),
+    ]);
+
+    expect(screen.getByRole('button', { name: `Jump to Msg 1: ${prefix}...` })).toBeInTheDocument();
+  });
+
+  it('preserves a complete emoji at the preview boundary', () => {
+    const prefix = '中'.repeat(75) + '😀';
+    renderNavigator([
+      message('user', prefix + '文'.repeat(8)),
+      ...longConversation().slice(1),
+    ]);
+
+    expect(screen.getByRole('button', { name: `Jump to Msg 1: ${prefix}...` })).toBeInTheDocument();
+  });
+
+  it.each([
+    ['empty', '  \n  ', 'Jump to Msg 1'],
+    ['ASCII at limit', 'a'.repeat(80), `Jump to Msg 1: ${'a'.repeat(80)}`],
+    ['ASCII beyond limit', 'a'.repeat(81), `Jump to Msg 1: ${'a'.repeat(77)}...`],
+    ['Chinese at limit', '中'.repeat(80), `Jump to Msg 1: ${'中'.repeat(80)}`],
+    ['Chinese beyond limit', '中'.repeat(81), `Jump to Msg 1: ${'中'.repeat(77)}...`],
+    ['emoji at limit', '中'.repeat(78) + '😀', `Jump to Msg 1: ${'中'.repeat(78)}😀`],
+  ])('retains existing %s preview behavior', (_kind, input, label) => {
+    renderNavigator([
+      message('user', input),
+      ...longConversation().slice(1),
+    ]);
+    expect(screen.getByRole('button', { name: label })).toBeInTheDocument();
+  });
+
   it.each([800, 799.5])('activates the final dot at scroll position %s even when its message is below the tracking line', (scrollTop) => {
     const { container } = makeScrollableContainer();
     container.scrollTop = scrollTop;
