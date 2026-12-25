@@ -47,7 +47,7 @@ test('shows project-description and chat-preview matches from the workspace sear
 
   const input = openSearch();
   fireEvent.change(input, { target: { value: 'Kyoto' } });
-  await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith('Kyoto'));
+  await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith('Kyoto', expect.any(AbortSignal)));
   expect(await screen.findByRole('option', { name: /Atlas/ })).toBeVisible();
   const row = screen.getByRole('option', { name: /This discussion/ });
   fireEvent.click(row);
@@ -65,7 +65,7 @@ test('a new query does not leave previous results selectable during the debounce
   expect(await screen.findByRole('option', { name: /Atlas/ })).toBeVisible();
   fireEvent.change(input, { target: { value: 'elsewhere' } });
   expect(screen.queryByRole('option')).not.toBeInTheDocument();
-  await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith('elsewhere'));
+  await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith('elsewhere', expect.any(AbortSignal)));
   expect(screen.queryByRole('option')).not.toBeInTheDocument();
   fireEvent.keyDown(input, { key: 'Enter' });
   expect(push).not.toHaveBeenCalled();
@@ -80,13 +80,13 @@ test('does not report no matches when searching the workspace fails', async () =
 
   const input = openSearch();
   fireEvent.change(input, { target: { value: 'kyoto' } });
-  await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith('kyoto'));
+  await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith('kyoto', expect.any(AbortSignal)));
   expect(await screen.findByText('Workspace search is unavailable. Try again.')).toBeVisible();
   expect(screen.queryByText('No results for "kyoto"')).not.toBeInTheDocument();
   vi.mocked(searchWorkspace).mockResolvedValueOnce(searchData(owner, 'kyoto'));
   fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
   expect(await screen.findByText('No results for "kyoto"')).toBeVisible();
-  expect(searchWorkspace).toHaveBeenLastCalledWith('kyoto');
+  expect(searchWorkspace).toHaveBeenLastCalledWith('kyoto', expect.any(AbortSignal));
   expect(push).not.toHaveBeenCalled();
 });
 
@@ -99,9 +99,9 @@ test('ignores a failed obsolete query after a newer query succeeds', async () =>
 
   const input = openSearch();
   fireEvent.change(input, { target: { value: 'old' } });
-  await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith('old'));
+  await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith('old', expect.any(AbortSignal)));
   fireEvent.change(input, { target: { value: 'Atlas' } });
-  await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith('Atlas'));
+  await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith('Atlas', expect.any(AbortSignal)));
   expect(await screen.findByRole('option', { name: /Atlas/ })).toBeVisible();
   await act(async () => { rejectOld(new Error('stale lookup failure')); });
   expect(screen.getByRole('option', { name: /Atlas/ })).toBeVisible();
@@ -113,7 +113,7 @@ test('keyboard selection distinguishes search results with identical titles', as
   createProject(owner, { name: 'Travel' });
   const input = openSearch();
   fireEvent.change(input, { target: { value: 'Travel' } });
-  await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith('Travel'));
+  await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith('Travel', expect.any(AbortSignal)));
   const rows = await screen.findAllByRole('option', { name: /Travel/ });
   expect(rows).toHaveLength(2);
   fireEvent.keyDown(input, { key: 'Home' });

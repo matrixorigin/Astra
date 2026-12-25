@@ -134,6 +134,10 @@ Heartbeat timeouts abort the stalled fetch and use the same bounded retry
 budget as transport failures. Each timeout emits one error whose `retryable`
 flag reflects the remaining budget; user cancellation still interrupts backoff.
 
+Synchronous exceptions in `onStateChange`, `onRawLine`, `onEvent`, or `onDone`
+do not interrupt delivery, change retry decisions, or prevent cleanup.
+To stop the stream from a callback, call `close()` or abort its signal.
+
 `streamChat` uses **`POST /chat/stream`** with a **JSON body** (the Web
 dashboard's typed BFF integration lives in
 `web/app/api/chats/[chatId]/stream/route.ts`).

@@ -2,6 +2,7 @@
 
 import type { CSSProperties, RefObject } from 'react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { graphemePrefix } from '@/lib/utils/graphemes';
 import { cn } from '@/lib/utils/cn';
 import type { ChatMessage } from '@/lib/api/types';
 
@@ -49,9 +50,10 @@ function compactUserInput(input: string) {
   if (compact.length <= USER_INPUT_PREVIEW_LIMIT) {
     return compact;
   }
-  const preview = compact.slice(0, USER_INPUT_PREVIEW_LIMIT - 3);
+  const previewLimit = USER_INPUT_PREVIEW_LIMIT - 3;
+  const preview = graphemePrefix(compact, previewLimit);
   const lastSpace = preview.lastIndexOf(' ');
-  const minWordBoundary = Math.floor((USER_INPUT_PREVIEW_LIMIT - 3) * 0.6);
+  const minWordBoundary = Math.floor(previewLimit * 0.6);
   const prefix = lastSpace >= minWordBoundary ? preview.slice(0, lastSpace) : preview.trimEnd();
   return `${prefix}...`;
 }
@@ -107,6 +109,12 @@ export function ChatDotNavigator({ messages, scrollContainerRef }: ChatDotNaviga
     }
     return values;
   }, [messageCount]);
+
+  // Scrolling changes the active dot, not the text of each preview.
+  const labels = useMemo(
+    () => anchors.map(index => formatMessageLabel(messages, index)),
+    [anchors, messages],
+  );
 
   const update = useCallback(() => {
     const container = scrollContainerRef.current;
@@ -164,8 +172,8 @@ export function ChatDotNavigator({ messages, scrollContainerRef }: ChatDotNaviga
 
   return (
     <nav className="astra-dot-nav" aria-label="Message navigation" style={style}>
-      {anchors.map((index) => {
-        const label = formatMessageLabel(messages, index);
+      {anchors.map((index, position) => {
+        const label = labels[position];
         return (
           <button
             key={index}
