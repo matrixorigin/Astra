@@ -35,7 +35,7 @@ test.each(['', 'Atlas'])('reopening workspace search with unchanged query %j ref
   expect(await screen.findByRole('option', { name: /Old Atlas/ })).toBeVisible();
   if (query) {
     fireEvent.change(screen.getByRole('combobox'), { target: { value: query } });
-    await waitFor(() => expect(searchWorkspace).toHaveBeenLastCalledWith(query));
+    await waitFor(() => expect(searchWorkspace).toHaveBeenLastCalledWith(query, expect.any(AbortSignal)));
     expect(await screen.findByRole('option', { name: /Old Atlas/ })).toBeVisible();
   }
 
@@ -47,7 +47,7 @@ test.each(['', 'Atlas'])('reopening workspace search with unchanged query %j ref
   vi.mocked(searchWorkspace).mockClear();
   rerender(<SearchModal open onOpenChange={onOpenChange} />);
 
-  expect(searchWorkspace).toHaveBeenCalledWith(query);
+  expect(searchWorkspace).toHaveBeenCalledWith(query, expect.any(AbortSignal));
   expect(screen.getByRole('combobox')).toHaveValue(query);
   expect(screen.queryByRole('option', { name: /Old Atlas/ })).not.toBeInTheDocument();
   expect(screen.getByText('Searching...')).toBeVisible();
@@ -56,5 +56,47 @@ test.each(['', 'Atlas'])('reopening workspace search with unchanged query %j ref
 
   await act(async () => { finish(results('new-id', 'New Atlas')); });
   fireEvent.click(await screen.findByRole('option', { name: /New Atlas/ }));
+  expect(push).toHaveBeenCalledWith('/projects/new-id');
+});
+
+test('a previously queried term cannot be selected while its newer lookup is pending', async () => {
+  push.mockClear();
+  let atlasRequests = 0;
+  let finishAtlas!: (value: SearchResponse) => void;
+  let finishBeta!: (value: SearchResponse) => void;
+  vi.mocked(searchWorkspace).mockReset().mockImplementation(query => {
+    if (query === 'Atlas') {
+      atlasRequests += 1;
+      return atlasRequests === 1
+        ? Promise.resolve(results('old-id', 'Old Atlas'))
+        : new Promise(resolve => { finishAtlas = resolve; });
+    }
+    if (query === 'Beta') return new Promise(resolve => { finishBeta = resolve; });
+    return Promise.resolve({ projects: [], chats: [] });
+  });
+  render(<SearchModal open onOpenChange={vi.fn()} />);
+  const input = screen.getByRole('combobox');
+
+  fireEvent.change(input, { target: { value: 'Atlas' } });
+  expect(await screen.findByRole('option', { name: /Old Atlas/ })).toBeVisible();
+
+  fireEvent.change(input, { target: { value: 'Beta' } });
+  await waitFor(() => expect(searchWorkspace).toHaveBeenLastCalledWith('Beta', expect.any(AbortSignal)));
+  expect(screen.queryByRole('option', { name: /Old Atlas/ })).not.toBeInTheDocument();
+
+  fireEvent.change(input, { target: { value: 'Atlas' } });
+  expect(screen.queryByRole('option', { name: /Old Atlas/ })).not.toBeInTheDocument();
+  await waitFor(() => expect(atlasRequests).toBe(2));
+  const beta = vi.mocked(searchWorkspace).mock.calls.find(([term]) => term === 'Beta');
+  expect(beta?.[1]?.aborted).toBe(true);
+  expect(screen.queryByRole('option', { name: /Old Atlas/ })).not.toBeInTheDocument();
+  expect(screen.getByText('Searching...')).toBeVisible();
+  fireEvent.keyDown(input, { key: 'Enter' });
+  expect(push).not.toHaveBeenCalled();
+
+  await act(async () => { finishAtlas(results('new-id', 'New Atlas')); });
+  await act(async () => { finishBeta(results('beta-id', 'Beta project')); });
+  expect(screen.queryByRole('option', { name: /Beta project/ })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('option', { name: /New Atlas/ }));
   expect(push).toHaveBeenCalledWith('/projects/new-id');
 });

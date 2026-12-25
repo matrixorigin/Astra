@@ -1,4 +1,4 @@
-import type { StreamEvent, ConnectionState, SSEClientOptions } from './types';
+import type { StreamEvent, SSEClientOptions } from './types';
 import { headersInitToRecord } from './http';
 
 /** Astra's Chat and Work streams send a heartbeat during idle execution. */
@@ -292,6 +292,16 @@ export function requiresRunCompletionProjection(event: { status?: unknown; index
     && !(typeof event.index === "number" && Number.isSafeInteger(event.index) && event.index >= 0);
 }
 
+function isolateObserver<Args extends unknown[]>(observer: (...args: Args) => void) {
+  return function (this: SSEClientOptions, ...args: Args) {
+    try {
+      observer.apply(this, args);
+    } catch {
+      // A consumer exception must not change stream delivery or retry decisions.
+    }
+  };
+}
+
 /**
  * Fetch-based SSE client with automatic retry and custom auth headers.
  *
@@ -309,10 +319,15 @@ export class SSEClient {
   private sawStreamCompletion = false;
 
   constructor(options: SSEClientOptions) {
+    const { onEvent, onStateChange, onRawLine, onDone, ...rest } = options;
     this.options = {
       maxRetries: 5,
       retryDelayMs: 2000,
-      ...options,
+      ...rest,
+      onEvent: isolateObserver(onEvent),
+      onStateChange: onStateChange && isolateObserver(onStateChange),
+      onRawLine: onRawLine && isolateObserver(onRawLine),
+      onDone: onDone && isolateObserver(onDone),
     };
   }
 
@@ -516,13 +531,9 @@ export class SSEClient {
       if (this.options.requireTerminalEvent) throw new TypeError("Invalid SSE event JSON");
       return;
     }
-    try {
-      // A parseable payload still reaches the consumer's protocol validator.
-      if (isSseEventEnvelope(event)) this.heartbeatTimer?.progress();
-      this.options.onEvent(event);
-    } catch {
-      // A consumer callback cannot terminate the transport.
-    }
+    // A parseable payload still reaches the consumer's protocol validator.
+    if (isSseEventEnvelope(event)) this.heartbeatTimer?.progress();
+    this.options.onEvent(event);
   }
 
   private clearHeartbeatTimer(): void {

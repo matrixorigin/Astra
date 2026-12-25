@@ -17,30 +17,25 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
   const [retry, setRetry] = useState(0);
   const [page, setPage] = useState<{ query: string; results: SearchResponse | null } | null>(null);
 
-  // Keep the query across openings, but discard selectable rows on close.
-  if (!open && page) setPage(null);
+  // Returning to an earlier term must never revive its previous rows.
+  if (page && (!open || page.query !== debounced)) setPage(null);
 
   useEffect(() => {
     if (!open) return;
-    let cancelled = false;
-    searchWorkspace(debounced)
-      .then((value) => {
-        if (!cancelled) {
-          setPage({ query: debounced, results: value });
-        }
+    const controller = new AbortController();
+    const { signal } = controller;
+    searchWorkspace(debounced, signal)
+      .then(results => {
+        if (!signal.aborted) setPage({ query: debounced, results });
       })
       .catch(() => {
-        if (!cancelled) {
-          setPage({ query: debounced, results: null });
-        }
+        if (!signal.aborted) setPage({ query: debounced, results: null });
       });
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
   }, [debounced, open, retry]);
 
   // The server also matches descriptions and message previews, not just these row labels.
-  const currentPage = page?.query === query ? page : null;
+  const currentPage = query === debounced ? page : null;
   const results = currentPage?.results;
   const emptyText = !currentPage ? 'Searching...'
     : !results ? 'Workspace search is unavailable. Try again.'

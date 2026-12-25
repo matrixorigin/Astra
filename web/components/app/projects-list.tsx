@@ -2,7 +2,7 @@
 
 import { FolderPlus, Plus } from 'lucide-react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useId, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
 import { PageHeader } from '@/components/ui/page-header';
@@ -17,6 +17,7 @@ type SortMode = 'activity' | 'created' | 'name';
 export function ProjectsList() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const sortId = useId();
   const [query, setQuery] = useState('');
   const debounced = useDebouncedValue(query, 250);
   const [sort, setSort] = useState<SortMode>((searchParams.get('sort') as SortMode) || 'activity');
@@ -49,8 +50,9 @@ export function ProjectsList() {
         />
 
         <div className="mt-6 flex items-center justify-end gap-3">
-          <span className="text-sm text-text-secondary">Sort by</span>
+          <label htmlFor={sortId} className="text-sm text-text-secondary">Sort by</label>
           <select
+            id={sortId}
             value={sort}
             onChange={(event) => setSort(event.target.value as SortMode)}
             className="h-9 rounded-control border border-border bg-surface px-3 text-sm outline-none focus:border-accent"

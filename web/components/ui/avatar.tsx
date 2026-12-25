@@ -1,8 +1,5 @@
+import { graphemeSegmenter } from '@/lib/utils/graphemes';
 import { cn } from '@/lib/utils/cn';
-
-const graphemeSegmenter = typeof Intl.Segmenter === 'function'
-  ? new Intl.Segmenter(undefined, { granularity: 'grapheme' })
-  : null;
 
 function firstInitial(part: string) {
   const first = graphemeSegmenter?.segment(part)[Symbol.iterator]().next().value?.segment

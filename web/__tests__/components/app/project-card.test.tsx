@@ -81,3 +81,27 @@ it("keeps a pending star locked and respects newer rows on success and failure",
   expect(star).toHaveAccessibleName("Unstar project");
   expect(star).toBeEnabled();
 });
+
+it("preserves the acknowledged star across stale list refreshes until a newer row arrives", async () => {
+  const fetch = vi.fn().mockResolvedValueOnce(
+    Response.json({ starred: true, updatedAt: "2026-01-04T00:00:00Z" }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  const { rerender } = render(<ProjectCard project={project} />);
+  const star = screen.getByRole("button", { name: "Star project" });
+
+  await act(async () => { fireEvent.click(star); });
+  expect(star).toHaveAccessibleName("Unstar project");
+  expect(star).toBeEnabled();
+
+  // A delayed list refresh may still contain a row older than the write acknowledgement.
+  rerender(<ProjectCard project={{ ...project, updatedAt: "2026-01-03T00:00:00Z" }} />);
+  expect(star).toHaveAccessibleName("Unstar project");
+
+  // A truly newer row is authoritative, even when its value differs from the acknowledgement.
+  rerender(<ProjectCard project={{ ...project, updatedAt: "2026-01-05T00:00:00Z" }} />);
+  expect(star).toHaveAccessibleName("Star project");
+
+  // Prop refreshes are observations only; no additional star writes should occur.
+  expect(fetch).toHaveBeenCalledTimes(1);
+});

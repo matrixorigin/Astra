@@ -19,6 +19,7 @@ export function SidebarSection({
     <section className="astra-sidebar-section mt-4">
       <button
         type="button"
+        aria-expanded={!collapsed}
         onClick={() => setCollapsed((value) => !value)}
         className="astra-sidebar-section-toggle flex w-full items-center justify-between px-3 text-xs font-medium"
       >
