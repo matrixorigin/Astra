@@ -519,6 +519,33 @@ behind; CI disposes of the entire isolated dependency stack. The dedicated
 feature keeps this test out of generic offline/online lanes, avoiding duplicate
 full-stack execution.
 
+## Windows AMD64 test builds
+
+Use **Actions → Windows Native Probe → Run workflow** and select the branch
+to test. This [workflow](../../.github/workflows/windows-native-probe.yml)
+runs only on manual dispatch. It has no release job and runs independently
+of pull request checks and the Linux and macOS release workflows.
+
+Wait for **Build and test Windows AMD64 (debug)** and **Start downloaded
+Windows binaries** to pass. The first job runs the Windows tests and checks
+DLL imports and stack size. The second downloads the artifact on a fresh
+Windows runner and starts both programs without the build workspace.
+
+From the successful run's **Artifacts** section, download
+`astra-windows-amd64-debug-<commit SHA>` within 14 days. Extract the ZIP
+and run these commands in PowerShell from the extracted directory:
+
+```powershell
+.\astra.exe --version
+.\astra.exe --help
+.\astra-edge.exe --version
+```
+
+These unsigned debug binaries are for testing only. The startup checks
+do not require a server or login. For CLI chat, configure a reachable
+Astra Server and authentication. Windows Edge runs in the foreground
+and supports read-only workspace file reads and directory listings.
+
 ## Candidate CLI and Edge integration
 
 The shared CLI job runs the [Python stdio and A2A suites](../../packages/python/README.md)
