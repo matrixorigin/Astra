@@ -74,6 +74,7 @@ export function MoveChatModal({
               subtitle={project.description ?? 'Private project'}
               onClick={() => move(project.id)}
               active={currentProjectId === project.id}
+              aria-current={currentProjectId === project.id || undefined}
             />
           ))}
           {!searching && error && <p role="alert">Could not load projects. <Button variant="ghost" onClick={loadMore ?? reload}>Retry</Button></p>}

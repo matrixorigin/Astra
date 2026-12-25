@@ -7,12 +7,14 @@ import {
 } from "@testing-library/react";
 import { MoveChatModal } from "@/components/app/move-chat-modal";
 import { listProjects } from "@/lib/api/projects";
+import { updateChatProject } from "@/lib/api/chats";
 
 vi.mock("@/lib/api/projects", () => ({ listProjects: vi.fn() }));
 vi.mock("@/lib/api/chats", () => ({ updateChatProject: vi.fn() }));
 
 beforeEach(() => {
   vi.mocked(listProjects).mockReset();
+  vi.mocked(updateChatProject).mockReset();
 });
 
 type Projects = Awaited<ReturnType<typeof listProjects>>;
@@ -98,4 +100,37 @@ it("retains visible destinations and retries the failed page without duplicating
   expect(await screen.findByText("Second project")).toBeVisible();
   expect(listProjects).toHaveBeenLastCalledWith({ q: "", limit: 20, cursor: "20" });
   expect(screen.getAllByText("First project")).toHaveLength(1);
+});
+
+it("identifies only the chat's currently associated project as its current item", async () => {
+  vi.mocked(listProjects).mockResolvedValue({
+    items: [
+      ...projects("alpha", "Alpha project").items,
+      ...projects("beta", "Beta project").items,
+    ],
+    nextCursor: null,
+  });
+  const props = {
+    open: true,
+    chatId: "chat-1",
+    onOpenChange: vi.fn(),
+    onMoved: vi.fn(),
+  };
+  const { rerender } = render(<MoveChatModal {...props} currentProjectId="alpha" />);
+  const alpha = await screen.findByRole("button", { name: /Alpha project/ });
+  const beta = screen.getByRole("button", { name: /Beta project/ });
+
+  expect(alpha).toHaveClass("bg-accent-soft");
+  expect(screen.getByRole("button", { name: /Alpha project/, current: true })).toBe(alpha);
+  expect(beta).not.toHaveAttribute("aria-current");
+
+  rerender(<MoveChatModal {...props} currentProjectId="beta" />);
+  expect(screen.getByRole("button", { name: /Alpha project/ })).not.toHaveAttribute("aria-current");
+  expect(screen.getByRole("button", { name: /Beta project/, current: true })).toHaveClass("bg-accent-soft");
+
+  rerender(<MoveChatModal {...props} currentProjectId={null} />);
+  expect(screen.getByRole("button", { name: /Alpha project/ })).not.toHaveAttribute("aria-current");
+  expect(screen.getByRole("button", { name: /Beta project/ })).not.toHaveAttribute("aria-current");
+  expect(updateChatProject).not.toHaveBeenCalled();
+  expect(props.onMoved).not.toHaveBeenCalled();
 });

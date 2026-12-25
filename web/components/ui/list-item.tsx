@@ -8,6 +8,7 @@ type ListItemProps = {
   title: ReactNode;
   subtitle?: ReactNode;
   active?: boolean;
+  'aria-current'?: boolean;
   trailing?: ReactNode;
   onClick?: () => void;
   className?: string;
@@ -19,6 +20,7 @@ export function ListItem({
   title,
   subtitle,
   active,
+  'aria-current': ariaCurrent,
   trailing,
   onClick,
   className,
@@ -41,14 +43,14 @@ export function ListItem({
 
   if (href) {
     return (
-      <Link href={href} className={classes} onClick={onClick}>
+      <Link href={href} className={classes} onClick={onClick} aria-current={ariaCurrent}>
         {content}
       </Link>
     );
   }
 
   return (
-    <button type="button" className={classes} onClick={onClick}>
+    <button type="button" className={classes} onClick={onClick} aria-current={ariaCurrent}>
       {content}
     </button>
   );
