@@ -48,7 +48,10 @@ the provider body. A history artifact is a recovery source, not a model summary.
 Request preparation can omit superseded controls without changing stored
 history. Its observations remain available in structured diagnostics. The CLI
 keeps those observations out of the transcript. The server reports a summary
-as such only when it installs the canonical rewrite. Summary preparation and
+as such only when it installs the canonical rewrite. A CLI or TUI attached to a
+Server run shows that report, and pressure warnings, as they stream, including
+when the turn later fails or is cancelled; reconnect replay shows the same
+notices. Summary preparation and
 installation use the same mechanically reduced history, keeping references to
 duplicate observations and their evidence together. A summary must preserve
 the protected suffix and distinguish previous results, their scope and
