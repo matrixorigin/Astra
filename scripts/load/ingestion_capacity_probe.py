@@ -121,7 +121,7 @@ def main() -> int:
     artifact = {"git_head": head, "source_sha256": source_hashes, "binary_sha256": binary_hash,
         "source_unchanged_during_run": unchanged, "wall_seconds": time.monotonic() - started,
         "compiler_profile": compiler_profile, "command_parameters": vars(args), "result": result}
-    output = ROOT / "target" / "expriment" / "ingestion-capacity" / f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}.json"
+    output = ROOT / "target" / "load" / "ingestion-capacity" / f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="utf-8") as stream:
         json.dump(artifact, stream, indent=2)

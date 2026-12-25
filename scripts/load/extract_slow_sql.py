@@ -12,7 +12,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, NamedTuple
 
 
 SLOW_SQL_MESSAGE = "slow statement: execution time exceeded alert threshold"
@@ -101,17 +101,29 @@ class SlowSqlReport:
         }
 
 
-def parse_timestamp(value: str | None) -> datetime | None:
+class Timestamp(NamedTuple):
+    utc: datetime
+    # datetime keeps only the first six fractional digits.
+    submicro_ns: int
+
+    def isoformat(self) -> str:
+        text = self.utc.isoformat(timespec="microseconds" if self.submicro_ns else "auto")
+        tail = f"{self.submicro_ns:03d}" if self.submicro_ns else ""
+        return text.removesuffix("+00:00") + tail + "Z"
+
+
+def parse_timestamp(value: str | None) -> Timestamp | None:
     if not value:
         return None
-    normalized = value.replace("Z", "+00:00")
     try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        utc = parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+    tail = re.search(r":\d{2}[.,]\d{6}(\d{1,3})", value)
+    return Timestamp(utc, int(tail[1].ljust(3, "0")) if tail else 0)
 
 
 def normalize_sql(statement: str) -> str:
@@ -168,14 +180,14 @@ def iter_json_log_records(path: Path) -> Iterator[dict[str, Any] | None]:
 
 def build_report(
     log_path: Path,
-    start: datetime | None,
-    end: datetime | None,
+    start: Timestamp | None,
+    end: Timestamp | None,
     min_elapsed_secs: float,
 ) -> SlowSqlReport:
     json_records = 0
     skipped = 0
     slow_rows: list[SlowSqlRow] = []
-    pool_rows: list[PoolWaitRow] = []
+    pool_rows: list[tuple[Timestamp, PoolWaitRow]] = []
     for record in iter_json_log_records(log_path):
         if record is None:
             skipped += 1
@@ -214,7 +226,8 @@ def build_report(
                 )
             )
         elif any(pattern in message for pattern in POOL_WAIT_PATTERNS):
-            pool_rows.append(
+            pool_rows.append((
+                parsed_ts,
                 PoolWaitRow(
                     timestamp=timestamp,
                     level=str(record.get("level") or ""),
@@ -226,17 +239,17 @@ def build_report(
                     request_id=span_value(record, "request_id"),
                     route=span_value(record, "http.route"),
                     message=message,
-                )
-            )
+                ),
+            ))
     slow_rows.sort(key=lambda row: row.elapsed_secs, reverse=True)
-    pool_rows.sort(key=lambda row: row.timestamp)
+    pool_rows.sort(key=lambda entry: entry[0])
     return SlowSqlReport(
         slow_sql_rows=slow_rows,
-        pool_wait_rows=pool_rows,
+        pool_wait_rows=[row for _, row in pool_rows],
         json_records=json_records,
         skipped_lines=skipped,
-        start=start.isoformat().replace("+00:00", "Z") if start else None,
-        end=end.isoformat().replace("+00:00", "Z") if end else None,
+        start=start.isoformat() if start else None,
+        end=end.isoformat() if end else None,
     )
 
 
