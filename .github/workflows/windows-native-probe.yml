@@ -52,7 +52,7 @@ jobs:
       - name: Compile Windows test targets
         run: cargo test --locked -p astra-core -p astra-cli -p astra-edge --tests --no-run --no-default-features --features astra-cli/release-vendored-openssl
 
-      # Each focused step fails when its filter selects no tests.
+      # Each focused step fails when no test matching its filter runs.
       - name: Test workspace persistence
         run: python scripts/ci/run_cargo_test_filter.py session_workspace --locked -p astra-services --lib --no-default-features --features openssl-vendored
 
