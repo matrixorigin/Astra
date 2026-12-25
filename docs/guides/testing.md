@@ -838,10 +838,11 @@ Run the sibling `warm_chat_and_readonly_rounds_have_bounded_total_sql` and
 processes for warm history and a held provider call. All three verify that the
 HTTP observer receives only the current user input and assistant answer.
 
-The 20-statement limit measures each request on an initialized server pool,
-including transactions, periodic control reads and the real observer's SQL.
-Pool initialization happens before capture; no statements are filtered out
-inside the measured interval. Warm-context setup consumes its complete SSE
+The 20-statement limit includes transactions, the real observer's SQL and the
+terminal control probe. Only exact periodic control reads are counted separately
+and bounded by elapsed time. With an unchanged control tail, the terminal probe
+may check whether events exist but must not fetch their payloads.
+Pool initialization happens before capture. Warm-context setup consumes its complete SSE
 response and waits for observer completion before the next request starts;
 it must not use shutdown drain, which closes admission for that next request.
 Capture ends only after
@@ -854,8 +855,8 @@ successful observations are also present. Disabled access is covered separately;
 it cannot satisfy this HTTP-path SQL measurement.
 The readonly-round comparison accounts for exact periodic control reads and
 at most one account/session authentication snapshot when its 30-second cache
-expires. Those statements still count toward the raw 20-statement limit;
-repeated authentication snapshots or any other extra readonly-round SQL fail.
+expires. The authentication snapshot still counts toward the 20-statement
+limit. Repeated snapshots or any other extra readonly-round SQL fail.
 The HTTP fixture binds both the Memoria URL and its master credential to the
 strict local mock. Enabling self-hosted access exercises the authenticated
 observer request, including its authority queries; a run with access disabled
