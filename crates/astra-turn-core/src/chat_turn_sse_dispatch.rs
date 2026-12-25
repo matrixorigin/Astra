@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::time::Instant;
 
 use super::sse_blocks::{SseBlankLineUtf8Buf, SseUtf8Error};
-use crate::compaction_types::{CompactionKind, CompactionTier};
+use crate::compaction_types::{CompactionEvent, CompactionKind, CompactionTier};
 use crate::context_feedback::RuntimeFeedbackFrame;
 use crate::tool_ledger_receipt::ToolLedgerReceipt;
 
@@ -1033,6 +1033,8 @@ pub enum SseRenderEffect {
         model_item_id: Option<String>,
         text: String,
     },
+    /// A Server context reduction or pressure advisory that has a user notice.
+    Compaction(CompactionEvent),
 }
 
 fn normalize_tool_call_for_accum(event: &Value) -> Result<Value, &'static str> {
@@ -2232,6 +2234,21 @@ fn apply_one_event(
             // retroactively superseded by that earlier terminal.
             accum.attempt_error_supersession_eligible = false;
         }
+        "compaction" => {
+            // Same root scope as `context_meta`: a delegated child or a frame
+            // after settlement must not describe this conversation.
+            if accum.run_terminal.is_some()
+                || event
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|run_id| Some(run_id) != accum.root_identity.run_id())
+            {
+                return;
+            }
+            if let Some(compaction) = server_compaction_notice(event) {
+                effects.push(SseRenderEffect::Compaction(compaction));
+            }
+        }
         "context_meta" => {
             // Only live root progress can update the prompt. A delayed frame
             // cannot restore evidence discarded at settlement.
@@ -2593,6 +2610,53 @@ fn apply_one_event(
             }
         }
     }
+}
+
+/// Project a Server `compaction` progress frame into a user-facing event.
+///
+/// Live frames nest the typed fields under `data`; replayed frames carry them
+/// at the top level. The notice is rebuilt from the typed numbers so every
+/// client renders the same format. Wire observations have no user notice and
+/// stay in `context_meta` diagnostics, so they are not projected.
+fn server_compaction_notice(event: &Value) -> Option<CompactionEvent> {
+    let fields = event
+        .get("data")
+        .filter(|data| data.is_object())
+        .unwrap_or(event);
+    let kind = serde_json::from_value::<CompactionKind>(fields.get("kind")?.clone()).ok()?;
+    let number = |field: &str| fields.get(field).and_then(Value::as_u64);
+    let count = |field: &str| number(field).and_then(|value| usize::try_from(value).ok());
+    let pressure = fields
+        .get("pressure")
+        .and_then(Value::as_f64)
+        .filter(|pressure| pressure.is_finite() && *pressure >= 0.0)?;
+    let tokens_before = number("tokens_before")?;
+    let tokens_freed = number("tokens_freed")?;
+    if tokens_freed > tokens_before {
+        return None;
+    }
+    let layer_descriptions = fields
+        .get("layer_descriptions")
+        .and_then(Value::as_array)
+        .map(|layers| {
+            layers
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let compaction = CompactionEvent::new(
+        kind,
+        pressure,
+        tokens_freed,
+        tokens_before,
+        number("max_tokens")?,
+        count("messages_removed")?,
+        count("messages_after")?,
+        layer_descriptions,
+    );
+    compaction.user_notice().is_some().then_some(compaction)
 }
 
 fn parse_server_loop_execution_summary(event: &Value) -> Option<ServerLoopExecutionSummary> {
@@ -7089,6 +7153,114 @@ mod context_manifest_trace_sse_tests {
             accum.context_compactions[1],
             serde_json::from_value(retry).unwrap()
         );
+    }
+
+    #[test]
+    fn server_compaction_frames_become_live_notices_for_the_root_run() {
+        let mut accum = ChatTurnSseAccum::default();
+        let mut pending = Vec::new();
+        dispatch_chat_turn_sse_event_block(
+            "data: {\"type\":\"run_started\",\"run_id\":\"root-run\"}\n\n",
+            &mut accum,
+            &mut pending,
+        );
+        let summary = json!({
+            "kind": "pre_turn_summary",
+            "layer_descriptions": ["llm_summary"],
+            "max_tokens": 102_400,
+            "messages_after": 38,
+            "messages_removed": 32,
+            "pressure": 0.756,
+            "summary": "server display text is not rendered",
+            "tokens_after": 47_625,
+            "tokens_before": 77_447,
+            "tokens_freed": 29_822
+        });
+        let live = json!({"type": "compaction", "run_id": "root-run", "data": summary.clone()});
+        let mut replayed = summary.as_object().unwrap().clone();
+        replayed.insert("type".into(), json!("compaction"));
+        let warning = json!({"type": "compaction", "data": {
+            "kind": "pressure_warning", "layer_descriptions": [], "max_tokens": 102_400,
+            "messages_after": 64, "messages_removed": 0, "pressure": 0.69,
+            "tokens_after": 71_313, "tokens_before": 71_313, "tokens_freed": 0
+        }});
+
+        let mut notices = Vec::new();
+        for frame in [live, Value::Object(replayed), warning] {
+            let effects = dispatch_chat_turn_sse_event_block(
+                &format!("data: {frame}\n\n"),
+                &mut accum,
+                &mut pending,
+            );
+            notices.extend(effects.into_iter().filter_map(|effect| match effect {
+                SseRenderEffect::Compaction(event) => Some(event),
+                _ => None,
+            }));
+        }
+
+        assert_eq!(notices.len(), 3);
+        assert_eq!(notices[0], notices[1], "live and replayed shapes agree");
+        assert_eq!(notices[0].kind, CompactionKind::PreTurnSummary);
+        assert_eq!(notices[0].tokens_after, 47_625);
+        assert_eq!(
+            notices[0].user_notice(),
+            Some(
+                "  ♻ pre_turn_summary: freed ~29822 tokens (77447→47625 of 102400), pressure 76% — rm 32 msgs\n    (llm_summary)"
+            )
+        );
+        assert_eq!(notices[2].kind, CompactionKind::PressureWarning);
+        assert!(
+            notices[2]
+                .user_notice()
+                .unwrap()
+                .contains("context pressure 69%")
+        );
+    }
+
+    #[test]
+    fn server_compaction_frames_without_a_user_notice_or_valid_fields_are_ignored() {
+        let mut accum = ChatTurnSseAccum::default();
+        let mut pending = Vec::new();
+        dispatch_chat_turn_sse_event_block(
+            "data: {\"type\":\"run_started\",\"run_id\":\"root-run\"}\n\n",
+            &mut accum,
+            &mut pending,
+        );
+        let valid = json!({
+            "kind": "pre_turn_summary", "layer_descriptions": [], "max_tokens": 10_000,
+            "messages_after": 4, "messages_removed": 6, "pressure": 0.8,
+            "tokens_after": 3_000, "tokens_before": 8_000, "tokens_freed": 5_000
+        });
+        let mut wire = valid.clone();
+        wire["kind"] = json!("wire_assembly");
+        let mut unknown_kind = valid.clone();
+        unknown_kind["kind"] = json!("not_a_kind");
+        let mut freed_too_much = valid.clone();
+        freed_too_much["tokens_freed"] = json!(9_000);
+        let mut missing_limit = valid.clone();
+        missing_limit.as_object_mut().unwrap().remove("max_tokens");
+
+        let frames = [
+            json!({"type": "compaction", "data": wire}),
+            json!({"type": "compaction", "data": unknown_kind}),
+            json!({"type": "compaction", "data": freed_too_much}),
+            json!({"type": "compaction", "data": missing_limit}),
+            json!({"type": "compaction", "run_id": "child-run", "data": valid}),
+        ];
+        for frame in frames {
+            let effects = dispatch_chat_turn_sse_event_block(
+                &format!("data: {frame}\n\n"),
+                &mut accum,
+                &mut pending,
+            );
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, SseRenderEffect::Compaction(_))),
+                "{frame}"
+            );
+        }
+        assert!(accum.context_compactions.is_empty());
     }
 
     #[test]

@@ -114,6 +114,9 @@ impl ReconnectProjection<'_> {
                         self.send(event).await?;
                     }
                 }
+                SseRenderEffect::Compaction(event) => {
+                    self.send(StreamEvent::Compaction(event)).await?;
+                }
                 _ => {}
             }
         }
