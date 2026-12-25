@@ -997,6 +997,7 @@ mod tests {
         assert_eq!(result.unwrap().text.len(), 1_000_000);
     }
 
+    #[cfg(unix)]
     #[test]
     fn resolve_system_prompt_at_file_permission_denied() {
         use std::os::unix::fs::PermissionsExt;

@@ -15,6 +15,8 @@ mod local_model_scope;
 mod local_models;
 pub mod native;
 mod settlement;
+#[cfg(windows)]
+mod windows;
 pub use local_model_scope::LocalModelScope;
 pub use local_models::{
     LOCAL_MODELS_FILE_VERSION, LocalChatgptModel, LocalCredentialRef, LocalInferenceProtocol,
@@ -211,7 +213,7 @@ impl CredentialStore {
         let lease = self
             .lock_for_read_if_possible(nonblocking)?
             .map(|file| CredentialReadLease { _lock: file });
-        let content = fs::read_to_string(&self.path).map_err(|e| CredentialError::Io {
+        let content = read_private_file(&self.path).map_err(|e| CredentialError::Io {
             path: self.path.clone(),
             source: e,
         })?;
@@ -307,7 +309,7 @@ impl CredentialStore {
 
         // Read current data from the actual credentials file
         let mut data: CredentialsFile = if self.path.exists() {
-            let content = fs::read_to_string(&self.path).map_err(|e| CredentialError::Io {
+            let content = read_private_file(&self.path).map_err(|e| CredentialError::Io {
                 path: self.path.clone(),
                 source: e,
             })?;
@@ -331,13 +333,22 @@ impl CredentialStore {
         // creating the tmp file and the successful rename we best-effort remove
         // the tmp — a stale `.tmp` would otherwise leave sensitive bytes behind
         // (mode 0o600, but still) across process restarts.
+        #[cfg(not(windows))]
         let tmp_path = self.path.with_extension("json.tmp");
+        #[cfg(windows)]
+        let tmp_path = self
+            .path
+            .with_extension(format!("{}.json.tmp", uuid::Uuid::new_v4()));
         if let Err(e) = write_private_file(&tmp_path, &body) {
             let _ = fs::remove_file(&tmp_path);
             return Err(e);
         }
 
-        if let Err(e) = fs::rename(&tmp_path, &self.path) {
+        #[cfg(not(windows))]
+        let publish = fs::rename(&tmp_path, &self.path);
+        #[cfg(windows)]
+        let publish = windows::replace_file(&tmp_path, &self.path);
+        if let Err(e) = publish {
             let _ = fs::remove_file(&tmp_path);
             return Err(CredentialError::Io {
                 path: self.path.clone(),
@@ -346,7 +357,9 @@ impl CredentialStore {
         }
 
         // lock released when `lock_file` drops
-        let directory_synced = !durable
+        // On Windows replace_file has already completed the write-through move.
+        let directory_synced = cfg!(windows)
+            || !durable
             || self
                 .path
                 .parent()
@@ -376,6 +389,19 @@ impl Default for CredentialStore {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[cfg(not(windows))]
+fn read_private_file(path: &std::path::Path) -> std::io::Result<String> {
+    fs::read_to_string(path)
+}
+
+#[cfg(windows)]
+fn read_private_file(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut contents = String::new();
+    windows::open_private_file(path, false)?.read_to_string(&mut contents)?;
+    Ok(contents)
 }
 
 fn lock_is_contended(error: &std::io::Error) -> bool {
@@ -434,22 +460,18 @@ fn write_private_file(path: &PathBuf, body: &str) -> Result<(), CredentialError>
     }
     #[cfg(not(unix))]
     {
-        // TODO(windows): this fallback does not restrict ACLs and does not
-        // fsync before the caller renames. On shared Windows machines the
-        // tmp file may be readable by other users, and a crash between
-        // write + rename can leave a zero-length credentials file. Revisit
-        // if/when Windows becomes a supported target — likely needs
-        // `CreateFileW` with a restrictive SECURITY_ATTRIBUTES and an
-        // explicit `FlushFileBuffers`.
-        let mut file = OpenOptions::new()
+        #[cfg(windows)]
+        let file = windows::create_private_file(path);
+        #[cfg(not(windows))]
+        let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(path)
-            .map_err(|e| CredentialError::Io {
-                path: path.clone(),
-                source: e,
-            })?;
+            .open(path);
+        let mut file = file.map_err(|e| CredentialError::Io {
+            path: path.clone(),
+            source: e,
+        })?;
         file.write_all(body.as_bytes())
             .map_err(|e| CredentialError::Io {
                 path: path.clone(),
@@ -626,6 +648,32 @@ mod tests {
     }
 
     #[test]
+    fn profile_read_lease_keeps_the_selected_profile_stable_until_drop() {
+        let dir = TempDir::new().unwrap();
+        let store = store_in(&dir);
+        assert!(store.try_load_leased().unwrap().1.is_none());
+        store
+            .mutate(|data| data.current_profile = Some("first".into()))
+            .unwrap();
+        let (data, lease) = store.try_load_leased().unwrap();
+        assert_eq!(data.current_profile.as_deref(), Some("first"));
+        let lease = lease.expect("reading a populated profile must retain the lock");
+        assert!(matches!(
+            store.try_mutate_durable(|_| panic!("a writer acquired the leased profile")),
+            Err(CredentialError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        drop(lease);
+        store
+            .try_mutate_durable(|data| data.current_profile = Some("second".into()))
+            .unwrap();
+        assert_eq!(
+            store.load().unwrap().current_profile.as_deref(),
+            Some("second")
+        );
+    }
+
+    #[test]
     fn nonblocking_operations_report_real_file_lock_contention() {
         let dir = TempDir::new().unwrap();
         let store = store_in(&dir);
@@ -767,7 +815,7 @@ mod tests {
     fn invalid_json_returns_parse_error() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("credentials.json");
-        fs::write(&path, "{not-json").unwrap();
+        write_private_file(&path, "{not-json").unwrap();
         let store = CredentialStore::with_path(path.clone());
 
         let err = store.load().unwrap_err();

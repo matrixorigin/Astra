@@ -32,6 +32,10 @@ fn json_file(path: &Path) -> io::Result<Value> {
     serde_json::from_slice(&fs::read(path)?).map_err(|_| failure("METADATA_JSON"))
 }
 
+fn paired_cli_path(executable: &Path) -> PathBuf {
+    executable.with_file_name(format!("moi-cli{}", std::env::consts::EXE_SUFFIX))
+}
+
 /// Only recognize an executable physically inside a managed release. Neither
 /// PATH nor an environment variable can claim a standalone/open-source install.
 pub fn managed_root(executable: &Path) -> io::Result<Option<PathBuf>> {
@@ -105,7 +109,7 @@ pub fn early_command(
         return Err(failure("NOT_MANAGED"));
     }
     let exe = executable.canonicalize()?;
-    let sibling = exe.parent().unwrap().join("moi-cli");
+    let sibling = paired_cli_path(&exe);
     if !fs::symlink_metadata(&sibling)?.is_file() {
         return Err(failure("PAIRED_CLI_REQUIRED"));
     }
@@ -128,7 +132,7 @@ pub fn startup_notice(executable: &Path, on_notice: impl Fn(Option<String>) + Se
     let Ok(exe) = executable.canonicalize() else {
         return;
     };
-    let sibling = exe.parent().unwrap().join("moi-cli");
+    let sibling = paired_cli_path(&exe);
     // A bounded, short-lived anonymous checker, not a resident daemon. Reap it
     // off the UI thread. The Go owner applies the shared cache TTL and lock.
     let _ = std::thread::Builder::new()
@@ -185,7 +189,7 @@ fn cached_notice(
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
@@ -247,7 +251,7 @@ mod tests {
         let (temp, exe) = fixture();
         let root = temp.path();
         fs::write(root.join("state.json"), r#"{"current":"old"}"#).unwrap();
-        let sibling = exe.parent().unwrap().join("moi-cli");
+        let sibling = paired_cli_path(&exe);
         let cache = serde_json::json!({
             "available": true,
             "channel": {
@@ -328,6 +332,21 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("NOT_MANAGED")
+        );
+    }
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+
+    #[test]
+    fn paired_cli_uses_the_platform_executable_suffix() {
+        let release = Path::new("client").join("releases").join("a".repeat(64));
+        let astra = release.join(format!("astra{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(
+            paired_cli_path(&astra),
+            release.join(format!("moi-cli{}", std::env::consts::EXE_SUFFIX))
         );
     }
 }
