@@ -39761,6 +39761,48 @@ mod tests {
         cleanup_database_run_fixture(&pool, user, run_id).await;
     }
 
+    /// Bounds each phase of the fence race tests. The notifications order the
+    /// transactions; this deadline only turns a stalled phase into a failure.
+    const FENCE_RACE_PHASE_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+
+    /// Waits for `signal` from `task`, failing with `phase` and the task's
+    /// panic if it ends first, or if the guard expires.
+    async fn await_fence_race_signal<T>(
+        phase: &str,
+        signal: &tokio::sync::Notify,
+        task: &mut tokio::task::JoinHandle<T>,
+    ) {
+        tokio::select! {
+            biased;
+            () = signal.notified() => {}
+            outcome = &mut *task => match outcome {
+                Err(error) => panic!("{phase}: the task failed before signaling: {error:?}"),
+                Ok(_) => panic!("{phase}: the task returned before signaling"),
+            },
+            () = tokio::time::sleep(FENCE_RACE_PHASE_GUARD) => {
+                panic!("{phase}: no signal within {FENCE_RACE_PHASE_GUARD:?}")
+            }
+        }
+    }
+
+    /// Joins `task`, failing with `phase` and the task's panic if it failed,
+    /// or if it does not finish within the guard.
+    async fn join_fence_race_task<T>(phase: &str, task: tokio::task::JoinHandle<T>) -> T {
+        match tokio::time::timeout(FENCE_RACE_PHASE_GUARD, task).await {
+            Ok(Ok(value)) => value,
+            Ok(Err(error)) => panic!("{phase}: the task failed: {error:?}"),
+            Err(_) => panic!("{phase}: not finished within {FENCE_RACE_PHASE_GUARD:?}"),
+        }
+    }
+
+    #[tokio::test]
+    #[should_panic(expected = "guidance fence admission: the task failed before signaling")]
+    async fn fence_race_wait_reports_a_task_that_fails_before_signaling() {
+        let signal = tokio::sync::Notify::new();
+        let mut task = tokio::spawn(async { panic!("loading the lease failed") });
+        await_fence_race_signal("guidance fence admission", &signal, &mut task).await;
+    }
+
     /// Guidance holds the Session fence while the settlement transaction is
     /// already open and about to request it. The settlement must observe the
     /// committed control and return it exactly once in the same terminal.
@@ -39770,7 +39812,7 @@ mod tests {
         let (store, pool) = setup_database_run_state_store_it().await;
         let fixture = std::sync::Arc::new(QuietTerminalFixture::start(&store, &pool).await);
         let barrier = std::sync::Arc::new(GuidanceFenceBarrier::default());
-        let guidance = tokio::spawn({
+        let mut guidance = tokio::spawn({
             let store = store.clone().with_guidance_fence_barrier(barrier.clone());
             let fixture = fixture.clone();
             async move {
@@ -39781,11 +39823,11 @@ mod tests {
                     .unwrap()
             }
         });
-        barrier.admitted.notified().await;
+        await_fence_race_signal("guidance fence admission", &barrier.admitted, &mut guidance).await;
         let settlement_begun = std::sync::Arc::new(tokio::sync::Notify::new());
         // The production settlement transaction (persistence.rs): fence, claim,
         // commit.
-        let settlement = tokio::spawn({
+        let mut settlement = tokio::spawn({
             let (store, pool) = (store.clone(), pool.clone());
             let (fixture, begun) = (fixture.clone(), settlement_begun.clone());
             async move {
@@ -39810,17 +39852,18 @@ mod tests {
                 claim
             }
         });
-        settlement_begun.notified().await;
+        await_fence_race_signal("settlement begin", &settlement_begun, &mut settlement).await;
         barrier.resume.notify_one();
 
         let intent_idx = fixture.tail + 1;
         assert_eq!(
-            guidance.await.unwrap(),
+            join_fence_race_task("guidance commit", guidance).await,
             AtomicRunGuidanceAdmission::Committed {
                 event_index: intent_idx
             }
         );
-        let CanonicalTerminalClaim::Claimed { control_events, .. } = settlement.await.unwrap()
+        let CanonicalTerminalClaim::Claimed { control_events, .. } =
+            join_fence_race_task("settlement commit", settlement).await
         else {
             panic!("the settlement must claim the Run after the guidance commits");
         };
@@ -39863,7 +39906,7 @@ mod tests {
         crate::storage::admit_session_execution_write(&mut tx, &fixture.session, &fixture.user)
             .await
             .unwrap();
-        let guidance = tokio::spawn({
+        let mut guidance = tokio::spawn({
             let store = store.clone().with_guidance_fence_barrier(barrier.clone());
             let fixture = fixture.clone();
             async move {
@@ -39874,15 +39917,17 @@ mod tests {
                     .unwrap()
             }
         });
-        barrier.begun.notified().await;
-        let CanonicalTerminalClaim::Claimed { control_events, .. } = store
-            .claim_canonical_terminal_with_controls_in_transaction(
-                &mut tx,
-                fixture.request(),
-                &fixture.receipt,
-            )
-            .await
-            .unwrap()
+        await_fence_race_signal("guidance begin", &barrier.begun, &mut guidance).await;
+        let claim = store.claim_canonical_terminal_with_controls_in_transaction(
+            &mut tx,
+            fixture.request(),
+            &fixture.receipt,
+        );
+        let CanonicalTerminalClaim::Claimed { control_events, .. } =
+            tokio::time::timeout(FENCE_RACE_PHASE_GUARD, claim)
+                .await
+                .expect("settlement claim holding the fence did not finish")
+                .unwrap()
         else {
             panic!("the settlement holding the fence must claim the quiet Run");
         };
@@ -39890,7 +39935,7 @@ mod tests {
         tx.commit().await.unwrap();
 
         assert_eq!(
-            guidance.await.unwrap(),
+            join_fence_race_task("guidance after settlement", guidance).await,
             AtomicRunGuidanceAdmission::Inactive {
                 status: STATUS_FAILED.into()
             }
