@@ -82,6 +82,27 @@ fn transaction_windows(samples: &[ObservedSql]) -> Value {
 
 const CONTROL_OBSERVATION_SQL: &str = "SELECT requested.ordinal, run_id, session_id, status, waiting_for, parent_run_id, ancestor_path, run_generation, last_event_idx, last_guidance_event_idx, CAST(cancellation_requested_at IS NOT NULL AS SIGNED) AS cancellation_requested, CAST(owner_pod_id IS NOT NULL AND owner_lease_expires_at IS NOT NULL AND owner_lease_expires_at >= NOW(6) AS SIGNED) AS owner_lease_live FROM (VALUES ROW(0,?,?)) requested(ordinal, requested_user_id, requested_run_id) LEFT JOIN agent_runs ON user_id = requested_user_id AND run_id = requested_run_id AND run_id IN (?)";
 
+// A bounded existence probe and a history read can both use UNION ALL.
+// Only the latter fetches event bodies. Both count against the SQL budget.
+fn reads_run_event_payload(sql: &str) -> bool {
+    (sql.starts_with("SELECT ") || sql.starts_with("WITH "))
+        && sql.contains("agent_run_events")
+        && sql.contains("payload_json")
+}
+
+#[test]
+fn event_history_detection_depends_on_payload_not_union_shape() {
+    let probe = "SELECT 1 AS hit FROM agent_run_events";
+    assert!(!reads_run_event_payload(&format!(
+        "{probe} UNION ALL {probe}"
+    )));
+    let history = "SELECT e.payload_json FROM agent_run_events e";
+    assert!(reads_run_event_payload(history));
+    assert!(reads_run_event_payload(&format!(
+        "{history} UNION ALL {history}"
+    )));
+}
+
 // The real shared control reader batches concurrently active Runs. Match its
 // exact statement for 1..=8 keys, including ordinal and candidate-IN cardinality,
 // rather than classifying any SELECT against agent_runs as periodic work.
@@ -1032,9 +1053,7 @@ async fn assert_readonly_scenario_budgets(scenarios: &[(&str, usize, bool, bool,
             assert!(
                 !sql.starts_with("SELECT requested.payload_json AS requested_payload")
                     && !sql.starts_with("SELECT last_event_idx FROM agent_runs")
-                    && !(sql.starts_with("SELECT")
-                        && sql.contains("FROM agent_run_events")
-                        && sql.contains("UNION ALL")),
+                    && !reads_run_event_payload(sql),
                 "an unchanged opening control tail must not load permission or input history: {sql}"
             );
             assert!(
