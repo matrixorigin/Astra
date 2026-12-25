@@ -33,6 +33,46 @@ pub struct CanonicalRunTerminalRequest<'a> {
 
 const MAX_TERMINAL_RECEIPT_BYTES: usize = 16 * 1024;
 
+// One non-locking read for the quiet terminal claim: the root Run's tail plus
+// whether it has any interaction control event. Each control type is its own
+// equality probe stopping at its first row. MatrixOne 4.2.9 serves an
+// `event_type IN (...)` list on this index with the (user_id, run_id) prefix
+// only and reads every event of the Run on a miss, while the caller holds the
+// Session write fence. The subquery binds the keys instead of correlating
+// with the Run row: a correlated EXISTS plans a MARK join that scans the
+// events table instead of this index.
+// Recheck scan rows with EXPLAIN ANALYZE on a MatrixOne upgrade.
+const QUIET_TERMINAL_TAIL_SQL: &str = "SELECT last_event_idx, (SELECT 1 FROM (
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'user_intent' LIMIT 1)
+       UNION ALL
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'user_intent_applied' LIMIT 1)
+       UNION ALL
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'user_intent_returned' LIMIT 1)
+       UNION ALL
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'approval_required' LIMIT 1)
+       UNION ALL
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'approval_resolved' LIMIT 1)
+       UNION ALL
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'ask_user_prompted' LIMIT 1)
+       UNION ALL
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'ask_user_resolved' LIMIT 1)
+       UNION ALL
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'provider_interaction_required' LIMIT 1)
+       UNION ALL
+       (SELECT 1 AS hit FROM agent_run_events FORCE INDEX (idx_agent_run_events_control_type_idx)
+        WHERE user_id = ? AND run_id = ? AND event_type = 'provider_interaction_resolved' LIMIT 1)
+     ) AS control LIMIT 1) AS has_control
+     FROM agent_runs
+     WHERE user_id = ? AND run_id = ? AND parent_run_id IS NULL AND work_id IS NULL";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CanonicalTerminalOutcome {
@@ -538,6 +578,18 @@ struct TerminalControlRow {
     payload: serde_json::Value,
 }
 
+/// How a terminal claim proves that no interaction control raced it.
+#[derive(Clone, Copy)]
+enum TerminalClaimGuard<'a> {
+    /// The locked control owner already holds the Run row and its tail.
+    Locked(&'a DurableRunRecord),
+    /// Read the tail and control history in this transaction.
+    Quiet,
+    /// A tail observed earlier, used to exercise a control appended after it.
+    #[cfg(test)]
+    QuietAt(i64),
+}
+
 impl DatabaseRunStateStore {
     /// Quiet terminal claim under the caller's canonical Session fence. Real
     /// control history requires the existing locked control owner; unrelated
@@ -548,8 +600,27 @@ impl DatabaseRunStateStore {
         request: CanonicalRunTerminalRequest<'_>,
         receipt: &CanonicalRunTerminalReceipt,
     ) -> Result<Option<RunMutationAdmission>, String> {
-        self.claim_canonical_terminal_tx(tx, request, receipt, None, &[])
+        self.claim_canonical_terminal_tx(tx, request, receipt, TerminalClaimGuard::Quiet, &[])
             .await
+    }
+
+    /// Settle the quiet path from a tail observed before a concurrent append.
+    #[cfg(test)]
+    pub(super) async fn claim_quiet_terminal_at_tail_for_test(
+        &self,
+        tx: &mut Transaction<'_, MySql>,
+        request: CanonicalRunTerminalRequest<'_>,
+        receipt: &CanonicalRunTerminalReceipt,
+        tail: i64,
+    ) -> Result<Option<RunMutationAdmission>, String> {
+        self.claim_canonical_terminal_tx(
+            tx,
+            request,
+            receipt,
+            TerminalClaimGuard::QuietAt(tail),
+            &[],
+        )
+        .await
     }
 
     /// Genuine controls use the existing locked disposition planners. Quiet
@@ -664,7 +735,13 @@ impl DatabaseRunStateStore {
             })
             .collect::<Result<Vec<_>, String>>()?;
         let Some(admission) = self
-            .claim_canonical_terminal_tx(tx, request, receipt, Some(run), &rows)
+            .claim_canonical_terminal_tx(
+                tx,
+                request,
+                receipt,
+                TerminalClaimGuard::Locked(run),
+                &rows,
+            )
             .await?
         else {
             return Ok(CanonicalTerminalClaim::Conflict);
@@ -683,12 +760,41 @@ impl DatabaseRunStateStore {
         })
     }
 
+    /// The tail that a quiet root Run may settle from, or `None` when the Run
+    /// is not a quiet root Run or has interaction control history.
+    pub(super) async fn quiet_terminal_tail_tx(
+        &self,
+        tx: &mut Transaction<'_, MySql>,
+        user_id: &str,
+        run_id: &str,
+    ) -> Result<Option<i64>, String> {
+        let mut query = sqlx::query(QUIET_TERMINAL_TAIL_SQL);
+        // Nine control probes, then the Run row itself.
+        for _ in 0..10 {
+            query = query.bind(user_id).bind(run_id);
+        }
+        let Some(row) = query
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            return Ok(None);
+        };
+        let tail: i64 = row
+            .try_get("last_event_idx")
+            .map_err(|error| error.to_string())?;
+        let has_control: Option<i64> = row
+            .try_get("has_control")
+            .map_err(|error| error.to_string())?;
+        Ok(has_control.is_none().then_some(tail))
+    }
+
     async fn claim_canonical_terminal_tx(
         &self,
         tx: &mut Transaction<'_, MySql>,
         request: CanonicalRunTerminalRequest<'_>,
         receipt: &CanonicalRunTerminalReceipt,
-        locked: Option<&DurableRunRecord>,
+        guard: TerminalClaimGuard<'_>,
         controls: &[RunEventInsertRow],
     ) -> Result<Option<RunMutationAdmission>, String> {
         receipt.validate()?;
@@ -756,6 +862,25 @@ impl DatabaseRunStateStore {
         }
         let generation = i64::try_from(request.expected_owner_generation)
             .map_err(|_| "Run generation exceeds BIGINT")?;
+        // The quiet path proves "no interaction control history" with one
+        // bounded indexed read instead of a correlated anti-join in the
+        // UPDATE. MatrixOne estimates that anti-join at close to the whole
+        // table and escalates the UPDATE to an `agent_runs` table lock (#1746).
+        // Every control write advances `last_event_idx` in its transaction, so
+        // pinning the tail read here makes a concurrent control match no row;
+        // the caller then uses the locked control path.
+        let quiet_tail = match guard {
+            TerminalClaimGuard::Locked(_) => None,
+            TerminalClaimGuard::Quiet => match self
+                .quiet_terminal_tail_tx(tx, request.user_id, request.run_id)
+                .await?
+            {
+                Some(tail) => Some(tail),
+                None => return Ok(None),
+            },
+            #[cfg(test)]
+            TerminalClaimGuard::QuietAt(tail) => Some(tail),
+        };
         let prompt =
             i64::try_from(request.prompt_tokens).map_err(|_| "prompt usage exceeds BIGINT")?;
         let completion = i64::try_from(request.completion_tokens)
@@ -782,7 +907,7 @@ impl DatabaseRunStateStore {
             states.push_bind(*status);
         }
         states.push_unseparated(")");
-        if locked.is_none() {
+        if !matches!(guard, TerminalClaimGuard::Locked(_)) {
             if matches!(
                 receipt.outcome,
                 CanonicalTerminalOutcome::Cancelled {
@@ -807,18 +932,14 @@ impl DatabaseRunStateStore {
                 update.push(" AND context_admission_hash IS NULL");
             }
         }
-        if let Some(run) = locked {
+        if let TerminalClaimGuard::Locked(run) = guard {
             update
                 .push(" AND last_event_idx = ")
                 .push_bind(run.last_event_idx);
-        } else {
-            update.push(" AND parent_run_id IS NULL AND work_id IS NULL
-                AND NOT EXISTS (SELECT 1 FROM agent_run_events control
-                    FORCE INDEX (idx_agent_run_events_control_type_idx)
-                    WHERE control.user_id = agent_runs.user_id AND control.run_id = agent_runs.run_id
-                      AND control.event_type IN ('user_intent', 'user_intent_applied', 'user_intent_returned',
-                        'approval_required', 'approval_resolved', 'ask_user_prompted', 'ask_user_resolved',
-                        'provider_interaction_required', 'provider_interaction_resolved'))");
+        } else if let Some(tail) = quiet_tail {
+            update
+                .push(" AND parent_run_id IS NULL AND work_id IS NULL AND last_event_idx = ")
+                .push_bind(tail);
         }
         let affected = update
             .build()
