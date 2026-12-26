@@ -177,6 +177,7 @@ export function WorkOverviewPage({
   const [deletionConfirmation, setDeletionConfirmation] = useState<string | null>(null);
   const [deletionOperation, setDeletionOperation] =
     useState<WorkBranchDeletionOperationV1 | null>(null);
+  const [deletionCheckError, setDeletionCheckError] = useState<string | null>(null);
   const deletionPollAttempt = useRef(0);
   const comparisonGeneration = useRef(0);
   const eventHeadRef = useRef(initial.report.overview.event_head);
@@ -335,6 +336,7 @@ export function WorkOverviewPage({
 
   const acceptDeletionOperation = useCallback(
     (operation: WorkBranchDeletionOperationV1) => {
+      setDeletionCheckError(null);
       if (operation.state === "pending") {
         setDeletionConfirmation(null);
         setDeletionOperation({ ...operation });
@@ -383,7 +385,7 @@ export function WorkOverviewPage({
         operationId: deletionOperation.operation_id,
       });
       if (!result.ok) {
-        setRetentionError(
+        setDeletionCheckError(
           result.retryable
             ? "Deletion is still converging. Its durable state is safe to check again."
             : "Deletion can no longer be observed. Loading the current approaches.",
@@ -393,7 +395,7 @@ export function WorkOverviewPage({
       }
       acceptDeletionOperation(result.operation);
     } catch {
-      setRetentionError(
+      setDeletionCheckError(
         "Deletion is still converging. Its durable state is safe to check again.",
       );
     }
@@ -864,6 +866,19 @@ export function WorkOverviewPage({
     }
   }
 
+  // A route refresh replaces the archive with its first page, but the pending
+  // operation can outlive its row and still needs a manual check after polling.
+  const deletionProgress = deletionOperation?.state === "pending" ? (
+    <div className="flex items-center justify-between gap-3">
+      <span className="min-w-0 truncate text-xs text-text-secondary">
+        {deletionProgressLabel(deletionOperation.phase)}
+      </span>
+      <Button size="sm" variant="ghost" onClick={() => void observeDeletion()}>
+        Check progress
+      </Button>
+    </div>
+  ) : null;
+
   return (
     <div className="h-full overflow-y-auto">
       <main className="mx-auto w-full max-w-6xl px-5 py-8 sm:px-8 lg:py-12">
@@ -1061,6 +1076,14 @@ export function WorkOverviewPage({
                   onSelect={() => void selectComparedResult()}
                 />
               ) : null}
+              {deletionCheckError && deletionProgress ? (
+                <p role="alert" className="mt-2 text-xs leading-5 text-danger">
+                  {deletionCheckError}
+                </p>
+              ) : null}
+              {deletionProgress && !archivePage?.branches.some(
+                (branch) => branch.branch_id === deletionOperation?.branch_id,
+              ) ? deletionProgress : null}
               {archivePage && archivePage.branches.length > 0 ? (
                 <section
                   aria-label="Archived approaches"
@@ -1071,9 +1094,9 @@ export function WorkOverviewPage({
                   </p>
                   <ul className="mt-2 space-y-1">
                     {archivePage.branches.map((branch) => {
-                      const deleting =
-                        deletionOperation?.branch_id === branch.branch_id &&
-                        deletionOperation.state === "pending";
+                      if (deletionProgress && deletionOperation?.branch_id === branch.branch_id) {
+                        return <li key={branch.branch_id} className="px-2 py-1.5">{deletionProgress}</li>;
+                      }
                       const confirming = deletionConfirmation === branch.branch_id;
                       return (
                         <li
@@ -1082,9 +1105,7 @@ export function WorkOverviewPage({
                         >
                           <div className="flex items-center justify-between gap-3">
                             <span className="min-w-0 truncate text-xs text-text-secondary">
-                              {deleting
-                                ? deletionProgressLabel(deletionOperation.phase)
-                                : `Archived ${ARCHIVE_DATE_FORMATTER.format(new Date(branch.archived_at))}`}
+                              Archived {ARCHIVE_DATE_FORMATTER.format(new Date(branch.archived_at))}
                             </span>
                             {confirming ? (
                               <div className="flex shrink-0 items-center gap-1">
@@ -1108,14 +1129,6 @@ export function WorkOverviewPage({
                                     : "Delete permanently"}
                                 </Button>
                               </div>
-                            ) : deleting ? (
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => void observeDeletion()}
-                              >
-                                Check progress
-                              </Button>
                             ) : (
                               <div className="flex shrink-0 items-center gap-1">
                                 <Button
