@@ -3,7 +3,7 @@
 import { isImeConfirmation } from "@/lib/utils/keyboard";
 import { ArrowRight, Target } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { startWorkAction } from "@/app/(workspace)/works/actions";
 import { Button } from "@/components/ui/button";
 
@@ -14,7 +14,15 @@ export function WorkStartPage() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const pending = useRef<PendingStart | null>(null);
+  const active = useRef(false);
   const router = useRouter();
+
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
 
   async function start() {
     const normalizedGoal = goal.trim();
@@ -29,6 +37,8 @@ export function WorkStartPage() {
     setError(null);
     try {
       const result = await startWorkAction(pending.current);
+      // A completed server action must not redirect a user who left this page.
+      if (!active.current) return;
       if (!result.ok) {
         if (result.status === 401) {
           router.push("/login?next=/works");
