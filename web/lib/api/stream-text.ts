@@ -57,7 +57,13 @@ export function stripDsmlToolCallBlocks(text: string) {
 }
 
 export function splitThinkingTags(text: string): ThinkingSplit {
-  const lower = text.toLowerCase();
+  // Search offsets must index the original string. Unicode lowercase can expand.
+  const folded = text.toLowerCase();
+  // The Kelvin sign also lowercases to an ASCII letter used in the tags.
+  const lower =
+    folded.length === text.length
+      ? folded
+      : text.replace(/[A-Z\u212A]+/g, (letters) => letters.toLowerCase());
   let cursor = 0;
   let visibleText = "";
   let reasoning = "";
