@@ -1,5 +1,6 @@
 'use client';
 
+import { graphemePrefix } from '@/lib/utils/graphemes';
 import { isImeConfirmation } from '@/lib/utils/keyboard';
 import { SendHorizontal, Square } from 'lucide-react';
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react';
@@ -599,7 +600,7 @@ export function Composer({
           onFocus={saveSelection}
           onPaste={(event) => {
             event.preventDefault();
-            insertPlainTextAtSelection(event.clipboardData.getData('text/plain').slice(0, maxLength));
+            insertPlainTextAtSelection(graphemePrefix(event.clipboardData.getData('text/plain'), maxLength));
           }}
           onMouseDown={(event) => {
             const token = (event.target as HTMLElement).closest<HTMLElement>(SKILL_TOKEN_SELECTOR);
