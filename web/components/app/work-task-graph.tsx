@@ -77,7 +77,7 @@ export function WorkTaskGraph({
   const selectedBranchKeyRef = useRef(selectedBranchKey);
   const selectionGeneration = useRef(0);
   const liveRefreshInFlight = useRef(false);
-  const pageLoadInFlight = useRef(false);
+  const pageLoadInFlight = useRef<symbol | null>(null);
   const liveFailureCount = useRef(0);
   const changeMarkerTimer = useRef<number | null>(null);
   const router = useRouter();
@@ -115,6 +115,7 @@ export function WorkTaskGraph({
     setItems(initial.items.entries);
     setDependencies(initial.dependencies.entries);
     setNextCursor(initial.next_cursor);
+    pageLoadInFlight.current = null;
     setLoading(false);
     setError(null);
     setLiveError(false);
@@ -180,6 +181,8 @@ export function WorkTaskGraph({
       snapshotRef.current = { page: next, pauseCursor };
       setSnapshot(snapshotRef.current);
       if (graphReplaced) {
+        pageLoadInFlight.current = null;
+        setLoading(false);
         setItems(next.items.entries);
         setDependencies(next.dependencies.entries);
         setNextCursor(next.next_cursor);
@@ -236,15 +239,17 @@ export function WorkTaskGraph({
   );
 
   async function loadMore() {
-    if (!nextCursor || loading) return;
+    if (!nextCursor || pageLoadInFlight.current) return;
     const requested = nextCursor;
     const requestedKey = cursorKey(requested);
     if (consumedCursors.has(requestedKey)) {
       setError("The Task Graph returned a repeated continuation. Refresh to read a coherent revision.");
       return;
     }
+    // A replacement snapshot can start a new request for the very same cursor.
+    const request = Symbol();
+    pageLoadInFlight.current = request;
     setLoading(true);
-    pageLoadInFlight.current = true;
     setError(null);
     try {
       const result = await loadWorkTaskGraphPageAction({
@@ -252,6 +257,7 @@ export function WorkTaskGraph({
         branchId: head.basis.branch_id,
         cursor: requested,
       });
+      if (pageLoadInFlight.current !== request) return;
       if (!result.ok) {
         setError(
           result.status === 409 || result.status === 412
@@ -294,10 +300,13 @@ export function WorkTaskGraph({
       setNextCursor(page.next_cursor);
       setConsumedCursors((current) => new Set(current).add(requestedKey));
     } catch {
+      if (pageLoadInFlight.current !== request) return;
       setError("The Task Graph response was inconsistent. Refresh to read a coherent revision.");
     } finally {
-      pageLoadInFlight.current = false;
-      setLoading(false);
+      if (pageLoadInFlight.current === request) {
+        pageLoadInFlight.current = null;
+        setLoading(false);
+      }
     }
   }
 

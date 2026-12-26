@@ -434,6 +434,65 @@ test.each(["refresh", "continuation"])(
   },
 );
 
+test.each(["success", "conflict", "rejection"])(
+  "ignores a late page %s after a fresh initial snapshot takes over the same cursor",
+  async (outcome) => {
+    const previous = Promise.withResolvers();
+    const current = Promise.withResolvers();
+    loadPage.mockReturnValueOnce(previous.promise).mockReturnValueOnce(current.promise);
+    const result = {
+      ok: true,
+      page: page({
+        cursor: page().next_cursor!,
+        next_cursor: null,
+        items: { offset: 1, limit: 1, total: 2, entries: [item("verify", "Verify behavior")] },
+        dependencies: { offset: 1, limit: 1, total: 1, entries: [] },
+      }),
+    };
+    const { rerender } = render(<WorkTaskGraph initial={page()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Show more plan items" }));
+    rerender(<WorkTaskGraph initial={page()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Show more plan items" }));
+    expect(loadPage).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      if (outcome === "rejection") previous.reject(new Error("Offline"));
+      else previous.resolve(outcome === "success" ? result : { ok: false, status: 409 });
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.queryByText("Verify behavior")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Loading/ })).toBeDisabled();
+
+    await act(async () => current.resolve(result));
+    expect(screen.getByText("Verify behavior")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  },
+);
+
+test("lets a newer live revision paginate before the old continuation settles", async () => {
+  const refreshResult = Promise.withResolvers();
+  const previous = Promise.withResolvers();
+  refreshHead.mockReturnValueOnce(refreshResult.promise);
+  loadPage.mockReturnValueOnce(previous.promise);
+  const initial = page();
+  const next = page({
+    basis: { ...initial.basis, graph_revision: 3, graph_manifest_hash: `sha256:${"c".repeat(64)}` },
+    cursor: { ...initial.cursor, graph_revision: 3 },
+    next_cursor: { ...initial.next_cursor!, graph_revision: 3 },
+    items: { ...initial.items, entries: [item("root", "Updated plan")] },
+  });
+  render(<WorkTaskGraph initial={initial} live />);
+  await waitFor(() => expect(refreshHead).toHaveBeenCalledOnce());
+  fireEvent.click(screen.getByRole("button", { name: "Show more plan items" }));
+
+  await act(async () => refreshResult.resolve({ ok: true, page: next }));
+  expect(screen.getByText("Updated plan")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Show more plan items" })).toBeEnabled();
+  await act(async () => previous.resolve({ ok: false, status: 409 }));
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Show more plan items" })).toBeEnabled();
+});
+
 test("rejects a continuation from another graph instead of splicing revisions", async () => {
   const drifted = page({
     basis: {
