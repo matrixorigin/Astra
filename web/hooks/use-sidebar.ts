@@ -1,22 +1,34 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 const KEY = 'astra.sidebar.collapsed';
 
 export function useSidebar() {
   const [collapsed, setCollapsed] = useState(false);
+  const hasToggled = useRef(false);
 
   useEffect(() => {
-    setCollapsed(window.localStorage.getItem(KEY) === 'true');
+    try {
+      setCollapsed(window.localStorage.getItem(KEY) === 'true');
+    } catch {
+      // Keep the expanded default when browser storage is unavailable.
+    }
   }, []);
 
+  useEffect(() => {
+    // Do not overwrite a stored preference with the initial render's default.
+    if (!hasToggled.current) return;
+    try {
+      window.localStorage.setItem(KEY, String(collapsed));
+    } catch {
+      // The sidebar can still change for this visit without a saved preference.
+    }
+  }, [collapsed]);
+
   function toggle() {
-    setCollapsed((value) => {
-      const next = !value;
-      window.localStorage.setItem(KEY, String(next));
-      return next;
-    });
+    hasToggled.current = true;
+    setCollapsed((value) => !value);
   }
 
   return { collapsed, toggle };
