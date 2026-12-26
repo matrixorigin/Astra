@@ -1578,18 +1578,34 @@ test("does not invent execution location when stopping a takeover is unconfirmed
 });
 
 
-test("a definite pre-admission HTTP rejection releases the rejected request", async () => {
+test.each([400, 413])("HTTP %i before admission restores editable guidance without resending", async status => {
   render(<WorkTurnComposer workId="work-1" branchId="branch-1" attachmentId="attachment-1" />);
-  fireEvent.change(screen.getByRole("textbox", { name: "Guide this Work" }), { target: { value: "Continue" } });
-  fireEvent.click(screen.getByRole("button", { name: "Send guidance" }));
+  const draft = screen.getByRole("textbox", { name: "Guide this Work" });
+  const send = screen.getByRole("button", { name: "Send guidance" });
+  const message = "Review the plan\nKeep the existing constraints";
+  fireEvent.change(draft, { target: { value: message } });
+  fireEvent.click(send);
   const first = streamHarness.instances[0]!;
-  const rejection = await first.options.decodeHttpError(new Response('{"code":"invalid_request"}', { status: 400 }));
+  const rejection = await first.options.decodeHttpError(new Response('{"code":"invalid_work_turn_request"}', { status }));
   act(() => {
     first.options.onEvent(rejection);
     first.options.onStateChange("disconnected");
   });
-  expect(screen.getByRole("textbox", { name: "Guide this Work" })).toBeEnabled();
+  expect(draft).toBeEnabled();
+  expect(draft).toHaveValue(message);
+  expect(screen.getByRole("alert")).toHaveTextContent("The Work turn could not start.");
+  expect(screen.queryByText("You")).not.toBeInTheDocument();
+  expect(screen.queryByText("Astra")).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Reconnect" })).not.toBeInTheDocument();
+  expect(streamHarness.instances).toHaveLength(1);
+
+  vi.mocked(crypto.randomUUID).mockReturnValueOnce("00000000-0000-4000-8000-000000000012");
+  fireEvent.change(draft, { target: { value: "Shorter guidance" } });
+  fireEvent.click(send);
+  expect(streamHarness.instances).toHaveLength(2);
+  const retry = JSON.parse(streamHarness.instances[1]!.options.body);
+  expect(retry.message).toBe("Shorter guidance");
+  expect(retry.request_id).not.toBe(JSON.parse(first.options.body).request_id);
 });
 
 const recovered = [
