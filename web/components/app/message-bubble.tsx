@@ -501,6 +501,17 @@ function buildArtifactPayload(
   const encoding = stringValue(content.encoding);
   const data = stringValue(content.data);
 
+  // A published empty file has an explicit empty payload and a zero byte count.
+  // Keep using the download URL when a tool supplies a remote file instead.
+  if (
+    !artifact.downloadUrl &&
+    artifact.sizeBytes === 0 &&
+    content.data === "" &&
+    (encoding === "utf-8" || encoding === "base64")
+  ) {
+    return { bytes: "", contentType, previewKind: "none" };
+  }
+
   if (encoding === "base64" && data) {
     const bytes = bytesFromBase64(data);
     return {
@@ -576,6 +587,7 @@ function truncateArtifactPreview(value: string) {
 }
 
 function formatBytes(value?: number | null) {
+  if (value === 0) return "0 B";
   if (!value || value <= 0) {
     return null;
   }
