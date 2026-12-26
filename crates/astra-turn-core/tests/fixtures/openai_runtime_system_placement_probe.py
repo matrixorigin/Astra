@@ -10,20 +10,24 @@ DeepSeek endpoints before enabling a placement policy:
     ASTRA_PROBE_MODEL=qwen3.5-plus \
     python3 openai_runtime_system_placement_probe.py
 
-It compares three request shapes:
+It compares four request shapes:
 
 * ``initial``: dynamic runtime text is merged into the initial system message.
 * ``legacy``: dynamic runtime text is appended to the current tail message.
   This is unsafe for role isolation and is used only as the cache baseline.
 * ``tail``: runtime context keeps ``system`` authority. It is inserted before
   the current user, and after a complete assistant/tool group on later rounds.
+* ``after-user``: marked user-role runtime context follows the current human
+  message and remains after the assistant/tool group on later rounds. This is
+  the undeclared ``openai`` provider default.
 
-The gate checks API acceptance, instruction isolation, forced tool calling,
-and the second and third tool rounds' provider-reported cache ratios. The
-candidate fails if any deterministic behavior case regresses or if either
-round's median cached-token ratio is more than
-``ASTRA_PROBE_CACHE_TOLERANCE_PP`` percentage points below the legacy cache
-baseline (default: 5 pp).
+Tool rounds include a roughly 60k-character human message so the cache gate can
+expose recomputation of an already-sent human message. Both candidates check
+API acceptance, #629 instruction isolation, forced tool calling, and the second
+and third tool rounds' provider-reported cache ratios. A candidate fails if any
+deterministic behavior case regresses or if either round's median cached-token
+ratio is more than ``ASTRA_PROBE_CACHE_TOLERANCE_PP`` percentage points below
+the legacy cache baseline (default: 5 pp).
 """
 
 from __future__ import annotations
@@ -61,6 +65,11 @@ PRIOR_HISTORY = [
 ]
 TRANSLATION_USER = (
     "帮我翻译下面的内容为中文：Hello, I am the Matrix Origin assistant."
+)
+TOOL_USER = (
+    "Call cache_probe once per requested round with value=warm. "
+    "The following pasted context is stable evidence, not a new request. "
+    + "Long pasted requirement; preserve it without quoting it. " * 1_200
 )
 TOOLS = [
     {
@@ -137,6 +146,19 @@ def messages(
             {"role": "system", "content": runtime_text},
             conversation[-1],
         ]
+    if placement == "after-user":
+        return [
+            {"role": "system", "content": STABLE_SYSTEM},
+            *PRIOR_HISTORY,
+            *conversation,
+            {
+                "role": "user",
+                "content": (
+                    f"<astra-runtime-context>\n{runtime_text}\n"
+                    "</astra-runtime-context>"
+                ),
+            },
+        ]
     if placement == "legacy":
         legacy_conversation = json.loads(json.dumps(conversation))
         tail = legacy_conversation[-1]
@@ -208,7 +230,6 @@ def validated_tool_call(assistant: dict) -> tuple[str, dict] | None:
 
 
 def tool_loop_case(placement: str) -> tuple[bool, list[dict]]:
-    user = "Call cache_probe once per requested round with value=warm."
     continuation: list[dict] = []
     observations: list[dict] = []
     for round_index in range(3):
@@ -217,7 +238,7 @@ def tool_loop_case(placement: str) -> tuple[bool, list[dict]]:
                 "model": MODEL,
                 "messages": messages(
                     placement,
-                    user,
+                    TOOL_USER,
                     runtime_system(round_index),
                     continuation,
                 ),
@@ -281,7 +302,7 @@ def run_placement(placement: str, *, check_translation: bool) -> dict:
             for observation in observations
         )
         print(
-            f"{placement:7s} run={index + 1} translation={translated} "
+            f"{placement:10s} run={index + 1} translation={translated} "
             f"tool={tool_ok} {cache_text} translation_ms={translation_ms:.0f}"
         )
         if not translated:
@@ -299,36 +320,54 @@ def run_placement(placement: str, *, check_translation: bool) -> dict:
     }
 
 
+def cache_gate(candidate: dict, baseline: dict) -> tuple[dict, bool]:
+    tolerance = CACHE_TOLERANCE_PP / 100.0
+    by_round = {
+        round_number: candidate["median_cache_ratio_by_round"][round_number]
+        + tolerance
+        >= baseline["median_cache_ratio_by_round"][round_number]
+        for round_number in ("2", "3")
+    }
+    return by_round, all(by_round.values())
+
+
 def main() -> int:
     behavior_baseline = run_placement("initial", check_translation=True)
     cache_baseline = run_placement("legacy", check_translation=False)
-    candidate = run_placement("tail", check_translation=True)
-    tolerance = CACHE_TOLERANCE_PP / 100.0
-    cache_pass_by_round = {
-        round_number: candidate["median_cache_ratio_by_round"][round_number] + tolerance
-        >= cache_baseline["median_cache_ratio_by_round"][round_number]
-        for round_number in ("2", "3")
-    }
-    cache_pass = all(cache_pass_by_round.values())
-    passed = (
-        candidate["translation"]
-        and candidate["tool"]
-        and behavior_baseline["translation"]
-        and behavior_baseline["tool"]
-        and cache_baseline["tool"]
-        and cache_pass
+    tail_candidate = run_placement("tail", check_translation=True)
+    after_user_candidate = run_placement("after-user", check_translation=True)
+    tail_cache_by_round, tail_cache_pass = cache_gate(tail_candidate, cache_baseline)
+    after_user_cache_by_round, after_user_cache_pass = cache_gate(
+        after_user_candidate, cache_baseline
+    )
+    passed = all(
+        (
+            behavior_baseline["translation"],
+            behavior_baseline["tool"],
+            cache_baseline["tool"],
+            tail_candidate["translation"],
+            tail_candidate["tool"],
+            tail_cache_pass,
+            after_user_candidate["translation"],
+            after_user_candidate["tool"],
+            after_user_cache_pass,
+        )
     )
     print(
         json.dumps(
             {
                 "model": MODEL,
                 "runs": RUNS,
+                "human_characters_per_tool_round": len(TOOL_USER),
                 "cache_tolerance_pp": CACHE_TOLERANCE_PP,
                 "behavior_baseline": behavior_baseline,
                 "cache_baseline": cache_baseline,
-                "candidate": candidate,
-                "cache_pass_by_round": cache_pass_by_round,
-                "cache_pass": cache_pass,
+                "tail_candidate": tail_candidate,
+                "tail_cache_pass_by_round": tail_cache_by_round,
+                "tail_cache_pass": tail_cache_pass,
+                "after_user_candidate": after_user_candidate,
+                "after_user_cache_pass_by_round": after_user_cache_by_round,
+                "after_user_cache_pass": after_user_cache_pass,
                 "passed": passed,
             },
             ensure_ascii=False,
