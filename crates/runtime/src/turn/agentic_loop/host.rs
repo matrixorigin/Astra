@@ -692,6 +692,9 @@ pub trait AgenticLoopHost: Send {
     /// - Consuming the SSE stream (via `SseStreamHost` methods on `self`)
     ///
     /// State fields are passed by reference so the host can read/update them.
+    /// `state.messages` retains Astra-internal metadata; before forwarding it
+    /// to a provider, use [`strip_internal_runtime_markers`](crate::turn::strip_internal_runtime_markers)
+    /// to remove that metadata while preserving provider-facing content.
     async fn execute_turn(
         &mut self,
         state: &mut AgenticLoopState,

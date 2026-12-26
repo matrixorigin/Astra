@@ -4908,8 +4908,11 @@ fn provider_history_ids(messages: &[Value]) -> HashMap<String, String> {
         .collect()
 }
 
-#[cfg(test)]
-fn strip_internal_runtime_markers(messages: &mut [Value]) {
+/// Remove Astra-only bookkeeping before constructing an LLM provider payload.
+///
+/// Provider-facing content such as `reasoning_content` and `tool_calls` is
+/// preserved, and internal tool-call IDs are mapped back to provider IDs.
+pub fn strip_internal_runtime_markers(messages: &mut [Value]) {
     let provider_ids = provider_history_ids(messages);
     strip_internal_runtime_markers_with_ids(messages, &provider_ids, false, false);
 }
