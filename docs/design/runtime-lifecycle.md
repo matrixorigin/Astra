@@ -224,6 +224,9 @@ profiles cannot replace that binding. A different credential gets a separate
 local history. Start a new terminal when the authorization expires.
 
 The CLI skips Edge registration and workspace preparation for these turns.
+The terminal binding does not authorize cloud preferences or outbox delivery.
+The CLI keeps the local journal and leaves pending records untouched without
+prompting the user to sign in for cloud sync.
 Astra revalidates the credential through MOI for model discovery, session
 creation, resume and chat. Each turn gets a new role-bound grant. The Server
 uses only the model gateway and keeps tool and skill selection empty, even
