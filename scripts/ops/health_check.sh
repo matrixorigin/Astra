@@ -64,7 +64,7 @@ elif [ "${matrixone_container_count}" -gt 1 ]; then
     echo -e "${RED}❌ Multiple local MatrixOne Compose containers found; stop unused stacks${NC}"
     DB_STATUS=1
 elif command -v mysql >/dev/null 2>&1; then
-    if MYSQL_PWD="${DB_PASSWORD}" mysql -h"${DB_HOST}" -P"${DB_PORT}" \
+    if MYSQL_PWD="${DB_PASSWORD}" mysql --protocol=TCP -h"${DB_HOST}" -P"${DB_PORT}" \
         -u"${DB_USER}" -e "SELECT 1" > /dev/null 2>&1; then
         echo -e "${GREEN}✅ Connected${NC}"
         DB_STATUS=0

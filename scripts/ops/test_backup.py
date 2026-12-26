@@ -112,6 +112,28 @@ class BackupTest(unittest.TestCase):
         )
         self.assertEqual((self.root / "restored.sql").read_bytes(), b"roundtrip:roundtrip")
 
+    def test_host_clients_use_the_configured_tcp_port_on_localhost(self):
+        self.stub("curl", "exit 0")
+        self.env.update(MATRIXONE_HOST="localhost", MATRIXONE_PORT="16601")
+        sql = self.root / "fixture.sql"
+        sql.write_text("SELECT 1;\n")
+        for script, client in (
+            ("backup.sh", "mysqldump"),
+            ("restore.sh", "mysql"),
+            ("health_check.sh", "mysql"),
+        ):
+            with self.subTest(script=script):
+                self.stub(client, rf'printf "%s\n" "$@" > "{script}.args"')
+                command = [OPS / script, sql] if script == "restore.sh" else [OPS / script]
+                subprocess.run(
+                    command, cwd=self.root, env=self.env, input="yes\n",
+                    text=True, capture_output=True, timeout=10, check=True,
+                )
+                args = (self.root / f"{script}.args").read_text().splitlines()
+                self.assertIn("-hlocalhost", args)
+                self.assertIn("-P16601", args)
+                self.assertIn("--protocol=TCP", args)
+
     def test_failed_dump_is_not_published(self):
         self.stub("mysqldump", "printf partial; exit 1")
         with self.start("failed") as process:
