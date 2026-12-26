@@ -982,10 +982,12 @@ pub(crate) fn insert_runtime_system_context(
         placement,
         astra_turn_core::cache_placement::VolatilePlacement::TailAfterUser
     ) && messages
-        .last()
+        .iter()
+        .rev()
+        .find(|message| message.get("role").and_then(Value::as_str) != Some("system"))
         .is_some_and(astra_turn_types::is_human_user_message)
     {
-        messages.len()
+        current_turn_boundary(messages) + 1
     } else if matches!(
         placement,
         astra_turn_core::cache_placement::VolatilePlacement::TailSuffix
@@ -5259,6 +5261,77 @@ mod tests {
             previous_layout[1], user,
             "the prior layout places context before the human input"
         );
+    }
+
+    #[test]
+    fn tail_after_user_ignores_trailing_turn_frames_without_reordering_tool_groups() {
+        use astra_turn_core::cache_placement::VolatilePlacement;
+        let user = json!({"role":"user", "content":"read the file"});
+        let call = json!({"role":"assistant", "content":null, "tool_calls":[{"id":"c1", "type":"function", "function":{"name":"read_file", "arguments":"{}"}}]});
+        let result = json!({"role":"tool", "tool_call_id":"c1", "content":"file content"});
+        let frame = runtime_system_context_message("active turn frame", true).unwrap();
+        let context = || runtime_system_context_message("runtime evidence", true).unwrap();
+
+        let mut initial = vec![user.clone(), frame.clone()];
+        assert!(
+            initial
+                .iter()
+                .rev()
+                .find(|message| message.get("role").and_then(Value::as_str) != Some("system"))
+                .is_some_and(astra_turn_types::is_human_user_message)
+        );
+        insert_runtime_system_context(
+            &mut initial,
+            vec![context()],
+            VolatilePlacement::TailAfterUser,
+        );
+        let initial = crate::turn::llm::client::consolidate_system_messages_for_provider(
+            &initial, "openai", None,
+        );
+        assert_eq!(initial[1], user);
+        assert_eq!(initial[2]["role"], "user");
+        assert!(message_text(&initial[2]).contains("runtime evidence"));
+        assert_eq!(initial[3]["role"], "user");
+        assert!(message_text(&initial[3]).contains("active turn frame"));
+        assert_eq!(initial.len(), 4);
+
+        let mut pending = vec![user.clone(), call.clone(), frame.clone()];
+        insert_runtime_system_context(
+            &mut pending,
+            vec![context()],
+            VolatilePlacement::TailAfterUser,
+        );
+        let pending = crate::turn::llm::client::consolidate_system_messages_for_provider(
+            &pending, "openai", None,
+        );
+        assert_eq!(pending[1], user);
+        assert!(message_text(&pending[2]).contains("runtime evidence"));
+        assert_eq!(pending[3], call);
+        assert_eq!(pending[4]["role"], "user");
+        assert!(message_text(&pending[4]).contains("active turn frame"));
+        assert_eq!(pending.len(), 5);
+
+        let mut completed = vec![user.clone(), call.clone(), result.clone(), frame.clone()];
+        insert_runtime_system_context(
+            &mut completed,
+            vec![context()],
+            VolatilePlacement::TailAfterUser,
+        );
+        let completed = crate::turn::llm::client::consolidate_system_messages_for_provider(
+            &completed, "openai", None,
+        );
+        assert_eq!(completed[1], user);
+        assert_eq!(completed[2], call);
+        assert_eq!(completed[3], result);
+        assert_eq!(completed.len(), 6);
+
+        let mut explicit_suffix = vec![user, frame];
+        insert_runtime_system_context(
+            &mut explicit_suffix,
+            vec![context()],
+            VolatilePlacement::TailSuffix,
+        );
+        assert!(is_runtime_system_context(&explicit_suffix[0]));
     }
 
     #[test]

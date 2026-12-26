@@ -127,6 +127,10 @@ def messages(
     continuation: list[dict] | None = None,
 ) -> list[dict]:
     conversation = [{"role": "user", "content": user}, *(continuation or [])]
+    prefix = [
+        {"role": "system", "content": STABLE_SYSTEM},
+        *PRIOR_HISTORY,
+    ]
     if placement == "initial":
         return [
             {"role": "system", "content": f"{STABLE_SYSTEM}\n\n{runtime_text}"},
@@ -134,10 +138,6 @@ def messages(
             *conversation,
         ]
     if placement == "tail":
-        prefix = [
-            {"role": "system", "content": STABLE_SYSTEM},
-            *PRIOR_HISTORY,
-        ]
         if conversation[-1].get("role") == "tool":
             return [*prefix, *conversation, {"role": "system", "content": runtime_text}]
         return [
@@ -148,8 +148,7 @@ def messages(
         ]
     if placement == "after-user":
         return [
-            {"role": "system", "content": STABLE_SYSTEM},
-            *PRIOR_HISTORY,
+            *prefix,
             *conversation,
             {
                 "role": "user",
