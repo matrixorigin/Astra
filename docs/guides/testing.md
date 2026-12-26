@@ -755,7 +755,9 @@ never designate a database containing non-test data.
 creates its own disposable database to cover fresh bootstrap, expired lease
 recovery, interrupted-bootstrap retry, repeated validation, old-marker rejection,
 and failure without readiness publication when a required key is missing.
-Bootstrap does not migrate old schemas; recreate an unsupported database.
+Bootstrap upgrades contracts from baseline `2026-12-16-v141` forward in place
+(covered by `schema_migration_db_it`) and refuses pre-baseline or unknown
+contracts without altering the database.
 `memoria_reauthentication_http` separately covers same-key reconnect, pending
 proof invalidation and an in-flight verification crossing disconnect/reconnect.
 

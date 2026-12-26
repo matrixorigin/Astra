@@ -75,10 +75,18 @@ class SchemaInventoryTest(unittest.TestCase):
         )
 
     def test_core_schema_declaration_registrations_are_inventoried(self) -> None:
-        storage = (schema_inventory.REPO_ROOT / "crates/services/src/storage.rs").read_text(
-            encoding="utf-8",
+        storage = schema_inventory.production_source(
+            (schema_inventory.REPO_ROOT / "crates/services/src/storage.rs").read_text(
+                encoding="utf-8",
+            ),
+            stop_at_cfg_test=True,
         )
-        registered = set(re.findall(r'schema\.declare\(\s*"storage",\s*"([a-z0-9_]+)"', storage))
+        registered = set(
+            re.findall(
+                r'schema\s*\.\s*(?:declare|record)\(\s*"[^"]+",\s*"([a-z0-9_]+)"',
+                storage,
+            )
+        )
         self.assertTrue(registered)
         self.assertEqual(
             sorted(registered - self.tables.keys()),

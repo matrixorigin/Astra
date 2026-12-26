@@ -288,13 +288,15 @@ Before deploying a release that contains migrations:
    while they wait for the bootstrap lease and are restarted.
 3. For `Quiesce` migrations, stop every Astra Server replica that uses the
    database, then start one Server with `ASTRA_SCHEMA_QUIESCE_MIGRATIONS=allow`.
-   After it reports ready, remove the setting and scale back up. Without the
+   After it reports ready, unset/remove the variable (do not leave it empty or
+   set to `false`, which fails startup) and scale back up. Without the
    setting, startup fails and lists the pending `Quiesce` migrations.
 
 If startup stops mid-upgrade, keep other writers stopped and restart the
 upgrading binary. A committed change can precede publication of the new
-contract. The old version marker alone does not establish rollback safety.
-Investigate a checksum or shape mismatch before retrying. Keep the migration
+contract in `astra_schema_contracts`. The old version marker alone does not
+establish rollback safety. Investigate a checksum or shape mismatch against
+the `astra_schema_migrations` ledger before retrying. Keep the migration
 ledger intact. Do not recreate the database to clear a startup schema error:
 compare the reported table, column or index with the canonical declaration,
 correct the binary or the migration, and restart.

@@ -549,16 +549,50 @@ impl CoreSchemaDatabaseLease {
         .is_some())
     }
 
-    // A heartbeat failure ends this holder's authority, even before expiry.
-    // A statement already dispatched may still commit. Never cancel it and
-    // assume rollback: the next holder checks the catalog before replay.
+    async fn owns_lease_with_margin(
+        pool: &sqlx::Pool<MySql>,
+        holder: &str,
+        min_remaining_secs: u64,
+    ) -> Result<bool, sqlx::Error> {
+        Ok(query(
+            "SELECT 1 FROM astra_schema_contracts WHERE component = ?
+             AND bootstrap_holder_id = ?
+             AND bootstrap_expires_at > DATE_ADD(NOW(6), INTERVAL ? SECOND)",
+        )
+        .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
+        .bind(holder)
+        .bind(min_remaining_secs)
+        .fetch_optional(pool)
+        .await?
+        .is_some())
+    }
+
+    // Confirm the heartbeat task is still running, renew the lease for a fresh
+    // 30-second term, and require at least 15 seconds of remaining TTL before
+    // dispatching another DDL/DML statement. A statement already dispatched may
+    // still commit; never cancel it and assume rollback — the next holder probes
+    // the live catalog before replay.
     async fn ensure_owned(&self) -> Result<(), sqlx::Error> {
-        if Self::owns_lease(&self.pool, &self.holder_id).await?
-            && self
-                .heartbeat
-                .as_ref()
-                .is_some_and(|task| !task.is_finished())
+        if !self
+            .heartbeat
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
         {
+            return Err(sqlx::Error::Protocol(
+                "core schema bootstrap lost its lease".into(),
+            ));
+        }
+        query(
+            "UPDATE astra_schema_contracts
+             SET bootstrap_expires_at = DATE_ADD(NOW(6), INTERVAL 30 SECOND)
+             WHERE component = ? AND bootstrap_holder_id = ?
+               AND bootstrap_expires_at > NOW(6)",
+        )
+        .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
+        .bind(&self.holder_id)
+        .execute(&self.pool)
+        .await?;
+        if Self::owns_lease_with_margin(&self.pool, &self.holder_id, 15).await? {
             return Ok(());
         }
         Err(sqlx::Error::Protocol(
@@ -627,6 +661,101 @@ const CORE_SCHEMA_MIGRATIONS_TABLE_SQL: &str =
     PRIMARY KEY (component, version)
 )";
 
+/// Optional test-only hook points during migration execution to simulate
+/// lease takeover between steps or immediately before a guarded ledger write.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationTestHookPoint {
+    AfterStep {
+        migration_index: usize,
+        step_index: usize,
+    },
+    BeforeLedgerInsert {
+        migration_index: usize,
+    },
+}
+
+#[doc(hidden)]
+pub type MigrationTestHook<'a> = Box<
+    dyn FnMut(
+            MigrationTestHookPoint,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), sqlx::Error>> + Send>,
+        > + Send
+        + 'a,
+>;
+
+fn matches_matrixone_column_type(
+    expected: crate::schema_migration::ExpectedColumnType,
+    data_type: &str,
+    column_type: &str,
+    char_max_len: Option<i64>,
+    numeric_precision: Option<i64>,
+    numeric_scale: Option<i64>,
+    datetime_precision: Option<i64>,
+) -> bool {
+    use crate::schema_migration::ExpectedColumnType;
+
+    let col_compact = column_type
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect::<String>();
+    match expected {
+        ExpectedColumnType::Varchar(width) => {
+            data_type.eq_ignore_ascii_case("varchar")
+                && (char_max_len == Some(width as i64)
+                    || col_compact.eq_ignore_ascii_case(&format!("varchar({width})")))
+        }
+        ExpectedColumnType::Char(width) => {
+            data_type.eq_ignore_ascii_case("char")
+                && (char_max_len == Some(width as i64)
+                    || col_compact.eq_ignore_ascii_case(&format!("char({width})")))
+        }
+        ExpectedColumnType::Decimal { precision, scale } => {
+            data_type.eq_ignore_ascii_case("decimal")
+                && ((numeric_precision == Some(precision as i64)
+                    && numeric_scale == Some(scale as i64))
+                    || col_compact.eq_ignore_ascii_case(&format!("decimal({precision},{scale})")))
+        }
+        ExpectedColumnType::Datetime(scale) => {
+            data_type.eq_ignore_ascii_case("datetime")
+                && (datetime_precision == Some(scale as i64)
+                    || col_compact.eq_ignore_ascii_case(&format!("datetime({scale})")))
+        }
+        ExpectedColumnType::Timestamp(scale) => {
+            data_type.eq_ignore_ascii_case("timestamp")
+                && (datetime_precision == Some(scale as i64)
+                    || col_compact.eq_ignore_ascii_case(&format!("timestamp({scale})")))
+        }
+        ExpectedColumnType::Text(kind) => {
+            (data_type.eq_ignore_ascii_case("text") || data_type.eq_ignore_ascii_case(kind))
+                && (column_type.eq_ignore_ascii_case(kind)
+                    || col_compact.eq_ignore_ascii_case("text(0)")
+                    || column_type.eq_ignore_ascii_case("text"))
+        }
+        ExpectedColumnType::Bool => {
+            data_type.eq_ignore_ascii_case("bool")
+                || data_type.eq_ignore_ascii_case("boolean")
+                || col_compact.eq_ignore_ascii_case("tinyint(1)")
+        }
+        ExpectedColumnType::Integer(kind) => {
+            let normalized_data = data_type.split_whitespace().collect::<Vec<_>>().join(" ");
+            match kind {
+                "INT" => {
+                    normalized_data.eq_ignore_ascii_case("INT")
+                        || normalized_data.eq_ignore_ascii_case("INTEGER")
+                }
+                "INT UNSIGNED" => {
+                    normalized_data.eq_ignore_ascii_case("INT UNSIGNED")
+                        || normalized_data.eq_ignore_ascii_case("INTEGER UNSIGNED")
+                }
+                other => normalized_data.eq_ignore_ascii_case(other),
+            }
+        }
+        ExpectedColumnType::Simple(kind) => data_type.eq_ignore_ascii_case(kind),
+    }
+}
+
 async fn apply_core_schema_migration_step(
     pool: &sqlx::Pool<MySql>,
     database: &str,
@@ -668,10 +797,19 @@ async fn apply_core_schema_migration_step(
         } => {
             validate_schema_identifier(table, "matrixone table")?;
             validate_schema_identifier(column, "matrixone column")?;
+            let expected_type = crate::schema_migration::parse_add_column_sql_type(sql_type)
+                .map_err(sqlx::Error::Protocol)?;
             let shape = || {
-                query("SELECT COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
-                FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND COLUMN_NAME = ?")
-                .bind(database).bind(table).bind(column)
+                query(
+                    "SELECT DATA_TYPE, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH,
+                            NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION,
+                            IS_NULLABLE, COLUMN_DEFAULT
+                     FROM information_schema.COLUMNS
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND LOWER(COLUMN_NAME) = LOWER(?)",
+                )
+                .bind(database)
+                .bind(table)
+                .bind(column)
             };
             let row = match shape().fetch_optional(pool).await? {
                 Some(row) => row,
@@ -686,16 +824,30 @@ async fn apply_core_schema_migration_step(
                     shape().fetch_one(pool).await?
                 }
             };
-            let actual: String = row.try_get("COLUMN_TYPE")?;
+            let data_type: String = row.try_get("DATA_TYPE")?;
+            let column_type: String = row.try_get("COLUMN_TYPE")?;
+            let char_max_len: Option<i64> = row.try_get("CHARACTER_MAXIMUM_LENGTH")?;
+            let numeric_precision: Option<i64> = row.try_get("NUMERIC_PRECISION")?;
+            let numeric_scale: Option<i64> = row.try_get("NUMERIC_SCALE")?;
+            let datetime_precision: Option<i64> = row.try_get("DATETIME_PRECISION")?;
             let allows_null: String = row.try_get("IS_NULLABLE")?;
-            if !actual.eq_ignore_ascii_case(sql_type)
-                || !allows_null.eq_ignore_ascii_case(if nullable { "YES" } else { "NO" })
-                || row
-                    .try_get::<Option<String>, _>("COLUMN_DEFAULT")?
-                    .is_some()
+            let default_value: Option<String> = row.try_get("COLUMN_DEFAULT")?;
+            let has_non_null_default = default_value
+                .as_deref()
+                .is_some_and(|raw| !(nullable && raw.trim().eq_ignore_ascii_case("null")));
+            if !matches_matrixone_column_type(
+                expected_type,
+                &data_type,
+                &column_type,
+                char_max_len,
+                numeric_precision,
+                numeric_scale,
+                datetime_precision,
+            ) || !allows_null.eq_ignore_ascii_case(if nullable { "YES" } else { "NO" })
+                || has_non_null_default
             {
                 return Err(sqlx::Error::Protocol(format!(
-                    "incompatible migration column {table}.{column}: expected {sql_type} nullable={nullable} without a default, found {actual} IS_NULLABLE={allows_null}"
+                    "incompatible migration column {table}.{column}: expected {sql_type} nullable={nullable} without a default, found DATA_TYPE={data_type} COLUMN_TYPE={column_type} IS_NULLABLE={allows_null} COLUMN_DEFAULT={default_value:?}"
                 )));
             }
         }
@@ -816,6 +968,7 @@ async fn apply_core_schema_migrations(
     lease: &CoreSchemaDatabaseLease,
     pending: &[crate::schema_migration::CoreSchemaMigration],
     allow_quiesce: bool,
+    mut hook: Option<&mut MigrationTestHook<'_>>,
 ) -> Result<(), sqlx::Error> {
     if pending.is_empty() {
         return Ok(());
@@ -833,17 +986,27 @@ async fn apply_core_schema_migrations(
     query(CORE_SCHEMA_MIGRATIONS_TABLE_SQL)
         .execute(pool)
         .await?;
-    for migration in pending {
+    for (migration_index, migration) in pending.iter().enumerate() {
         tracing::info!(
             version = migration.version,
             mode = migration.mode.as_str(),
             steps = migration.steps.len(),
             "applying core schema migration"
         );
-        for step in migration.steps {
+        for (step_index, step) in migration.steps.iter().enumerate() {
             apply_core_schema_migration_step(pool, database, lease, *step).await?;
+            if let Some(callback) = hook.as_deref_mut() {
+                callback(MigrationTestHookPoint::AfterStep {
+                    migration_index,
+                    step_index,
+                })
+                .await?;
+            }
         }
         lease.ensure_owned().await?;
+        if let Some(callback) = hook.as_deref_mut() {
+            callback(MigrationTestHookPoint::BeforeLedgerInsert { migration_index }).await?;
+        }
         let progressed = query(
             "INSERT INTO astra_schema_migrations (component, version, checksum, mode)
              SELECT component, ?, ?, ? FROM astra_schema_contracts
@@ -2361,10 +2524,9 @@ async fn verify_work_canonical_schema(
     database: &str,
 ) -> Result<(), sqlx::Error> {
     if table_exists(pool, database, "work_item_attempt_settlements").await? {
-        return Err(sqlx::Error::Protocol(
-            "obsolete table work_item_attempt_settlements is not accepted by the canonical Work schema; use a fresh-schema cutover"
-                .to_string(),
-        ));
+        return Err(sqlx::Error::Protocol(format!(
+            "obsolete table work_item_attempt_settlements is not accepted by the canonical Work schema; {SCHEMA_RECOVERY_GUIDANCE}"
+        )));
     }
 
     let required_columns: &[(&str, &[&str])] = &[
@@ -2482,7 +2644,7 @@ async fn verify_work_canonical_schema(
         return Ok(());
     }
     Err(sqlx::Error::Protocol(format!(
-        "Work tables do not match the canonical schema; use a fresh-schema cutover: {}",
+        "Work tables do not match the canonical schema: {}; {SCHEMA_RECOVERY_GUIDANCE}",
         mismatches.join("; ")
     )))
 }
@@ -2619,7 +2781,7 @@ async fn verify_agent_runs_canonical_schema(
         return Ok(());
     }
     Err(sqlx::Error::Protocol(format!(
-        "agent_runs does not match the canonical runtime schema; use a fresh-schema cutover (missing columns: {}; unexpected columns: {}; index mismatches: {}; unexpected indexes: {})",
+        "agent_runs does not match the canonical runtime schema (missing columns: {}; unexpected columns: {}; index mismatches: {}; unexpected indexes: {}); {SCHEMA_RECOVERY_GUIDANCE}",
         missing_columns.join(", "),
         unexpected_columns.join(", "),
         index_mismatches.join("; "),
@@ -3166,19 +3328,26 @@ fn ensure_index_shape(
     )))
 }
 
+fn parse_quiesce_migrations_opt_in(
+    value: Result<String, std::env::VarError>,
+) -> Result<bool, sqlx::Error> {
+    match value {
+        Ok(raw) if raw == "allow" => Ok(true),
+        Ok(raw) => Err(sqlx::Error::Configuration(
+            format!("{QUIESCE_MIGRATIONS_ENV} must be unset or `allow`, got `{raw}`").into(),
+        )),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => Err(sqlx::Error::Configuration(
+            format!("{QUIESCE_MIGRATIONS_ENV} must be unset or valid UTF-8 `allow`").into(),
+        )),
+    }
+}
+
 pub async fn ensure_core_schema(
     settings: &MatrixOneSettings,
     bootstrap_catalog: &str,
 ) -> Result<(), sqlx::Error> {
-    let allow_quiesce = match std::env::var(QUIESCE_MIGRATIONS_ENV) {
-        Ok(value) if value == "allow" => true,
-        Ok(value) => {
-            return Err(sqlx::Error::Configuration(
-                format!("{QUIESCE_MIGRATIONS_ENV} must be unset or `allow`, got `{value}`").into(),
-            ));
-        }
-        Err(_) => false,
-    };
+    let allow_quiesce = parse_quiesce_migrations_opt_in(std::env::var(QUIESCE_MIGRATIONS_ENV))?;
     ensure_core_schema_with_migrations(
         settings,
         bootstrap_catalog,
@@ -3197,6 +3366,26 @@ pub async fn ensure_core_schema_with_migrations(
     bootstrap_catalog: &str,
     chain: crate::schema_migration::MigrationChain<'_>,
     allow_quiesce: bool,
+) -> Result<(), sqlx::Error> {
+    ensure_core_schema_with_migrations_and_hook(
+        settings,
+        bootstrap_catalog,
+        chain,
+        allow_quiesce,
+        None,
+    )
+    .await
+}
+
+/// Same as [`ensure_core_schema_with_migrations`], with an optional test hook
+/// invoked at step/ledger boundaries.
+#[doc(hidden)]
+pub async fn ensure_core_schema_with_migrations_and_hook(
+    settings: &MatrixOneSettings,
+    bootstrap_catalog: &str,
+    chain: crate::schema_migration::MigrationChain<'_>,
+    allow_quiesce: bool,
+    hook: Option<MigrationTestHook<'_>>,
 ) -> Result<(), sqlx::Error> {
     chain.validate().map_err(sqlx::Error::Protocol)?;
     if chain.target() != CORE_SCHEMA_CONTRACT_VERSION {
@@ -3249,12 +3438,14 @@ pub async fn ensure_core_schema_with_migrations(
             );
         }
     };
+    let mut hook = hook;
     let schema_result = ensure_core_schema_while_leased(
         settings,
         pool.pool().clone(),
         &database_lease,
         chain,
         allow_quiesce,
+        hook.as_mut(),
     )
     .await;
     let release_result = database_lease.release().await;
@@ -3282,6 +3473,7 @@ async fn ensure_core_schema_while_leased(
     lease: &CoreSchemaDatabaseLease,
     chain: crate::schema_migration::MigrationChain<'_>,
     allow_quiesce: bool,
+    hook: Option<&mut MigrationTestHook<'_>>,
 ) -> Result<(), sqlx::Error> {
     use crate::schema_migration::SchemaPlan;
 
@@ -3306,7 +3498,6 @@ async fn ensure_core_schema_while_leased(
     }
     let schema = core_schema_declarations()?;
     if let SchemaPlan::Upgrade(pending) = plan {
-        use crate::schema_migration::MigrationStep;
         let version = persisted
             .as_deref()
             .ok_or_else(|| sqlx::Error::Protocol("missing upgrade source version".into()))?;
@@ -3316,46 +3507,18 @@ async fn ensure_core_schema_while_leased(
         // step introduced, and must not reach one that an earlier step retired.
         // A retired table may already be gone after an interrupted upgrade,
         // even when its ledger row has not yet been committed.
-        let mut owned = manifest
+        let source_tables = manifest
             .iter()
             .map(|spec| spec.name.clone())
             .collect::<BTreeSet<_>>();
-        for step in pending.iter().flat_map(|migration| migration.steps) {
-            match *step {
-                // The CREATE postcondition certifies a same-name table.
-                MigrationStep::CreateTable { table, .. } => {
-                    owned.insert(table.to_owned());
-                }
-                MigrationStep::DropTable { table } => {
-                    if schema
-                        .tables
-                        .keys()
-                        .any(|name| name.eq_ignore_ascii_case(table))
-                        || table.eq_ignore_ascii_case("astra_schema_migrations")
-                    {
-                        return Err(sqlx::Error::Protocol(format!(
-                            "cannot retire active table {table}"
-                        )));
-                    }
-                    if !owned.remove(table) {
-                        return Err(sqlx::Error::Protocol(format!(
-                            "cannot retire unowned table {table}"
-                        )));
-                    }
-                    manifest.retain(|spec| spec.name != table);
-                }
-                MigrationStep::AddColumn { table, .. }
-                | MigrationStep::DropColumn { table, .. }
-                | MigrationStep::AddIndex { table, .. }
-                | MigrationStep::Backfill { table, .. } => {
-                    if !owned.contains(table) {
-                        return Err(sqlx::Error::Protocol(format!(
-                            "cannot change unowned table {table}"
-                        )));
-                    }
-                }
-            }
-        }
+        let active_tables = schema.tables.keys().cloned().collect::<BTreeSet<_>>();
+        let retired = crate::schema_migration::MigrationChain::validate_upgrade_ownership(
+            pending,
+            &source_tables,
+            &active_tables,
+        )
+        .map_err(sqlx::Error::Protocol)?;
+        manifest.retain(|spec| !retired.contains(&spec.name));
         verify_core_schema_catalog(&pool, &settings.database, &manifest, version).await?;
         apply_core_schema_migrations(
             &pool,
@@ -3364,6 +3527,7 @@ async fn ensure_core_schema_while_leased(
             crate::schema_migration::remaining_migrations(pending, &applied)
                 .map_err(sqlx::Error::Protocol)?,
             allow_quiesce,
+            hook,
         )
         .await?;
     }
@@ -3416,7 +3580,7 @@ async fn ensure_core_schema_while_leased(
     if let Some(row) = obsolete_index {
         let index_name: String = row.try_get("INDEX_NAME")?;
         return Err(sqlx::Error::Protocol(format!(
-            "obsolete unscoped agent_bindings index {index_name} requires explicit schema replacement before startup; {SCHEMA_RECOVERY_GUIDANCE}"
+            "obsolete unscoped agent_bindings index {index_name} is unsupported; {SCHEMA_RECOVERY_GUIDANCE}"
         )));
     }
 
@@ -6907,5 +7071,170 @@ mod tests {
             err.contains("event_count_delta") && err.contains("exceeds i64::MAX"),
             "error should identify conversion context and overflow: {err}"
         );
+    }
+
+    #[test]
+    fn parse_quiesce_migrations_opt_in_enforces_exact_allow_or_unset() {
+        assert!(
+            !parse_quiesce_migrations_opt_in(Err(std::env::VarError::NotPresent))
+                .expect("unset should disable quiesce")
+        );
+        assert!(
+            parse_quiesce_migrations_opt_in(Ok("allow".into()))
+                .expect("exact `allow` should enable quiesce")
+        );
+        for bad in ["", "false", "0", "true", "1", "ALLOW", " allow "] {
+            let err = parse_quiesce_migrations_opt_in(Ok(bad.into()))
+                .expect_err("unexpected value must fail closed")
+                .to_string();
+            assert!(err.contains(QUIESCE_MIGRATIONS_ENV), "{err}");
+        }
+        let non_unicode = parse_quiesce_migrations_opt_in(Err(std::env::VarError::NotUnicode(
+            std::ffi::OsString::from("bad"),
+        )))
+        .expect_err("non-unicode must fail closed")
+        .to_string();
+        assert!(
+            non_unicode.contains(QUIESCE_MIGRATIONS_ENV),
+            "{non_unicode}"
+        );
+    }
+
+    #[test]
+    fn matches_matrixone_column_type_handles_catalog_formats_and_mismatches() {
+        use crate::schema_migration::parse_add_column_sql_type;
+
+        // Exact MatrixOne 4.2.9 information_schema.COLUMNS formats.
+        let matching = [
+            (
+                "VARCHAR(16)",
+                "VARCHAR",
+                "VARCHAR(16)",
+                Some(16),
+                None,
+                None,
+                None,
+            ),
+            ("CHAR(8)", "CHAR", "CHAR(8)", Some(8), None, None, None),
+            ("TEXT", "TEXT", "TEXT(0)", Some(0), None, None, None),
+            ("LONGTEXT", "TEXT", "TEXT(0)", Some(0), None, None, None),
+            ("LONGTEXT", "TEXT", "LONGTEXT", Some(0), None, None, None),
+            ("JSON", "JSON", "JSON(0)", None, None, None, None),
+            ("BLOB", "BLOB", "BLOB(0)", Some(0), None, None, None),
+            ("BOOLEAN", "BOOL", "BOOL(0)", None, None, None, None),
+            (
+                "SMALLINT",
+                "SMALLINT",
+                "SMALLINT(16)",
+                None,
+                None,
+                None,
+                None,
+            ),
+            ("INT", "INT", "INT(32)", None, None, None, None),
+            ("BIGINT", "BIGINT", "BIGINT(64)", None, None, None, None),
+            (
+                "BIGINT UNSIGNED",
+                "BIGINT UNSIGNED",
+                "BIGINT UNSIGNED(64)",
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                "DECIMAL(10, 2)",
+                "DECIMAL",
+                "DECIMAL(10,2)",
+                None,
+                Some(10),
+                Some(2),
+                None,
+            ),
+            (
+                "DATETIME",
+                "DATETIME",
+                "DATETIME(0)",
+                None,
+                None,
+                None,
+                Some(0),
+            ),
+            (
+                "DATETIME(6)",
+                "DATETIME",
+                "DATETIME(6)",
+                None,
+                None,
+                None,
+                Some(6),
+            ),
+            (
+                "TIMESTAMP(6)",
+                "TIMESTAMP",
+                "TIMESTAMP(6)",
+                None,
+                None,
+                None,
+                None,
+            ),
+            ("DATE", "DATE", "DATE(0)", None, None, None, None),
+        ];
+        for (sql_type, dt, ct, cml, np, ns, dtp) in matching {
+            let expected = parse_add_column_sql_type(sql_type).unwrap();
+            assert!(
+                matches_matrixone_column_type(expected, dt, ct, cml, np, ns, dtp),
+                "expected {sql_type} to match ({dt}, {ct}, {cml:?}, {np:?}, {ns:?}, {dtp:?})"
+            );
+        }
+
+        // Mismatches must be rejected.
+        let mismatched = [
+            (
+                "VARCHAR(16)",
+                "VARCHAR",
+                "VARCHAR(12)",
+                Some(12),
+                None,
+                None,
+                None,
+            ),
+            ("BIGINT", "INT", "INT(32)", None, None, None, None),
+            (
+                "BIGINT",
+                "BIGINT UNSIGNED",
+                "BIGINT UNSIGNED(64)",
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                "DATETIME(6)",
+                "DATETIME",
+                "DATETIME(0)",
+                None,
+                None,
+                None,
+                Some(0),
+            ),
+            (
+                "DECIMAL(10, 2)",
+                "DECIMAL",
+                "DECIMAL(10,4)",
+                None,
+                Some(10),
+                Some(4),
+                None,
+            ),
+            ("JSON", "TEXT", "TEXT(0)", Some(0), None, None, None),
+        ];
+        for (sql_type, dt, ct, cml, np, ns, dtp) in mismatched {
+            let expected = parse_add_column_sql_type(sql_type).unwrap();
+            assert!(
+                !matches_matrixone_column_type(expected, dt, ct, cml, np, ns, dtp),
+                "expected {sql_type} NOT to match ({dt}, {ct})"
+            );
+        }
     }
 }

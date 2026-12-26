@@ -80,6 +80,145 @@ pub enum MigrationStep {
     },
 }
 
+/// Control-plane tables managed directly by schema bootstrap. Migrations may
+/// never create, alter, backfill, or drop them.
+pub(crate) const RESERVED_CONTROL_TABLES: &[&str] =
+    &["astra_schema_contracts", "astra_schema_migrations"];
+
+/// Parsed, canonical column type specification for `MigrationStep::AddColumn`.
+/// Used both during pre-execution validation and when verifying MatrixOne's
+/// `information_schema.COLUMNS` catalog representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExpectedColumnType {
+    Varchar(u64),
+    Char(u64),
+    Decimal { precision: u64, scale: u64 },
+    Datetime(u8),
+    Timestamp(u8),
+    Text(&'static str),
+    Bool,
+    Integer(&'static str),
+    Simple(&'static str),
+}
+
+pub(crate) fn parse_add_column_sql_type(sql_type: &str) -> Result<ExpectedColumnType, String> {
+    if sql_type.is_empty()
+        || sql_type != sql_type.trim()
+        || sql_type.bytes().any(|b| b.is_ascii_control() || b == b';')
+    {
+        return Err(format!(
+            "invalid AddColumn sql_type `{sql_type}`: must be non-empty, trimmed, and without `;` or control characters"
+        ));
+    }
+    let upper = sql_type.to_ascii_uppercase();
+    if let Some(inner) = upper
+        .strip_prefix("VARCHAR(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let width = parse_positive_u64(inner, sql_type)?;
+        return Ok(ExpectedColumnType::Varchar(width));
+    }
+    if let Some(inner) = upper
+        .strip_prefix("CHAR(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let width = parse_positive_u64(inner, sql_type)?;
+        return Ok(ExpectedColumnType::Char(width));
+    }
+    if let Some(inner) = upper
+        .strip_prefix("DECIMAL(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let mut parts = inner.split(',');
+        let precision_raw = parts.next().map(str::trim).unwrap_or("");
+        let scale_raw = parts.next().map(str::trim).unwrap_or("");
+        if parts.next().is_some() {
+            return Err(format!("invalid DECIMAL sql_type `{sql_type}`"));
+        }
+        let precision = parse_positive_u64(precision_raw, sql_type)?;
+        let scale = scale_raw
+            .parse::<u64>()
+            .map_err(|_| format!("invalid DECIMAL scale in `{sql_type}`"))?;
+        if scale > precision {
+            return Err(format!("DECIMAL scale exceeds precision in `{sql_type}`"));
+        }
+        return Ok(ExpectedColumnType::Decimal { precision, scale });
+    }
+    if upper == "DATETIME" {
+        return Ok(ExpectedColumnType::Datetime(0));
+    }
+    if let Some(inner) = upper
+        .strip_prefix("DATETIME(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return Ok(ExpectedColumnType::Datetime(parse_temporal_scale(
+            inner, sql_type,
+        )?));
+    }
+    if upper == "TIMESTAMP" {
+        return Ok(ExpectedColumnType::Timestamp(0));
+    }
+    if let Some(inner) = upper
+        .strip_prefix("TIMESTAMP(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return Ok(ExpectedColumnType::Timestamp(parse_temporal_scale(
+            inner, sql_type,
+        )?));
+    }
+    let normalized_words = upper.split_whitespace().collect::<Vec<_>>().join(" ");
+    match normalized_words.as_str() {
+        "TEXT" => Ok(ExpectedColumnType::Text("TEXT")),
+        "TINYTEXT" => Ok(ExpectedColumnType::Text("TINYTEXT")),
+        "MEDIUMTEXT" => Ok(ExpectedColumnType::Text("MEDIUMTEXT")),
+        "LONGTEXT" => Ok(ExpectedColumnType::Text("LONGTEXT")),
+        "BOOL" | "BOOLEAN" => Ok(ExpectedColumnType::Bool),
+        "TINYINT" => Ok(ExpectedColumnType::Integer("TINYINT")),
+        "TINYINT UNSIGNED" => Ok(ExpectedColumnType::Integer("TINYINT UNSIGNED")),
+        "SMALLINT" => Ok(ExpectedColumnType::Integer("SMALLINT")),
+        "SMALLINT UNSIGNED" => Ok(ExpectedColumnType::Integer("SMALLINT UNSIGNED")),
+        "INT" | "INTEGER" => Ok(ExpectedColumnType::Integer("INT")),
+        "INT UNSIGNED" | "INTEGER UNSIGNED" => Ok(ExpectedColumnType::Integer("INT UNSIGNED")),
+        "BIGINT" => Ok(ExpectedColumnType::Integer("BIGINT")),
+        "BIGINT UNSIGNED" => Ok(ExpectedColumnType::Integer("BIGINT UNSIGNED")),
+        "FLOAT" => Ok(ExpectedColumnType::Simple("FLOAT")),
+        "DOUBLE" => Ok(ExpectedColumnType::Simple("DOUBLE")),
+        "JSON" => Ok(ExpectedColumnType::Simple("JSON")),
+        "BLOB" => Ok(ExpectedColumnType::Simple("BLOB")),
+        "MEDIUMBLOB" => Ok(ExpectedColumnType::Simple("MEDIUMBLOB")),
+        "LONGBLOB" => Ok(ExpectedColumnType::Simple("LONGBLOB")),
+        "DATE" => Ok(ExpectedColumnType::Simple("DATE")),
+        "UUID" => Ok(ExpectedColumnType::Simple("UUID")),
+        _ => Err(format!(
+            "unsupported AddColumn sql_type `{sql_type}`; extend parse_add_column_sql_type before using it"
+        )),
+    }
+}
+
+fn parse_positive_u64(raw: &str, sql_type: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    let value = trimmed
+        .parse::<u64>()
+        .map_err(|_| format!("invalid length in sql_type `{sql_type}`"))?;
+    if value == 0 {
+        return Err(format!("length must be positive in sql_type `{sql_type}`"));
+    }
+    Ok(value)
+}
+
+fn parse_temporal_scale(raw: &str, sql_type: &str) -> Result<u8, String> {
+    let scale = raw
+        .trim()
+        .parse::<u8>()
+        .map_err(|_| format!("invalid temporal precision in sql_type `{sql_type}`"))?;
+    if scale > 6 {
+        return Err(format!(
+            "temporal precision must be 0..=6 in sql_type `{sql_type}`"
+        ));
+    }
+    Ok(scale)
+}
+
 impl MigrationStep {
     fn requires_quiesce(self) -> bool {
         matches!(
@@ -91,35 +230,74 @@ impl MigrationStep {
         )
     }
 
-    fn canonical(self) -> String {
+    fn update_hash(self, hasher: &mut sha2::Sha256) {
         match self {
             Self::CreateTable { table, definition } => {
-                format!(
-                    "create_table\u{1f}{table}\u{1f}{}",
-                    definition.join(",\n  ")
-                )
+                hash_str(hasher, "create_table");
+                hash_str(hasher, table);
+                hash_u64(hasher, definition.len() as u64);
+                for clause in definition {
+                    hash_str(hasher, clause);
+                }
             }
             Self::AddColumn {
                 table,
                 column,
                 sql_type,
                 nullable,
-            } => format!("add_column\u{1f}{table}\u{1f}{column}\u{1f}{sql_type}\u{1f}{nullable}"),
-            Self::DropColumn { table, column } => format!("drop_column\u{1f}{table}\u{1f}{column}"),
+            } => {
+                hash_str(hasher, "add_column");
+                hash_str(hasher, table);
+                hash_str(hasher, column);
+                hash_str(hasher, sql_type);
+                hash_bool(hasher, nullable);
+            }
+            Self::DropColumn { table, column } => {
+                hash_str(hasher, "drop_column");
+                hash_str(hasher, table);
+                hash_str(hasher, column);
+            }
             Self::AddIndex {
                 table,
                 index,
                 columns,
-            } => format!("add_index\u{1f}{table}\u{1f}{index}\u{1f}{columns}"),
-            Self::DropTable { table } => format!("drop_table\u{1f}{table}"),
+            } => {
+                hash_str(hasher, "add_index");
+                hash_str(hasher, table);
+                hash_str(hasher, index);
+                hash_str(hasher, columns);
+            }
+            Self::DropTable { table } => {
+                hash_str(hasher, "drop_table");
+                hash_str(hasher, table);
+            }
             Self::Backfill {
                 table,
                 column,
                 value,
                 predicate,
-            } => format!("backfill\u{1f}{table}\u{1f}{column}\u{1f}{value}\u{1f}{predicate}"),
+            } => {
+                hash_str(hasher, "backfill");
+                hash_str(hasher, table);
+                hash_str(hasher, column);
+                hash_str(hasher, value);
+                hash_str(hasher, predicate);
+            }
         }
     }
+}
+
+fn hash_u64(hasher: &mut sha2::Sha256, value: u64) {
+    hasher.update(value.to_le_bytes());
+}
+
+fn hash_bool(hasher: &mut sha2::Sha256, value: bool) {
+    hasher.update([u8::from(value)]);
+}
+
+fn hash_str(hasher: &mut sha2::Sha256, value: &str) {
+    hash_u64(hasher, value.len() as u64);
+    hasher.update(value.as_bytes());
 }
 
 /// A step that a removal in the same migration would break on replay.
@@ -175,11 +353,27 @@ fn removal_conflict(steps: &[MigrationStep]) -> Option<String> {
 
 /// Planning compares step names with the published manifest and catalog
 /// checks compare them with information_schema, both by exact spelling.
-/// MatrixOne folds identifiers to lowercase, so only that spelling is valid.
+/// MatrixOne folds identifiers to lowercase, so only non-empty lowercase
+/// identifiers within the 64-byte MySQL/MatrixOne limit are valid.
 fn is_canonical_identifier(identifier: &str) -> bool {
-    identifier
-        .bytes()
-        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    !identifier.is_empty()
+        && identifier.len() <= 64
+        && identifier
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+fn is_valid_contract_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 64
+        && version == version.trim()
+        && !version.bytes().any(|byte| byte.is_ascii_control())
+}
+
+fn is_reserved_control_table(table: &str) -> bool {
+    RESERVED_CONTROL_TABLES
+        .iter()
+        .any(|reserved| reserved.eq_ignore_ascii_case(table))
 }
 
 fn step_identifiers(step: MigrationStep) -> Vec<&'static str> {
@@ -225,12 +419,15 @@ impl CoreSchemaMigration {
     /// A stable digest of the migration definition. The ledger stores it so an
     /// edited migration that has already run elsewhere is detected at startup.
     pub fn checksum(&self) -> String {
-        let mut canonical = format!("{}\u{1e}{}", self.version, self.mode.as_str());
+        let mut hasher = sha2::Sha256::new();
+        hash_str(&mut hasher, "v1");
+        hash_str(&mut hasher, self.version);
+        hash_str(&mut hasher, self.mode.as_str());
+        hash_u64(&mut hasher, self.steps.len() as u64);
         for step in self.steps {
-            canonical.push('\u{1e}');
-            canonical.push_str(&step.canonical());
+            step.update_hash(&mut hasher);
         }
-        format!("{:x}", sha2::Sha256::digest(canonical.as_bytes()))
+        format!("{:x}", hasher.finalize())
     }
 }
 
@@ -269,8 +466,20 @@ impl<'a> MigrationChain<'a> {
 
     /// Reject chains that cannot be applied deterministically.
     pub fn validate(&self) -> Result<(), String> {
+        if !is_valid_contract_version(self.baseline) {
+            return Err(format!(
+                "invalid core schema baseline version `{}`",
+                self.baseline
+            ));
+        }
         let mut seen = std::collections::BTreeSet::from([self.baseline]);
         for migration in self.migrations {
+            if !is_valid_contract_version(migration.version) {
+                return Err(format!(
+                    "invalid core schema migration version `{}`",
+                    migration.version
+                ));
+            }
             if !seen.insert(migration.version) {
                 return Err(format!(
                     "core schema migration version {} appears more than once",
@@ -283,48 +492,124 @@ impl<'a> MigrationChain<'a> {
                     migration.version
                 ));
             }
-            // Replay starts at step zero. A later ALTER in the same version
-            // would invalidate the CREATE postcondition on restart.
-            let mut created = std::collections::BTreeSet::new();
-            // Replay after a committed removal reruns every earlier step, so
-            // no step in the same migration may depend on what it removes.
-            // Backfill predicates are opaque SQL and may read any column.
+            for step in migration.steps {
+                if let MigrationStep::Backfill {
+                    column, predicate, ..
+                } = *step
+                {
+                    if column.trim().is_empty() || predicate.trim().is_empty() {
+                        return Err(format!(
+                            "empty backfill column or predicate in {}",
+                            migration.version
+                        ));
+                    }
+                    if predicate.contains('?')
+                        || predicate.contains(';')
+                        || predicate.contains("--")
+                        || predicate.contains("/*")
+                        || predicate.bytes().any(|b| b.is_ascii_control())
+                    {
+                        return Err(format!(
+                            "invalid backfill predicate in {}: predicates must not contain `?`, `;`, SQL comments, or control characters",
+                            migration.version
+                        ));
+                    }
+                }
+            }
             if let Some(identifier) = migration
                 .steps
                 .iter()
                 .flat_map(|step| step_identifiers(*step))
-                // Empty names have their own, step-specific errors.
-                .find(|identifier| !identifier.is_empty() && !is_canonical_identifier(identifier))
+                .find(|identifier| !is_canonical_identifier(identifier))
             {
                 return Err(format!(
-                    "core schema migration {} names `{identifier}`; use the lowercase catalog spelling",
+                    "core schema migration {} names `{identifier}`; use the lowercase catalog spelling (non-empty, <= 64 bytes)",
                     migration.version
                 ));
             }
+            if let Some(table) = migration
+                .steps
+                .iter()
+                .map(|step| step_table(*step))
+                .find(|table| is_reserved_control_table(table))
+            {
+                return Err(format!(
+                    "core schema migration {} cannot mutate control-plane table {table}",
+                    migration.version
+                ));
+            }
+            // Replay after a committed removal reruns every earlier step, so
+            // no step in the same migration may depend on what it removes.
+            // Backfill predicates are opaque SQL and may read any column.
             if let Some(conflict) = removal_conflict(migration.steps) {
                 return Err(format!(
                     "core schema migration {} {conflict}; move the removal to a later migration",
                     migration.version
                 ));
             }
+            // Replay starts at step zero. Collect all tables created in this
+            // migration first so ordering cannot bypass the rule that a table
+            // introduced here must not also be altered or dropped here.
+            let mut created = std::collections::BTreeSet::new();
             for step in migration.steps {
-                match step {
-                    MigrationStep::Backfill {
-                        column, predicate, ..
-                    } if column.trim().is_empty() || predicate.trim().is_empty() => {
-                        return Err(format!(
-                            "empty backfill column or predicate in {}",
-                            migration.version
-                        ));
-                    }
-                    MigrationStep::CreateTable { table, definition } => {
-                        if definition.is_empty() || !created.insert(*table) {
-                            return Err(format!("empty or duplicate CreateTable for {table}"));
+                if let MigrationStep::CreateTable { table, definition } = *step
+                    && (definition.is_empty()
+                        || definition.iter().any(|clause| clause.trim().is_empty())
+                        || !created.insert(table))
+                {
+                    return Err(format!("empty or duplicate CreateTable for {table}"));
+                }
+            }
+            let mut added_columns = std::collections::BTreeSet::new();
+            let mut added_indexes = std::collections::BTreeSet::new();
+            for step in migration.steps {
+                match *step {
+                    MigrationStep::AddColumn {
+                        table,
+                        column,
+                        sql_type,
+                        ..
+                    } => {
+                        if created.contains(table) {
+                            return Err(format!(
+                                "include the complete shape of {table} in CreateTable or alter it in a later migration"
+                            ));
+                        }
+                        parse_add_column_sql_type(sql_type)?;
+                        if !added_columns.insert((table, column)) {
+                            return Err(format!(
+                                "duplicate AddColumn for {table}.{column} in {}",
+                                migration.version
+                            ));
                         }
                     }
-                    MigrationStep::AddColumn { table, .. }
-                    | MigrationStep::DropColumn { table, .. }
-                    | MigrationStep::AddIndex { table, .. }
+                    MigrationStep::AddIndex {
+                        table,
+                        index,
+                        columns,
+                    } => {
+                        if created.contains(table) {
+                            return Err(format!(
+                                "include the complete shape of {table} in CreateTable or alter it in a later migration"
+                            ));
+                        }
+                        if !added_indexes.insert((table, index)) {
+                            return Err(format!(
+                                "duplicate AddIndex for {table}.{index} in {}",
+                                migration.version
+                            ));
+                        }
+                        let mut index_cols = std::collections::BTreeSet::new();
+                        for col in columns.split(',').map(str::trim) {
+                            if !index_cols.insert(col) {
+                                return Err(format!(
+                                    "duplicate column `{col}` in AddIndex {table}.{index} in {}",
+                                    migration.version
+                                ));
+                            }
+                        }
+                    }
+                    MigrationStep::DropColumn { table, .. }
                     | MigrationStep::DropTable { table }
                         if created.contains(table) =>
                     {
@@ -345,6 +630,55 @@ impl<'a> MigrationChain<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Validate that every step in `pending` operates only on tables owned by
+    /// the source contract (or introduced by an earlier step in `pending`),
+    /// never mutates control-plane tables, never re-creates an already owned
+    /// table, and never retires an active canonical table. Returns the set of
+    /// tables legitimately retired by `pending`.
+    pub(crate) fn validate_upgrade_ownership(
+        pending: &[CoreSchemaMigration],
+        source_manifest_tables: &std::collections::BTreeSet<String>,
+        active_canonical_tables: &std::collections::BTreeSet<String>,
+    ) -> Result<std::collections::BTreeSet<String>, String> {
+        let mut owned = source_manifest_tables.clone();
+        let mut retired = std::collections::BTreeSet::new();
+        for step in pending.iter().flat_map(|migration| migration.steps) {
+            let table = step_table(*step);
+            if is_reserved_control_table(table) {
+                return Err(format!("cannot mutate control-plane table {table}"));
+            }
+            match *step {
+                MigrationStep::CreateTable { table, .. } => {
+                    if !owned.insert(table.to_owned()) {
+                        return Err(format!("cannot create already owned table {table}"));
+                    }
+                    retired.remove(table);
+                }
+                MigrationStep::DropTable { table } => {
+                    if active_canonical_tables
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(table))
+                    {
+                        return Err(format!("cannot retire active table {table}"));
+                    }
+                    if !owned.remove(table) {
+                        return Err(format!("cannot retire unowned table {table}"));
+                    }
+                    retired.insert(table.to_owned());
+                }
+                MigrationStep::AddColumn { table, .. }
+                | MigrationStep::DropColumn { table, .. }
+                | MigrationStep::AddIndex { table, .. }
+                | MigrationStep::Backfill { table, .. } => {
+                    if !owned.contains(table) {
+                        return Err(format!("cannot change unowned table {table}"));
+                    }
+                }
+            }
+        }
+        Ok(retired)
     }
 
     /// Resolve the persisted contract version to a plan. Versions outside the
@@ -387,7 +721,12 @@ impl<'a> MigrationChain<'a> {
         let published = match plan {
             SchemaPlan::Current => self.migrations,
             SchemaPlan::Upgrade(pending) => {
-                &self.migrations[..self.migrations.len() - pending.len()]
+                let published_len = self
+                    .migrations
+                    .len()
+                    .checked_sub(pending.len())
+                    .ok_or_else(|| "upgrade plan exceeds migration chain length".to_owned())?;
+                &self.migrations[..published_len]
             }
             SchemaPlan::Fresh if applied.is_empty() => return Ok(()),
             SchemaPlan::Fresh => {
@@ -815,5 +1154,434 @@ mod tests {
     fn only_quiesce_migrations_need_operator_opt_in() {
         assert_eq!(quiesce_versions(&[M1, M2]), vec!["m1"]);
         assert!(quiesce_versions(&[M2]).is_empty());
+    }
+
+    #[test]
+    fn validate_rejects_control_plane_tables_empty_and_overlong_identifiers() {
+        const CTRL_CASES: &[&[MigrationStep]] = &[
+            &[MigrationStep::CreateTable {
+                table: "astra_schema_contracts",
+                definition: &["`id` int NOT NULL"],
+            }],
+            &[MigrationStep::Backfill {
+                table: "astra_schema_contracts",
+                column: "version",
+                value: "x",
+                predicate: "version = 'y'",
+            }],
+            &[MigrationStep::DropTable {
+                table: "astra_schema_contracts",
+            }],
+            &[MigrationStep::CreateTable {
+                table: "astra_schema_migrations",
+                definition: &["`id` int NOT NULL"],
+            }],
+            &[MigrationStep::Backfill {
+                table: "astra_schema_migrations",
+                column: "version",
+                value: "x",
+                predicate: "version = 'y'",
+            }],
+            &[MigrationStep::DropTable {
+                table: "astra_schema_migrations",
+            }],
+        ];
+        for steps in CTRL_CASES {
+            let migrations = [CoreSchemaMigration { steps, ..M1 }];
+            let err = MigrationChain {
+                baseline: "base",
+                migrations: &migrations,
+            }
+            .validate()
+            .unwrap_err();
+            assert!(err.contains("control-plane table"), "{err}");
+        }
+
+        const OVERLONG: &str = "a_very_long_identifier_name_that_exceeds_sixty_four_bytes_limit_x";
+        assert!(OVERLONG.len() > 64);
+        for steps in [
+            &[MigrationStep::CreateTable {
+                table: "",
+                definition: &["`id` int NOT NULL"],
+            }][..],
+            &[MigrationStep::DropTable { table: "" }][..],
+            &[MigrationStep::AddColumn {
+                table: "example",
+                column: "",
+                sql_type: "VARCHAR(16)",
+                nullable: true,
+            }][..],
+            &[MigrationStep::DropColumn {
+                table: "example",
+                column: "",
+            }][..],
+            &[MigrationStep::AddIndex {
+                table: "example",
+                index: "idx_x",
+                columns: "user_id, ",
+            }][..],
+            &[MigrationStep::AddColumn {
+                table: "example",
+                column: OVERLONG,
+                sql_type: "VARCHAR(16)",
+                nullable: true,
+            }][..],
+        ] {
+            let migrations = [CoreSchemaMigration { steps, ..M1 }];
+            let err = MigrationChain {
+                baseline: "base",
+                migrations: &migrations,
+            }
+            .validate()
+            .unwrap_err();
+            assert!(err.contains("lowercase catalog spelling"), "{err}");
+        }
+
+        // Empty/overlong contract versions.
+        assert!(
+            MigrationChain {
+                baseline: "",
+                migrations: &[],
+            }
+            .validate()
+            .is_err()
+        );
+        let bad_version = [CoreSchemaMigration {
+            version: OVERLONG,
+            ..M1
+        }];
+        assert!(
+            MigrationChain {
+                baseline: "base",
+                migrations: &bad_version,
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_rejects_bad_sql_type_predicate_hazards_and_step_ordering_duplicates() {
+        // Padded / invalid AddColumn sql_type.
+        const BAD_TYPE_STEPS: &[&[MigrationStep]] = &[
+            &[MigrationStep::AddColumn {
+                table: "example",
+                column: "note",
+                sql_type: "",
+                nullable: true,
+            }],
+            &[MigrationStep::AddColumn {
+                table: "example",
+                column: "note",
+                sql_type: "VARCHAR(16) ",
+                nullable: true,
+            }],
+            &[MigrationStep::AddColumn {
+                table: "example",
+                column: "note",
+                sql_type: "VARCHAR(0)",
+                nullable: true,
+            }],
+            &[MigrationStep::AddColumn {
+                table: "example",
+                column: "note",
+                sql_type: "DATETIME(9)",
+                nullable: true,
+            }],
+            &[MigrationStep::AddColumn {
+                table: "example",
+                column: "note",
+                sql_type: "UNKNOWN_T",
+                nullable: true,
+            }],
+        ];
+        for steps in BAD_TYPE_STEPS {
+            let migrations = [CoreSchemaMigration { steps, ..M1 }];
+            assert!(
+                MigrationChain {
+                    baseline: "base",
+                    migrations: &migrations,
+                }
+                .validate()
+                .is_err(),
+                "expected sql_type in `{steps:?}` to be rejected"
+            );
+        }
+
+        // Supported MatrixOne types parse cleanly.
+        for good_type in [
+            "VARCHAR(16)",
+            "CHAR(8)",
+            "TEXT",
+            "LONGTEXT",
+            "JSON",
+            "BLOB",
+            "BOOLEAN",
+            "BOOL",
+            "TINYINT",
+            "SMALLINT",
+            "INT",
+            "INTEGER",
+            "BIGINT",
+            "BIGINT UNSIGNED",
+            "FLOAT",
+            "DOUBLE",
+            "DECIMAL(10, 2)",
+            "DATETIME",
+            "DATETIME(6)",
+            "TIMESTAMP(6)",
+            "DATE",
+        ] {
+            parse_add_column_sql_type(good_type)
+                .unwrap_or_else(|err| panic!("expected `{good_type}` to parse: {err}"));
+        }
+
+        // Backfill predicate hazards.
+        const BAD_PRED_STEPS: &[&[MigrationStep]] = &[
+            &[MigrationStep::Backfill {
+                table: "example",
+                column: "note",
+                value: "1",
+                predicate: "id = ?",
+            }],
+            &[MigrationStep::Backfill {
+                table: "example",
+                column: "note",
+                value: "1",
+                predicate: "1=1; DROP TABLE auth_users",
+            }],
+            &[MigrationStep::Backfill {
+                table: "example",
+                column: "note",
+                value: "1",
+                predicate: "1=1 -- trailing comment",
+            }],
+            &[MigrationStep::Backfill {
+                table: "example",
+                column: "note",
+                value: "1",
+                predicate: "1=1 /* block */",
+            }],
+        ];
+        for steps in BAD_PRED_STEPS {
+            let migrations = [CoreSchemaMigration { steps, ..M1 }];
+            assert!(
+                MigrationChain {
+                    baseline: "base",
+                    migrations: &migrations,
+                }
+                .validate()
+                .unwrap_err()
+                .contains("invalid backfill predicate"),
+                "expected predicate in `{steps:?}` to be rejected"
+            );
+        }
+
+        // Order-independent CreateTable conflict: AddIndex BEFORE CreateTable.
+        let reversed = [CoreSchemaMigration {
+            steps: &[
+                INDEX,
+                MigrationStep::CreateTable {
+                    table: "agent_sessions",
+                    definition: &["`id` int NOT NULL"],
+                },
+            ],
+            ..M2
+        }];
+        assert!(
+            MigrationChain {
+                baseline: "base",
+                migrations: &reversed,
+            }
+            .validate()
+            .unwrap_err()
+            .contains("later migration")
+        );
+
+        // Duplicate AddColumn, duplicate AddIndex, duplicate index columns, blank CreateTable clause.
+        let dup_col = [CoreSchemaMigration {
+            steps: &[ADD, ADD],
+            ..M1
+        }];
+        assert!(
+            MigrationChain {
+                baseline: "base",
+                migrations: &dup_col,
+            }
+            .validate()
+            .unwrap_err()
+            .contains("duplicate AddColumn")
+        );
+        let dup_idx = [CoreSchemaMigration {
+            steps: &[INDEX, INDEX],
+            ..M2
+        }];
+        assert!(
+            MigrationChain {
+                baseline: "base",
+                migrations: &dup_idx,
+            }
+            .validate()
+            .unwrap_err()
+            .contains("duplicate AddIndex")
+        );
+        let dup_idx_col = [CoreSchemaMigration {
+            steps: &[MigrationStep::AddIndex {
+                table: "agent_sessions",
+                index: "idx_dup",
+                columns: "user_id, user_id",
+            }],
+            ..M2
+        }];
+        assert!(
+            MigrationChain {
+                baseline: "base",
+                migrations: &dup_idx_col,
+            }
+            .validate()
+            .unwrap_err()
+            .contains("duplicate column")
+        );
+        let blank_clause = [CoreSchemaMigration {
+            steps: &[MigrationStep::CreateTable {
+                table: "fresh_tbl",
+                definition: &["`id` int NOT NULL", "   "],
+            }],
+            ..M2
+        }];
+        assert!(
+            MigrationChain {
+                baseline: "base",
+                migrations: &blank_clause,
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn checksum_is_length_prefixed_and_delimiter_collision_free() {
+        let a = CoreSchemaMigration {
+            version: "m1",
+            mode: MigrationMode::Quiesce,
+            steps: &[MigrationStep::Backfill {
+                table: "t",
+                column: "c",
+                value: "a\u{1f}b",
+                predicate: "c",
+            }],
+        };
+        let b = CoreSchemaMigration {
+            version: "m1",
+            mode: MigrationMode::Quiesce,
+            steps: &[MigrationStep::Backfill {
+                table: "t",
+                column: "c",
+                value: "a",
+                predicate: "b\u{1f}c",
+            }],
+        };
+        let c = CoreSchemaMigration {
+            version: "m1",
+            mode: MigrationMode::Quiesce,
+            steps: &[MigrationStep::Backfill {
+                table: "t",
+                column: "c",
+                value: "a",
+                predicate: "b\u{1e}drop_table\u{1f}x",
+            }],
+        };
+        let d = CoreSchemaMigration {
+            version: "m1",
+            mode: MigrationMode::Quiesce,
+            steps: &[
+                MigrationStep::Backfill {
+                    table: "t",
+                    column: "c",
+                    value: "a",
+                    predicate: "b",
+                },
+                MigrationStep::DropTable { table: "x" },
+            ],
+        };
+        assert_ne!(a.checksum(), b.checksum());
+        assert_ne!(c.checksum(), d.checksum());
+    }
+
+    #[test]
+    fn ownership_validation_tracks_introductions_retirements_and_conflicts() {
+        let source =
+            std::collections::BTreeSet::from(["existing".to_owned(), "old_tbl".to_owned()]);
+        let active =
+            std::collections::BTreeSet::from(["existing".to_owned(), "new_tbl".to_owned()]);
+
+        // Creating an already owned table fails.
+        let dup_create = [CoreSchemaMigration {
+            version: "m1",
+            mode: MigrationMode::Online,
+            steps: &[MigrationStep::CreateTable {
+                table: "existing",
+                definition: &["`id` int NOT NULL"],
+            }],
+        }];
+        assert!(
+            MigrationChain::validate_upgrade_ownership(&dup_create, &source, &active)
+                .unwrap_err()
+                .contains("already owned")
+        );
+
+        // Mutating a table after an earlier migration retired it fails.
+        let use_after_drop = [
+            CoreSchemaMigration {
+                version: "m1",
+                mode: MigrationMode::Quiesce,
+                steps: &[MigrationStep::DropTable { table: "old_tbl" }],
+            },
+            CoreSchemaMigration {
+                version: "m2",
+                mode: MigrationMode::Quiesce,
+                steps: &[MigrationStep::AddColumn {
+                    table: "old_tbl",
+                    column: "x",
+                    sql_type: "BIGINT",
+                    nullable: true,
+                }],
+            },
+        ];
+        assert!(
+            MigrationChain::validate_upgrade_ownership(&use_after_drop, &source, &active)
+                .unwrap_err()
+                .contains("unowned table old_tbl")
+        );
+
+        // Valid introduce + alter + retire succeeds and returns retired tables.
+        let valid = [
+            CoreSchemaMigration {
+                version: "m1",
+                mode: MigrationMode::Online,
+                steps: &[MigrationStep::CreateTable {
+                    table: "new_tbl",
+                    definition: &["`id` int NOT NULL"],
+                }],
+            },
+            CoreSchemaMigration {
+                version: "m2",
+                mode: MigrationMode::Quiesce,
+                steps: &[
+                    MigrationStep::AddColumn {
+                        table: "new_tbl",
+                        column: "note",
+                        sql_type: "TEXT",
+                        nullable: true,
+                    },
+                    MigrationStep::DropTable { table: "old_tbl" },
+                ],
+            },
+        ];
+        let retired = MigrationChain::validate_upgrade_ownership(&valid, &source, &active).unwrap();
+        assert_eq!(
+            retired,
+            std::collections::BTreeSet::from(["old_tbl".to_owned()])
+        );
     }
 }

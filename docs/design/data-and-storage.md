@@ -288,27 +288,35 @@ dropping a table rejects every other step on it. Remove in a later migration.
 Every migration test must compare the upgraded database's live columns and
 indexes with a fresh installation using `schema_shape` in `schema_migration_db_it`.
 
-Before each migration mutation, the owner checks the heartbeat task and the
-database lease. The heartbeat renews the 30-second lease every 5 seconds and
-retries a failed renewal within the current term; it stops only when the
-database reports another holder or a whole term passes without a confirmed
-renewal. A statement already sent can still commit after lease loss.
-The next owner probes for committed changes before retrying. The database
-accepts a migration ledger row only from a valid holder.
+Before each migration mutation, the owner checks that the heartbeat task is
+still running, renews the 30-second lease in `astra_schema_contracts`, and
+requires at least 15 seconds of remaining lease term. The heartbeat renews the
+30-second lease every 5 seconds and retries a failed renewal within the current
+term; it stops only when the database reports another holder or a whole term
+passes without a confirmed renewal. A statement already sent can still commit
+after lease loss. The next owner probes for committed changes before retrying.
+The database accepts a migration ledger row in `astra_schema_migrations` only
+from a valid holder.
 
 At startup, including a current-version restart, bootstrap checks recorded
-versions and checksums against the binary. The current published manifest
-must match every canonical table name, owner and DDL hash. Physical runtime
-column and index checks are separate. A fresh install can have no ledger.
-Once a published upgrade is recorded, later published upgrades must form a
-continuous history. An empty ledger alone cannot distinguish a fresh install
-from a database whose entire migration history was removed.
+versions and checksums in `astra_schema_migrations` against the binary. The
+current published manifest in `astra_schema_contracts` must match every
+canonical table name, owner and DDL hash. Physical runtime column and index
+checks are separate. A fresh install can have no ledger. Once a published
+upgrade is recorded, later published upgrades must form a continuous history.
+An empty ledger alone cannot distinguish a fresh install from a database whose
+entire migration history was removed.
 Before an upgrade, bootstrap checks the published table manifest against the
 database. Missing tables block startup unless the upgrade explicitly retires
-them. Before executing any step, bootstrap rejects a table retirement if the
-target still uses that table or if neither the source manifest nor an earlier
-creation in the upgrade establishes ownership. The target manifest and executed
-DDL come from the same ordered declarations.
+them. Before executing any step, bootstrap validates the whole ordered plan:
+every step must use non-empty lowercase `[a-z0-9_]` catalog identifiers (at
+most 64 bytes), must never mutate control-plane tables
+(`astra_schema_contracts`, `astra_schema_migrations`), must target a table
+owned by the source manifest or introduced by an earlier `CreateTable` (and
+not already retired), must not re-create an already owned table, and must not
+retire an active canonical table. `DropColumn` and `DropTable` also verify the
+object is absent from the catalog before recording success. The target manifest
+and executed DDL come from the same ordered declarations.
 
 During an upgrade only a contiguous completed prefix of the pending migrations
 can be skipped. Bootstrap publishes the target version, generated manifest and
@@ -320,9 +328,9 @@ MatrixOne rewrites the whole table for `ADD COLUMN` and `DROP COLUMN`, and a COP
 ALTER can fail while other sessions write the table. Column changes, table
 retirements and backfills require `Quiesce` so older writers cannot race them.
 Startup refuses pending `Quiesce` migrations unless
-`ASTRA_SCHEMA_QUIESCE_MIGRATIONS=allow` is set; operators stop every other
-Server replica and back up the database first. `Online` migrations run during a
-normal start. Other replicas wait up to 120 seconds for the bootstrap lease and
+`ASTRA_SCHEMA_QUIESCE_MIGRATIONS=allow` is set (and fails startup if set to any
+other value, including empty or `false`); operators stop every other Server
+replica and back up the database first. `Online` migrations run during a normal start. Other replicas wait up to 120 seconds for the bootstrap lease and
 then fail startup and are restarted, so an `Online` migration that runs longer
 than that makes the other replicas restart until it finishes.
 
@@ -432,8 +440,10 @@ and plan-step attempt tables are not part of this contract. The unused cloud
 configuration-body mirror is also absent; configuration version changes retain
 their canonical journal audit and local content-addressed bodies. Plans retain their
 owner-scoped authoring state and session binding; execution and attempt evidence
-remain with Work and Run. There is no migration, replacement table, page cache, or rebuild job;
-an older database must be recreated from the current schema.
+remain with Work and Run. Pre-baseline databases (`< 2026-12-16-v141`) have no
+migration, replacement table, page cache, or rebuild job and are refused;
+contracts from `2026-12-16-v141` onward upgrade in place via the ordered
+migration chain.
 
 One append implementation requires canonical session admission in the same
 transaction. Canonical/core event writers reuse their admission; standalone
