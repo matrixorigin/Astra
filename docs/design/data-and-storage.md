@@ -251,12 +251,92 @@ and replays later records. Corruption in that replay range, including a torn
 final record, fails the read instead of presenting an older prefix as complete.
 Explicit history reads still inspect the older records superseded by the snapshot.
 
-Bootstrap supports a fresh database or the current schema contract. Canonical
-CREATE declarations define the complete table shape; startup validates it
-without ALTER-based upgrades, historical backfills, or retired-table cleanup.
-An older completion marker is rejected and requires a new database. Interrupted
-fresh bootstrap can retry under the existing database lease, with readiness
-published only after schema validation succeeds.
+Bootstrap supports a fresh database, the current schema contract, or an earlier
+contract on the in-place upgrade chain. Canonical CREATE declarations define the
+complete table shape of a fresh database. `crates/services/src/schema_migration.rs`
+declares the upgrade baseline (`2026-12-16-v141`) and the ordered, forward-only
+migrations after it. The last version must match `CORE_SCHEMA_CONTRACT_VERSION`.
+
+Under the existing database lease, startup reads the completion marker and:
+
+- runs the fresh bootstrap when no contract is published;
+- validates the catalog and shape when the contract is current;
+- applies the pending migrations in order when the contract is the baseline or
+  an earlier migration, then runs the canonical declarations and the same
+  shape validation as a fresh bootstrap;
+- refuses any other contract, which is older than the baseline or was written by
+  a newer binary, without changing the database.
+
+New tables require a `CreateTable` step in the release that introduces them.
+Freeze each column and constraint as emitted by MatrixOne `SHOW CREATE TABLE`.
+Startup checks that definition even if an earlier attempt already created the
+table. Include all initial indexes in the same declaration. Put subsequent
+shape changes in a later migration so an interrupted creation can replay. Keep the canonical declaration at
+the latest shape for fresh installs. A direct upgrade must create the table
+before any later migration indexes, alters or backfills it. Test the direct
+upgrade and the upgrade from the intermediate release against a fresh install.
+
+Each migration step runs as its own statement. Before reusing an existing
+column, bootstrap checks its catalog type, nullability and absence of a default.
+An index added with `AddIndex` must be non-unique and match the declared column
+order. A `Backfill` assigns one bound value to a column, skipping rows already
+at that value. Its required selection predicate must remain stable on replay.
+An interrupted migration replays from its first step, so a removal cannot share
+a migration with a step that depends on it: dropping a column rejects an
+`AddColumn` or `AddIndex` of that column and any `Backfill` of its table, and
+dropping a table rejects every other step on it. Remove in a later migration.
+Every migration test must compare the upgraded database's live columns and
+indexes with a fresh installation using `schema_shape` in `schema_migration_db_it`.
+
+Before each migration mutation, the owner checks that the heartbeat task is
+still running, renews the 30-second lease in `astra_schema_contracts`, and
+requires at least 15 seconds of remaining lease term. The heartbeat renews the
+30-second lease every 5 seconds and retries a failed renewal within the current
+term; it stops only when the database reports another holder or a whole term
+passes without a confirmed renewal. A statement already sent can still commit
+after lease loss. The next owner probes for committed changes before retrying.
+The database accepts a migration ledger row in `astra_schema_migrations` only
+from a valid holder.
+
+At startup, including a current-version restart, bootstrap checks recorded
+versions and checksums in `astra_schema_migrations` against the binary. The
+current published manifest in `astra_schema_contracts` must match every
+canonical table name, owner and DDL hash. Physical runtime column and index
+checks are separate. A fresh install can have no ledger. Once a published
+upgrade is recorded, later published upgrades must form a continuous history.
+An empty ledger alone cannot distinguish a fresh install from a database whose
+entire migration history was removed.
+Before an upgrade, bootstrap checks the published table manifest against the
+database. Missing tables block startup unless the upgrade explicitly retires
+them. Before executing any step, bootstrap validates the whole ordered plan:
+every step must use non-empty lowercase `[a-z0-9_]` catalog identifiers (at
+most 64 bytes), must never mutate control-plane tables
+(`astra_schema_contracts`, `astra_schema_migrations`), must target a table
+owned by the source manifest or introduced by an earlier `CreateTable` (and
+not already retired), must not re-create an already owned table, and must not
+retire an active canonical table. `DropColumn` and `DropTable` also verify the
+object is absent from the catalog before recording success. The target manifest
+and executed DDL come from the same ordered declarations.
+
+During an upgrade only a contiguous completed prefix of the pending migrations
+can be skipped. Bootstrap publishes the target version, generated manifest and
+completion time together after all declarations and shape checks succeed.
+Failure before publication leaves the previous version in place. Restart with
+the upgrading binary to finish validation and publication.
+
+MatrixOne rewrites the whole table for `ADD COLUMN` and `DROP COLUMN`, and a COPY
+ALTER can fail while other sessions write the table. Column changes, table
+retirements and backfills require `Quiesce` so older writers cannot race them.
+Startup refuses pending `Quiesce` migrations unless
+`ASTRA_SCHEMA_QUIESCE_MIGRATIONS=allow` is set (and fails startup if set to any
+other value, including empty or `false`); operators stop every other Server
+replica and back up the database first. `Online` migrations run during a normal start. Other replicas wait up to 120 seconds for the bootstrap lease and
+then fail startup and are restarted, so an `Online` migration that runs longer
+than that makes the other replicas restart until it finishes.
+
+Databases published before the baseline are not upgraded. Interrupted fresh
+bootstrap can retry under the existing database lease, with readiness published
+only after schema validation succeeds.
 
 The standalone Agent configuration catalog and its CRUD service are retired.
 Edge registration, heartbeat, AgentBindings and Run execution retain their
@@ -360,8 +440,10 @@ and plan-step attempt tables are not part of this contract. The unused cloud
 configuration-body mirror is also absent; configuration version changes retain
 their canonical journal audit and local content-addressed bodies. Plans retain their
 owner-scoped authoring state and session binding; execution and attempt evidence
-remain with Work and Run. There is no migration, replacement table, page cache, or rebuild job;
-an older database must be recreated from the current schema.
+remain with Work and Run. Pre-baseline databases (`< 2026-12-16-v141`) have no
+migration, replacement table, page cache, or rebuild job and are refused;
+contracts from `2026-12-16-v141` onward upgrade in place via the ordered
+migration chain.
 
 One append implementation requires canonical session admission in the same
 transaction. Canonical/core event writers reuse their admission; standalone
@@ -727,9 +809,9 @@ multiple evidence surfaces. For TaaS operations, use its committed
 These queries run on demand outside the conversation hot path.
 
 Schema contract `2026-10-24-v107` retires `run_display_projections`. Fresh schema
-creation and Session deletion do not reference it. Bootstrap never drops an
-existing table, upgrades a populated schema, or backfills a replacement. Older
-schema markers still fail the current-contract check. Runtime display reads
+creation and Session deletion do not reference it. This retirement predates the v141
+upgrade baseline. Startup refuses those older databases without dropping the
+table or backfilling a replacement. Runtime display reads
 use the captured Run/event watermark and independently read checkpoint metadata;
 a newer checkpoint summary during that read is accepted display inconsistency,
 never execution or resume authority.

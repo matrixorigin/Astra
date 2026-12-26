@@ -6,10 +6,9 @@ use astra_core::{
 };
 use axum::{Json, http::StatusCode};
 use sha2::Digest;
-use sqlx::{Execute, Executor, MySql, QueryBuilder, Row, query, query_scalar};
+use sqlx::{Executor, MySql, QueryBuilder, Row, query, query_scalar};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::ops::Deref;
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::OnceLock;
 use uuid::Uuid;
 
 const CAUSAL_EDGE_KIND: &str = "causal";
@@ -106,6 +105,12 @@ pub const AGENT_ID_LEN: usize = 255;
 pub const AGENT_EVENT_ID_LEN: usize = 128;
 static CORE_SCHEMA_INIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
+/// Operator guidance for a schema mismatch found at startup. Validation can
+/// run after migrations committed, so recreating the database would discard
+/// sessions and recoverable state.
+const SCHEMA_RECOVERY_GUIDANCE: &str = "keep the database: inspect its schema and the \
+    astra_schema_migrations ledger, then follow \"Upgrade the database in place\" in \
+    docs/guides/releasing.md";
 pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-16-v141";
 
 /// Serialize text for durable storage without buffering beyond its byte budget.
@@ -325,134 +330,37 @@ pub struct CoreSchemaTableSpec {
     pub ddl_sha256: String,
 }
 
-#[derive(Clone, Debug)]
-struct CoreSchemaDeclaration {
-    owner: String,
-    ddl_sha256: String,
-    count: usize,
+#[derive(Default)]
+struct CoreSchemaAuthority {
+    statements: Vec<sqlx::SqlStr>,
+    tables: BTreeMap<String, CoreSchemaTableSpec>,
 }
-
-#[derive(Clone, Debug, Default)]
-struct CoreSchemaAuthority(Arc<StdMutex<BTreeMap<String, CoreSchemaDeclaration>>>);
 
 impl CoreSchemaAuthority {
-    fn declare(&self, owner: &str, table_name: &str, sql: &str) {
-        let ddl_sha256 = format!("{:x}", sha2::Sha256::digest(sql.trim().as_bytes()));
-        let mut declarations = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        declarations
-            .entry(table_name.to_string())
-            .and_modify(|declaration| declaration.count = declaration.count.saturating_add(1))
-            .or_insert_with(|| CoreSchemaDeclaration {
-                owner: owner.to_string(),
-                ddl_sha256,
-                count: 1,
-            });
+    fn declare(
+        &mut self,
+        owner: &str,
+        name: &str,
+        ddl: impl sqlx::SqlSafeStr,
+    ) -> Result<(), sqlx::Error> {
+        let ddl = ddl.into_sql_str();
+        self.record(owner, name, ddl.as_str())?;
+        self.statements.push(ddl);
+        Ok(())
     }
 
-    fn declarations(&self) -> Result<Vec<CoreSchemaTableSpec>, sqlx::Error> {
-        let declarations = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        let conflicts = declarations
-            .iter()
-            .filter(|(_, declaration)| declaration.count != 1)
-            .map(|(table, declaration)| format!("{table} (claims={})", declaration.count))
-            .collect::<Vec<_>>();
-        if !conflicts.is_empty() {
+    fn record(&mut self, owner: &str, name: &str, ddl: &str) -> Result<(), sqlx::Error> {
+        let spec = CoreSchemaTableSpec {
+            name: name.to_owned(),
+            owner: owner.to_owned(),
+            ddl_sha256: format!("{:x}", sha2::Sha256::digest(ddl.trim().as_bytes())),
+        };
+        if self.tables.insert(name.to_owned(), spec).is_some() {
             return Err(sqlx::Error::Protocol(format!(
-                "core schema has multiple lifecycle producers for tables: {}",
-                conflicts.join(", ")
+                "multiple lifecycle producers for table {name}"
             )));
         }
-        Ok(declarations
-            .iter()
-            .map(|(name, declaration)| CoreSchemaTableSpec {
-                name: name.clone(),
-                owner: declaration.owner.clone(),
-                ddl_sha256: declaration.ddl_sha256.clone(),
-            })
-            .collect())
-    }
-}
-
-macro_rules! core_schema_create {
-    ($pool:expr, $table_name:literal, $ddl:expr $(,)?) => {{
-        let ddl = sqlx::SqlSafeStr::into_sql_str($ddl);
-        ($pool)
-            .authority
-            .declare(($pool).owner, $table_name, ddl.as_str());
-        query(ddl)
-    }};
-}
-
-#[derive(Clone, Debug)]
-struct CoreSchemaExecutor {
-    pool: sqlx::Pool<MySql>,
-    authority: CoreSchemaAuthority,
-    owner: &'static str,
-}
-
-impl CoreSchemaExecutor {
-    fn new(pool: sqlx::Pool<MySql>) -> Self {
-        Self {
-            pool,
-            authority: CoreSchemaAuthority::default(),
-            owner: "storage",
-        }
-    }
-
-    fn owned_by(&self, owner: &'static str) -> Self {
-        Self {
-            pool: self.pool.clone(),
-            authority: self.authority.clone(),
-            owner,
-        }
-    }
-}
-
-impl Deref for CoreSchemaExecutor {
-    type Target = sqlx::Pool<MySql>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.pool
-    }
-}
-
-impl<'c> Executor<'c> for &'c CoreSchemaExecutor {
-    type Database = MySql;
-
-    fn fetch_many<'e, 'q: 'e, E>(
-        self,
-        query: E,
-    ) -> futures_util::stream::BoxStream<
-        'e,
-        Result<sqlx::Either<sqlx::mysql::MySqlQueryResult, sqlx::mysql::MySqlRow>, sqlx::Error>,
-    >
-    where
-        'c: 'e,
-        E: 'q + Execute<'q, Self::Database>,
-    {
-        (&self.pool).fetch_many(query)
-    }
-
-    fn fetch_optional<'e, 'q: 'e, E>(
-        self,
-        query: E,
-    ) -> futures_util::future::BoxFuture<'e, Result<Option<sqlx::mysql::MySqlRow>, sqlx::Error>>
-    where
-        'c: 'e,
-        E: 'q + Execute<'q, Self::Database>,
-    {
-        (&self.pool).fetch_optional(query)
-    }
-
-    fn prepare_with<'e>(
-        self,
-        sql: sqlx::SqlStr,
-        parameters: &'e [sqlx::mysql::MySqlTypeInfo],
-    ) -> futures_util::future::BoxFuture<'e, Result<sqlx::mysql::MySqlStatement, sqlx::Error>>
-    where
-        'c: 'e,
-    {
-        (&self.pool).prepare_with(sql, parameters)
+        Ok(())
     }
 }
 
@@ -549,14 +457,7 @@ impl CoreSchemaDatabaseLease {
             .bind(&holder_id)
             .execute(pool)
             .await?;
-            let current_holder: Option<String> = sqlx::query_scalar::<_, Option<String>>(
-                "SELECT bootstrap_holder_id FROM astra_schema_contracts WHERE component = ?",
-            )
-            .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
-            .fetch_optional(pool)
-            .await?
-            .flatten();
-            if current_holder.as_deref() == Some(holder_id.as_str()) {
+            if Self::owns_lease(pool, &holder_id).await? {
                 break;
             }
             if tokio::time::Instant::now() >= deadline {
@@ -571,10 +472,16 @@ impl CoreSchemaDatabaseLease {
         let heartbeat_holder = holder_id.clone();
         let (stop_heartbeat, mut stop_rx) = tokio::sync::oneshot::channel();
         let heartbeat = tokio::spawn(async move {
+            // The database grants 30 seconds per renewal. A failed attempt
+            // keeps retrying within that term; authority ends only when the
+            // database denies ownership or the term has certainly passed.
+            const LEASE_TERM: std::time::Duration = std::time::Duration::from_secs(30);
+            let mut renewed_at = tokio::time::Instant::now();
             loop {
                 tokio::select! {
                     _ = &mut stop_rx => break,
                     _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                        let attempted_at = tokio::time::Instant::now();
                         let renewal = query(
                             "UPDATE astra_schema_contracts
                              SET bootstrap_expires_at = DATE_ADD(NOW(6), INTERVAL 30 SECOND)
@@ -585,36 +492,31 @@ impl CoreSchemaDatabaseLease {
                         .bind(&heartbeat_holder)
                         .execute(&heartbeat_pool)
                         .await;
-                        match renewal {
-                            Ok(_) => {
-                                let still_owned: Result<i64, sqlx::Error> = sqlx::query_scalar(
-                                    "SELECT COUNT(*) FROM astra_schema_contracts
-                                     WHERE component = ? AND bootstrap_holder_id = ?
-                                       AND bootstrap_expires_at > NOW(6)",
-                                )
-                                .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
-                                .bind(&heartbeat_holder)
-                                .fetch_one(&heartbeat_pool)
-                                .await;
-                                match still_owned {
-                                    Ok(1) => continue,
-                                    Ok(_) => tracing::error!(
-                                        holder_id = %heartbeat_holder,
-                                        "core schema bootstrap lease was lost before completion"
-                                    ),
-                                    Err(error) => tracing::error!(
-                                        holder_id = %heartbeat_holder,
-                                        error = %error,
-                                        "core schema bootstrap lease ownership check failed"
-                                    ),
-                                }
+                        let outcome = match renewal {
+                            Ok(_) => Self::owns_lease(&heartbeat_pool, &heartbeat_holder).await,
+                            Err(error) => Err(error),
+                        };
+                        match outcome {
+                            Ok(true) => renewed_at = attempted_at,
+                            Ok(false) => {
+                                tracing::error!(
+                                    holder_id = %heartbeat_holder,
+                                    "core schema bootstrap lease was lost before completion"
+                                );
                                 break;
+                            }
+                            Err(error) if renewed_at.elapsed() < LEASE_TERM => {
+                                tracing::warn!(
+                                    holder_id = %heartbeat_holder,
+                                    error = %error,
+                                    "core schema bootstrap lease renewal failed; retrying within its term"
+                                );
                             }
                             Err(error) => {
                                 tracing::error!(
                                     holder_id = %heartbeat_holder,
                                     error = %error,
-                                    "core schema bootstrap lease heartbeat failed"
+                                    "core schema bootstrap lease renewal failed for a whole term"
                                 );
                                 break;
                             }
@@ -633,6 +535,69 @@ impl CoreSchemaDatabaseLease {
 
     fn holder_id(&self) -> &str {
         &self.holder_id
+    }
+
+    async fn owns_lease(pool: &sqlx::Pool<MySql>, holder: &str) -> Result<bool, sqlx::Error> {
+        Ok(query(
+            "SELECT 1 FROM astra_schema_contracts WHERE component = ?
+             AND bootstrap_holder_id = ? AND bootstrap_expires_at > NOW(6)",
+        )
+        .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
+        .bind(holder)
+        .fetch_optional(pool)
+        .await?
+        .is_some())
+    }
+
+    async fn owns_lease_with_margin(
+        pool: &sqlx::Pool<MySql>,
+        holder: &str,
+        min_remaining_secs: u64,
+    ) -> Result<bool, sqlx::Error> {
+        Ok(query(
+            "SELECT 1 FROM astra_schema_contracts WHERE component = ?
+             AND bootstrap_holder_id = ?
+             AND bootstrap_expires_at > DATE_ADD(NOW(6), INTERVAL ? SECOND)",
+        )
+        .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
+        .bind(holder)
+        .bind(min_remaining_secs)
+        .fetch_optional(pool)
+        .await?
+        .is_some())
+    }
+
+    // Confirm the heartbeat task is still running, renew the lease for a fresh
+    // 30-second term, and require at least 15 seconds of remaining TTL before
+    // dispatching another DDL/DML statement. A statement already dispatched may
+    // still commit; never cancel it and assume rollback — the next holder probes
+    // the live catalog before replay.
+    async fn ensure_owned(&self) -> Result<(), sqlx::Error> {
+        if !self
+            .heartbeat
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return Err(sqlx::Error::Protocol(
+                "core schema bootstrap lost its lease".into(),
+            ));
+        }
+        query(
+            "UPDATE astra_schema_contracts
+             SET bootstrap_expires_at = DATE_ADD(NOW(6), INTERVAL 30 SECOND)
+             WHERE component = ? AND bootstrap_holder_id = ?
+               AND bootstrap_expires_at > NOW(6)",
+        )
+        .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
+        .bind(&self.holder_id)
+        .execute(&self.pool)
+        .await?;
+        if Self::owns_lease_with_margin(&self.pool, &self.holder_id, 15).await? {
+            return Ok(());
+        }
+        Err(sqlx::Error::Protocol(
+            "core schema bootstrap lost its lease".into(),
+        ))
     }
 
     async fn release(mut self) -> Result<(), sqlx::Error> {
@@ -670,32 +635,466 @@ impl Drop for CoreSchemaDatabaseLease {
     }
 }
 
-async fn core_schema_contract_is_current(pool: &sqlx::Pool<MySql>) -> Result<bool, sqlx::Error> {
-    let persisted = sqlx::query_scalar::<_, Option<String>>(
+async fn persisted_core_schema_contract(
+    pool: &sqlx::Pool<MySql>,
+) -> Result<Option<String>, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, Option<String>>(
         "SELECT contract_version FROM astra_schema_contracts WHERE component = ?",
     )
     .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
     .fetch_optional(pool)
     .await?
-    .flatten();
-    match persisted {
-        None => Ok(false),
-        Some(version) if version == CORE_SCHEMA_CONTRACT_VERSION => Ok(true),
-        Some(version) => Err(sqlx::Error::Protocol(format!(
-            "unsupported core schema contract {version}; expected {CORE_SCHEMA_CONTRACT_VERSION}; recreate the database with the current schema"
-        ))),
+    .flatten())
+}
+
+/// Operator opt-in for migrations that rewrite tables. Set to `allow` only on
+/// a single Server after every other writer of the database has stopped.
+pub const QUIESCE_MIGRATIONS_ENV: &str = "ASTRA_SCHEMA_QUIESCE_MIGRATIONS";
+
+const CORE_SCHEMA_MIGRATIONS_TABLE_SQL: &str =
+    "CREATE TABLE IF NOT EXISTS astra_schema_migrations (
+    component VARCHAR(64) NOT NULL,
+    version VARCHAR(64) NOT NULL,
+    checksum CHAR(64) NOT NULL,
+    mode VARCHAR(16) NOT NULL,
+    applied_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (component, version)
+)";
+
+/// Optional test-only hook points during migration execution to simulate
+/// lease takeover between steps or immediately before a guarded ledger write.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MigrationTestHookPoint {
+    AfterStep {
+        migration_index: usize,
+        step_index: usize,
+    },
+    BeforeLedgerInsert {
+        migration_index: usize,
+    },
+}
+
+#[doc(hidden)]
+pub type MigrationTestHook<'a> = Box<
+    dyn FnMut(
+            MigrationTestHookPoint,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), sqlx::Error>> + Send>,
+        > + Send
+        + 'a,
+>;
+
+fn matches_matrixone_column_type(
+    expected: crate::schema_migration::ExpectedColumnType,
+    data_type: &str,
+    column_type: &str,
+    char_max_len: Option<i64>,
+    numeric_precision: Option<i64>,
+    numeric_scale: Option<i64>,
+    datetime_precision: Option<i64>,
+) -> bool {
+    use crate::schema_migration::ExpectedColumnType;
+
+    let col_compact = column_type
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect::<String>();
+    match expected {
+        ExpectedColumnType::Varchar(width) => {
+            data_type.eq_ignore_ascii_case("varchar")
+                && (char_max_len == Some(width as i64)
+                    || col_compact.eq_ignore_ascii_case(&format!("varchar({width})")))
+        }
+        ExpectedColumnType::Char(width) => {
+            data_type.eq_ignore_ascii_case("char")
+                && (char_max_len == Some(width as i64)
+                    || col_compact.eq_ignore_ascii_case(&format!("char({width})")))
+        }
+        ExpectedColumnType::Decimal { precision, scale } => {
+            data_type.eq_ignore_ascii_case("decimal")
+                && ((numeric_precision == Some(precision as i64)
+                    && numeric_scale == Some(scale as i64))
+                    || col_compact.eq_ignore_ascii_case(&format!("decimal({precision},{scale})")))
+        }
+        ExpectedColumnType::Datetime(scale) => {
+            data_type.eq_ignore_ascii_case("datetime")
+                && (datetime_precision == Some(scale as i64)
+                    || col_compact.eq_ignore_ascii_case(&format!("datetime({scale})")))
+        }
+        ExpectedColumnType::Timestamp(scale) => {
+            data_type.eq_ignore_ascii_case("timestamp")
+                && (datetime_precision == Some(scale as i64)
+                    || col_compact.eq_ignore_ascii_case(&format!("timestamp({scale})")))
+        }
+        ExpectedColumnType::Text(kind) => {
+            (data_type.eq_ignore_ascii_case("text") || data_type.eq_ignore_ascii_case(kind))
+                && (column_type.eq_ignore_ascii_case(kind)
+                    || col_compact.eq_ignore_ascii_case("text(0)")
+                    || column_type.eq_ignore_ascii_case("text"))
+        }
+        ExpectedColumnType::Bool => {
+            data_type.eq_ignore_ascii_case("bool")
+                || data_type.eq_ignore_ascii_case("boolean")
+                || col_compact.eq_ignore_ascii_case("tinyint(1)")
+        }
+        ExpectedColumnType::Integer(kind) => {
+            let normalized_data = data_type.split_whitespace().collect::<Vec<_>>().join(" ");
+            match kind {
+                "INT" => {
+                    normalized_data.eq_ignore_ascii_case("INT")
+                        || normalized_data.eq_ignore_ascii_case("INTEGER")
+                }
+                "INT UNSIGNED" => {
+                    normalized_data.eq_ignore_ascii_case("INT UNSIGNED")
+                        || normalized_data.eq_ignore_ascii_case("INTEGER UNSIGNED")
+                }
+                other => normalized_data.eq_ignore_ascii_case(other),
+            }
+        }
+        ExpectedColumnType::Simple(kind) => data_type.eq_ignore_ascii_case(kind),
     }
+}
+
+// Compare the complete declaration, allowing only known SHOW CREATE
+// spellings in the column type position. MatrixOne 4.2.9 also prints
+// LONGTEXT as text, but only its unbounded TEXT(0) is interchangeable.
+// A modern text column is limited to 65535 bytes and must fail this check.
+fn migration_table_matches(actual: &str, expected: &str, legacy_text: &[String]) -> bool {
+    fn column(line: &str) -> Option<(&str, &str, &str)> {
+        let (name, rest) = line.strip_prefix("  `")?.split_once("` ")?;
+        let end = rest.find([' ', ',']).unwrap_or(rest.len());
+        Some((name, &rest[..end], &rest[end..]))
+    }
+    let mut lines = actual.split('\n');
+    for expected_line in expected.split('\n') {
+        let Some(line) = lines.next() else {
+            return false;
+        };
+        if line == expected_line {
+            continue;
+        }
+        let (Some((name, ty, suffix)), Some((want_name, want_ty, want_suffix))) =
+            (column(line), column(expected_line))
+        else {
+            return false;
+        };
+        if name != want_name || suffix != want_suffix {
+            return false;
+        }
+        match (ty, want_ty) {
+            ("bool", "boolean") | ("boolean", "bool") => {}
+            ("text", "longtext") if legacy_text.iter().any(|col| col == name) => {}
+            _ => return false,
+        }
+    }
+    lines.next().is_none()
+}
+
+async fn apply_core_schema_migration_step(
+    pool: &sqlx::Pool<MySql>,
+    database: &str,
+    lease: &CoreSchemaDatabaseLease,
+    step: crate::schema_migration::MigrationStep,
+) -> Result<(), sqlx::Error> {
+    use crate::schema_migration::MigrationStep;
+
+    // Each statement runs on its own autocommit statement. MatrixOne executes
+    // column changes as COPY ALTER, and a later statement in the same
+    // transaction can still resolve the replaced table by its old name.
+    match step {
+        MigrationStep::CreateTable { table, definition } => {
+            validate_schema_identifier(table, "matrixone table")?;
+            // MatrixOne normalizes the table body. Use that same representation
+            // for creation and verification, including defaults and constraints.
+            let declaration = format!("`{table}` (\n  {}\n)", definition.join(",\n  "));
+            lease.ensure_owned().await?;
+            query(sqlx::AssertSqlSafe(format!(
+                "CREATE TABLE IF NOT EXISTS {declaration}"
+            )))
+            .execute(pool)
+            .await?;
+            let actual: String = query(sqlx::AssertSqlSafe(format!("SHOW CREATE TABLE `{table}`")))
+                .fetch_one(pool)
+                .await?
+                .try_get(1)?;
+            let expected = format!("CREATE TABLE {declaration}");
+            let legacy_text = if actual.trim() != expected && expected.contains("` longtext ") {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT COLUMN_NAME FROM information_schema.COLUMNS
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND LOWER(COLUMN_TYPE) = 'text(0)'
+                       AND CHARACTER_MAXIMUM_LENGTH = 0",
+                )
+                .bind(database)
+                .bind(table)
+                .fetch_all(pool)
+                .await?
+            } else {
+                Vec::new()
+            };
+            if !migration_table_matches(actual.trim(), &expected, &legacy_text) {
+                return Err(sqlx::Error::Protocol(format!(
+                    "incompatible migration table {table}: compare SHOW CREATE TABLE with the introducing migration"
+                )));
+            }
+        }
+        MigrationStep::AddColumn {
+            table,
+            column,
+            sql_type,
+            nullable,
+        } => {
+            validate_schema_identifier(table, "matrixone table")?;
+            validate_schema_identifier(column, "matrixone column")?;
+            let expected_type = crate::schema_migration::parse_add_column_sql_type(sql_type)
+                .map_err(sqlx::Error::Protocol)?;
+            let shape = || {
+                query(
+                    "SELECT DATA_TYPE, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH,
+                            NUMERIC_PRECISION, NUMERIC_SCALE, DATETIME_PRECISION,
+                            IS_NULLABLE, COLUMN_DEFAULT
+                     FROM information_schema.COLUMNS
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND LOWER(COLUMN_NAME) = LOWER(?)",
+                )
+                .bind(database)
+                .bind(table)
+                .bind(column)
+            };
+            let row = match shape().fetch_optional(pool).await? {
+                Some(row) => row,
+                None => {
+                    lease.ensure_owned().await?;
+                    let nullability = if nullable { "NULL" } else { "NOT NULL" };
+                    query(sqlx::AssertSqlSafe(format!(
+                        "ALTER TABLE `{table}` ADD COLUMN `{column}` {sql_type} {nullability}"
+                    )))
+                    .execute(pool)
+                    .await?;
+                    shape().fetch_one(pool).await?
+                }
+            };
+            let data_type: String = row.try_get("DATA_TYPE")?;
+            let column_type: String = row.try_get("COLUMN_TYPE")?;
+            let char_max_len: Option<i64> = row.try_get("CHARACTER_MAXIMUM_LENGTH")?;
+            let numeric_precision: Option<i64> = row.try_get("NUMERIC_PRECISION")?;
+            let numeric_scale: Option<i64> = row.try_get("NUMERIC_SCALE")?;
+            let datetime_precision: Option<i64> = row.try_get("DATETIME_PRECISION")?;
+            let allows_null: String = row.try_get("IS_NULLABLE")?;
+            let default_value: Option<String> = row.try_get("COLUMN_DEFAULT")?;
+            let has_non_null_default = default_value
+                .as_deref()
+                .is_some_and(|raw| !(nullable && raw.trim().eq_ignore_ascii_case("null")));
+            if !matches_matrixone_column_type(
+                expected_type,
+                &data_type,
+                &column_type,
+                char_max_len,
+                numeric_precision,
+                numeric_scale,
+                datetime_precision,
+            ) || !allows_null.eq_ignore_ascii_case(if nullable { "YES" } else { "NO" })
+                || has_non_null_default
+            {
+                return Err(sqlx::Error::Protocol(format!(
+                    "incompatible migration column {table}.{column}: expected {sql_type} nullable={nullable} without a default, found DATA_TYPE={data_type} COLUMN_TYPE={column_type} IS_NULLABLE={allows_null} COLUMN_DEFAULT={default_value:?}"
+                )));
+            }
+        }
+        MigrationStep::DropColumn { table, column } => {
+            validate_schema_identifier(column, "matrixone column")?;
+            // The catalog may spell a column differently from the step;
+            // MatrixOne resolves identifiers case-insensitively.
+            let present = || async {
+                Ok::<_, sqlx::Error>(
+                    existing_table_columns(pool, database, table)
+                        .await?
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(column)),
+                )
+            };
+            if present().await? {
+                lease.ensure_owned().await?;
+                query(sqlx::AssertSqlSafe(format!(
+                    "ALTER TABLE `{table}` DROP COLUMN `{column}`"
+                )))
+                .execute(pool)
+                .await?;
+            }
+            if present().await? {
+                return Err(sqlx::Error::Protocol(format!(
+                    "migration column {table}.{column} is still present after its drop"
+                )));
+            }
+        }
+        MigrationStep::AddIndex {
+            table,
+            index,
+            columns,
+        } => {
+            let columns = columns.split(',').map(str::trim).collect::<Vec<_>>();
+            for column in &columns {
+                validate_schema_identifier(column, "matrixone index column")?;
+            }
+            let mut actual = existing_index(pool, database, table, index).await?;
+            if actual.is_none() {
+                lease.ensure_owned().await?;
+                query(sqlx::AssertSqlSafe(format!(
+                    "ALTER TABLE `{table}` ADD INDEX `{index}` (`{}`)",
+                    columns.join("`, `")
+                )))
+                .execute(pool)
+                .await?;
+                actual = existing_index(pool, database, table, index).await?;
+            }
+            if !actual
+                .as_ref()
+                .is_some_and(|shape| shape.non_unique && shape.columns == columns)
+            {
+                return Err(sqlx::Error::Protocol(format!(
+                    "incompatible migration index {table}.{index}: expected non-unique {columns:?}, found {actual:?}"
+                )));
+            }
+        }
+        MigrationStep::DropTable { table } => {
+            validate_schema_identifier(table, "matrixone table")?;
+            lease.ensure_owned().await?;
+            query(sqlx::AssertSqlSafe(format!(
+                "DROP TABLE IF EXISTS `{table}`"
+            )))
+            .execute(pool)
+            .await?;
+            if table_exists(pool, database, table).await? {
+                return Err(sqlx::Error::Protocol(format!(
+                    "migration table {table} is still present after its drop"
+                )));
+            }
+        }
+        MigrationStep::Backfill {
+            table,
+            column,
+            value,
+            predicate,
+        } => {
+            validate_schema_identifier(table, "matrixone table")?;
+            validate_schema_identifier(column, "matrixone column")?;
+            lease.ensure_owned().await?;
+            query(sqlx::AssertSqlSafe(format!(
+                "UPDATE `{table}` SET `{column}` = ? WHERE (`{column}` IS NULL OR `{column}` <> ?) AND ({predicate})"
+            )))
+            .bind(value)
+            .bind(value)
+            .execute(pool)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn verified_migration_versions(
+    pool: &sqlx::Pool<MySql>,
+    database: &str,
+    chain: crate::schema_migration::MigrationChain<'_>,
+) -> Result<HashSet<String>, sqlx::Error> {
+    // Fresh installs do not need a migration ledger.
+    if !table_exists(pool, database, "astra_schema_migrations").await? {
+        return Ok(HashSet::new());
+    }
+    let rows = sqlx::query_as::<_, (String, String)>(
+        "SELECT version, checksum FROM astra_schema_migrations WHERE component = ?",
+    )
+    .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
+    .fetch_all(pool)
+    .await?;
+    chain.verify_ledger(&rows).map_err(sqlx::Error::Protocol)?;
+    Ok(rows.into_iter().map(|(version, _)| version).collect())
+}
+
+/// The ledger records progress only. Keep the published contract and manifest
+/// together until the canonical declarations and final shape have passed.
+async fn apply_core_schema_migrations(
+    pool: &sqlx::Pool<MySql>,
+    database: &str,
+    lease: &CoreSchemaDatabaseLease,
+    pending: &[crate::schema_migration::CoreSchemaMigration],
+    allow_quiesce: bool,
+    mut hook: Option<&mut MigrationTestHook<'_>>,
+) -> Result<(), sqlx::Error> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let quiesce = crate::schema_migration::quiesce_versions(pending);
+    if !quiesce.is_empty() && !allow_quiesce {
+        return Err(sqlx::Error::Protocol(format!(
+            "core schema migrations {} require every Astra Server writer of this \
+             database stopped. Stop the other replicas, back up the database, then start one \
+             Server with {QUIESCE_MIGRATIONS_ENV}=allow",
+            quiesce.join(", ")
+        )));
+    }
+    lease.ensure_owned().await?;
+    query(CORE_SCHEMA_MIGRATIONS_TABLE_SQL)
+        .execute(pool)
+        .await?;
+    for (migration_index, migration) in pending.iter().enumerate() {
+        tracing::info!(
+            version = migration.version,
+            mode = migration.mode.as_str(),
+            steps = migration.steps.len(),
+            "applying core schema migration"
+        );
+        for (step_index, step) in migration.steps.iter().enumerate() {
+            apply_core_schema_migration_step(pool, database, lease, *step).await?;
+            if let Some(callback) = hook.as_deref_mut() {
+                callback(MigrationTestHookPoint::AfterStep {
+                    migration_index,
+                    step_index,
+                })
+                .await?;
+            }
+        }
+        lease.ensure_owned().await?;
+        if let Some(callback) = hook.as_deref_mut() {
+            callback(MigrationTestHookPoint::BeforeLedgerInsert { migration_index }).await?;
+        }
+        let progressed = query(
+            "INSERT INTO astra_schema_migrations (component, version, checksum, mode)
+             SELECT component, ?, ?, ? FROM astra_schema_contracts
+             WHERE component = ? AND bootstrap_holder_id = ? AND bootstrap_expires_at > NOW(6)",
+        )
+        .bind(migration.version)
+        .bind(migration.checksum())
+        .bind(migration.mode.as_str())
+        .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
+        .bind(lease.holder_id())
+        .execute(pool)
+        .await?;
+        if progressed.rows_affected() != 1 {
+            return Err(sqlx::Error::Protocol(format!(
+                "core schema bootstrap lost its lease after migration {}",
+                migration.version
+            )));
+        }
+        tracing::info!(version = migration.version, "core schema migration applied");
+    }
+    Ok(())
 }
 
 pub async fn load_core_schema_table_contracts(
     pool: &sqlx::Pool<MySql>,
+) -> Result<Vec<CoreSchemaTableSpec>, sqlx::Error> {
+    schema_table_contracts_for(pool, CORE_SCHEMA_CONTRACT_VERSION).await
+}
+
+async fn schema_table_contracts_for(
+    pool: &sqlx::Pool<MySql>,
+    version: &str,
 ) -> Result<Vec<CoreSchemaTableSpec>, sqlx::Error> {
     let manifest = sqlx::query_scalar::<_, Option<String>>(
         "SELECT table_manifest_json FROM astra_schema_contracts
          WHERE component = ? AND contract_version = ?",
     )
     .bind(CORE_SCHEMA_CONTRACT_COMPONENT)
-    .bind(CORE_SCHEMA_CONTRACT_VERSION)
+    .bind(version)
     .fetch_optional(pool)
     .await?
     .flatten();
@@ -720,6 +1119,7 @@ async fn inspect_core_schema_catalog(
     pool: &sqlx::Pool<MySql>,
     database: &str,
     contracts: &[CoreSchemaTableSpec],
+    version: &str,
 ) -> Result<CoreSchemaCatalogState, sqlx::Error> {
     let rows = query("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?")
         .bind(database)
@@ -731,21 +1131,24 @@ async fn inspect_core_schema_catalog(
         .collect::<Result<BTreeSet<_>, _>>()?;
     if contracts.is_empty() {
         return Ok(CoreSchemaCatalogState::Invalid(
-            "core schema table authority is empty for the current contract".to_string(),
+            "core schema table authority is empty for the published contract".to_string(),
         ));
     }
-    let model_hash = format!(
-        "{:x}",
-        sha2::Sha256::digest(USER_LLM_MODELS_CREATE_SQL.trim().as_bytes())
-    );
-    if contracts
-        .iter()
-        .find(|table| table.name == "user_llm_models")
-        .is_none_or(|table| table.owner != "storage" || table.ddl_sha256 != model_hash)
-    {
-        return Ok(CoreSchemaCatalogState::Invalid(
-            "invalid user_llm_models schema declaration; recreate the database".into(),
-        ));
+    if version == CORE_SCHEMA_CONTRACT_VERSION {
+        let mut expected = core_schema_declarations()?.tables;
+        for table in contracts {
+            if expected.remove(&table.name).as_ref() != Some(table) {
+                return Ok(CoreSchemaCatalogState::Invalid(format!(
+                    "invalid {} schema declaration for {version}",
+                    table.name
+                )));
+            }
+        }
+        if let Some(name) = expected.keys().next() {
+            return Ok(CoreSchemaCatalogState::Invalid(format!(
+                "missing {name} schema declaration for {version}"
+            )));
+        }
     }
     let mut table_names = BTreeSet::new();
     let malformed = contracts
@@ -780,11 +1183,12 @@ async fn verify_core_schema_catalog(
     pool: &sqlx::Pool<MySql>,
     database: &str,
     contracts: &[CoreSchemaTableSpec],
+    version: &str,
 ) -> Result<(), sqlx::Error> {
-    match inspect_core_schema_catalog(pool, database, contracts).await? {
+    match inspect_core_schema_catalog(pool, database, contracts, version).await? {
         CoreSchemaCatalogState::Ready => Ok(()),
         CoreSchemaCatalogState::Missing(missing) => Err(sqlx::Error::Protocol(format!(
-            "core schema catalog is incomplete after bootstrap: missing {}",
+            "core schema catalog is incomplete for {version}: missing {}",
             missing.join(", ")
         ))),
         CoreSchemaCatalogState::Invalid(message) => Err(sqlx::Error::Protocol(message)),
@@ -846,7 +1250,9 @@ async fn verify_core_schema_visible(
     // list inevitably drifts whenever a new runtime table is added and can
     // report ready while a fresh connection still cannot see that table.
     let manifest = load_core_schema_table_contracts(pool).await?;
-    match inspect_core_schema_catalog(pool, database, &manifest).await? {
+    match inspect_core_schema_catalog(pool, database, &manifest, CORE_SCHEMA_CONTRACT_VERSION)
+        .await?
+    {
         CoreSchemaCatalogState::Ready => Ok(CoreSchemaVisibility::Visible),
         CoreSchemaCatalogState::Missing(missing) => Ok(CoreSchemaVisibility::Lag(format!(
             "canonical tables are not visible: {}",
@@ -2045,7 +2451,7 @@ fn validate_edge_pending_dispatch_text_storage(
         return Ok(());
     }
     Err(sqlx::Error::Protocol(format!(
-        "edge_pending_dispatch.{column} requires lossless text storage (nullable={expected_nullable}), found {data_type} (nullable={nullable}); recreate the database"
+        "edge_pending_dispatch.{column} requires lossless text storage (nullable={expected_nullable}), found {data_type} (nullable={nullable}); {SCHEMA_RECOVERY_GUIDANCE}"
     )))
 }
 
@@ -2099,7 +2505,7 @@ async fn ensure_edge_pending_dispatch_storage(
                 || width != Some(expected_width)
             {
                 return Err(sqlx::Error::Protocol(format!(
-                    "edge_pending_dispatch.{column} requires {expected_type}({expected_width}) (nullable={expected_nullable}); recreate the database"
+                    "edge_pending_dispatch.{column} requires {expected_type}({expected_width}) (nullable={expected_nullable}); {SCHEMA_RECOVERY_GUIDANCE}"
                 )));
             }
         } else {
@@ -2167,10 +2573,9 @@ async fn verify_work_canonical_schema(
     database: &str,
 ) -> Result<(), sqlx::Error> {
     if table_exists(pool, database, "work_item_attempt_settlements").await? {
-        return Err(sqlx::Error::Protocol(
-            "obsolete table work_item_attempt_settlements is not accepted by the canonical Work schema; use a fresh-schema cutover"
-                .to_string(),
-        ));
+        return Err(sqlx::Error::Protocol(format!(
+            "obsolete table work_item_attempt_settlements is not accepted by the canonical Work schema; {SCHEMA_RECOVERY_GUIDANCE}"
+        )));
     }
 
     let required_columns: &[(&str, &[&str])] = &[
@@ -2267,7 +2672,10 @@ async fn verify_work_canonical_schema(
         ),
     ];
     for &(table, index, expected) in required_indexes {
-        let observed = existing_index_columns(pool, database, table, index).await?;
+        let observed = existing_index(pool, database, table, index)
+            .await?
+            .map(|index| index.columns)
+            .unwrap_or_default();
         if !observed
             .iter()
             .map(String::as_str)
@@ -2285,7 +2693,7 @@ async fn verify_work_canonical_schema(
         return Ok(());
     }
     Err(sqlx::Error::Protocol(format!(
-        "Work tables do not match the canonical schema; use a fresh-schema cutover: {}",
+        "Work tables do not match the canonical schema: {}; {SCHEMA_RECOVERY_GUIDANCE}",
         mismatches.join("; ")
     )))
 }
@@ -2377,7 +2785,10 @@ async fn verify_agent_runs_canonical_schema(
     ];
     let mut index_mismatches = Vec::new();
     for &(name, expected_columns) in expected_indexes {
-        let observed = existing_index_columns(pool, database, AGENT_RUNS_TABLE, name).await?;
+        let observed = existing_index(pool, database, AGENT_RUNS_TABLE, name)
+            .await?
+            .map(|index| index.columns)
+            .unwrap_or_default();
         if !observed
             .iter()
             .map(String::as_str)
@@ -2419,7 +2830,7 @@ async fn verify_agent_runs_canonical_schema(
         return Ok(());
     }
     Err(sqlx::Error::Protocol(format!(
-        "agent_runs does not match the canonical runtime schema; use a fresh-schema cutover (missing columns: {}; unexpected columns: {}; index mismatches: {}; unexpected indexes: {})",
+        "agent_runs does not match the canonical runtime schema (missing columns: {}; unexpected columns: {}; index mismatches: {}; unexpected indexes: {}); {SCHEMA_RECOVERY_GUIDANCE}",
         missing_columns.join(", "),
         unexpected_columns.join(", "),
         index_mismatches.join("; "),
@@ -2486,7 +2897,7 @@ async fn fail_if_obsolete_shape(
     }
 
     Err(sqlx::Error::Protocol(format!(
-        "obsolete core schema table {table} is unsupported; recreate the database before startup: {}",
+        "obsolete core schema table {table} is unsupported: {}; {SCHEMA_RECOVERY_GUIDANCE}",
         reasons.join(", ")
     )))
 }
@@ -2678,7 +3089,7 @@ async fn verify_inference_invocation_schema_contract(
         return Ok(());
     }
     Err(sqlx::Error::Protocol(format!(
-        "obsolete core schema table {table} is unsupported; recreate the database before startup: {}",
+        "obsolete core schema table {table} is unsupported: {}; {SCHEMA_RECOVERY_GUIDANCE}",
         reasons.join(", ")
     )))
 }
@@ -2731,39 +3142,13 @@ async fn verify_inference_provider_attempt_schema_contract(
     .bind(table)
     .fetch_all(pool)
     .await?;
-    let mut indexes = BTreeMap::<String, ObservedIndexShape>::new();
-    for row in index_rows {
-        let name: String = row.try_get("INDEX_NAME")?;
-        let non_unique = match row.try_get::<i64, _>("NON_UNIQUE")? {
-            0 => false,
-            1 => true,
-            value => {
-                return Err(sqlx::Error::Protocol(format!(
-                    "schema constraint {table}.{name} has invalid NON_UNIQUE value {value}"
-                )));
-            }
-        };
-        let column: String = row.try_get("COLUMN_NAME")?;
-        let index = indexes
-            .entry(name.clone())
-            .or_insert_with(|| ObservedIndexShape {
-                columns: Vec::new(),
-                non_unique,
-            });
-        if index.non_unique != non_unique {
-            return Err(sqlx::Error::Protocol(format!(
-                "schema constraint {table}.{name} reports inconsistent uniqueness"
-            )));
-        }
-        index.columns.push(column);
-    }
-
+    let indexes = observed_indexes(table, index_rows)?;
     let reasons = inference_provider_attempt_schema_mismatches(&columns, &indexes);
     if reasons.is_empty() {
         return Ok(());
     }
     Err(sqlx::Error::Protocol(format!(
-        "obsolete core schema table {table} is unsupported; recreate the database before startup: {}",
+        "obsolete core schema table {table} is unsupported: {}; {SCHEMA_RECOVERY_GUIDANCE}",
         reasons.join(", ")
     )))
 }
@@ -2840,7 +3225,7 @@ async fn fail_if_required_column_nullability_mismatches(
         return Ok(());
     }
     Err(sqlx::Error::Protocol(format!(
-        "obsolete core schema table {table} is unsupported; recreate the database before startup: {}",
+        "obsolete core schema table {table} is unsupported: {}; {SCHEMA_RECOVERY_GUIDANCE}",
         reasons.join(", ")
     )))
 }
@@ -2901,23 +3286,57 @@ async fn fail_if_varchar_columns_shorter_than(
     }
 
     Err(sqlx::Error::Protocol(format!(
-        "obsolete core schema table {table} is unsupported; recreate the database before startup: {}",
+        "obsolete core schema table {table} is unsupported: {}; {SCHEMA_RECOVERY_GUIDANCE}",
         reasons.join(", ")
     )))
 }
 
-async fn existing_index_columns(
+fn observed_indexes(
+    table: &str,
+    index_rows: Vec<sqlx::mysql::MySqlRow>,
+) -> Result<BTreeMap<String, ObservedIndexShape>, sqlx::Error> {
+    let mut indexes = BTreeMap::<String, ObservedIndexShape>::new();
+    for row in index_rows {
+        let name: String = row.try_get("INDEX_NAME")?;
+        let non_unique = match row.try_get::<i64, _>("NON_UNIQUE")? {
+            0 => false,
+            1 => true,
+            value => {
+                return Err(sqlx::Error::Protocol(format!(
+                    "schema constraint {table}.{name} has invalid NON_UNIQUE value {value}"
+                )));
+            }
+        };
+        let column: String = row.try_get("COLUMN_NAME")?;
+        let index = indexes
+            .entry(name.clone())
+            .or_insert_with(|| ObservedIndexShape {
+                columns: Vec::new(),
+                non_unique,
+            });
+        if index.non_unique != non_unique {
+            return Err(sqlx::Error::Protocol(format!(
+                "schema constraint {table}.{name} reports inconsistent uniqueness"
+            )));
+        }
+        index.columns.push(column);
+    }
+
+    Ok(indexes)
+}
+
+async fn existing_index(
     pool: &sqlx::Pool<MySql>,
     database: &str,
     table: &str,
     index: &str,
-) -> Result<Vec<String>, sqlx::Error> {
+) -> Result<Option<ObservedIndexShape>, sqlx::Error> {
     validate_schema_identifier(database, "matrixone database")?;
     validate_schema_identifier(table, "matrixone table")?;
     validate_schema_identifier(index, "matrixone index")?;
 
     let rows = query(
-        "SELECT COLUMN_NAME FROM information_schema.STATISTICS \
+        "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME FROM information_schema.STATISTICS \
          WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = ? \
          ORDER BY SEQ_IN_INDEX",
     )
@@ -2926,9 +3345,7 @@ async fn existing_index_columns(
     .bind(index)
     .fetch_all(pool)
     .await?;
-    rows.into_iter()
-        .map(|row| row.try_get::<String, _>("COLUMN_NAME"))
-        .collect::<Result<Vec<_>, _>>()
+    Ok(observed_indexes(table, rows)?.remove(index))
 }
 
 fn ensure_index_shape(
@@ -2954,16 +3371,78 @@ fn ensure_index_shape(
         return Ok(());
     }
     Err(sqlx::Error::Protocol(format!(
-        "index shape mismatch for {table}.{index}: existing ({}) != expected ({}); recreate the database",
+        "index shape mismatch for {table}.{index}: existing ({}) != expected ({}); {SCHEMA_RECOVERY_GUIDANCE}",
         existing.join(", "),
         expected_columns.join(", ")
     )))
+}
+
+fn parse_quiesce_migrations_opt_in(
+    value: Result<String, std::env::VarError>,
+) -> Result<bool, sqlx::Error> {
+    match value {
+        Ok(raw) if raw == "allow" => Ok(true),
+        Ok(raw) => Err(sqlx::Error::Configuration(
+            format!("{QUIESCE_MIGRATIONS_ENV} must be unset or `allow`, got `{raw}`").into(),
+        )),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => Err(sqlx::Error::Configuration(
+            format!("{QUIESCE_MIGRATIONS_ENV} must be unset or valid UTF-8 `allow`").into(),
+        )),
+    }
 }
 
 pub async fn ensure_core_schema(
     settings: &MatrixOneSettings,
     bootstrap_catalog: &str,
 ) -> Result<(), sqlx::Error> {
+    let allow_quiesce = parse_quiesce_migrations_opt_in(std::env::var(QUIESCE_MIGRATIONS_ENV))?;
+    ensure_core_schema_with_migrations(
+        settings,
+        bootstrap_catalog,
+        crate::schema_migration::core_schema_chain(),
+        allow_quiesce,
+    )
+    .await
+}
+
+/// Bootstrap a fresh database or upgrade an existing one through `chain`.
+/// [`ensure_core_schema`] passes the shipped chain; tests pass their own to
+/// exercise upgrades before a real migration exists.
+#[doc(hidden)]
+pub async fn ensure_core_schema_with_migrations(
+    settings: &MatrixOneSettings,
+    bootstrap_catalog: &str,
+    chain: crate::schema_migration::MigrationChain<'_>,
+    allow_quiesce: bool,
+) -> Result<(), sqlx::Error> {
+    ensure_core_schema_with_migrations_and_hook(
+        settings,
+        bootstrap_catalog,
+        chain,
+        allow_quiesce,
+        None,
+    )
+    .await
+}
+
+/// Same as [`ensure_core_schema_with_migrations`], with an optional test hook
+/// invoked at step/ledger boundaries.
+#[doc(hidden)]
+pub async fn ensure_core_schema_with_migrations_and_hook(
+    settings: &MatrixOneSettings,
+    bootstrap_catalog: &str,
+    chain: crate::schema_migration::MigrationChain<'_>,
+    allow_quiesce: bool,
+    hook: Option<MigrationTestHook<'_>>,
+) -> Result<(), sqlx::Error> {
+    chain.validate().map_err(sqlx::Error::Protocol)?;
+    if chain.target() != CORE_SCHEMA_CONTRACT_VERSION {
+        return Err(sqlx::Error::Protocol(format!(
+            "core schema migration chain ends at {}, but this binary publishes {CORE_SCHEMA_CONTRACT_VERSION}",
+            chain.target()
+        )));
+    }
     // Tests and startup paths can race on schema bootstrap inside the same process.
     // Serialize schema setup so version markers and DDL stay idempotent.
     let _init_guard = CORE_SCHEMA_INIT_LOCK
@@ -3008,9 +3487,16 @@ pub async fn ensure_core_schema(
             );
         }
     };
-    let schema_result =
-        ensure_core_schema_while_leased(settings, pool.pool().clone(), database_lease.holder_id())
-            .await;
+    let mut hook = hook;
+    let schema_result = ensure_core_schema_while_leased(
+        settings,
+        pool.pool().clone(),
+        &database_lease,
+        chain,
+        allow_quiesce,
+        hook.as_mut(),
+    )
+    .await;
     let release_result = database_lease.release().await;
     let lease_pool_release = lease_pool.release().await;
     let pool_release = pool.release().await;
@@ -3033,27 +3519,147 @@ pub async fn ensure_core_schema(
 async fn ensure_core_schema_while_leased(
     settings: &MatrixOneSettings,
     pool: sqlx::Pool<MySql>,
-    holder_id: &str,
+    lease: &CoreSchemaDatabaseLease,
+    chain: crate::schema_migration::MigrationChain<'_>,
+    allow_quiesce: bool,
+    hook: Option<&mut MigrationTestHook<'_>>,
 ) -> Result<(), sqlx::Error> {
-    if core_schema_contract_is_current(&pool).await? {
+    use crate::schema_migration::SchemaPlan;
+
+    let persisted = persisted_core_schema_contract(&pool).await?;
+    let plan = chain
+        .plan(persisted.as_deref())
+        .map_err(sqlx::Error::Protocol)?;
+    let applied = verified_migration_versions(&pool, &settings.database, chain).await?;
+    chain
+        .verify_published_history(plan, &applied)
+        .map_err(sqlx::Error::Protocol)?;
+    if let SchemaPlan::Current = plan {
         let manifest = load_core_schema_table_contracts(&pool).await?;
-        verify_core_schema_catalog(&pool, &settings.database, &manifest).await?;
+        verify_core_schema_catalog(
+            &pool,
+            &settings.database,
+            &manifest,
+            CORE_SCHEMA_CONTRACT_VERSION,
+        )
+        .await?;
         return verify_core_schema_shape(&pool, &settings.database).await;
     }
+    let schema = core_schema_declarations()?;
+    if let SchemaPlan::Upgrade(pending) = plan {
+        let version = persisted
+            .as_deref()
+            .ok_or_else(|| sqlx::Error::Protocol("missing upgrade source version".into()))?;
+        let mut manifest = schema_table_contracts_for(&pool, version).await?;
+        // Validate the whole ordered plan before the first mutation: every
+        // step must target a table the source contract owns or an earlier
+        // step introduced, and must not reach one that an earlier step retired.
+        // A retired table may already be gone after an interrupted upgrade,
+        // even when its ledger row has not yet been committed.
+        let source_tables = manifest
+            .iter()
+            .map(|spec| spec.name.clone())
+            .collect::<BTreeSet<_>>();
+        let active_tables = schema.tables.keys().cloned().collect::<BTreeSet<_>>();
+        let retired = crate::schema_migration::MigrationChain::validate_upgrade_ownership(
+            pending,
+            &source_tables,
+            &active_tables,
+        )
+        .map_err(sqlx::Error::Protocol)?;
+        manifest.retain(|spec| !retired.contains(&spec.name));
+        verify_core_schema_catalog(&pool, &settings.database, &manifest, version).await?;
+        apply_core_schema_migrations(
+            &pool,
+            &settings.database,
+            lease,
+            crate::schema_migration::remaining_migrations(pending, &applied)
+                .map_err(sqlx::Error::Protocol)?,
+            allow_quiesce,
+            hook,
+        )
+        .await?;
+    }
 
-    // The executor observes the exact CREATE TABLE statements that bootstrap
-    // executes. This makes DDL the declaration and the ownership catalog its
-    // generated contract, rather than maintaining a second list of names.
-    let pool = CoreSchemaExecutor::new(pool);
-    pool.authority.declare(
+    for ddl in schema.statements {
+        lease.ensure_owned().await?;
+        query(ddl).execute(&pool).await?;
+    }
+    let owner_column_rows = query(
+        "SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH \
+         FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'agent_bindings' \
+           AND COLUMN_NAME IN ('owner_user_id', 'principal_scope_id')",
+    )
+    .bind(&settings.database)
+    .fetch_all(&pool)
+    .await?;
+    let mut owner_column_shapes = BTreeMap::new();
+    for row in owner_column_rows {
+        owner_column_shapes.insert(
+            row.try_get::<String, _>("COLUMN_NAME")?,
+            (
+                row.try_get::<String, _>("DATA_TYPE")?,
+                row.try_get::<Option<i64>, _>("CHARACTER_MAXIMUM_LENGTH")?,
+            ),
+        );
+    }
+    for (column, expected_width) in [("owner_user_id", 128_i64), ("principal_scope_id", 64_i64)] {
+        match owner_column_shapes.get(column) {
+            Some((data_type, Some(width)))
+                if data_type.eq_ignore_ascii_case("varchar") && *width == expected_width => {}
+            actual => {
+                return Err(sqlx::Error::Protocol(format!(
+                    "obsolete agent_bindings.{column} shape {actual:?}; expected VARCHAR({expected_width}) NOT NULL; {SCHEMA_RECOVERY_GUIDANCE}"
+                )));
+            }
+        }
+    }
+    let obsolete_index = query(
+        "SELECT INDEX_NAME FROM information_schema.STATISTICS \
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'agent_bindings' \
+           AND INDEX_NAME IN ('uq_agent_bindings_name', \
+                              'uq_agent_bindings_idempotency_key', \
+                              'idx_agent_bindings_status_created') \
+         LIMIT 1",
+    )
+    .bind(&settings.database)
+    .fetch_optional(&pool)
+    .await?;
+    if let Some(row) = obsolete_index {
+        let index_name: String = row.try_get("INDEX_NAME")?;
+        return Err(sqlx::Error::Protocol(format!(
+            "obsolete unscoped agent_bindings index {index_name} is unsupported; {SCHEMA_RECOVERY_GUIDANCE}"
+        )));
+    }
+
+    verify_core_schema_shape(&pool, &settings.database).await?;
+    let declarations = schema.tables.into_values().collect::<Vec<_>>();
+    verify_core_schema_catalog(
+        &pool,
+        &settings.database,
+        &declarations,
+        CORE_SCHEMA_CONTRACT_VERSION,
+    )
+    .await?;
+    lease.ensure_owned().await?;
+    publish_core_schema_contract(&pool, lease.holder_id(), &declarations).await?;
+    Ok(())
+}
+
+// Resolve the exact DDL before any migration can remove a table. The lease
+// has already created the contract table, so only record its declaration.
+fn core_schema_declarations() -> Result<CoreSchemaAuthority, sqlx::Error> {
+    let mut schema = CoreSchemaAuthority::default();
+    schema.record(
         "storage",
         "astra_schema_contracts",
         CORE_SCHEMA_CONTRACT_TABLE_SQL,
-    );
+    )?;
 
     // Auth
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "auth_users",
         "CREATE TABLE IF NOT EXISTS auth_users (
             user_id VARCHAR(128) PRIMARY KEY,
@@ -3068,11 +3674,9 @@ async fn ensure_core_schema_while_leased(
             created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             last_login_at DATETIME(6) NULL
         )",
-    )
-    .execute(&pool)
-    .await?;
-    core_schema_create!(
-        pool,
+    )?;
+    schema.declare(
+        "storage",
         "auth_refresh_tokens",
         "CREATE TABLE IF NOT EXISTS auth_refresh_tokens (
             session_id VARCHAR(64) PRIMARY KEY,
@@ -3086,12 +3690,10 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_auth_refresh_tokens_user_expires (user_id, expires_at),
             INDEX idx_auth_refresh_tokens_expires_at (expires_at)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "auth_reauthentication_proofs",
         "CREATE TABLE IF NOT EXISTS auth_reauthentication_proofs (
             proof_id VARCHAR(64) NOT NULL,
@@ -3106,12 +3708,10 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_auth_reauthentication_user_expiry (user_id, expires_at),
             INDEX idx_auth_reauthentication_expiry (expires_at, consumed_at)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "auth_tokens",
         "CREATE TABLE IF NOT EXISTS auth_tokens (
             token_id VARCHAR(64) PRIMARY KEY,
@@ -3128,12 +3728,9 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_auth_tokens_scope_user (scope_user_id),
             INDEX idx_auth_tokens_scope_repo (scope_repo)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare("storage",
         "auth_external_identities",
         "CREATE TABLE IF NOT EXISTS auth_external_identities (
             provider_id VARCHAR(128) NOT NULL,
@@ -3147,11 +3744,9 @@ async fn ensure_core_schema_while_leased(
             PRIMARY KEY (provider_id, external_subject),
             INDEX idx_external_identity_user (astra_user_id, provider_id, external_subject, updated_at)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(pool, "auth_provider_request_replay",
+    schema.declare("storage", "auth_provider_request_replay",
         "CREATE TABLE IF NOT EXISTS auth_provider_request_replay (
             provider VARCHAR(64) NOT NULL,
             request_authorization_id VARCHAR(512) NOT NULL,
@@ -3163,11 +3758,9 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_auth_provider_request_replay_expires (expires_at_unix, provider, request_authorization_id),
             INDEX idx_auth_provider_request_replay_request (provider, request_id)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(pool, "auth_audit_logs",
+    schema.declare("storage", "auth_audit_logs",
         "CREATE TABLE IF NOT EXISTS auth_audit_logs (
             log_id VARCHAR(64) PRIMARY KEY,
             user_id VARCHAR(128) NOT NULL,
@@ -3180,13 +3773,11 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_auth_audit_logs_user_created (user_id, created_at),
             INDEX idx_auth_audit_logs_user_resource_created (user_id, resource_type, resource_id, created_at)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
     // Sessions / events core
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "agent_sessions",
         "CREATE TABLE IF NOT EXISTS agent_sessions (
             session_id VARCHAR(64) NOT NULL,
@@ -3221,12 +3812,10 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_agent_sessions_config_version (config_version_id),
             INDEX idx_sessions_project (user_id, project_id, updated_at)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "agent_session_lifecycle_fences",
         "CREATE TABLE IF NOT EXISTS agent_session_lifecycle_fences (
             session_id VARCHAR(64) NOT NULL,
@@ -3239,28 +3828,18 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_agent_session_fences_pending_delete
                 (database_deleted_at, delete_requested_at, user_id, session_id)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
     // Work is the canonical product root. Bootstrap creates the current
     // schema; an older shape is rejected below instead of being rewritten.
-    let work_schema = pool.owned_by("work");
     for &(table_name, ddl) in crate::work::WORK_SCHEMA_TABLES {
-        work_schema
-            .authority
-            .declare(work_schema.owner, table_name, ddl);
-        query(ddl).execute(&work_schema).await?;
+        schema.declare("work", table_name, ddl)?;
     }
-
-    let agent_events_sql = agent_events_create_sql();
-    pool.authority
-        .declare("storage", "agent_events", &agent_events_sql);
-    query(sqlx::AssertSqlSafe(agent_events_sql))
-        .execute(&pool)
-        .await?;
-
-    let workspace_schema = pool.owned_by("workspace_records");
+    schema.declare(
+        "storage",
+        "agent_events",
+        sqlx::AssertSqlSafe(agent_events_create_sql()),
+    )?;
     for (table_name, ddl) in [
         (
             "workspace_records",
@@ -3271,19 +3850,14 @@ async fn ensure_core_schema_while_leased(
             crate::workspace_records::WORKSPACE_CLEANUP_DEBTS_CREATE_SQL,
         ),
     ] {
-        workspace_schema
-            .authority
-            .declare(workspace_schema.owner, table_name, ddl);
-        query(ddl).execute(&workspace_schema).await?;
+        schema.declare("workspace_records", table_name, ddl)?;
     }
 
     // ── Durable web-agent run state (Phase 1 / G15 + G19) ────────────────
-    core_schema_create!(pool, "agent_runs", AGENT_RUNS_CREATE_SQL)
-        .execute(&pool)
-        .await?;
+    schema.declare("storage", "agent_runs", AGENT_RUNS_CREATE_SQL)?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "agent_run_openings",
         "CREATE TABLE IF NOT EXISTS agent_run_openings (
         user_id VARCHAR(128) NOT NULL,
@@ -3294,13 +3868,11 @@ async fn ensure_core_schema_while_leased(
         admitted_model_name LONGTEXT NULL,
         PRIMARY KEY (user_id, run_id),
         INDEX idx_run_openings_owner_session_run (user_id, session_id, run_id)
-    )"
-    )
-    .execute(&pool)
-    .await?;
+    )",
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "session_context_heads",
         "CREATE TABLE IF NOT EXISTS session_context_heads (
             isolation_domain VARCHAR(128) NOT NULL,
@@ -3332,12 +3904,10 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_session_context_heads_owner_session (owner_user_id, session_id, branch_id),
             INDEX idx_session_context_heads_writer_expiry (active_writer_expires_at_ms)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "session_execution_bindings",
         "CREATE TABLE IF NOT EXISTS session_execution_bindings (
             isolation_domain VARCHAR(128) NOT NULL,
@@ -3353,12 +3923,9 @@ async fn ensure_core_schema_while_leased(
                 (owner_user_id, session_id, branch_id),
             CONSTRAINT chk_session_execution_binding_generation CHECK (generation > 0)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare("storage",
         "session_execution_switches",
         "CREATE TABLE IF NOT EXISTS session_execution_switches (
             isolation_domain VARCHAR(128) NOT NULL,
@@ -3383,12 +3950,9 @@ async fn ensure_core_schema_while_leased(
             CONSTRAINT chk_session_execution_switch_expected_generation CHECK (expected_generation > 0),
             CONSTRAINT chk_session_execution_switch_switching_generation CHECK (switching_generation > 0)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare("storage",
         "session_forks",
         "CREATE TABLE IF NOT EXISTS session_forks (
             isolation_domain VARCHAR(128) NOT NULL,
@@ -3415,12 +3979,10 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_session_forks_child_state
                 (isolation_domain, owner_user_id, child_session_id, child_branch_id, state)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "conversation_manifest_pins",
         "CREATE TABLE IF NOT EXISTS conversation_manifest_pins (
             isolation_domain VARCHAR(128) NOT NULL,
@@ -3439,12 +4001,9 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_manifest_pins_grace
                 (pin_state, grace_expires_at_ms)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare("storage",
         "conversation_manifest_nodes",
         "CREATE TABLE IF NOT EXISTS conversation_manifest_nodes (
             isolation_domain VARCHAR(128) NOT NULL,
@@ -3466,12 +4025,9 @@ async fn ensure_core_schema_while_leased(
             PRIMARY KEY (isolation_domain, owner_user_id, session_id, branch_id, compaction_generation, conversation_seq),
             UNIQUE KEY uq_context_manifest_root (manifest_root)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare("storage",
         "session_context_operation_receipts",
         "CREATE TABLE IF NOT EXISTS session_context_operation_receipts (
             isolation_domain VARCHAR(128) NOT NULL,
@@ -3486,12 +4042,10 @@ async fn ensure_core_schema_while_leased(
             PRIMARY KEY (isolation_domain, owner_user_id, session_id, branch_id, operation_kind, idempotency_hash),
             INDEX idx_session_context_receipts_created (created_at)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "session_context_authority_events",
         "CREATE TABLE IF NOT EXISTS session_context_authority_events (
             isolation_domain VARCHAR(128) NOT NULL,
@@ -3518,12 +4072,10 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_context_authority_outcome_created
                 (operation_kind, outcome, created_at)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "session_handoff_slots",
         "CREATE TABLE IF NOT EXISTS session_handoff_slots (
             isolation_domain VARCHAR(128) NOT NULL,
@@ -3535,12 +4087,10 @@ async fn ensure_core_schema_while_leased(
             updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             PRIMARY KEY (isolation_domain, owner_user_id, session_id, branch_id)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "session_attachments",
         "CREATE TABLE IF NOT EXISTS session_attachments (
             isolation_domain VARCHAR(128) NOT NULL,
@@ -3566,12 +4116,10 @@ async fn ensure_core_schema_while_leased(
                 (isolation_domain, owner_user_id, session_id, branch_id, idempotency_hash),
             INDEX idx_session_attachments_expiry (expires_at_ms)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "session_handoffs",
         "CREATE TABLE IF NOT EXISTS session_handoffs (
             isolation_domain VARCHAR(128) NOT NULL,
@@ -3593,15 +4141,13 @@ async fn ensure_core_schema_while_leased(
                 (isolation_domain, owner_user_id, session_id, branch_id, idempotency_hash),
             INDEX idx_session_handoffs_state_deadline (state, deadline_ms)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
     // Replay seeks by owner, Run and event index. MatrixOne 4.2.8 can scan
     // historical rows for the same range on a composite secondary index.
     // Recheck actual scan rows before changing this key on a newer release.
     // https://github.com/matrixorigin/matrixone/issues/32209
-    core_schema_create!(pool, "agent_run_events",
+    schema.declare("storage", "agent_run_events",
         "CREATE TABLE IF NOT EXISTS agent_run_events (
             id VARCHAR(64) NOT NULL,
             run_id VARCHAR(64) NOT NULL,
@@ -3631,11 +4177,9 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_agent_run_events_interaction (user_id, run_id, interaction_request_id, event_type, event_idx),
             INDEX idx_agent_run_events_user_created (user_id, created_at)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(pool, "run_checkpoints",
+    schema.declare("storage", "run_checkpoints",
         "CREATE TABLE IF NOT EXISTS run_checkpoints (
             checkpoint_id VARCHAR(64) NOT NULL,
             run_id VARCHAR(64) NOT NULL,
@@ -3652,17 +4196,15 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_run_checkpoints_user_run_created (user_id, run_id, created_at),
             INDEX idx_run_checkpoints_session_kind_created (user_id, session_id, checkpoint_kind, created_at)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
     // `tool_exactly_once_results` is retired and is not a runtime authority.
     // Startup deliberately leaves any historical table untouched: removing
     // side-effect evidence is an explicit administrative lifecycle action,
     // not schema bootstrap. No compatibility read or migration is performed.
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "tool_invocation_ledger",
         "CREATE TABLE IF NOT EXISTS tool_invocation_ledger (
             user_id             VARCHAR(128) NOT NULL,
@@ -3686,12 +4228,10 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_tool_invocation_session_state
                 (user_id, session_id, state, identity_key)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "tool_invocation_archive_chunks",
         "CREATE TABLE IF NOT EXISTS tool_invocation_archive_chunks (
             user_id VARCHAR(128) NOT NULL,
@@ -3710,13 +4250,10 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_tool_invocation_archive_lookup
                 (user_id, session_id, run_id, first_identity_key, last_identity_key)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
     // ── Web transcript hydration + device lease state (Phase 2 / G13+G19+G25) ──
-    core_schema_create!(
-        pool,
+    schema.declare("storage",
         "session_transcript_items",
         "CREATE TABLE IF NOT EXISTS session_transcript_items (
             session_id VARCHAR(64) NOT NULL,
@@ -3738,12 +4275,10 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_transcript_owner_session_commit_item
                 (user_id, session_id, canonical_completed_turn, item_seq)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "session_device_leases",
         "CREATE TABLE IF NOT EXISTS session_device_leases (
             lease_id VARCHAR(128) NOT NULL,
@@ -3767,12 +4302,10 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_device_leases_fingerprint (user_id, device_fingerprint, status),
             INDEX idx_device_leases_expiry (status, expires_at)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "session_device_challenges",
         "CREATE TABLE IF NOT EXISTS session_device_challenges (
             challenge_id VARCHAR(64) NOT NULL,
@@ -3790,15 +4323,13 @@ async fn ensure_core_schema_while_leased(
                 (user_id, session_id, device_id, created_at),
             INDEX idx_device_challenges_expiry (expires_at, consumed_at)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
     // ── Sweeper leader election (prevents duplicate background work in
     // multi-pod deployments). One row per sweeper type; pods CAS-update
     // the lease every TTL/2 seconds. Only the lease holder runs work.
     // Table created idempotently via IF NOT EXISTS — no DROP, no data loss.
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "sweeper_leases",
         "CREATE TABLE IF NOT EXISTS sweeper_leases (
             sweeper_name VARCHAR(128) PRIMARY KEY,
@@ -3813,14 +4344,12 @@ async fn ensure_core_schema_while_leased(
             created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
     // ── State projection v1 (Phase 4 / G2+G4+G5+G6+G14+G16+G20) ────────
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "agent_event_edges",
         "CREATE TABLE IF NOT EXISTS agent_event_edges (
             user_id VARCHAR(128) NOT NULL,
@@ -3835,12 +4364,10 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_agent_event_edges_owner_child (user_id, child_event_id, parent_order),
             INDEX idx_agent_event_edges_owner_parent (user_id, parent_event_id, parent_order)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "infra_llm_models",
         "CREATE TABLE IF NOT EXISTS infra_llm_models (
             model_id VARCHAR(64) PRIMARY KEY,
@@ -3866,32 +4393,24 @@ async fn ensure_core_schema_while_leased(
             CONSTRAINT chk_infra_llm_models_context_window CHECK (context_window > 0),
             INDEX idx_infra_llm_models_active_provider_name (is_active, provider, model_name)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(pool, "user_llm_models", USER_LLM_MODELS_CREATE_SQL,)
-        .execute(&pool)
-        .await?;
+    schema.declare("storage", "user_llm_models", USER_LLM_MODELS_CREATE_SQL)?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "user_llm_connections",
-        crate::chatgpt::CONNECTIONS_TABLE_SQL
-    )
-    .execute(&pool)
-    .await?;
-    core_schema_create!(
-        pool,
+        crate::chatgpt::CONNECTIONS_TABLE_SQL,
+    )?;
+    schema.declare(
+        "storage",
         "user_llm_authorizations",
-        crate::chatgpt::AUTHORIZATIONS_TABLE_SQL
-    )
-    .execute(&pool)
-    .await?;
+        crate::chatgpt::AUTHORIZATIONS_TABLE_SQL,
+    )?;
 
     // The invocation row freezes its admitted route and price. Each physical
     // delivery attempt commits before provider I/O and references this row.
-    core_schema_create!(pool, "inference_invocations",
+    schema.declare("storage", "inference_invocations",
         "CREATE TABLE IF NOT EXISTS inference_invocations (
             invocation_id VARCHAR(64) NOT NULL,
             user_id VARCHAR(128) NOT NULL,
@@ -3948,11 +4467,9 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_inference_invocations_owner_lease
                 (owner_lease_expires_at, user_id, invocation_id)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(pool, "inference_provider_attempts",
+    schema.declare("storage", "inference_provider_attempts",
         "CREATE TABLE IF NOT EXISTS inference_provider_attempts (
             attempt_id VARCHAR(64) NOT NULL,
             invocation_id VARCHAR(64) NOT NULL,
@@ -4017,12 +4534,10 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_inference_runner_recovery_page (runner_recovery_owner),
             INDEX idx_inference_attempts_owner_run_started (user_id, run_id, started_at, attempt_id)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "model_request_context_events",
         "CREATE TABLE IF NOT EXISTS model_request_context_events (
             event_id VARCHAR(64) NOT NULL,
@@ -4049,16 +4564,13 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_model_request_context_created_event
                 (created_at, event_id)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
     // A settlement debt is written by the logical lifecycle owner, or by a
     // successful provider attempt (which is itself a final fact). It is the
     // only recovery input: a failed physical attempt may still be retried and
     // therefore must never be inferred as a failed logical invocation.
-    core_schema_create!(
-        pool,
+    schema.declare("storage",
         "inference_invocation_settlement_debts",
         "CREATE TABLE IF NOT EXISTS inference_invocation_settlement_debts (
             user_id VARCHAR(128) NOT NULL,
@@ -4094,14 +4606,12 @@ async fn ensure_core_schema_while_leased(
             CONSTRAINT chk_inference_invocation_settlement_debts_reconciliation_status
                 CHECK (reconciliation_status IN ('pending', 'quarantined'))
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
     // Server-wide admin config KV store. Holds settings that the admin explicitly manages
     // via `astra admin config set/get/unset` (first key: `reasoning_offering_id`).
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "admin_config",
         "CREATE TABLE IF NOT EXISTS admin_config (
             config_key VARCHAR(100) PRIMARY KEY,
@@ -4109,12 +4619,10 @@ async fn ensure_core_schema_while_leased(
             updated_by VARCHAR(128) NULL,
             updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "user_preferences",
         "CREATE TABLE IF NOT EXISTS user_preferences (
             pref_id VARCHAR(64) PRIMARY KEY,
@@ -4125,9 +4633,7 @@ async fn ensure_core_schema_while_leased(
             updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             UNIQUE KEY idx_prefs_user_key (user_id, pref_key)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
     // Skills registry — master catalog for database-backed skills.
     //
@@ -4139,7 +4645,7 @@ async fn ensure_core_schema_while_leased(
     // The paired visibility indexes below support that union without forcing
     // MatrixOne to scan every active skill when a user has many private skills
     // and the public catalog is also large.
-    core_schema_create!(pool, "skills_registry",
+    schema.declare("storage", "skills_registry",
         "CREATE TABLE IF NOT EXISTS skills_registry (
             skill_id VARCHAR(64) PRIMARY KEY,
             skill_name VARCHAR(255) NOT NULL,
@@ -4171,12 +4677,10 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_skill_source_name (source, skill_name),
             INDEX idx_skill_active_name_ver (is_active, skill_name, version)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "edge_agent_registry",
         "CREATE TABLE IF NOT EXISTS edge_agent_registry (
             user_id VARCHAR(128) NOT NULL,
@@ -4205,12 +4709,10 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_edge_registry_agent_workspace (edge_agent_id, workspace_id),
             INDEX idx_edge_registry_user_workspace_agent (user_id, workspace_id, edge_agent_id)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "runner_model_binding_publications",
         "CREATE TABLE IF NOT EXISTS runner_model_binding_publications (
             user_id VARCHAR(128) NOT NULL,
@@ -4228,12 +4730,10 @@ async fn ensure_core_schema_while_leased(
             PRIMARY KEY (user_id, runner_id, journal_id, binding_id),
             UNIQUE KEY uq_runner_binding_operation (user_id, runner_id, journal_id, operation_id),
             INDEX idx_runner_binding_offering (user_id, offering_id)
-        )"
-    )
-    .execute(&pool)
-    .await?;
+        )",
+    )?;
 
-    core_schema_create!(pool, "edge_pending_dispatch",
+    schema.declare("storage", "edge_pending_dispatch",
         "CREATE TABLE IF NOT EXISTS edge_pending_dispatch (
             user_id VARCHAR(128) NOT NULL,
             session_id VARCHAR(128) NOT NULL,
@@ -4255,12 +4755,9 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_edge_dispatch_status_user (status, user_id, edge_agent_id, created_at, session_id, run_id, turn_chain_id, request_id),
             INDEX idx_edge_dispatch_created (created_at)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare("storage",
         "agent_bindings",
         "CREATE TABLE IF NOT EXISTS agent_bindings (
             id VARCHAR(64) PRIMARY KEY,
@@ -4279,60 +4776,10 @@ async fn ensure_core_schema_while_leased(
             UNIQUE KEY uq_agent_bindings_owner_scope_idempotency (owner_user_id, principal_scope_id, idempotency_key),
             INDEX idx_agent_bindings_owner_scope_status_created (owner_user_id, principal_scope_id, status, created_at)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    let owner_column_rows = query(
-        "SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH \
-         FROM information_schema.COLUMNS \
-         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'agent_bindings' \
-           AND COLUMN_NAME IN ('owner_user_id', 'principal_scope_id')",
-    )
-    .bind(&settings.database)
-    .fetch_all(&pool)
-    .await?;
-    let mut owner_column_shapes = BTreeMap::new();
-    for row in owner_column_rows {
-        owner_column_shapes.insert(
-            row.try_get::<String, _>("COLUMN_NAME")?,
-            (
-                row.try_get::<String, _>("DATA_TYPE")?,
-                row.try_get::<Option<i64>, _>("CHARACTER_MAXIMUM_LENGTH")?,
-            ),
-        );
-    }
-    for (column, expected_width) in [("owner_user_id", 128_i64), ("principal_scope_id", 64_i64)] {
-        match owner_column_shapes.get(column) {
-            Some((data_type, Some(width)))
-                if data_type.eq_ignore_ascii_case("varchar") && *width == expected_width => {}
-            actual => {
-                return Err(sqlx::Error::Protocol(format!(
-                    "obsolete agent_bindings.{column} shape {actual:?}; expected VARCHAR({expected_width}) NOT NULL"
-                )));
-            }
-        }
-    }
-    let obsolete_index = query(
-        "SELECT INDEX_NAME FROM information_schema.STATISTICS \
-         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = 'agent_bindings' \
-           AND INDEX_NAME IN ('uq_agent_bindings_name', \
-                              'uq_agent_bindings_idempotency_key', \
-                              'idx_agent_bindings_status_created') \
-         LIMIT 1",
-    )
-    .bind(&settings.database)
-    .fetch_optional(&pool)
-    .await?;
-    if let Some(row) = obsolete_index {
-        let index_name: String = row.try_get("INDEX_NAME")?;
-        return Err(sqlx::Error::Protocol(format!(
-            "obsolete unscoped agent_bindings index {index_name} requires explicit schema replacement before startup"
-        )));
-    }
-
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "mcp_servers",
         "CREATE TABLE IF NOT EXISTS mcp_servers (
             id VARCHAR(64) NOT NULL,
@@ -4348,12 +4795,10 @@ async fn ensure_core_schema_while_leased(
             UNIQUE KEY uq_mcp_servers_owner_name (owner_user_id, name),
             INDEX idx_mcp_servers_owner_active (owner_user_id, is_active, updated_at)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "mcp_bindings",
         "CREATE TABLE IF NOT EXISTS mcp_bindings (
             id VARCHAR(64) NOT NULL,
@@ -4370,15 +4815,13 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_mcp_bindings_owner_active (owner_user_id, is_active, updated_at),
             INDEX idx_mcp_bindings_owner_mcp (owner_user_id, mcp_id)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
     // ── Plans: cloud-authoritative plan state (user-owned, session-linked) ──
     // `subtask_count` is denormalized so list endpoints don't need to parse
     // `plan_json` just to render a card. Maintained by `PlanRepository::save`.
-    core_schema_create!(
-        pool,
+    schema.declare(
+        "storage",
         "plans",
         "CREATE TABLE IF NOT EXISTS plans (
             user_id       VARCHAR(128) NOT NULL,
@@ -4399,11 +4842,9 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_plans_owner_session_updated (user_id, session_id, updated_at DESC),
             INDEX idx_plans_user_phase (user_id, phase)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(pool, "session_artifacts",
+    schema.declare("storage", "session_artifacts",
         "CREATE TABLE IF NOT EXISTS session_artifacts (
             artifact_id VARCHAR(64) NOT NULL,
             session_id VARCHAR(64) NOT NULL,
@@ -4442,12 +4883,9 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_artifacts_project (user_id, project_id, status, retention_until, artifact_id),
             INDEX idx_artifacts_derived (user_id, session_id, derived_from_artifact_id)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    core_schema_create!(
-        pool,
+    schema.declare("storage",
         "session_artifact_references",
         "CREATE TABLE IF NOT EXISTS session_artifact_references (
             user_id VARCHAR(128) NOT NULL,
@@ -4463,13 +4901,11 @@ async fn ensure_core_schema_while_leased(
             INDEX idx_artifact_references_owner_reference
                 (user_id, session_id, reference_kind, reference_id, artifact_id)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
     // ─── Skill management tables ─────────────────────────────────────────────────
 
-    core_schema_create!(pool, "skill_installations",
+    schema.declare("storage", "skill_installations",
         "CREATE TABLE IF NOT EXISTS skill_installations (
             installation_id  VARCHAR(36) PRIMARY KEY,
             user_id          VARCHAR(128) NOT NULL,
@@ -4482,19 +4918,9 @@ async fn ensure_core_schema_while_leased(
             UNIQUE INDEX idx_si_user_skill (user_id, skill_name),
             INDEX idx_si_status (status)
         )",
-    )
-    .execute(&pool)
-    .await?;
+    )?;
 
-    // ─── Agent management tables ─────────────────────────────────────────────────
-
-    // ─── Data versioning tables ──────────────────────────────────────────────────
-
-    verify_core_schema_shape(&pool, &settings.database).await?;
-    let declarations = pool.authority.declarations()?;
-    verify_core_schema_catalog(&pool, &settings.database, &declarations).await?;
-    publish_core_schema_contract(&pool, holder_id, &declarations).await?;
-    Ok(())
+    Ok(schema)
 }
 
 fn verify_trace_clustering(table: &str, ddl: &str) -> Result<(), sqlx::Error> {
@@ -4505,7 +4931,7 @@ fn verify_trace_clustering(table: &str, ddl: &str) -> Result<(), sqlx::Error> {
         .to_ascii_lowercase();
     if !normalized.ends_with("clusterby(tenant_id,created_at)") {
         return Err(sqlx::Error::Protocol(format!(
-            "{table} requires CLUSTER BY (tenant_id, created_at); recreate the database"
+            "{table} requires CLUSTER BY (tenant_id, created_at); {SCHEMA_RECOVERY_GUIDANCE}"
         )));
     }
     Ok(())
@@ -4735,7 +5161,7 @@ async fn verify_core_schema_shape(
         for column in required {
             if !columns.contains(&(table.to_owned(), (*column).to_owned())) {
                 return Err(sqlx::Error::Protocol(format!(
-                    "core schema is incomplete: missing {table}.{column}; recreate the database with the current schema"
+                    "core schema is incomplete: missing {table}.{column}; {SCHEMA_RECOVERY_GUIDANCE}"
                 )));
             }
         }
@@ -4771,32 +5197,32 @@ async fn verify_core_schema_shape(
             && row.try_get::<i64, _>("NON_UNIQUE")? != 1
         {
             return Err(sqlx::Error::Protocol(format!(
-                "auth_refresh_tokens.{index} must be non-unique; recreate the database"
+                "auth_refresh_tokens.{index} must be non-unique; {SCHEMA_RECOVERY_GUIDANCE}"
             )));
         }
         if table == "session_transcript_items"
             && index == "uq_transcript_owner_session_source_event"
             && row.try_get::<i64, _>("NON_UNIQUE")? != 0
         {
-            return Err(sqlx::Error::Protocol(
-                "transcript source identity requires a unique owner/session/source constraint; recreate the database".into(),
-            ));
+            return Err(sqlx::Error::Protocol(format!(
+                "transcript source identity requires a unique owner/session/source constraint; {SCHEMA_RECOVERY_GUIDANCE}"
+            )));
         }
         if table == "conversation_manifest_nodes"
             && index == "uq_context_manifest_root"
             && row.try_get::<i64, _>("NON_UNIQUE")? != 0
         {
-            return Err(sqlx::Error::Protocol(
-                "conversation_manifest_nodes.uq_context_manifest_root must be unique; recreate the database".into(),
-            ));
+            return Err(sqlx::Error::Protocol(format!(
+                "conversation_manifest_nodes.uq_context_manifest_root must be unique; {SCHEMA_RECOVERY_GUIDANCE}"
+            )));
         }
         if table == "agent_run_events"
             && index == "uq_run_event_owner_id"
             && row.try_get::<i64, _>("NON_UNIQUE")? != 0
         {
-            return Err(sqlx::Error::Protocol(
-                "Run event row identity requires a unique owner/id constraint; recreate the database".into(),
-            ));
+            return Err(sqlx::Error::Protocol(format!(
+                "Run event row identity requires a unique owner/id constraint; {SCHEMA_RECOVERY_GUIDANCE}"
+            )));
         }
         indexes
             .entry((table, index))
@@ -4811,7 +5237,7 @@ async fn verify_core_schema_shape(
     ] {
         if indexes.contains_key(&("auth_refresh_tokens".to_owned(), obsolete.to_owned())) {
             return Err(sqlx::Error::Protocol(format!(
-                "obsolete auth_refresh_tokens.{obsolete} index; recreate the database"
+                "obsolete auth_refresh_tokens.{obsolete} index; {SCHEMA_RECOVERY_GUIDANCE}"
             )));
         }
     }
@@ -4846,16 +5272,25 @@ async fn verify_core_schema_shape(
     )?;
 
     if columns.contains(&("auth_refresh_tokens".to_owned(), "token_id".to_owned())) {
-        return Err(sqlx::Error::Protocol(
-            "obsolete auth_refresh_tokens.token_id column; recreate the database".into(),
-        ));
+        return Err(sqlx::Error::Protocol(format!(
+            "obsolete auth_refresh_tokens.token_id column; {SCHEMA_RECOVERY_GUIDANCE}"
+        )));
     }
 
     fail_if_required_columns_missing_or_nullable(
         pool,
         database,
         "auth_users",
-        &["is_admin", "has_user_role"],
+        &[
+            "user_id",
+            "username",
+            "email",
+            "password_hash",
+            "is_active",
+            "is_admin",
+            "has_user_role",
+            "created_at",
+        ],
     )
     .await?;
     ensure_index_shape(
@@ -5970,6 +6405,35 @@ pub async fn cleanup_expired_data(
 mod tests {
     use super::*;
 
+    #[test]
+    fn migration_table_longtext_requires_legacy_unbounded_column_evidence() {
+        let wide = "CREATE TABLE `t` (\n  `body` longtext DEFAULT NULL\n)";
+        let text = wide.replace("longtext", "text");
+        assert!(migration_table_matches(wide, wide, &[]));
+        assert!(!migration_table_matches(&text, wide, &[]));
+        assert!(!migration_table_matches(&text, wide, &["other".into()]));
+        assert!(migration_table_matches(&text, wide, &["body".into()]));
+        assert!(!migration_table_matches(wide, &text, &["body".into()]));
+    }
+
+    #[test]
+    fn migration_table_boolean_spelling_preserves_every_other_clause() {
+        let old = "CREATE TABLE `t` (\n  `flag` bool NOT NULL,\n  `label` varchar(32) DEFAULT 'bool',\n  KEY `flag` (`flag`)\n)";
+        let new = old.replace("`flag` bool ", "`flag` boolean ");
+        assert!(migration_table_matches(old, &new, &[]));
+        assert!(migration_table_matches(&new, old, &[]));
+        for drift in [
+            new.replace("'bool'", "'boolean'"),
+            new.replace("NOT NULL", "DEFAULT NULL"),
+            new.replace("boolean", "booleanx"),
+            new.replace("KEY", "UNIQUE KEY"),
+            new.replace("`flag`", "`other`"),
+            format!("{new} extra"),
+        ] {
+            assert!(!migration_table_matches(&drift, old, &[]), "{drift}");
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires ASTRA_TEST_DB_IT=1 and an isolated MatrixOne catalog"]
     async fn runner_terminal_run_admission_loads_scope_under_the_session_lock() {
@@ -6659,36 +7123,17 @@ mod tests {
 
     #[test]
     fn core_schema_authority_uses_typed_declarations() {
-        let authority = CoreSchemaAuthority::default();
-        authority.declare(
-            "storage",
-            "canonical_table",
-            "CREATE TABLE IF NOT EXISTS canonical_table (id BIGINT PRIMARY KEY)",
-        );
-
-        let declarations = authority.declarations().unwrap();
-        assert_eq!(declarations.len(), 1);
-        assert_eq!(declarations[0].name, "canonical_table");
-        assert_eq!(declarations[0].owner, "storage");
-        assert_eq!(declarations[0].ddl_sha256.len(), 64);
-    }
-
-    #[test]
-    fn core_schema_authority_rejects_multiple_lifecycle_producers() {
-        let authority = CoreSchemaAuthority::default();
-        authority.declare(
-            "storage",
-            "duplicate_owner",
-            "CREATE TABLE duplicate_owner (id BIGINT)",
-        );
-        authority.declare(
-            "another_module",
-            "duplicate_owner",
-            "CREATE TABLE IF NOT EXISTS duplicate_owner (id BIGINT)",
-        );
-
-        let error = authority.declarations().unwrap_err().to_string();
-        assert!(error.contains("duplicate_owner (claims=2)"), "{error}");
+        let mut schema = core_schema_declarations().unwrap();
+        assert_eq!(schema.tables["agent_sessions"].owner, "storage");
+        assert_eq!(schema.tables["agent_sessions"].ddl_sha256.len(), 64);
+        let err = schema
+            .declare(
+                "another_module",
+                "agent_sessions",
+                "CREATE TABLE agent_sessions (id INT)",
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("agent_sessions"));
     }
 
     #[test]
@@ -6704,5 +7149,170 @@ mod tests {
             err.contains("event_count_delta") && err.contains("exceeds i64::MAX"),
             "error should identify conversion context and overflow: {err}"
         );
+    }
+
+    #[test]
+    fn parse_quiesce_migrations_opt_in_enforces_exact_allow_or_unset() {
+        assert!(
+            !parse_quiesce_migrations_opt_in(Err(std::env::VarError::NotPresent))
+                .expect("unset should disable quiesce")
+        );
+        assert!(
+            parse_quiesce_migrations_opt_in(Ok("allow".into()))
+                .expect("exact `allow` should enable quiesce")
+        );
+        for bad in ["", "false", "0", "true", "1", "ALLOW", " allow "] {
+            let err = parse_quiesce_migrations_opt_in(Ok(bad.into()))
+                .expect_err("unexpected value must fail closed")
+                .to_string();
+            assert!(err.contains(QUIESCE_MIGRATIONS_ENV), "{err}");
+        }
+        let non_unicode = parse_quiesce_migrations_opt_in(Err(std::env::VarError::NotUnicode(
+            std::ffi::OsString::from("bad"),
+        )))
+        .expect_err("non-unicode must fail closed")
+        .to_string();
+        assert!(
+            non_unicode.contains(QUIESCE_MIGRATIONS_ENV),
+            "{non_unicode}"
+        );
+    }
+
+    #[test]
+    fn matches_matrixone_column_type_handles_catalog_formats_and_mismatches() {
+        use crate::schema_migration::parse_add_column_sql_type;
+
+        // Exact MatrixOne 4.2.9 information_schema.COLUMNS formats.
+        let matching = [
+            (
+                "VARCHAR(16)",
+                "VARCHAR",
+                "VARCHAR(16)",
+                Some(16),
+                None,
+                None,
+                None,
+            ),
+            ("CHAR(8)", "CHAR", "CHAR(8)", Some(8), None, None, None),
+            ("TEXT", "TEXT", "TEXT(0)", Some(0), None, None, None),
+            ("LONGTEXT", "TEXT", "TEXT(0)", Some(0), None, None, None),
+            ("LONGTEXT", "TEXT", "LONGTEXT", Some(0), None, None, None),
+            ("JSON", "JSON", "JSON(0)", None, None, None, None),
+            ("BLOB", "BLOB", "BLOB(0)", Some(0), None, None, None),
+            ("BOOLEAN", "BOOL", "BOOL(0)", None, None, None, None),
+            (
+                "SMALLINT",
+                "SMALLINT",
+                "SMALLINT(16)",
+                None,
+                None,
+                None,
+                None,
+            ),
+            ("INT", "INT", "INT(32)", None, None, None, None),
+            ("BIGINT", "BIGINT", "BIGINT(64)", None, None, None, None),
+            (
+                "BIGINT UNSIGNED",
+                "BIGINT UNSIGNED",
+                "BIGINT UNSIGNED(64)",
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                "DECIMAL(10, 2)",
+                "DECIMAL",
+                "DECIMAL(10,2)",
+                None,
+                Some(10),
+                Some(2),
+                None,
+            ),
+            (
+                "DATETIME",
+                "DATETIME",
+                "DATETIME(0)",
+                None,
+                None,
+                None,
+                Some(0),
+            ),
+            (
+                "DATETIME(6)",
+                "DATETIME",
+                "DATETIME(6)",
+                None,
+                None,
+                None,
+                Some(6),
+            ),
+            (
+                "TIMESTAMP(6)",
+                "TIMESTAMP",
+                "TIMESTAMP(6)",
+                None,
+                None,
+                None,
+                None,
+            ),
+            ("DATE", "DATE", "DATE(0)", None, None, None, None),
+        ];
+        for (sql_type, dt, ct, cml, np, ns, dtp) in matching {
+            let expected = parse_add_column_sql_type(sql_type).unwrap();
+            assert!(
+                matches_matrixone_column_type(expected, dt, ct, cml, np, ns, dtp),
+                "expected {sql_type} to match ({dt}, {ct}, {cml:?}, {np:?}, {ns:?}, {dtp:?})"
+            );
+        }
+
+        // Mismatches must be rejected.
+        let mismatched = [
+            (
+                "VARCHAR(16)",
+                "VARCHAR",
+                "VARCHAR(12)",
+                Some(12),
+                None,
+                None,
+                None,
+            ),
+            ("BIGINT", "INT", "INT(32)", None, None, None, None),
+            (
+                "BIGINT",
+                "BIGINT UNSIGNED",
+                "BIGINT UNSIGNED(64)",
+                None,
+                None,
+                None,
+                None,
+            ),
+            (
+                "DATETIME(6)",
+                "DATETIME",
+                "DATETIME(0)",
+                None,
+                None,
+                None,
+                Some(0),
+            ),
+            (
+                "DECIMAL(10, 2)",
+                "DECIMAL",
+                "DECIMAL(10,4)",
+                None,
+                Some(10),
+                Some(4),
+                None,
+            ),
+            ("JSON", "TEXT", "TEXT(0)", Some(0), None, None, None),
+        ];
+        for (sql_type, dt, ct, cml, np, ns, dtp) in mismatched {
+            let expected = parse_add_column_sql_type(sql_type).unwrap();
+            assert!(
+                !matches_matrixone_column_type(expected, dt, ct, cml, np, ns, dtp),
+                "expected {sql_type} NOT to match ({dt}, {ct})"
+            );
+        }
     }
 }

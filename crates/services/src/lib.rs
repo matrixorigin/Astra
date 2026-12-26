@@ -37,6 +37,7 @@ pub mod delegation_model_requirement;
 pub mod resource_governor;
 pub mod runs;
 pub mod runtime_maintenance;
+pub mod schema_migration;
 pub mod self_surface;
 pub mod semantic_judgment_observation;
 pub mod service_error;

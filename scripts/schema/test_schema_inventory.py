@@ -74,11 +74,19 @@ class SchemaInventoryTest(unittest.TestCase):
             "duplicate manifest source paths must not be hidden by set comparison",
         )
 
-    def test_core_schema_create_registrations_are_inventoried(self) -> None:
-        storage = (schema_inventory.REPO_ROOT / "crates/services/src/storage.rs").read_text(
-            encoding="utf-8",
+    def test_core_schema_declaration_registrations_are_inventoried(self) -> None:
+        storage = schema_inventory.production_source(
+            (schema_inventory.REPO_ROOT / "crates/services/src/storage.rs").read_text(
+                encoding="utf-8",
+            ),
+            stop_at_cfg_test=True,
         )
-        registered = set(re.findall(r'core_schema_create!\(\s*pool,\s*"([a-z0-9_]+)"', storage))
+        registered = set(
+            re.findall(
+                r'schema\s*\.\s*(?:declare|record)\(\s*"[^"]+",\s*"([a-z0-9_]+)"',
+                storage,
+            )
+        )
         self.assertTrue(registered)
         self.assertEqual(
             sorted(registered - self.tables.keys()),
@@ -803,7 +811,7 @@ fn char_literal() { let slash = '/'; }
         }
         self.assertTrue(retired.isdisjoint(self.tables))
         self.assertIn("runner_model_binding_publications", self.tables)
-        self.assertEqual(self.summary["unique_table_count"], 71)
+        self.assertEqual(self.summary["unique_table_count"], 72)
 
     def test_global_inventory_has_no_duplicate_table_names(self) -> None:
         self.assertEqual({}, self.summary["duplicate_table_names"])

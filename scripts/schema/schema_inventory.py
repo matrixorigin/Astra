@@ -245,6 +245,16 @@ TABLE_METADATA: dict[str, TableMetadata] = {
         migration_owner="astra_services::storage",
         product_owner="schema compatibility, startup validation, and migration recovery",
     ),
+    "astra_schema_migrations": TableMetadata(
+        semantic_owner="astra_services::storage::ensure_core_schema",
+        state_class="durable applied schema migration ledger",
+        primary_query="applied migration versions and checksums by schema component",
+        retention_policy="retain for the lifetime of the component schema; rows are never rewritten or deleted",
+        rebuildability="not rebuildable: the ledger is the only record of which migration definitions ran against this database",
+        merge_guidance="startup inserts one row after a migration's steps succeed and refuses a binary whose definitions do not match recorded checksums",
+        migration_owner="astra_services::storage",
+        product_owner="in-place schema upgrade, interruption recovery, and migration integrity",
+    ),
     "auth_provider_request_replay": TableMetadata(
         semantic_owner="astra_services::auth::provider request authorization",
         state_class="durable provider-request replay prevention fact",
