@@ -4,8 +4,7 @@ import type { WebRuntimeClient } from "@/lib/runtime-client/server";
 
 type JsonRecord = Record<string, unknown>;
 
-const BASE64_PATTERN =
-  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}(?:==)?|[A-Za-z0-9+/]{3}=?)?$/;
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function record(value: unknown): JsonRecord | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -73,7 +72,12 @@ function inlineArtifactContent(data: JsonRecord) {
     return data;
   }
   const encoded = stringField(data.data);
-  return encoded && BASE64_PATTERN.test(encoded) ? data : null;
+  if (!encoded) return null;
+  // Repeating four-character groups in the regex exhausts V8's stack on large files.
+  // Padded input needs complete groups. Unpadded input may end in two or three digits.
+  const remainder = encoded.length % 4;
+  if (remainder === 1 || (remainder !== 0 && encoded.endsWith("="))) return null;
+  return BASE64_PATTERN.test(encoded) ? data : null;
 }
 
 function artifactFromToolResult(value: unknown): ChatArtifactRef | null {

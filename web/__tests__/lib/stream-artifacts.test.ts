@@ -55,7 +55,8 @@ describe("stream artifact projection", () => {
     ]);
   });
 
-  it("drops malformed inline base64 while preserving artifact download metadata", () => {
+  const malformed = ["!", "AAAAA", "YQ=", "YWJj=", "Y=Q=", "A===", "YQ==\n"];
+  it.each(malformed)("keeps download metadata for invalid base64 %j", (data) => {
     expect(
       artifactsFromToolCallEnd({
         type: "tool_call_end",
@@ -66,7 +67,7 @@ describe("stream artifact projection", () => {
             name: "report.pdf",
             data: {
               encoding: "base64",
-              data: "!",
+              data,
               download_url: "/api/files/file-1",
             },
           },
