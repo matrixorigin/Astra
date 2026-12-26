@@ -173,6 +173,32 @@ class CapacityGates(unittest.TestCase):
                 sample[field] = value
             self.assertFalse(evaluate(data)["eligible_single_process_ingestion_rate"])
 
+    def test_backlog_growth_only_fails_above_the_exact_budget(self):
+        # At 200 events/s the budget is 20. First and last quarters each
+        # have 150 samples, with means of 120.02 and 140.02 at the boundary.
+        for extra in (-1, 0, 1):
+            with self.subTest(extra=extra):
+                data = evidence()
+                samples = data["result"]["samples"]
+                for sample in samples[:150]:
+                    sample["resident_events"] = 120
+                for sample in samples[-150:]:
+                    sample["resident_events"] = 140
+                samples[0]["resident_events"] += 3
+                samples[-1]["resident_events"] += 3 + extra
+                report = evaluate(data)
+                self.assertIs(report["eligible_single_process_ingestion_rate"], extra <= 0)
+                self.assertAlmostEqual(report["first_to_last_quarter_backlog_growth"], (3000 + extra) / 150)
+
+    def test_large_backlog_is_reported_without_rounding_integer_growth(self):
+        data = evidence()
+        growth = 2**53 + 1
+        for sample in data["result"]["samples"][-150:]:
+            sample["resident_events"] += growth
+        report = evaluate(data)
+        self.assertFalse(report["eligible_single_process_ingestion_rate"])
+        self.assertEqual(report["first_to_last_quarter_backlog_growth"], growth)
+
 
 if __name__ == "__main__":
     unittest.main()
