@@ -74,10 +74,12 @@ export function splitThinkingTags(text: string): ThinkingSplit {
       }
     }
 
-    if (!match) {
+    // A later opening tag must not reclassify earlier orphan reasoning.
+    if (!match || match.openIndex > cursor) {
+      const prefix = lower.slice(cursor, match?.openIndex);
       let orphanClose: { closeIndex: number; closeTag: string } | null = null;
       for (const [, closeTag] of THINKING_TAGS) {
-        const closeIndex = lower.indexOf(closeTag, cursor);
+        const closeIndex = prefix.indexOf(closeTag);
         if (
           closeIndex !== -1 &&
           (!orphanClose || closeIndex < orphanClose.closeIndex)
@@ -88,11 +90,13 @@ export function splitThinkingTags(text: string): ThinkingSplit {
 
       if (orphanClose) {
         hasThinking = true;
-        reasoning += text.slice(cursor, orphanClose.closeIndex);
-        cursor = orphanClose.closeIndex + orphanClose.closeTag.length;
+        reasoning += text.slice(cursor, cursor + orphanClose.closeIndex);
+        cursor += orphanClose.closeIndex + orphanClose.closeTag.length;
         continue;
       }
+    }
 
+    if (!match) {
       visibleText += text.slice(cursor);
       break;
     }
