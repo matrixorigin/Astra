@@ -756,6 +756,41 @@ fn matches_matrixone_column_type(
     }
 }
 
+// Compare the complete declaration, allowing only known SHOW CREATE
+// spellings in the column type position. MatrixOne 4.2.9 also prints
+// LONGTEXT as text, but only its unbounded TEXT(0) is interchangeable.
+// A modern text column is limited to 65535 bytes and must fail this check.
+fn migration_table_matches(actual: &str, expected: &str, legacy_text: &[String]) -> bool {
+    fn column(line: &str) -> Option<(&str, &str, &str)> {
+        let (name, rest) = line.strip_prefix("  `")?.split_once("` ")?;
+        let end = rest.find([' ', ',']).unwrap_or(rest.len());
+        Some((name, &rest[..end], &rest[end..]))
+    }
+    let mut lines = actual.split('\n');
+    for expected_line in expected.split('\n') {
+        let Some(line) = lines.next() else {
+            return false;
+        };
+        if line == expected_line {
+            continue;
+        }
+        let (Some((name, ty, suffix)), Some((want_name, want_ty, want_suffix))) =
+            (column(line), column(expected_line))
+        else {
+            return false;
+        };
+        if name != want_name || suffix != want_suffix {
+            return false;
+        }
+        match (ty, want_ty) {
+            ("bool", "boolean") | ("boolean", "bool") => {}
+            ("text", "longtext") if legacy_text.iter().any(|col| col == name) => {}
+            _ => return false,
+        }
+    }
+    lines.next().is_none()
+}
+
 async fn apply_core_schema_migration_step(
     pool: &sqlx::Pool<MySql>,
     database: &str,
@@ -783,7 +818,21 @@ async fn apply_core_schema_migration_step(
                 .fetch_one(pool)
                 .await?
                 .try_get(1)?;
-            if actual.trim() != format!("CREATE TABLE {declaration}") {
+            let expected = format!("CREATE TABLE {declaration}");
+            let legacy_text = if actual.trim() != expected && expected.contains("` longtext ") {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT COLUMN_NAME FROM information_schema.COLUMNS
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND LOWER(COLUMN_TYPE) = 'text(0)'
+                       AND CHARACTER_MAXIMUM_LENGTH = 0",
+                )
+                .bind(database)
+                .bind(table)
+                .fetch_all(pool)
+                .await?
+            } else {
+                Vec::new()
+            };
+            if !migration_table_matches(actual.trim(), &expected, &legacy_text) {
                 return Err(sqlx::Error::Protocol(format!(
                     "incompatible migration table {table}: compare SHOW CREATE TABLE with the introducing migration"
                 )));
@@ -6355,6 +6404,35 @@ pub async fn cleanup_expired_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_table_longtext_requires_legacy_unbounded_column_evidence() {
+        let wide = "CREATE TABLE `t` (\n  `body` longtext DEFAULT NULL\n)";
+        let text = wide.replace("longtext", "text");
+        assert!(migration_table_matches(wide, wide, &[]));
+        assert!(!migration_table_matches(&text, wide, &[]));
+        assert!(!migration_table_matches(&text, wide, &["other".into()]));
+        assert!(migration_table_matches(&text, wide, &["body".into()]));
+        assert!(!migration_table_matches(wide, &text, &["body".into()]));
+    }
+
+    #[test]
+    fn migration_table_boolean_spelling_preserves_every_other_clause() {
+        let old = "CREATE TABLE `t` (\n  `flag` bool NOT NULL,\n  `label` varchar(32) DEFAULT 'bool',\n  KEY `flag` (`flag`)\n)";
+        let new = old.replace("`flag` bool ", "`flag` boolean ");
+        assert!(migration_table_matches(old, &new, &[]));
+        assert!(migration_table_matches(&new, old, &[]));
+        for drift in [
+            new.replace("'bool'", "'boolean'"),
+            new.replace("NOT NULL", "DEFAULT NULL"),
+            new.replace("boolean", "booleanx"),
+            new.replace("KEY", "UNIQUE KEY"),
+            new.replace("`flag`", "`other`"),
+            format!("{new} extra"),
+        ] {
+            assert!(!migration_table_matches(&drift, old, &[]), "{drift}");
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires ASTRA_TEST_DB_IT=1 and an isolated MatrixOne catalog"]
