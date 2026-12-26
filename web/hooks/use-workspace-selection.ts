@@ -31,11 +31,9 @@ export function readStoredWorkspaceSelectionState(
   if (typeof window === "undefined") {
     return defaultWorkspaceSelectionState();
   }
-  const raw = window.localStorage.getItem(workspaceSelectionStorageKey(chatId));
-  if (!raw) {
-    return defaultWorkspaceSelectionState();
-  }
   try {
+    const raw = window.localStorage.getItem(workspaceSelectionStorageKey(chatId));
+    if (!raw) return defaultWorkspaceSelectionState();
     const value = JSON.parse(raw) as WorkspaceSelection;
     if (value.kind === "server_sandbox") {
       return { selection: value, explicit: true };
@@ -69,14 +67,20 @@ function storeWorkspaceSelectionState(
   chatId: string,
   state: WorkspaceSelectionState,
 ) {
-  if (!state.explicit || !state.selection) {
-    window.localStorage.removeItem(workspaceSelectionStorageKey(chatId));
-    return;
+  const key = workspaceSelectionStorageKey(chatId);
+  if (state.explicit && state.selection) {
+    try {
+      window.localStorage.setItem(key, JSON.stringify(state.selection));
+      return;
+    } catch {
+      // A full cache can still hold the previous environment. Drop that stale fallback.
+    }
   }
-  window.localStorage.setItem(
-    workspaceSelectionStorageKey(chatId),
-    JSON.stringify(state.selection),
-  );
+  try {
+    window.localStorage.removeItem(key);
+  } catch {
+    // Unavailable storage must not turn a confirmed server save into a failed one.
+  }
 }
 
 export interface UseWorkspaceSelectionParams {
