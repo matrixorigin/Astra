@@ -16,10 +16,10 @@ from typing import Any, Iterator, NamedTuple
 
 
 SLOW_SQL_MESSAGE = "slow statement: execution time exceeded alert threshold"
-POOL_WAIT_PATTERNS = (
-    "pool timed out while waiting for an open connection",
-    "acquired connection, but time to acquire exceeded slow threshold",
-)
+POOL_WAIT_PATTERNS = {
+    "pool_timeout": "pool timed out while waiting for an open connection",
+    "acquire_slow": "acquired connection, but time to acquire exceeded slow threshold",
+}
 
 
 def sql_shape(summary: str) -> str:
@@ -142,12 +142,12 @@ def span_value(record: dict[str, Any], key: str) -> str:
     return ""
 
 
-def pool_wait_kind(message: str) -> str:
-    if "acquired connection, but time to acquire exceeded slow threshold" in message:
-        return "acquire_slow"
-    if "pool timed out while waiting for an open connection" in message:
-        return "pool_timeout"
-    return "pool_wait"
+def pool_wait_kind(message: Any, error: Any) -> str | None:
+    # Tracing can record the SQLx error separately from the operation's message.
+    for kind, pattern in POOL_WAIT_PATTERNS.items():
+        if any(isinstance(text, str) and pattern in text for text in (message, error)):
+            return kind
+    return None
 
 
 def as_float(value: Any) -> float | None:
@@ -207,8 +207,6 @@ def build_report(
         if not isinstance(fields, dict):
             continue
         message = fields.get("message")
-        if not isinstance(message, str):
-            continue
         if message == SLOW_SQL_MESSAGE:
             elapsed_secs = as_float(fields.get("elapsed_secs"))
             if elapsed_secs is None or elapsed_secs < min_elapsed_secs:
@@ -225,20 +223,20 @@ def build_report(
                     statement=normalize_sql(str(fields.get("db.statement") or "")),
                 )
             )
-        elif any(pattern in message for pattern in POOL_WAIT_PATTERNS):
+        elif (kind := pool_wait_kind(message, fields.get("error"))) is not None:
             pool_rows.append((
                 parsed_ts,
                 PoolWaitRow(
                     timestamp=timestamp,
                     level=str(record.get("level") or ""),
                     target=str(record.get("target") or ""),
-                    kind=pool_wait_kind(message),
+                    kind=kind,
                     acquire_after_secs=as_float(
                         fields.get("aquired_after_secs") or fields.get("acquired_after_secs")
                     ),
                     request_id=span_value(record, "request_id"),
                     route=span_value(record, "http.route"),
-                    message=message,
+                    message=message if isinstance(message, str) else "",
                 ),
             ))
     slow_rows.sort(key=lambda row: row.elapsed_secs, reverse=True)

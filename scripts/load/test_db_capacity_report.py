@@ -64,6 +64,38 @@ def slow_summary(
 
 
 class DbCapacityReportTests(unittest.TestCase):
+    def test_structured_pool_timeout_blocks_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            probe = root / "summary.json"
+            probe.write_text(json.dumps(probe_summary()), encoding="utf-8")
+            log = root / "api.log"
+            # The resource governor logs the SQLx error separately from its message.
+            record = {
+                "timestamp": "2026-07-03T05:54:00Z",
+                "target": "astra_services::resource_governor",
+                "fields": {
+                    "message": "failed to record session creation",
+                    "error": "pool timed out while waiting for an open connection",
+                },
+            }
+            log.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            subprocess.run(
+                [sys.executable, str(SCRIPT.with_name("extract_slow_sql.py")),
+                 "--log", str(log), "--output-dir", tmp],
+                check=True, capture_output=True, text=True,
+            )
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--probe-summary", str(probe),
+                 "--slow-sql-summary", str(root / "slow-sql-summary.json"), "--require-release-safe"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            report = json.loads(result.stdout)
+            self.assertFalse(report["release_safe"])
+            self.assertEqual(report["verdict"], "db_saturation_boundary")
+            self.assertEqual(report["evidence"]["db_pool_wait_by_kind"], {"pool_timeout": 1})
+
     def check_sql_window(
         self, summaries: list[str], top: int | None, expected_verdict: str, shapes: dict[str, int]
     ) -> None:
