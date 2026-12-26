@@ -23,6 +23,23 @@ SPEC.loader.exec_module(extractor)
 
 
 class ExtractSlowSqlTests(unittest.TestCase):
+    def test_pool_waits_match_structured_errors_once_per_record(self) -> None:
+        timeout = "pool timed out while waiting for an open connection"
+        fields = [
+            {"message": timeout, "error": timeout},
+            {"message": "write failed", "error": f"DB query: {timeout}"},
+            {"error": timeout},
+            {"message": "write failed", "error": {"detail": timeout}},
+            {"message": "write failed", "error": "unrelated", "request_id": timeout},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "api.log"
+            records = ({"timestamp": "2026-07-03T05:54:00Z", "fields": row} for row in fields)
+            log.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+            report = extractor.build_report(log, None, None, 0.0)
+        self.assertEqual(report.summary(10)["pool_wait_by_kind"], {"pool_timeout": 3})
+        self.assertEqual(report.pool_wait_rows[1].message, "write failed")
+
     def test_reads_only_one_record_before_yielding(self) -> None:
         first = '{"timestamp":"2026-07-03T05:53:00Z"}\n'
         stream = StringIO(first + "{}\n")
