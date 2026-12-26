@@ -76,6 +76,69 @@ test("keeps desktop actions and navigation accessible when the sidebar collapses
   }
 });
 
+test("keeps the sidebar usable when the browser blocks preference storage", async () => {
+  const storage = vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
+    throw new DOMException("Storage blocked", "SecurityError");
+  });
+  try {
+    render(<Sidebar onSearch={vi.fn()} />);
+    await screen.findByText("No recent chats");
+    fireEvent.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+    expect(screen.getByRole("button", { name: "Expand sidebar" })).toBeEnabled();
+    expect(screen.getByRole("link", { name: "Chats" })).toHaveAttribute("href", "/chats");
+  } finally {
+    storage.mockRestore();
+  }
+});
+
+test("keeps toggling the sidebar when preference storage is full", async () => {
+  const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new DOMException("Storage full", "QuotaExceededError");
+  });
+  try {
+    render(<Sidebar onSearch={vi.fn()} />);
+    await screen.findByText("No recent chats");
+    fireEvent.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+    expect(write).toHaveBeenCalledWith("astra.sidebar.collapsed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
+    expect(screen.getByRole("button", { name: "Collapse sidebar" })).toBeEnabled();
+    expect(screen.getByText("No recent chats")).toBeVisible();
+  } finally {
+    write.mockRestore();
+  }
+});
+
+test("restores and updates the sidebar preference when storage is available", async () => {
+  const key = "astra.sidebar.collapsed";
+  window.localStorage.setItem(key, "true");
+  try {
+    render(<Sidebar onSearch={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Expand sidebar" }));
+    expect(window.localStorage.getItem(key)).toBe("false");
+    fireEvent.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+    expect(window.localStorage.getItem(key)).toBe("true");
+  } finally {
+    window.localStorage.removeItem(key);
+  }
+});
+
+test("applies both sidebar clicks when React batches the updates", async () => {
+  const key = "astra.sidebar.collapsed";
+  window.localStorage.setItem(key, "true");
+  try {
+    render(<Sidebar onSearch={vi.fn()} />);
+    const expand = await screen.findByRole("button", { name: "Expand sidebar" });
+    act(() => {
+      fireEvent.click(expand);
+      fireEvent.click(expand);
+    });
+    expect(screen.getByRole("button", { name: "Expand sidebar" })).toBeEnabled();
+    expect(window.localStorage.getItem(key)).toBe("true");
+  } finally {
+    window.localStorage.removeItem(key);
+  }
+});
+
 test("idle sidebars do not poll and visible invalidations share one refresh", async () => {
   vi.useFakeTimers();
   const read = vi.mocked(getSidebarData);
