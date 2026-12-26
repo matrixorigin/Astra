@@ -179,6 +179,7 @@ export function ChatDotNavigator({ messages, scrollContainerRef }: ChatDotNaviga
             key={index}
             type="button"
             className={cn('astra-dot-nav-item', index === activeAnchor && 'active')}
+            aria-current={index === activeAnchor ? 'location' : undefined}
             aria-label={`Jump to ${label}`}
             onClick={() => {
               const container = scrollContainerRef.current;

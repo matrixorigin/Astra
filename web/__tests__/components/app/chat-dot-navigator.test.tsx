@@ -1,5 +1,5 @@
 import type { RefObject } from 'react';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ChatDotNavigator } from '@/components/app/chat-dot-navigator';
 import type { ChatMessage } from '@/lib/api/types';
@@ -167,6 +167,24 @@ describe('ChatDotNavigator', () => {
 
     expect(screen.getByRole('button', { name: 'Jump to Msg 5: User input 3' })).toHaveClass('active');
     expect(screen.getByRole('button', { name: 'Jump to Msg 7: User input 4' })).not.toHaveClass('active');
+  });
+
+  it('exposes exactly one current location as the conversation scrolls', () => {
+    const { container } = makeScrollableContainer();
+    appendMessageAnchor(container, 4, 100);
+    appendMessageAnchor(container, 5, 150);
+    renderNavigator(longConversation(), container);
+
+    const current = () => screen.getByRole('button', { current: 'location' });
+    expect(current()).toHaveAccessibleName('Jump to Msg 5: User input 3');
+
+    container.scrollTop = 800;
+    fireEvent.scroll(container);
+    expect(current()).toHaveAccessibleName('Jump to Msg 7: User input 4');
+
+    container.scrollTop = 100;
+    fireEvent.scroll(container);
+    expect(current()).toHaveAccessibleName('Jump to Msg 5: User input 3');
   });
 
   it('scrolls the chat container to an anchored message', async () => {
