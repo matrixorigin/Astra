@@ -172,6 +172,50 @@ pub struct CompactionEvent {
 }
 
 impl CompactionEvent {
+    /// Validate Server counters before rebuilding the notice. The derived
+    /// count may be absent, but a supplied value must agree.
+    pub(crate) fn from_server_fields(fields: &serde_json::Value) -> Option<Self> {
+        let kind = serde_json::from_value::<CompactionKind>(fields.get("kind")?.clone()).ok()?;
+        let number = |field: &str| fields.get(field).and_then(serde_json::Value::as_u64);
+        let count = |field: &str| number(field).and_then(|value| usize::try_from(value).ok());
+        let pressure = fields
+            .get("pressure")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|pressure| pressure.is_finite() && *pressure >= 0.0)?;
+        let tokens_before = number("tokens_before")?;
+        let tokens_freed = number("tokens_freed")?;
+        let max_tokens = number("max_tokens")?;
+        let tokens_after = tokens_before.checked_sub(tokens_freed)?;
+        if max_tokens == 0
+            || fields
+                .get("tokens_after")
+                .is_some_and(|v| v.as_u64() != Some(tokens_after))
+        {
+            return None;
+        }
+        let layer_descriptions = fields
+            .get("layer_descriptions")
+            .and_then(serde_json::Value::as_array)
+            .map(|layers| {
+                layers
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self::new(
+            kind,
+            pressure,
+            tokens_freed,
+            tokens_before,
+            max_tokens,
+            count("messages_removed")?,
+            count("messages_after")?,
+            layer_descriptions,
+        ))
+    }
+
     /// A wire observation measures request preparation. It cannot tell the
     /// user whether a summary was committed to session history.
     pub fn user_notice(&self) -> Option<&str> {

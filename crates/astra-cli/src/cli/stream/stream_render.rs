@@ -9489,7 +9489,9 @@ fn apply_sse_render_effects(
                 render.push_thinking_preview_chunk(&s)
             }
             SseRenderEffect::Compaction(event) => {
-                if let Some(notice) = event.user_notice() {
+                if !policy.suppress_headless()
+                    && let Some(notice) = event.user_notice()
+                {
                     eprintln!("{}", notice.dim());
                 }
             }

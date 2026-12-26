@@ -857,6 +857,70 @@ fn explain_publication(run_id: &str) -> ArtifactPublicationV1 {
 }
 
 #[tokio::test]
+async fn server_compaction_replay_delivers_only_the_indexed_root_notice_once() {
+    let server = MockServer::start().await;
+    let notice = json!({
+        "type":"compaction", "index":0, "run_id":"root", "kind":"pre_turn_summary",
+        "tokens_before":8000, "tokens_freed":5000, "tokens_after":3000,
+        "max_tokens":10000, "pressure":0.8, "messages_removed":6, "messages_after":4
+    });
+    let mut child = notice.clone();
+    child["run_id"] = json!("child");
+    child["index"] = json!(42);
+    child["kind"] = json!("pressure_warning");
+    let mut late = notice.clone();
+    late["index"] = json!(2);
+    let wire: String = [
+        json!({"type":"session_info", "session_id":"session", "run_id":"root"}),
+        child,
+        notice.clone(),
+        notice,
+        json!({"type":"run_finished", "run_id":"root", "index":1, "status":"completed", "owner_generation":1}),
+        late,
+        explain_publication("root").to_wire(),
+    ].iter().map(|event| format!("data: {event}\n\n")).collect();
+    Mock::given(method("GET"))
+        .and(path("/chat/runs/root/stream"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(wire, "text/event-stream"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let api = ThinClient::new(&server.uri(), None).unwrap();
+    let (tx, mut rx) = crate::cli::chat_stream::stream_event_channel();
+    let mut projection = ReconnectProjection {
+        tx: Some(&tx),
+        explain_requested: true,
+        ..Default::default()
+    };
+    let recovered = super::observe(
+        &api,
+        "session",
+        "root",
+        &AdmittedAuth::new("test", None),
+        &mut projection,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        recovered.terminal.status,
+        DurableRunTerminalStatus::Completed
+    );
+    let StreamEvent::Compaction(event) = rx.try_recv().expect("missing replayed root notice")
+    else {
+        panic!("expected a compaction notice");
+    };
+    assert_eq!(
+        event.kind,
+        astra_turn_core::compaction_types::CompactionKind::PreTurnSummary
+    );
+    assert_eq!(event.tokens_after, 3000);
+    assert!(
+        rx.try_recv().is_err(),
+        "duplicate, child or post-terminal notice"
+    );
+}
+
+#[tokio::test]
 async fn readonly_events_and_explain_publication_survive_root_settlement() {
     use wiremock::matchers::query_param;
     let server = MockServer::start().await;

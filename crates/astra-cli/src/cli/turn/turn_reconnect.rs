@@ -114,7 +114,8 @@ impl ReconnectProjection<'_> {
                         self.send(event).await?;
                     }
                 }
-                SseRenderEffect::Compaction(event) => {
+                // Explain publication can keep replay open after the root settles.
+                SseRenderEffect::Compaction(event) if self.pending_explain.is_none() => {
                     self.send(StreamEvent::Compaction(event)).await?;
                 }
                 _ => {}
@@ -1018,6 +1019,7 @@ async fn observe(
             match kind {
                 Some(
                     "warning"
+                    | "compaction"
                     | "user_intent_applied"
                     | "user_intent_returned"
                     | "tool_call_end"
