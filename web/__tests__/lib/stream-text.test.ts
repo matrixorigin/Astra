@@ -45,6 +45,31 @@ describe("splitThinkingTags", () => {
     });
   });
 
+  it("keeps orphan reasoning out of the answer as another block streams in", () => {
+    const prefix = "first</THINKING>Hello";
+    expect(splitThinkingTags(prefix + "<think>second")).toEqual({
+      visibleText: "Hello",
+      reasoning: "firstsecond",
+      hasThinking: true,
+      reasoningOpen: true,
+    });
+    expect(splitThinkingTags(prefix + "<think>second</think>!")).toEqual({
+      visibleText: "Hello!",
+      reasoning: "firstsecond",
+      hasThinking: true,
+      reasoningOpen: false,
+    });
+  });
+
+  it("handles an orphan close before a later block of the same kind", () => {
+    expect(splitThinkingTags("a</think>b<think>c</think>d")).toEqual({
+      visibleText: "bd",
+      reasoning: "ac",
+      hasThinking: true,
+      reasoningOpen: false,
+    });
+  });
+
   it("marks unterminated thinking tags as open reasoning", () => {
     expect(splitThinkingTags("visible <think>still thinking")).toEqual({
       visibleText: "visible",
