@@ -36,6 +36,40 @@ describe("splitThinkingTags", () => {
     });
   });
 
+  it("preserves visible and reasoning text around mixed-case tags after Unicode expansion", () => {
+    expect(splitThinkingTags("İ<ThInK>abc</THINK>Yes")).toEqual({
+      visibleText: "İYes",
+      reasoning: "abc",
+      hasThinking: true,
+      reasoningOpen: false,
+    });
+    expect(splitThinkingTags("<thinking>İ</thinking>Yes").reasoning).toBe("İ");
+  });
+
+  it("keeps the original offsets for unfinished and orphan tags", () => {
+    expect(splitThinkingTags("İ<think>unfinished")).toEqual({
+      visibleText: "İ",
+      reasoning: "unfinished",
+      hasThinking: true,
+      reasoningOpen: true,
+    });
+    expect(splitThinkingTags("İ</THINK>Yes")).toEqual({
+      visibleText: "Yes",
+      reasoning: "İ",
+      hasThinking: true,
+      reasoningOpen: false,
+    });
+  });
+
+  it("preserves previously recognized Kelvin sign tag spelling", () => {
+    expect(splitThinkingTags("<thinK>hidden</thinK>İYes")).toEqual({
+      visibleText: "İYes",
+      reasoning: "hidden",
+      hasThinking: true,
+      reasoningOpen: false,
+    });
+  });
+
   it("handles orphan close tags as reasoning", () => {
     expect(splitThinkingTags("hidden</thinking>visible")).toEqual({
       visibleText: "visible",
