@@ -66,12 +66,13 @@ it('ignores a late rejection after cancel and allows a manual retry if still mou
   expect(router.replace).toHaveBeenCalledWith('/projects/p1');
 });
 
-it('keeps the draft on failure and navigates once on a successful retry', async () => {
+it('announces a creation failure, keeps the draft, and clears the alert after a successful retry', async () => {
   vi.mocked(createProject).mockRejectedValueOnce(new Error('Try again')).mockResolvedValueOnce(created);
   submit();
-  await screen.findByText('Try again');
+  expect(await screen.findByRole('alert')).toHaveTextContent('Try again');
   expect(screen.getByLabelText('Name')).toHaveValue('Notes');
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Create project' })); });
+  expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   expect(createProject).toHaveBeenCalledTimes(2);
   expect(router.replace).toHaveBeenCalledOnce();
   expect(router.replace).toHaveBeenCalledWith('/projects/p1');
