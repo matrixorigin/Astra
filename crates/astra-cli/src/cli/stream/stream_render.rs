@@ -5694,12 +5694,16 @@ impl SseStreamObserver for CliSseObserver<'_> {
                         model_item_id: model_item_id.clone(),
                         text: s.clone(),
                     }),
+                    SseRenderEffect::Compaction(event) => {
+                        Some(StreamEvent::Compaction(event.clone()))
+                    }
                     _ => None,
                 };
                 if let Some(ev) = ev {
                     if matches!(
                         ev,
                         StreamEvent::SystemWarning(_)
+                            | StreamEvent::Compaction(_)
                             | StreamEvent::UserIntentApplied { .. }
                             | StreamEvent::UserIntentReturned { .. }
                     ) {
@@ -5725,6 +5729,15 @@ impl SseStreamObserver for CliSseObserver<'_> {
                 }
             }
         }
+        if !policy.suppress_headless() {
+            for effect in &effects {
+                if let SseRenderEffect::Compaction(event) = effect
+                    && let Some(notice) = event.user_notice()
+                {
+                    eprintln!("{}", notice.dim());
+                }
+            }
+        }
         match policy {
             RenderPolicy::Silent => return,
             RenderPolicy::FinalOnly => {
@@ -5740,7 +5753,8 @@ impl SseStreamObserver for CliSseObserver<'_> {
                         SseRenderEffect::StreamText { .. }
                         | SseRenderEffect::SystemWarning(_)
                         | SseRenderEffect::RuntimeWait { .. }
-                        | SseRenderEffect::GuidanceDisposition { .. } => {} // suppressed or already rendered
+                        | SseRenderEffect::GuidanceDisposition { .. }
+                        | SseRenderEffect::Compaction(_) => {} // suppressed or already rendered
                     }
                 }
                 return;
@@ -5753,7 +5767,8 @@ impl SseStreamObserver for CliSseObserver<'_> {
             match &effects[i] {
                 SseRenderEffect::SystemWarning(_)
                 | SseRenderEffect::RuntimeWait { .. }
-                | SseRenderEffect::GuidanceDisposition { .. } => {
+                | SseRenderEffect::GuidanceDisposition { .. }
+                | SseRenderEffect::Compaction(_) => {
                     i += 1;
                 }
                 SseRenderEffect::StopThinkingSpinner => {
@@ -9473,6 +9488,13 @@ fn apply_sse_render_effects(
             SseRenderEffect::ThinkingPreviewChunk { text: s, .. } => {
                 render.push_thinking_preview_chunk(&s)
             }
+            SseRenderEffect::Compaction(event) => {
+                if !policy.suppress_headless()
+                    && let Some(notice) = event.user_notice()
+                {
+                    eprintln!("{}", notice.dim());
+                }
+            }
         }
     }
 }
@@ -10307,6 +10329,73 @@ mod tests {
         );
         assert!(
             matches!(rx.recv().await, Some(chat_stream::StreamEvent::UserIntentApplied { intent_id, .. }) if intent_id == "intent")
+        );
+    }
+
+    #[tokio::test]
+    async fn server_compaction_reaches_silent_tui_while_the_turn_streams() {
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
+        let root = tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut host = CliSseStreamHost::from_edge_ctx(
+            EdgeSseContext {
+                api: &api,
+                token: "unused",
+                executor_id: "unused",
+                executor: std::sync::Arc::new(crate::edge_tools::ToolExecutor::new(root.path())),
+                render_policy: RenderPolicy::Silent,
+                perm_manager: None,
+                cancel_token: None,
+                stream_event_tx: Some(tx),
+                stream_event_sink: None,
+                approval_request_tx: None,
+                ask_user_request_tx: None,
+                skill_resolver: None,
+                compensate_non_file_on_failure: false,
+                incremental_state: None,
+                request_session_execution_lease: None,
+            },
+            80,
+            false,
+        );
+        let mut accum = ChatTurnSseAccum::default();
+        let mut pending = Vec::new();
+        astra_turn_core::chat_turn_sse_dispatch::dispatch_chat_turn_sse_event_block(
+            "data: {\"type\":\"run_started\",\"run_id\":\"root\"}\n\n",
+            &mut accum,
+            &mut pending,
+        );
+        let event = serde_json::json!({"type": "compaction", "run_id": "root", "data": {
+            "kind": "pre_turn_summary", "layer_descriptions": ["llm_summary"],
+            "max_tokens": 102_400, "messages_after": 37, "messages_removed": 27,
+            "pressure": 0.78, "tokens_after": 47_933, "tokens_before": 79_974,
+            "tokens_freed": 32_041
+        }});
+        let effects = astra_turn_core::chat_turn_sse_dispatch::dispatch_chat_turn_sse_event_block(
+            &format!("data: {event}\n\n"),
+            &mut accum,
+            &mut pending,
+        );
+        host.on_render_effects(effects).await;
+
+        match rx.try_recv() {
+            Ok(chat_stream::StreamEvent::Compaction(compaction)) => {
+                assert_eq!(
+                    compaction.kind,
+                    astra_turn_core::compaction_types::CompactionKind::PreTurnSummary
+                );
+                assert_eq!(compaction.tokens_after, 47_933);
+                assert!(
+                    compaction
+                        .user_notice()
+                        .is_some_and(|notice| notice.contains("79974→47933 of 102400"))
+                );
+            }
+            other => panic!("expected a live compaction event, got {other:?}"),
+        }
+        assert!(
+            accum.run_terminal.is_none(),
+            "the notice is delivered before the turn settles"
         );
     }
 
