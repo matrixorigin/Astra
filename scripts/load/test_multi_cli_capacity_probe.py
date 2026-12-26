@@ -80,6 +80,18 @@ class CapacityProbeTests(unittest.TestCase):
                     {"type": "run_finished"},
                 ])
 
+    def test_stream_request_preserves_unicode_separators_in_terminal_errors(self) -> None:
+        for separator in ("\u0085", "\u2028", "\u2029"):
+            with self.subTest(separator=separator):
+                message = f"provider{separator}unavailable"
+                event = {"type": "run_finished", "status": "failed", "error_code": "provider", "error": message}
+                payload = json.dumps(event, ensure_ascii=False).encode("utf-8")
+                result = asyncio.run(chunked_request(b"data: " + payload + b"\r\n\r\n"))
+                self.assertEqual(result.outcome, "terminal_non_success")
+                self.assertEqual(result.terminal_status, "failed")
+                self.assertEqual(result.error_code, "provider")
+                self.assertEqual(result.error_message, message)
+
     def test_stream_request_waits_for_root_terminal_after_attempt_error(self) -> None:
         session = b'data: {"type":"session_info","run_id":"root"}\n\n'
         error = b'data: {"type":"error","run_id":"root","code":"attempt","message":"retry","retryable":true}\n\n'
