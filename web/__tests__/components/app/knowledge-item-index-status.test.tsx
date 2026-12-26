@@ -23,6 +23,26 @@ describe('KnowledgeItem indexing status', () => {
     expect(screen.queryByRole('img', { name: 'Indexed' })).not.toBeInTheDocument();
   });
 
+  it('clears the indicator when a refresh omits the status but retains the old timestamp', () => {
+    const { rerender } = render(<KnowledgeItem file={file} />);
+    expect(screen.getByRole('img', { name: 'Indexed' })).toBeVisible();
+
+    // Simulate a partial response without weakening the KnowledgeFile contract.
+    const partial = { ...file };
+    Reflect.deleteProperty(partial, 'indexStatus');
+    rerender(<KnowledgeItem file={partial} />);
+    expect(screen.queryByRole('img', { name: 'Indexed' })).not.toBeInTheDocument();
+    expect(screen.getByText('report.txt')).toBeVisible();
+  });
+
+  it.each(['extracting', 'chunking', 'embedding'] as const)(
+    'does not announce an old indexing result while %s',
+    (indexStatus) => {
+      render(<KnowledgeItem file={{ ...file, indexStatus }} />);
+      expect(screen.queryByRole('img', { name: 'Indexed' })).not.toBeInTheDocument();
+    },
+  );
+
   it('does not report an unindexed file as successfully indexed', () => {
     const { rerender } = render(
       <KnowledgeItem file={{ ...file, indexStatus: 'pending', indexedAt: null }} />,
