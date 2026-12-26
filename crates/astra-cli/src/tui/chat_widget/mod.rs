@@ -3173,8 +3173,8 @@ impl ChatWidget {
     }
 
     /// Append a runtime-owned lifecycle projection without claiming that the
-    /// currently executing tool has ended. Use this only for concurrent work
-    /// receipts/handoffs; ordinary conversational system messages retain the
+    /// currently executing tool has ended. Use this for concurrent work
+    /// receipts, handoffs and context notices. Conversational messages retain the
     /// serial `commit_system` boundary above.
     pub(crate) fn commit_concurrent_system(&mut self, cell: SystemCell) {
         self.commit_cell(Box::new(cell));
@@ -3388,7 +3388,7 @@ impl ChatWidget {
             WireEvent::VerdictReport(items) => self.on_verdict_report(items),
             WireEvent::Compaction(event) => {
                 if let Some(notice) = event.user_notice() {
-                    self.commit_system(SystemCell::info(notice.to_owned()));
+                    self.commit_concurrent_system(SystemCell::info(notice.to_owned()));
                 }
             }
         }
@@ -6859,6 +6859,42 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn server_compaction_preserves_a_live_tool_until_completion() {
+        let mut w = fresh();
+        w.handle_event(AppEvent::wire(tool_started("bash", "build")));
+        w.handle_event(AppEvent::wire(WireEvent::Compaction(CompactionEvent::new(
+            astra_turn_core::compaction_types::CompactionKind::PressureWarning,
+            0.7,
+            0,
+            7000,
+            10000,
+            0,
+            4,
+            vec![],
+        ))));
+        assert!(w.has_live_tool_projection());
+        assert!(matches!(
+            w.history[0].to_persist(),
+            Some(TurnEvent::System { text, .. }) if text.contains("context pressure 70%")
+        ));
+        w.handle_event(AppEvent::wire(tool_completed(
+            "bash",
+            "build",
+            "completed",
+            10,
+            Some("built"),
+        )));
+        assert!(matches!(
+            w.history[1].to_persist(),
+            Some(TurnEvent::Tool {
+                status: crate::tui::turn_event::ToolStatus::Success,
+                ..
+            })
+        ));
+        assert!(!w.has_live_tool_projection());
     }
 
     #[test]

@@ -2623,39 +2623,7 @@ fn server_compaction_notice(event: &Value) -> Option<CompactionEvent> {
         .get("data")
         .filter(|data| data.is_object())
         .unwrap_or(event);
-    let kind = serde_json::from_value::<CompactionKind>(fields.get("kind")?.clone()).ok()?;
-    let number = |field: &str| fields.get(field).and_then(Value::as_u64);
-    let count = |field: &str| number(field).and_then(|value| usize::try_from(value).ok());
-    let pressure = fields
-        .get("pressure")
-        .and_then(Value::as_f64)
-        .filter(|pressure| pressure.is_finite() && *pressure >= 0.0)?;
-    let tokens_before = number("tokens_before")?;
-    let tokens_freed = number("tokens_freed")?;
-    if tokens_freed > tokens_before {
-        return None;
-    }
-    let layer_descriptions = fields
-        .get("layer_descriptions")
-        .and_then(Value::as_array)
-        .map(|layers| {
-            layers
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    let compaction = CompactionEvent::new(
-        kind,
-        pressure,
-        tokens_freed,
-        tokens_before,
-        number("max_tokens")?,
-        count("messages_removed")?,
-        count("messages_after")?,
-        layer_descriptions,
-    );
+    let compaction = CompactionEvent::from_server_fields(fields)?;
     compaction.user_notice().is_some().then_some(compaction)
 }
 
@@ -7237,6 +7205,13 @@ mod context_manifest_trace_sse_tests {
         unknown_kind["kind"] = json!("not_a_kind");
         let mut freed_too_much = valid.clone();
         freed_too_much["tokens_freed"] = json!(9_000);
+        let mut zero_limit = valid.clone();
+        zero_limit["max_tokens"] = json!(0);
+        let mut inconsistent = valid.clone();
+        inconsistent["tokens_after"] = json!(99);
+        let mut replayed = inconsistent.clone();
+        replayed["type"] = json!("compaction");
+        replayed["run_id"] = json!("root-run");
         let mut missing_limit = valid.clone();
         missing_limit.as_object_mut().unwrap().remove("max_tokens");
 
@@ -7245,6 +7220,9 @@ mod context_manifest_trace_sse_tests {
             json!({"type": "compaction", "data": unknown_kind}),
             json!({"type": "compaction", "data": freed_too_much}),
             json!({"type": "compaction", "data": missing_limit}),
+            json!({"type": "compaction", "data": zero_limit}),
+            replayed,
+            json!({"type": "compaction", "data": inconsistent}),
             json!({"type": "compaction", "run_id": "child-run", "data": valid}),
         ];
         for frame in frames {
