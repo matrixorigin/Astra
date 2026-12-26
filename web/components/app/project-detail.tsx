@@ -11,7 +11,8 @@ import { InstructionsModal } from '@/components/app/instructions-modal';
 import { KnowledgeCard } from '@/components/app/knowledge-card';
 import { KnowledgeItem } from '@/components/app/knowledge-item';
 import { ChatRow } from '@/components/app/chat-row';
-import { createChat, getEdgeStatus } from '@/lib/api/chats';
+import { getEdgeStatus } from '@/lib/api/chats';
+import { useCreateChat } from '@/hooks/use-create-chat';
 import { getProject, updateProject, uploadProjectFile } from '@/lib/api/projects';
 import type {
   EdgeStatusResponse,
@@ -33,9 +34,9 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
   const [refreshFailed, setRefreshFailed] = useState(false);
   const [detail, setDetail] = useState(initial);
   const [instructionsAtOpen, setInstructionsAtOpen] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const [workspaceSelection, setWorkspaceSelection] =
     useState<WorkspaceSelection | null>(null);
+  const { busy, submitChat } = useCreateChat(detail.project.id, workspaceSelection);
   const [edgeWorkspaces, setEdgeWorkspaces] =
     useState<EdgeStatusResponse['edges']>([]);
   const [edgeWorkspacesLoading, setEdgeWorkspacesLoading] = useState(false);
@@ -133,26 +134,7 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
           edgeWorkspacesError={edgeWorkspacesError}
           onWorkspaceSelectionChange={setWorkspaceSelection}
           onRefreshEdgeWorkspaces={refreshEdgeWorkspaces}
-          onSubmit={async ({ text, options }) => {
-            setBusy(true);
-            try {
-              const result = await createChat({
-                message: text,
-                model: options.model,
-                options: {
-                  webSearch: options.webSearch,
-                  thinking: options.thinking,
-                  activeSkills: options.activeSkills,
-                  activeTools: options.activeTools,
-                },
-                projectId: detail.project.id,
-                workspaceSelection,
-              });
-              router.push(`/projects/${detail.project.id}/chats/${result.chatId}`);
-            } finally {
-              setBusy(false);
-            }
-          }}
+          onSubmit={submitChat}
         />
 
         <div className="mt-8">
