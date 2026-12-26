@@ -205,6 +205,7 @@ export function ModelSwitcher({
             return (
               <button
                 key={model.id}
+                aria-current={checked || undefined}
                 type="button"
                 onClick={() => onChange(model.id)}
                 className="flex w-full items-start gap-2.5 rounded-control px-3 py-2 text-left hover:bg-surface-muted"
@@ -240,6 +241,7 @@ export function ModelSwitcher({
         <div className="border-t border-border" />
         <button
           type="button"
+          aria-pressed={thinking}
           onClick={() => onThinkingChange(!thinking)}
           className="m-2 mt-1 flex shrink-0 items-center gap-3 rounded-control px-3 py-3 text-left hover:bg-surface-muted"
         >
