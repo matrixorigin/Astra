@@ -21,6 +21,24 @@ beforeEach(() => {
   list.mockReset();
 });
 
+it("announces a failed chat search and clears the alert when the same query succeeds", async () => {
+  list.mockResolvedValueOnce(page("recent"))
+    .mockRejectedValueOnce(new Error("Search unavailable"))
+    .mockResolvedValueOnce(page("Kyoto notes"));
+  render(<ChatsList />);
+  await screen.findByText("recent");
+  const input = screen.getByRole("textbox");
+  input.focus();
+  fireEvent.change(input, { target: { value: "Kyoto" } });
+  expect(await screen.findByRole("alert")).toHaveTextContent("Search unavailable");
+  expect(input).toHaveFocus();
+
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await screen.findByText("Kyoto notes");
+  expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ q: "Kyoto" }));
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
 it("keeps one row per chat when new activity shifts the next page", async () => {
   const boundary = page("previous title").items[0];
   list.mockResolvedValueOnce({
@@ -102,7 +120,7 @@ it("locks pagination while pending and lets the user retry the same cursor on fa
   expect(list).toHaveBeenCalledTimes(2);
 
   await act(async () => more.reject(new Error("page unavailable")));
-  expect(screen.getByText("page unavailable")).toBeInTheDocument();
+  expect(screen.getByRole("alert")).toHaveTextContent("page unavailable");
   expect(button).toBeEnabled();
   fireEvent.click(button);
   await screen.findByText("second");
