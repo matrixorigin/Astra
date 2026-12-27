@@ -201,3 +201,39 @@ test('SSE preserves future event types and additional fields', () => {
   const event = { type: 'future_event', future: { value: 1 } };
   expect(parseSseDataEvents(`data: ${JSON.stringify(event)}\n\n`)).toEqual([event]);
 });
+
+test.each(['\u0085', '\u2028', '\u2029'])(
+  'all SSE entrypoints preserve a non-protocol Unicode line separator %j in text',
+  async (separator) => {
+    const expected: StreamEvent[] = [
+      { type: 'text_delta', content: `first${separator}second` },
+      { owner_generation: 4, status: 'completed', type: 'run_finished', run_id: 'synthetic-run' },
+    ];
+    const raw = expected.map((event) => `data: ${JSON.stringify(event)}\r\n\r\n`).join('')
+      + 'data: [DONE]\r\n\r\n';
+    expect(parseSseDataEvents(raw)).toEqual(expected);
+
+    const bytes = new TextEncoder().encode(raw);
+    const byteStream = () => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    }));
+    // Each request gets its own stream, split through the UTF-8 separator.
+    vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => byteStream()));
+    expect(await new AstraClient({ baseUrl: 'https://example.test' }).getRunEvents('synthetic-run'))
+      .toEqual(expected);
+    const received: StreamEvent[] = [];
+    const client = new SSEClient({
+      url: 'https://example.test/stream', maxRetries: 0, requireTerminalEvent: true,
+      onEvent: (event) => received.push(event),
+    });
+    try {
+      await client.connect();
+      expect(received).toEqual(expected);
+    } finally {
+      client.close();
+    }
+  },
+);
