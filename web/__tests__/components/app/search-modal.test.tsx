@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { SearchModal } from '@/components/app/search-modal';
 import { searchWorkspace } from '@/lib/api/search';
 import { createChatWithMessage, createProject, searchData } from '@/lib/api/web-store';
@@ -88,6 +89,30 @@ test('does not report no matches when searching the workspace fails', async () =
   expect(await screen.findByText('No results for "kyoto"')).toBeVisible();
   expect(searchWorkspace).toHaveBeenLastCalledWith('kyoto', expect.any(AbortSignal));
   expect(push).not.toHaveBeenCalled();
+});
+
+test('Enter retries the failed query and returns focus to the input for keyboard selection', async () => {
+  const user = userEvent.setup();
+  const project = createProject(owner, { name: 'Atlas', description: 'Kyoto' });
+  vi.mocked(searchWorkspace).mockImplementation(query => query === 'kyoto'
+    ? Promise.reject(new Error('503'))
+    : Promise.resolve(searchData(owner, query)));
+
+  const input = openSearch();
+  await user.type(input, 'kyoto');
+  const retry = await screen.findByRole('button', { name: 'Retry' });
+  await user.tab();
+  expect(retry).toHaveFocus();
+
+  vi.mocked(searchWorkspace).mockResolvedValueOnce(searchData(owner, 'kyoto'));
+  await user.keyboard('{Enter}');
+  expect(await screen.findByRole('option', { name: /Atlas/ })).toBeVisible();
+  expect(vi.mocked(searchWorkspace).mock.calls.filter(([query]) => query === 'kyoto')).toHaveLength(2);
+  expect(input).toHaveFocus();
+  expect(push).not.toHaveBeenCalled();
+
+  await user.keyboard('{Enter}');
+  expect(push).toHaveBeenCalledWith(`/projects/${project.id}`);
 });
 
 test('ignores a failed obsolete query after a newer query succeeds', async () => {
