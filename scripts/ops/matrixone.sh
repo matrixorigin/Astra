@@ -3,20 +3,23 @@
 load_matrixone_config() {
     # Explicit invocation settings take precedence over local development defaults.
     local host="${MATRIXONE_HOST:-}" port="${MATRIXONE_PORT:-}" user="${MATRIXONE_USER:-}"
-    local password="${MATRIXONE_PASSWORD:-}" database="${ASTRA_DATABASE:-}"
-    local prefix="${ASTRA_DATABASE_PREFIX-}" prefix_set="${ASTRA_DATABASE_PREFIX+x}"
+    local password="${MATRIXONE_PASSWORD:-}" database prefix
+    # The runtime defaults only unset names. An empty component is intentional.
+    if [[ ${ASTRA_DATABASE+x} ]]; then database="$ASTRA_DATABASE"; fi
+    if [[ ${ASTRA_DATABASE_PREFIX+x} ]]; then prefix="$ASTRA_DATABASE_PREFIX"; fi
     if [[ -f .env ]]; then
         source ./.env
-    fi
-    # An explicitly empty prefix selects the unprefixed database, even with .env.
-    if [[ -z "$prefix_set" ]]; then
-        prefix="${ASTRA_DATABASE_PREFIX-}"
     fi
     DB_HOST="${host:-${MATRIXONE_HOST:-localhost}}"
     DB_PORT="${port:-${MATRIXONE_PORT:-6001}}"
     DB_USER="${user:-${MATRIXONE_USER:-root}}"
     DB_PASSWORD="${password:-${MATRIXONE_PASSWORD:-}}"
-    DB_NAME="${prefix}${database:-${ASTRA_DATABASE:-astra_runtime}}"
+    DB_NAME="${prefix-${ASTRA_DATABASE_PREFIX-}}${database-${ASTRA_DATABASE-astra_runtime}}"
+    local LC_ALL=C
+    if (( ${#DB_NAME} < 1 || ${#DB_NAME} > 64 )); then
+        echo "Error: the effective MatrixOne database name must be 1 to 64 bytes." >&2
+        return 1
+    fi
     if [[ -z "$DB_PASSWORD" ]]; then
         echo "Error: MATRIXONE_PASSWORD is required." >&2
         return 1

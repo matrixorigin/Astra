@@ -122,6 +122,8 @@ class BackupTest(unittest.TestCase):
             ({}, "dev_runtime"),
             ({"ASTRA_DATABASE_PREFIX": "ci_", "ASTRA_DATABASE": "other"}, "ci_other"),
             ({"ASTRA_DATABASE_PREFIX": ""}, "runtime"),
+            ({"ASTRA_DATABASE": ""}, "dev_"),
+            ({"ASTRA_DATABASE_PREFIX": "trial_", "ASTRA_DATABASE": ""}, "trial_"),
         ):
             with self.subTest(settings=settings):
                 env = {**self.env, **settings}
@@ -136,6 +138,22 @@ class BackupTest(unittest.TestCase):
                 for client in ("backup", "restore"):
                     args = (self.root / f"{client}.args").read_text().splitlines()
                     self.assertEqual(args[-1], expected)
+
+    def test_invalid_database_name_stops_before_opening_a_client(self):
+        (self.root / ".env").write_text("ASTRA_DATABASE_PREFIX=dev_\nASTRA_DATABASE=runtime\n")
+        dump = self.root / "fixture.sql"
+        dump.write_text("SELECT 1;\n")
+        for client in ("mysql", "mysqldump"):
+            self.stub(client, "touch invoked")
+        for name in ("", "a" * 65, "界" * 22):
+            env = {**self.env, "ASTRA_DATABASE_PREFIX": "", "ASTRA_DATABASE": name}
+            for command in ([OPS / "backup.sh"], [OPS / "restore.sh", dump]):
+                with self.subTest(command=command, name=name):
+                    result = subprocess.run(command, cwd=self.root, env=env, input="yes\n",
+                                            text=True, capture_output=True, timeout=10)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("database name", result.stderr)
+                    self.assertFalse((self.root / "invoked").exists())
 
     def test_host_clients_use_the_configured_tcp_port_on_localhost(self):
         self.stub("curl", "exit 0")
