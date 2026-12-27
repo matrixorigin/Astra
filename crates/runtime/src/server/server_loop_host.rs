@@ -57664,16 +57664,23 @@ mod tests {
             Some("planned_pre_client_projection_v1"),
             "the journal must identify its canonical pre-client request projection"
         );
-        assert_eq!(
-            captured_request_messages
-                .last()
-                .and_then(|message| message["role"].as_str()),
-            Some("user")
+        let current_user_index = captured_request_messages
+            .iter()
+            .rposition(|message| {
+                message["role"] == "user" && message["content"] == "capture this turn"
+            })
+            .expect("current user message");
+        assert!(
+            captured_request_messages[current_user_index + 1..]
+                .iter()
+                .all(|message| {
+                    message["role"] == "system"
+                        && crate::turn::wire_assembly::is_runtime_system_context(message)
+                }),
+            "only runtime system context may follow the current user in the pre-client projection"
         );
         assert_eq!(
-            captured_request_messages
-                .last()
-                .and_then(|message| message["content"].as_str()),
+            captured_request_messages[current_user_index]["content"].as_str(),
             Some("capture this turn"),
             "the provider boundary must preserve the current user text byte-for-byte"
         );

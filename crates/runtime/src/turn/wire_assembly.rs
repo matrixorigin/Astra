@@ -2715,6 +2715,13 @@ mod tests {
         PromptCacheConfig::latch("openai")
     }
 
+    fn tail_suffix_capability() -> astra_turn_core::cache_placement::CacheCapability {
+        astra_turn_core::cache_placement::CacheCapability {
+            volatile_placement: astra_turn_core::cache_placement::VolatilePlacement::TailSuffix,
+            ..astra_turn_core::cache_placement::CacheCapability::for_provider("openai")
+        }
+    }
+
     fn anthropic_cache_cfg() -> PromptCacheConfig {
         PromptCacheConfig::latch("anthropic")
     }
@@ -4823,7 +4830,7 @@ mod tests {
             "openai",
             "gpt-4",
             &astra_turn_core::thinking_config::ThinkingConfig::Off,
-            None,
+            Some(tail_suffix_capability()),
             &cache_cfg(),
         );
         // Skill attachment keeps runtime-system authority and the real user
@@ -5416,7 +5423,7 @@ mod tests {
             "openai",
             "qwen3.5-plus",
             &astra_turn_core::thinking_config::ThinkingConfig::Off,
-            None,
+            Some(tail_suffix_capability()),
             &cache_cfg(),
         );
 
@@ -5457,11 +5464,11 @@ mod tests {
             Vec::new(),
             compacted,
             &PostCompactAttachments::default(),
-            "sid",
+            "s1",
             "openai",
             "gpt-4",
             &astra_turn_core::thinking_config::ThinkingConfig::Off,
-            None,
+            Some(tail_suffix_capability()),
             &cache_cfg(),
         );
         assert_eq!(msgs.len(), 3);
@@ -5489,11 +5496,11 @@ mod tests {
             Vec::new(),
             vec![json!({"role": "user", "content": "hi"})],
             &PostCompactAttachments::default(),
-            "sid",
+            "s1",
             "openai",
             "gpt-4",
             &astra_turn_core::thinking_config::ThinkingConfig::Off,
-            None,
+            Some(tail_suffix_capability()),
             &cache_cfg(),
         );
 
@@ -5520,11 +5527,11 @@ mod tests {
             Vec::new(),
             compacted,
             &PostCompactAttachments::default(),
-            "sid",
+            "s1",
             "openai",
             "gpt-4",
             &astra_turn_core::thinking_config::ThinkingConfig::Off,
-            None,
+            Some(tail_suffix_capability()),
             &cache_cfg(),
         );
 
@@ -5553,11 +5560,11 @@ mod tests {
             drained,
             compacted,
             &PostCompactAttachments::default(),
-            "sid",
+            "s1",
             "openai",
             "gpt-4",
             &astra_turn_core::thinking_config::ThinkingConfig::Off,
-            None,
+            Some(tail_suffix_capability()),
             &cache_cfg(),
         );
 
@@ -5602,11 +5609,11 @@ mod tests {
             drained,
             compacted,
             &PostCompactAttachments::default(),
-            "sid",
+            "s1",
             "openai",
             "gpt-4",
             &astra_turn_core::thinking_config::ThinkingConfig::Off,
-            None,
+            Some(tail_suffix_capability()),
             &cache_cfg(),
         );
 

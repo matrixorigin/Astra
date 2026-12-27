@@ -4847,7 +4847,7 @@ pub(crate) fn strip_empty_assistant_tool_calls(messages: &mut [Value]) {
 
 #[cfg(test)]
 pub(crate) fn consolidate_system_messages(messages: &[Value]) -> Vec<Value> {
-    consolidate_system_messages_inner(messages, LlmProviderProtocol::OpenAiCompatible, true, false)
+    consolidate_system_messages_inner(messages, LlmProviderProtocol::OpenAiCompatible, true)
 }
 
 pub(crate) fn consolidate_system_messages_for_provider(
@@ -4884,15 +4884,7 @@ pub(crate) fn consolidate_system_messages_for_protocol(
     } else {
         messages
     };
-    consolidate_system_messages_inner(
-        messages,
-        protocol,
-        allow_suffix_dependent_history_repair,
-        matches!(
-            cache_cap.volatile_placement,
-            VolatilePlacement::TailAfterUser
-        ),
-    )
+    consolidate_system_messages_inner(messages, protocol, allow_suffix_dependent_history_repair)
 }
 
 // Retained only as an outbound safety rule for persisted messages; the retired
@@ -5080,7 +5072,6 @@ fn consolidate_system_messages_inner(
     messages: &[Value],
     protocol: LlmProviderProtocol,
     allow_suffix_dependent_history_repair: bool,
-    preserve_runtime_system_tail: bool,
 ) -> Vec<Value> {
     let preserve_anthropic = matches!(protocol, LlmProviderProtocol::AnthropicMessages);
     let preserve_responses = matches!(protocol, LlmProviderProtocol::OpenAiResponses);
@@ -5101,12 +5092,9 @@ fn consolidate_system_messages_inner(
 
     for msg in messages {
         let is_system = msg.get("role").and_then(|r| r.as_str()) == Some("system");
-        let preserve_runtime_control = is_system
-            && ((preserve_anthropic
-                && (primary_system_seen
-                    || crate::turn::wire_assembly::is_runtime_system_context(msg)))
-                || (preserve_runtime_system_tail
-                    && crate::turn::wire_assembly::is_runtime_system_context(msg)));
+        let preserve_runtime_control = preserve_anthropic
+            && is_system
+            && (primary_system_seen || crate::turn::wire_assembly::is_runtime_system_context(msg));
         if is_system && !preserve_runtime_control {
             primary_system_seen = true;
             match msg.get("content") {
