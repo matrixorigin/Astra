@@ -60,11 +60,17 @@ pub fn render_diff_lines(diff_text: &str, max_lines: usize) -> Vec<Line<'static>
     let mut lines = Vec::new();
     let mut line_num_add: u32 = 0;
     let mut line_num_del: u32 = 0;
+    let mut in_hunk = false;
+    let git_diff = diff_text.starts_with("diff --git ");
     let mut current_lang: Option<String> = None;
 
-    for raw in diff_text.lines().take(max_lines) {
+    let mut input = diff_text.lines();
+    while lines.len() < max_lines
+        && let Some(raw) = input.next()
+    {
         if raw.starts_with("@@") {
             // Hunk header
+            in_hunk = true;
             let hunk_style = theme::current().diff_hunk_style();
             lines.push(Line::from(Span::styled(
                 format!("{HEADER_INDENT}{raw}"),
@@ -78,7 +84,20 @@ pub fn render_diff_lines(diff_text: &str, max_lines: usize) -> Vec<Line<'static>
             continue;
         }
 
-        if raw.starts_with("--- ") || raw.starts_with("+++ ") {
+        // Compact previews omit `diff --git` and context lines, so the hunk
+        // counts cannot tell us where the next file starts.
+        if raw.starts_with("diff --git ") {
+            in_hunk = false;
+        } else if in_hunk && !git_diff && raw.starts_with("--- ") {
+            let mut next = input.clone();
+            if next.next().is_some_and(|line| line.starts_with("+++ "))
+                && next.next().is_some_and(|line| line.starts_with("@@ "))
+            {
+                in_hunk = false;
+            }
+        }
+
+        if !in_hunk && (raw.starts_with("--- ") || raw.starts_with("+++ ")) {
             current_lang = diff_header_language(raw);
             // Style file headers with path: directory dim, filename bright.
             let (prefix, path) = if let Some(path) = raw.strip_prefix("--- a/") {
@@ -294,6 +313,37 @@ mod tests {
         assert!(text(1).starts_with("  41      │ - "), "{:?}", text(1));
         assert!(text(2).starts_with("       99 │ + "), "{:?}", text(2));
         assert!(text(3).starts_with("  42  100 │   "), "{:?}", text(3));
+    }
+
+    #[test]
+    fn header_like_changes_keep_their_gutters_and_styles_inside_a_hunk() {
+        let lines = render_diff_lines(
+            "--- a/notes.txt\n+++ b/notes.txt\n@@ -41,2 +99,2 @@\n--- a/old\n+++ b/new\n same\n",
+            20,
+        );
+
+        assert_eq!(lines[3].to_string(), "  41      │ - -- a/old");
+        assert_eq!(lines[4].to_string(), "       99 │ + ++ b/new");
+        assert_eq!(lines[5].to_string(), "  42  100 │   same");
+        let theme = crate::tui::theme::current();
+        assert_eq!(lines[3].style.bg, Some(theme.diff_del_bg));
+        assert_eq!(lines[4].style.bg, Some(theme.diff_add_bg));
+    }
+
+    #[test]
+    fn compact_diff_preserves_headers_between_files() {
+        use crate::cli::cli_config::cli_formatting::compact_unified_diff_preview;
+
+        let preview = compact_unified_diff_preview(
+            concat!(
+                "--- a/one\n+++ b/one\n@@ -1,3 +1,3 @@\n before\n-old\n+new\n after\n",
+                "--- a/two\n+++ b/two\n@@ -1 +1 @@\n-left\n+right\n",
+            ),
+            5,
+        );
+        let lines = render_diff_lines(&preview, 7);
+        assert_eq!(lines[5].to_string().trim_start(), "--- a/two");
+        assert_eq!(lines[6].to_string().trim_start(), "+++ b/two");
     }
 
     #[test]
