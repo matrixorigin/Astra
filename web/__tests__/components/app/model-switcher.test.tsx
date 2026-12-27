@@ -136,6 +136,35 @@ describe("ModelSwitcher", () => {
     expect(onChange).toHaveBeenCalledWith("deepseek-v4-pro-official");
   });
 
+  it("exposes the current model and thinking state as the selection changes", async () => {
+    mockListModels.mockResolvedValue(modelCatalog(
+      ["Alpha", "Beta"].map(name => ({
+        id: name,
+        name,
+        subtitle: "Runs on server",
+        tier: "included" as const,
+        accessLabel: "Self-hosted",
+        executionPlacement: "server" as const,
+      })),
+    ));
+    const props = { onChange: vi.fn(), onThinkingChange: vi.fn() };
+    const { rerender } = render(<ModelSwitcher {...props} value="" thinking={false} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Alpha" }));
+
+    const current = () => screen.getByRole("button", { current: true });
+    expect(current()).toHaveAccessibleName(/Alpha/);
+    fireEvent.click(screen.getByRole("button", { name: /Adaptive thinking/, pressed: false }));
+    expect(props.onThinkingChange).toHaveBeenCalledWith(true);
+
+    rerender(<ModelSwitcher {...props} value="Beta" thinking />);
+    expect(current()).toHaveAccessibleName(/Beta/);
+    fireEvent.click(screen.getByRole("button", { name: /Adaptive thinking/, pressed: true }));
+    expect(props.onThinkingChange).toHaveBeenLastCalledWith(false);
+
+    rerender(<ModelSwitcher {...props} value="missing" thinking={false} />);
+    expect(screen.queryByRole("button", { current: true })).toBeNull();
+  });
+
   it("selects the Server-governed default when no concrete model is set", async () => {
     mockListModels.mockResolvedValue(
       modelCatalog([

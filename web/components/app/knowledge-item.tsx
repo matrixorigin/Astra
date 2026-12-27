@@ -28,7 +28,11 @@ export function KnowledgeItem({
         <p className="truncate text-sm font-medium">{file.filename}</p>
         <p className="text-xs text-text-muted">{size(file.sizeBytes)}</p>
       </div>
-      {file.indexStatus === 'indexed' ? <CheckCircle2 className="size-4 text-success" /> : null}
+      {file.indexStatus === 'indexed' ? (
+        <span role="img" aria-label="Indexed">
+          <CheckCircle2 className="size-4 text-success" aria-hidden="true" />
+        </span>
+      ) : null}
       {onRemove ? <IconButton icon={Trash2} label={`Remove ${file.filename}`} onClick={() => onRemove(file.id)} /> : null}
     </div>
   );

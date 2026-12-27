@@ -75,7 +75,7 @@ export function CreateProjectForm() {
               Project created. <Button href={`/projects/${created.id}`} variant="ghost">Open {created.name}</Button>
             </div>
           )}
-          {error ? <div className="rounded-card border border-danger/20 bg-danger/5 px-4 py-3 text-sm text-danger">{error}</div> : null}
+          {error ? <div role="alert" className="rounded-card border border-danger/20 bg-danger/5 px-4 py-3 text-sm text-danger">{error}</div> : null}
           <div>
             <label htmlFor="project-name" className="text-sm font-medium">Name</label>
             <Input readOnly={saving} id="project-name" value={name} onChange={(event) => setName(event.target.value)} maxLength={80} className="mt-2" />

@@ -44,3 +44,13 @@ describe('KnowledgeItem file size display', () => {
     expect(screen.queryByText('1.0 KB')).not.toBeInTheDocument();
   });
 });
+
+it('only announces the current indexing status when a file is refreshed', () => {
+  const indexed = file(1024);
+  const { rerender } = render(<KnowledgeItem file={indexed} />);
+  expect(screen.getByRole('img', { name: 'Indexed' })).toBeVisible();
+  for (const indexStatus of ['pending', 'extracting', 'chunking', 'embedding', 'failed'] as const) {
+    rerender(<KnowledgeItem file={{ ...indexed, indexStatus }} />);
+    expect(screen.queryByRole('img', { name: 'Indexed' })).toBeNull();
+  }
+});
