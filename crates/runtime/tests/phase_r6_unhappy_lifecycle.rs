@@ -117,25 +117,16 @@ async fn unhappy_tool_call_with_invalid_json_args() {
 #[tokio::test]
 async fn unhappy_tool_call_to_unknown_tool_name() {
     let (messages, records) = recover_from_call("nonexistent_synth_tool", "{}", "").await;
-    // The native response parser rejects calls absent from the exact wire surface.
-    assert!(records.is_empty(), "no tool invocation was admitted");
-    assert!(
-        messages
-            .iter()
-            .all(|message| message.get("tool_calls").is_none() && message["role"] != "tool")
-    );
-    let settlement = messages
-        .iter()
-        .filter_map(|message| message["content"].as_str())
-        .filter_map(|content| content.strip_prefix("<astra-runtime-context>\n"))
-        .filter_map(|content| content.strip_suffix("\n</astra-runtime-context>"))
-        .filter_map(|content| serde_json::from_str::<Value>(content).ok())
-        .find(|context| context["schema"] == "final_answer_settlement.v1")
-        .expect("text-only settlement accompanies recovery");
-    assert_eq!(settlement["signal"], "textless_provider_response");
-    assert_eq!(settlement["authority"], "runtime_bounded_text_only_retry");
-    assert_eq!(settlement["evidence"]["rounds_completed"], 1);
-    assert_eq!(settlement["evidence"]["tool_calls_completed"], 0);
+    // A syntactically valid but unauthorized call reaches execution admission,
+    // which records the rejection and gives the model its execution facts.
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["disposition"], "rejected");
+    assert_eq!(records[0]["ok"], false);
+    let (body, guidance) = paired_failure(&messages)
+        .split_once("\n\n[Runtime tool guidance]\n")
+        .expect("the model receives both the rejection and its execution facts");
+    assert!(body.contains("nonexistent_synth_tool"));
+    assert!(guidance.contains("\"execution\":\"not_executed\""));
 }
 
 #[tokio::test]
