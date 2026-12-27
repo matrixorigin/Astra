@@ -1,4 +1,3 @@
-#!/usr/bin/env bash
 # Shared target selection for host-side backup, restore and health checks.
 
 load_matrixone_config() {
