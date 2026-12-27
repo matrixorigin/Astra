@@ -12,6 +12,7 @@ import {
   isValidElement,
   memo,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
@@ -57,28 +58,34 @@ const markdownComponents: Components = {
 function CodeBlock({ children }: { children: ReactNode }) {
   const { addToast } = useToast();
   const [copied, setCopied] = useState(false);
+  const copyAttempt = useRef(0);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const codeText = extractText(children).replace(/\n$/, "");
   const language = extractCodeLanguage(children);
 
-  useEffect(
-    () => () => {
+  useLayoutEffect(() => {
+    setCopied(false);
+    return () => {
+      // A streaming answer can replace the code while a write is pending.
+      copyAttempt.current++;
       if (timeoutRef.current) {
         clearTimeout(timeoutRef.current);
       }
-    },
-    [],
-  );
+    };
+  }, [codeText]);
 
   const copyCode = async () => {
+    const attempt = ++copyAttempt.current;
     try {
       await navigator.clipboard.writeText(codeText);
+      if (attempt !== copyAttempt.current) return;
       setCopied(true);
       if (timeoutRef.current) {
         clearTimeout(timeoutRef.current);
       }
       timeoutRef.current = setTimeout(() => setCopied(false), 1400);
     } catch {
+      if (attempt !== copyAttempt.current) return;
       setCopied(false);
       addToast("Unable to copy this code.", "error");
     }
