@@ -211,14 +211,10 @@ impl ProviderAttemptBoundary {
 
 fn provider_result_has_actionable_output(
     result: &LlmCallResult,
-    wire_authorized_tool_names: &HashSet<String>,
+    _wire_authorized_tool_names: &HashSet<String>,
 ) -> bool {
     crate::turn::llm::client::text_has_actionable_content(&result.full_text)
-        || result.tool_calls.iter().any(|call| {
-            astra_turn_core::tool::args::shape::tool_call_name(call)
-                .and_then(crate::turn::llm::client::canonical_valid_tool_name)
-                .is_some_and(|name| wire_authorized_tool_names.contains(name))
-        })
+        || provider_result_has_valid_tool_call(result)
 }
 
 /// Return whether a provider emitted a syntactically valid tool carrier.
@@ -39257,6 +39253,35 @@ mod tests {
             .expect_err("empty convergence must not reach textless retry");
         assert_eq!(empty_error.kind, astra_core::ErrorKind::ProviderDeadline);
 
+        let mut unauthorized_tool = LlmCallResult::default();
+        unauthorized_tool.tool_calls.push(json!({
+            "id": "call-1",
+            "type": "function",
+            "function": {"name": "undeclared_tool", "arguments": "{}"}
+        }));
+        assert!(
+            validate_provider_convergence_result(
+                ProviderAttemptBoundary::new(true, false),
+                false,
+                &unauthorized_tool,
+                &no_tools,
+            )
+            .is_ok(),
+            "valid unauthorized calls must reach execution admission instead of becoming an empty provider response"
+        );
+        let mut malformed_tool = LlmCallResult::default();
+        malformed_tool.tool_calls.push(json!({
+            "id": "call-2",
+            "type": "function",
+            "function": {"name": "bad name", "arguments": "{}"}
+        }));
+        let malformed_error =
+            validate_provider_convergence_result(text_only, false, &malformed_tool, &no_tools)
+                .expect_err("malformed tool names must retain the original empty-output error");
+        assert_eq!(
+            malformed_error.kind,
+            astra_core::ErrorKind::ProviderDeadline
+        );
         let text = LlmCallResult {
             full_text: "final answer".into(),
             ..Default::default()
@@ -39288,7 +39313,10 @@ mod tests {
             reject_provider_completion_without_delivery(&merged_visible_prefix).is_ok(),
             "a visible output-cap prefix is a delivery boundary even when its continuation is empty"
         );
-        assert!(!provider_result_has_actionable_output(&work, &no_tools));
+        assert!(
+            provider_result_has_actionable_output(&work, &no_tools),
+            "a valid tool carrier is actionable evidence even when execution must reject it"
+        );
         assert!(provider_result_has_actionable_output(&work, &work_tools));
         assert!(provider_result_establishes_canonical_work(&work));
         let no_tool_error =
@@ -39313,14 +39341,16 @@ mod tests {
             })],
             ..Default::default()
         };
-        let unknown_error = validate_provider_convergence_result(
-            ProviderAttemptBoundary::new(true, false),
-            false,
-            &unknown_tool,
-            &work_tools,
-        )
-        .expect_err("a syntactically valid but unauthorized tool is not convergence");
-        assert_eq!(unknown_error.kind, astra_core::ErrorKind::ProviderDeadline);
+        assert!(
+            validate_provider_convergence_result(
+                ProviderAttemptBoundary::new(true, false),
+                false,
+                &unknown_tool,
+                &work_tools,
+            )
+            .is_ok(),
+            "a syntactically valid but unauthorized tool is not convergence: it must reach execution admission"
+        );
 
         let malformed_tool = LlmCallResult {
             tool_calls: vec![json!({

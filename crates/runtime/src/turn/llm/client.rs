@@ -2881,16 +2881,17 @@ impl StreamYieldState {
     pub(crate) fn observe_tool_delivery(
         &mut self,
         name: &str,
-        authorized_tool_names: Option<&HashSet<String>>,
+        _authorized_tool_names: Option<&HashSet<String>>,
         fragment_advanced: bool,
         now: TokioInstant,
     ) {
-        let Some(name) = canonical_valid_tool_name(name) else {
+        let Some(_name) = canonical_valid_tool_name(name) else {
             return;
         };
-        if authorized_tool_names.is_some_and(|authorized| !authorized.contains(name))
-            || self.is_terminal()
-        {
+        // Authorization belongs to execution admission. A syntactically valid
+        // unauthorized call is still observable provider progress and must not
+        // be converted into an empty-response timeout here.
+        if self.is_terminal() {
             return;
         }
         match *self {
@@ -8251,18 +8252,15 @@ async fn collect_llm_stream_with_usage_observer(
         .into_iter()
         .map(|(_, v)| Value::Object(v))
         .collect();
-    // A non-empty provider surface is an exact execution authority. Keep an
-    // explicitly tool-less response intact for the private summary adapter so
-    // it can classify a provider-emitted call as invalid structured output;
-    // those calls never enter the agent executor. Ordinary tool-bearing turns
-    // retain only names present in the exact wire surface.
-    if let Some(authorized) = authorized_tool_names
-        && !authorized.is_empty()
-    {
+    // Preserve every syntactically valid provider call for the single execution
+    // admission boundary. Filtering unauthorized names here would turn a real
+    // provider response into an empty response and could skip the required
+    // rejection. Malformed names retain their existing filtering behavior.
+    if authorized_tool_names.is_some_and(|authorized| !authorized.is_empty()) {
         tool_calls.retain(|call| {
             tool_call_name(call)
                 .and_then(canonical_valid_tool_name)
-                .is_some_and(|name| authorized.contains(name))
+                .is_some()
         });
     }
 
@@ -8278,13 +8276,12 @@ async fn collect_llm_stream_with_usage_observer(
         let admitted = parsed
             .into_iter()
             .filter(|call| {
-                let Some(name) = tool_call_name(call).and_then(canonical_valid_tool_name) else {
-                    return false;
-                };
-                authorized_tool_names.is_none_or(|authorized| authorized.contains(name))
+                tool_call_name(call)
+                    .and_then(canonical_valid_tool_name)
+                    .is_some()
             })
             .collect::<Vec<_>>();
-        if tool_calls.is_empty() && !admitted.is_empty() {
+        if tool_calls.is_empty() && !admitted.is_empty() && !text_only_degraded_response {
             astra_core::agent_warn!(
                 "llm",
                 "recovered {} tool call(s) from degraded text in content (stream)",
@@ -9960,16 +9957,12 @@ async fn call_llm_nonstream_attempts(
         result.judgment_provenance = judgment_provenance;
     }
     if matches!(tool_choice, RuntimeToolChoice::Auto) {
-        let authorized_tool_names = tools
-            .iter()
-            .filter_map(tool_schema_name)
-            .filter_map(canonical_valid_tool_name)
-            .map(str::to_string)
-            .collect::<HashSet<_>>();
+        // Do not discard valid-but-unauthorized calls before execution admission.
+        // Keep the existing malformed-name filtering behavior unchanged.
         result.tool_calls.retain(|call| {
             tool_call_name(call)
                 .and_then(canonical_valid_tool_name)
-                .is_some_and(|name| authorized_tool_names.contains(name))
+                .is_some()
         });
     }
     reconcile_missing_output_cap_finish_reason(&mut result, wire_output_limit);
@@ -13526,9 +13519,144 @@ mod tests {
         assert!(!state.timed_out(start + std::time::Duration::from_millis(21), timeout));
         assert!(state.timed_out(start + std::time::Duration::from_millis(36), timeout));
 
+        let mut unauthorized = StreamYieldState::new(start);
+        unauthorized.observe_tool_delivery(
+            "undeclared",
+            Some(&authorized),
+            true,
+            start + std::time::Duration::from_millis(15),
+        );
+        assert!(
+            !unauthorized.timed_out(start + std::time::Duration::from_millis(21), timeout),
+            "wire-valid tool evidence must reach execution admission instead of timing out"
+        );
+
         state.mark_terminal();
         assert!(state.is_terminal());
         assert_eq!(state.deadline(timeout), None);
+    }
+
+    #[tokio::test]
+    async fn syntactically_valid_unauthorized_calls_survive_stream_collection() {
+        let authorized = HashSet::from(["bash".to_string()]);
+        let openai = stream::iter(vec![Ok::<Bytes, reqwest::Error>(Bytes::from(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"undeclared\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+        ))]);
+        let result = collect_llm_stream_with_semantic_progress_deadline_and_surface(
+            openai,
+            "test-model",
+            Instant::now(),
+            Some(std::time::Duration::from_secs(5)),
+            LlmCancel::None,
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+            Some(&authorized),
+            None,
+        )
+        .await
+        .expect("a syntactically valid call is provider evidence even when unauthorized");
+        assert_eq!(
+            result.tool_calls[0]["function"]["name"].as_str(),
+            Some("undeclared")
+        );
+
+        let anthropic = stream::iter(vec![Ok::<Bytes, reqwest::Error>(Bytes::from(concat!(
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu-1\",\"name\":\"undeclared\",\"input\":{}}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n"
+        )))]);
+        let result = collect_anthropic_llm_stream_with_semantic_progress_deadline_and_surface(
+            anthropic,
+            "test-model",
+            Instant::now(),
+            Some(std::time::Duration::from_secs(5)),
+            LlmCancel::None,
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(1),
+            Some(&authorized),
+            None,
+        )
+        .await
+        .expect("Anthropic preserves the call for the same execution-admission boundary");
+        assert_eq!(
+            result.tool_calls[0]["function"]["name"].as_str(),
+            Some("undeclared")
+        );
+    }
+
+    #[tokio::test]
+    async fn nonstream_valid_unauthorized_calls_survive_for_execution_admission() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {"name": "bash", "parameters": {"type": "object"}}
+        })];
+        let cases = [
+            (
+                "unauthorized",
+                json!([{
+                    "id": "call-1", "type": "function",
+                    "function": {"name": "undeclared", "arguments": "{}"}
+                }]),
+                vec!["undeclared"],
+            ),
+            (
+                "mixed legal and unauthorized",
+                json!([
+                    {
+                        "id": "call-1", "type": "function",
+                        "function": {"name": "bash", "arguments": "{\"command\":\"pwd\"}"}
+                    },
+                    {
+                        "id": "call-2", "type": "function",
+                        "function": {"name": "undeclared", "arguments": "{}"}
+                    }
+                ]),
+                vec!["bash", "undeclared"],
+            ),
+            (
+                "malformed",
+                json!([{
+                    "id": "call-1", "type": "function",
+                    "function": {"name": "bad name", "arguments": "{}"}
+                }]),
+                vec![],
+            ),
+        ];
+        for (label, tool_calls, expected_names) in cases {
+            let response = json!({
+                "id": "response-1",
+                "choices": [{
+                    "message": {"role": "assistant", "content": null, "tool_calls": tool_calls},
+                    "finish_reason": "tool_calls"
+                }],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+            });
+            let app = Router::new().route(
+                "/chat/completions",
+                post(move || {
+                    let response = response.clone();
+                    async move { axum::Json(response) }
+                }),
+            );
+            let base = spawn_local_http_server(app).await;
+            let messages = vec![json!({"role": "user", "content": "hello"})];
+            let mut call = trace_fixture_call(&messages, &base, "openai");
+            call.tools = &tools;
+            let result = call_trace_fixture(call, false, None).await;
+            let result = result.unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(
+                result
+                    .tool_calls
+                    .iter()
+                    .map(|call| call["function"]["name"].as_str())
+                    .collect::<Vec<_>>(),
+                expected_names.into_iter().map(Some).collect::<Vec<_>>(),
+                "{label}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -13642,12 +13770,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openai_tool_delivery_requires_wire_authority_and_times_out_partial_json_safely() {
+    async fn openai_tool_delivery_preserves_valid_names_and_times_out_partial_json_safely() {
         let authorized = HashSet::from(["bash".to_string()]);
         let cases = [
             (
                 "unauthorized name",
-                false,
+                true,
                 concat!(
                     r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"read_file","arguments":"{}"}}]}}]}"#,
                     "\n\n"
@@ -13693,12 +13821,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn anthropic_tool_delivery_requires_wire_authority_and_times_out_partial_json_safely() {
+    async fn anthropic_tool_delivery_preserves_valid_names_and_times_out_partial_json_safely() {
         let authorized = HashSet::from(["bash".to_string()]);
         let cases = [
             (
                 "unauthorized name",
-                false,
+                true,
                 concat!(
                     r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool-1","name":"read_file","input":{}}}"#,
                     "\n\n"
@@ -17192,7 +17320,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collect_llm_stream_dsml_calls_use_the_existing_wire_authority() {
+    async fn collect_llm_stream_dsml_calls_reach_execution_admission() {
         let markup = concat!(
             " Starting.\n<｜DSML｜ calls><｜DSML｜ invoke name=\"search\">",
             "<｜DSML｜ parameter name=\"query\" string=\"true\">123</｜DSML｜ parameter>",
@@ -17204,10 +17332,16 @@ mod tests {
         for native in [false, true] {
             let mut delta = json!({"content":markup});
             if native {
-                delta["tool_calls"] = json!([{
-                    "index":0,"id":"native-search","type":"function",
-                    "function":{"name":"search","arguments":"{\"query\":\"native\",\"count\":1}"},
-                }]);
+                delta["tool_calls"] = json!([
+                    {
+                        "index":0,"id":"native-search","type":"function",
+                        "function":{"name":"search","arguments":"{\"query\":\"native\",\"count\":1}"},
+                    },
+                    {
+                        "index":1,"id":"native-undeclared","type":"function",
+                        "function":{"name":"undeclared","arguments":"{}"},
+                    }
+                ]);
             }
             let event = json!({"choices":[{"delta":delta,"finish_reason":"stop"}]});
             let mut updates = Vec::new();
@@ -17240,7 +17374,7 @@ mod tests {
                     .iter()
                     .map(|call| call["function"]["name"].as_str())
                     .collect::<Vec<_>>(),
-                vec![Some("search")]
+                vec![Some("search"), Some("undeclared")]
             );
             let arguments: Value = serde_json::from_str(
                 result.tool_calls[0]["function"]["arguments"]
@@ -17258,6 +17392,8 @@ mod tests {
             );
             if native {
                 assert_eq!(result.tool_calls[0]["id"], "native-search");
+                assert_eq!(result.tool_calls[1]["id"], "native-undeclared");
+                assert_eq!(result.tool_calls[1]["function"]["arguments"], "{}");
             }
             let visible = updates
                 .into_iter()
@@ -18425,7 +18561,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn degraded_tool_recovery_obeys_the_exact_wire_authority() {
+    async fn degraded_tool_recovery_preserves_valid_calls_for_execution_admission() {
         let event = json!({"choices":[{"delta":{"content":"<｜｜DSML｜｜tool_calls><｜｜DSML｜｜invoke name=\"bash\"><｜｜DSML｜｜parameter name=\"command\" string=\"true\">pwd</｜｜DSML｜｜parameter></｜｜DSML｜｜invoke><｜｜DSML｜｜invoke name=\"memory\"><｜｜DSML｜｜parameter name=\"action\" string=\"true\">recall</｜｜DSML｜｜parameter><｜｜DSML｜｜parameter name=\"query\" string=\"true\">x</｜｜DSML｜｜parameter></｜｜DSML｜｜invoke></｜｜DSML｜｜tool_calls>"}}]});
         let body = format!("data: {event}\n\ndata: [DONE]\n\n");
 
@@ -18444,8 +18580,9 @@ mod tests {
         )
         .await
         .expect("collect with a partial exact surface");
-        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls.len(), 2);
         assert_eq!(result.tool_calls[0]["function"]["name"], "bash");
+        assert_eq!(result.tool_calls[1]["function"]["name"], "memory");
 
         let no_tools = HashSet::new();
         let result = collect_llm_stream_for_wire(

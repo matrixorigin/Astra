@@ -163,7 +163,7 @@ impl FernetTokenEncryptor {
             return false;
         }
         let mut bytes = [0_u8; 32];
-        for (index, pair) in expected.as_bytes().chunks_exact(2).enumerate() {
+        for (index, pair) in expected.as_bytes().as_chunks::<2>().0.iter().enumerate() {
             let Ok(pair) = std::str::from_utf8(pair) else {
                 return false;
             };
