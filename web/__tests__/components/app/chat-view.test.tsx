@@ -427,12 +427,22 @@ describe("ChatView deferred-input unhappy paths", () => {
     expect(screen.getByRole("textbox")).toHaveTextContent("Unsent draft");
   });
 
-  it("releases the archive menu when navigation no longer unmounts it", async () => {
+  it.each(["hidden", "visible"] as const)("restores the archive menu when the reply arrives while %s", async (mode) => {
     const { user, request, initial, archived, page, tree } = await archiveFromMenu();
+    const editor = screen.getByRole("textbox");
+    editor.textContent = "Unsent while archiving";
+    fireEvent.input(editor);
     page.rerender(tree("hidden"));
-    page.rerender(tree("visible"));
+    if (mode === "visible") page.rerender(tree("visible"));
+    expect(mockGetChat).not.toHaveBeenCalled();
     mockGetChat.mockResolvedValue(archived);
     await act(async () => request.resolve(archived));
+    if (mode === "hidden") {
+      expect(mockGetChat).not.toHaveBeenCalled();
+      page.rerender(tree("visible"));
+    }
+    expect(await screen.findByText("This chat is archived.")).toBeVisible();
+    expect(screen.queryByRole("textbox")).toBeNull();
     expect(replaceMock).not.toHaveBeenCalled();
 
     vi.mocked(archiveChat).mockResolvedValueOnce(initial);
@@ -440,7 +450,41 @@ describe("ChatView deferred-input unhappy paths", () => {
     await user.click(await screen.findByRole("menuitem", { name: "Unarchive" }));
     expect(archiveChat).toHaveBeenLastCalledWith("chat-123", false);
     expect(mockGetChat).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("textbox")).toBeVisible();
+    expect(screen.getByRole("textbox")).toHaveTextContent("Unsent while archiving");
+  });
+
+  it.each([
+    { result: "no deletions", deleted: 0, status: 200 },
+    { result: "another chat deleted", deleted: 1, status: 200 },
+    { result: "unrelated 404", deleted: 1, status: 404 },
+    { result: "partial failure", deleted: null, status: 200 },
+    { result: "confirmed missing chat", deleted: 1, status: 404, code: WEB_CHAT_NOT_FOUND },
+  ])("checks the open chat before leaving after cleanup ($result)", async ({ deleted, status, code }) => {
+    const current = makeDetail(null);
+    current.chat.archivedAt = "2026-06-07T01:00:00Z";
+    if (status === 200) mockGetChat.mockResolvedValueOnce(current);
+    else mockGetChat.mockRejectedValueOnce(new WebApiError(status, "Unavailable", code));
+    render(<ChatView initial={current} />);
+    await act(async () => emitChatLifecycleChange({ action: "clearArchived", deleted }));
+    expect(mockGetChat).toHaveBeenCalledTimes(deleted === 0 ? 0 : 1);
+    if (code === WEB_CHAT_NOT_FOUND) expect(replaceMock).toHaveBeenCalledExactlyOnceWith("/chats");
+    else expect(replaceMock).not.toHaveBeenCalled();
+  });
+
+  it("resumes an interrupted archive check and ignores the superseded reply", async () => {
+    const stale = Promise.withResolvers<ChatDetail>();
+    mockGetChat.mockReturnValueOnce(stale.promise);
+    const current = makeDetail(null);
+    const tree = (mode: "hidden" | "visible") => <Activity mode={mode}><ChatView initial={current} /></Activity>;
+    const page = render(tree("visible"));
+    act(() => emitChatLifecycleChange({ action: "archive", chatId: current.chat.id }));
+    page.rerender(tree("hidden"));
+    expect(mockGetChat.mock.calls[0][1]?.aborted).toBe(true);
+    await act(async () => page.rerender(tree("visible")));
+    expect(mockGetChat).toHaveBeenCalledTimes(2);
+    await act(async () => stale.reject(new WebApiError(404, "Gone", WEB_CHAT_NOT_FOUND)));
+    expect(replaceMock).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Submit composer" })).toBeEnabled();
   });
 
   it("ignores an older archive read even if it resolves after cancellation", async () => {

@@ -93,15 +93,20 @@ Malformed or out-of-order non-critical stream events should be isolated where po
   turn. It stops observing at the root run ID and offers a link back to the
   chat. An interrupted response before that ID leaves the start unconfirmed.
   The browser does not resubmit automatically.
-- Archive notifications update only archive metadata. A notification from
-  an earlier visit invalidates that field in the open chat. The live transcript,
-  draft and run binding remain under their existing owners.
-- Work keeps a pending deletion available for a manual check after transient
-  failures, even if its row leaves the current page. A permanent observation
-  failure releases the other actions and refreshes the archive without
-  reporting success or repeating the deletion.
+- Archive notifications update only archive metadata. A retained page checks
+  for missed archive changes when shown again and resumes any interrupted
+  check. It keeps an unsent draft while the composer is hidden. The live
+  transcript and run binding stay with the stream.
+- Work reads fork and deletion progress through a cancellable, authenticated
+  GET for the exact Work, branch and operation. The upstream read has a
+  15-second deadline and the browser allows 20 seconds for the round trip.
+  Leaving cancels the read. A pending deletion remains available for a manual
+  check after a transient failure, even if its row leaves the current page.
+  A permanent observation failure releases the other actions and refreshes
+  the archive without reporting success or repeating the deletion.
 - The skill picker commits the page and its continuation together. Failed or
   cyclic pages leave the preceding results available for an explicit retry.
+  Retrying a slash command lookup restores the caret at the end of the query.
 - Chat and project lists use non-negative decimal offsets and positive decimal
   limits within the JavaScript safe integer range. Invalid values return HTTP
   400. A continuation belongs to its query and sort order. A failed page can
@@ -119,8 +124,9 @@ Malformed or out-of-order non-critical stream events should be isolated where po
   the file list. A read during the upload cannot release the upload control.
 - Archive cleanup checks the current session binding before each delete. If
   cleanup stops partway through, the Web store removes only confirmed deletes
-  that still match their original bindings. The sidebar re-reads the archive
-  after an error without issuing another delete or assuming the open chat is gone.
+  that still match their original bindings. Cleanup invalidates the lists even
+  on partial failure. The open archived chat checks its own identity before
+  leaving. Only a confirmed missing Web chat causes a redirect.
 - Workspace search distinguishes unavailable results from an empty match.
   Missing events make exact peak concurrency unknown. Failed initial Insights
   reads wait for an explicit retry.

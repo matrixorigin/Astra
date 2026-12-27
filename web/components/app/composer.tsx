@@ -427,6 +427,19 @@ export function Composer({
     syncEditorState();
   }, [syncEditorState]);
 
+  function retrySlashCommands() {
+    // The retry button disappears on loading. Restore the query caret now,
+    // before focus can move elsewhere during the request.
+    const editor = editorRef.current;
+    const range = slashRangeRef.current;
+    if (editor && range && isRangeInside(range, editor)) {
+      editor.focus({ preventScroll: true });
+      window.getSelection()?.collapse(range.endContainer, range.endOffset);
+      saveSelection();
+    }
+    void loadAllSkills();
+  }
+
   function selectSlashCommand(command: SlashCommandItem) {
     if (command.kind === 'skill') {
       insertSkillAtRange(command.value, slashRangeRef.current);
@@ -644,7 +657,7 @@ export function Composer({
           items={slashCommands}
           loading={skillsLoading}
           error={skillsError}
-          onRetry={loadAllSkills}
+          onRetry={retrySlashCommands}
           activeIndex={activeSlashIndex}
           onSelect={selectSlashCommand}
         />

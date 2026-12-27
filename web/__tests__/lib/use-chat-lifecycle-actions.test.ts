@@ -35,7 +35,7 @@ describe.each(['archive', 'delete', 'clearArchived'] as const)('%s', (action) =>
   function submit(actions: ReturnType<typeof useChatLifecycleActions>) {
     if (action === 'archive') return actions.archive('a', redirect);
     if (action === 'delete') return actions.permanentlyDelete('a', redirect);
-    return actions.clearArchived({ redirectToChats: true });
+    return actions.clearArchived();
   }
 
   it('still notifies listeners without redirecting a different chat', async () => {
@@ -58,10 +58,11 @@ describe.each(['archive', 'delete', 'clearArchived'] as const)('%s', (action) =>
     }
   });
 
-  it('keeps the original redirect when the affected chat is still open', async () => {
+  it('only redirects for a mutation naming the open chat', async () => {
     const { result } = renderHook(() => useChatLifecycleActions());
     await act(async () => { await submit(result.current); });
-    if (action === 'clearArchived') expect(router.push).toHaveBeenCalledWith('/chats');
+    expect(router.push).not.toHaveBeenCalled();
+    if (action === 'clearArchived') expect(router.replace).not.toHaveBeenCalled();
     else expect(router.replace).toHaveBeenCalledWith('/projects/p');
   });
 });

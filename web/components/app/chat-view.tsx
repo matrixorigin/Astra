@@ -1,7 +1,7 @@
 "use client";
 
 import {
-  Activity,
+  Activity as ActivityIcon,
   Bot,
   ClipboardList,
   MoreVertical,
@@ -11,7 +11,7 @@ import {
 import Link from "next/link";
 import type { WorkTaskGraphPageV2 } from "@astra/sdk";
 import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { Activity, useEffect, useRef, useState } from "react";
 import { ChatActionsMenu } from "@/components/app/chat-actions-menu";
 import { ChatDotNavigator } from "@/components/app/chat-dot-navigator";
 import { Composer } from "@/components/app/composer";
@@ -27,7 +27,8 @@ import {
   useStreamLifecycle,
 } from "@/hooks/use-stream-lifecycle";
 import { useWorkspaceSelection } from "@/hooks/use-workspace-selection";
-import { subscribeChatLifecycleChange } from "@/lib/chat-lifecycle-events";
+import { getArchiveRevision, subscribeChatLifecycleChange } from "@/lib/chat-lifecycle-events";
+import { isWebChatNotFoundError } from "@/lib/api/errors";
 import { getChat, getChatInsights } from "@/lib/api/chats";
 import type { ChatDetail } from "@/lib/api/types";
 import {
@@ -257,43 +258,53 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
     return () => window.clearTimeout(timer);
   }, [detail.pendingTurn, isArchived, startStream]);
 
-  // Only the stream owns the transcript. Archive responses can predate both
-  // the current run and the current visit to this chat.
+  // Only the stream owns the transcript. An archive reply or a catch-up
+  // read can predate both the current run and the current visit.
+  const archiveRevision = useRef<number | null>(getArchiveRevision());
   useEffect(() => {
+    const chatId = detail.chat.id;
     let refresh: AbortController | undefined;
+
+    function applyArchive(archivedAt: string | null) {
+      setDetail((current) => current.chat.id === chatId
+        ? { ...current, chat: { ...current.chat, archivedAt } }
+        : current);
+    }
+
+    async function revalidate() {
+      refresh?.abort();
+      const controller = new AbortController();
+      refresh = controller;
+      try {
+        const { chat } = await getChat(chatId, controller.signal);
+        if (!controller.signal.aborted && chat.id === chatId) applyArchive(chat.archivedAt ?? null);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (isWebChatNotFoundError(error)) router.replace(chatListHref);
+        else addToast(error instanceof Error ? error.message : "Failed to refresh archive state.", "error");
+      } finally {
+        if (refresh === controller) refresh = undefined;
+      }
+    }
+
     const unsubscribe = subscribeChatLifecycleChange((event) => {
       if (event.action === "create" || event.action === "move") return;
       if (event.action === "clearArchived") {
-        if (isArchived) router.replace(chatListHref);
+        if (event.deleted !== 0 && (isArchived || refresh)) void revalidate();
         return;
       }
-      if (event.chatId !== detail.chat.id) return;
+      if (event.chatId !== chatId) return;
       refresh?.abort();
-      if (event.action === "delete") {
-        router.replace(chatListHref);
-        return;
-      }
-      const applyArchive = (archivedAt: string | null) => {
-        setDetail((current) => current.chat.id === event.chatId
-          ? { ...current, chat: { ...current.chat, archivedAt } }
-          : current);
-      };
-      if (event.archivedAt !== undefined) {
-        applyArchive(event.archivedAt);
-        return;
-      }
-      const controller = new AbortController();
-      refresh = controller;
-      void getChat(event.chatId, controller.signal)
-        .then(({ chat }) => {
-          if (!controller.signal.aborted && chat.id === event.chatId) applyArchive(chat.archivedAt ?? null);
-        })
-        .catch((error: unknown) => {
-          if (controller.signal.aborted) return;
-          addToast(error instanceof Error ? error.message : "Failed to refresh archive state.", "error");
-        });
+      refresh = undefined;
+      if (event.action === "delete") router.replace(chatListHref);
+      else if (event.archivedAt !== undefined) applyArchive(event.archivedAt);
+      else void revalidate();
     });
+
+    if (archiveRevision.current !== getArchiveRevision()) void revalidate();
     return () => {
+      // A read interrupted by hiding the page also needs to be resumed.
+      archiveRevision.current = refresh ? null : getArchiveRevision();
       refresh?.abort();
       unsubscribe();
     };
@@ -449,142 +460,141 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
                   </button>
                 </div>
               </div>
-            ) : (
-              <>
-                {stream.pendingApproval ? (
-                  <RunApprovalCard
-                    approval={stream.pendingApproval}
-                    busy={stream.approvalResponsePending}
-                    onDecision={stream.respondToApproval}
-                  />
-                ) : null}
-                <Composer
-                  disabled={composerDisabled}
-                  placeholder={composerPlaceholder}
-                  initialModel={
-                    detail.pendingTurn?.options.model ??
-                    detail.chat.model ??
-                    undefined
-                  }
-                  persistModelPreference={false}
-                  onModelChange={stream.handleModelChange}
-                  showStop={Boolean(canStopRun && canQueueDeferredInput)}
-                  stopping={stoppingRun}
-                  stopDisabled={runControlBusy}
-                  onStop={() => {
-                    void stream.stopActiveRun();
-                  }}
-                  workspaceSelection={ws.workspaceSelection}
-                  edgeWorkspaces={ws.edgeWorkspaces}
-                  edgeWorkspacesLoading={ws.edgeWorkspacesLoading}
-                  edgeWorkspacesError={ws.edgeWorkspacesError}
-                  onWorkspaceSelectionChange={ws.setWorkspaceSelection}
-                  onRefreshEdgeWorkspaces={() => {
-                    void ws.refreshEdgeWorkspaces();
-                  }}
-                  projectContext={
-                    detail.chat.projectId
-                      ? { projectId: detail.chat.projectId }
-                      : undefined
-                  }
-                  onSubmit={async ({ text, options }) => {
-                    if (canQueueDeferredInput) {
-                      await stream.queueDeferredInput({ text, options });
-                      setLastQueuedText(text);
-                      return;
-                    }
-                    void stream.startStream({
-                      text,
-                      options,
-                      appendUser: true,
-                    });
-                  }}
+            ) : null}
+            <Activity mode={isArchived ? "hidden" : "visible"}>
+              {stream.pendingApproval ? (
+                <RunApprovalCard
+                  approval={stream.pendingApproval}
+                  busy={stream.approvalResponsePending}
+                  onDecision={stream.respondToApproval}
                 />
-                {showRunStatusPanel ? (
-                  <div className="mt-3 rounded-card border border-border/70 bg-surface px-4 py-3 text-sm text-text-muted">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="font-medium text-text">
-                          {taskBoardIntervention
-                            ? "Task needs direction"
-                            : activeRunStatus === "blocked" ||
-                                activeRunStatus === "waiting"
-                              ? activeRunLabel
-                            : activeRunStatus === "paused"
-                              ? "Run paused"
-                              : activeRunBlocksNewInput
-                                ? "Run in progress"
-                                : "Stopping"}
-                        </p>
-                        <p className="mt-1 leading-5">
-                          {taskBoardIntervention
-                            ? "Open the task board or continue the run when you are ready."
-                            : activeRunStatus === "blocked"
-                              ? "Resolve the required environment or stop this run before changing direction."
-                              : activeRunStatus === "waiting"
-                                ? "Astra is waiting for an external action before continuing."
-                            : activeRunStatus === "paused"
-                              ? "Continue this run or close it before changing direction."
-                              : activeRunBlocksNewInput
-                                ? "Wait for the current run or stop it before sending a new message."
-                                : "The stop request is being applied."}
-                        </p>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-2">
-                        {taskBoardIntervention ? (
-                          <button
-                            type="button"
-                            onClick={() => openWorkSurface("tasks")}
-                            className="inline-flex items-center gap-1.5 rounded-control border border-border bg-bg px-3 py-2 text-sm font-medium text-text transition-colors hover:bg-surface-muted"
-                          >
-                            <ClipboardList className="size-4" />
-                            Tasks
-                          </button>
-                        ) : null}
-                        {agentSignalCount > 0 ? (
-                          <button
-                            type="button"
-                            onClick={() => openWorkSurface("agents")}
-                            className="inline-flex items-center gap-1.5 rounded-control border border-border bg-bg px-3 py-2 text-sm font-medium text-text transition-colors hover:bg-surface-muted"
-                          >
-                            <Bot className="size-4" />
-                            Agents
-                          </button>
-                        ) : null}
-                        {canResumeRun ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void stream.resumeActiveRun();
-                            }}
-                            disabled={runControlBusy}
-                            className="rounded-control bg-text px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-text/90 disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            {resumingRun
-                              ? "Continuing..."
-                              : taskBoardIntervention
-                                ? "Continue"
-                                : "Resume"}
-                          </button>
-                        ) : null}
-                        {canStopRun ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void stream.stopActiveRun();
-                            }}
-                            disabled={runControlBusy}
-                            className="rounded-control border border-border bg-bg px-3 py-2 text-sm font-medium text-text transition-colors hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            {stoppingRun ? "Stopping..." : "Stop"}
-                          </button>
-                        ) : null}
-                      </div>
+              ) : null}
+              <Composer
+                disabled={composerDisabled}
+                placeholder={composerPlaceholder}
+                initialModel={
+                  detail.pendingTurn?.options.model ??
+                  detail.chat.model ??
+                  undefined
+                }
+                persistModelPreference={false}
+                onModelChange={stream.handleModelChange}
+                showStop={Boolean(canStopRun && canQueueDeferredInput)}
+                stopping={stoppingRun}
+                stopDisabled={runControlBusy}
+                onStop={() => {
+                  void stream.stopActiveRun();
+                }}
+                workspaceSelection={ws.workspaceSelection}
+                edgeWorkspaces={ws.edgeWorkspaces}
+                edgeWorkspacesLoading={ws.edgeWorkspacesLoading}
+                edgeWorkspacesError={ws.edgeWorkspacesError}
+                onWorkspaceSelectionChange={ws.setWorkspaceSelection}
+                onRefreshEdgeWorkspaces={() => {
+                  void ws.refreshEdgeWorkspaces();
+                }}
+                projectContext={
+                  detail.chat.projectId
+                    ? { projectId: detail.chat.projectId }
+                    : undefined
+                }
+                onSubmit={async ({ text, options }) => {
+                  if (canQueueDeferredInput) {
+                    await stream.queueDeferredInput({ text, options });
+                    setLastQueuedText(text);
+                    return;
+                  }
+                  void stream.startStream({
+                    text,
+                    options,
+                    appendUser: true,
+                  });
+                }}
+              />
+              {showRunStatusPanel ? (
+                <div className="mt-3 rounded-card border border-border/70 bg-surface px-4 py-3 text-sm text-text-muted">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="font-medium text-text">
+                        {taskBoardIntervention
+                          ? "Task needs direction"
+                          : activeRunStatus === "blocked" ||
+                              activeRunStatus === "waiting"
+                            ? activeRunLabel
+                          : activeRunStatus === "paused"
+                            ? "Run paused"
+                            : activeRunBlocksNewInput
+                              ? "Run in progress"
+                              : "Stopping"}
+                      </p>
+                      <p className="mt-1 leading-5">
+                        {taskBoardIntervention
+                          ? "Open the task board or continue the run when you are ready."
+                          : activeRunStatus === "blocked"
+                            ? "Resolve the required environment or stop this run before changing direction."
+                            : activeRunStatus === "waiting"
+                              ? "Astra is waiting for an external action before continuing."
+                          : activeRunStatus === "paused"
+                            ? "Continue this run or close it before changing direction."
+                            : activeRunBlocksNewInput
+                              ? "Wait for the current run or stop it before sending a new message."
+                              : "The stop request is being applied."}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {taskBoardIntervention ? (
+                        <button
+                          type="button"
+                          onClick={() => openWorkSurface("tasks")}
+                          className="inline-flex items-center gap-1.5 rounded-control border border-border bg-bg px-3 py-2 text-sm font-medium text-text transition-colors hover:bg-surface-muted"
+                        >
+                          <ClipboardList className="size-4" />
+                          Tasks
+                        </button>
+                      ) : null}
+                      {agentSignalCount > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => openWorkSurface("agents")}
+                          className="inline-flex items-center gap-1.5 rounded-control border border-border bg-bg px-3 py-2 text-sm font-medium text-text transition-colors hover:bg-surface-muted"
+                        >
+                          <Bot className="size-4" />
+                          Agents
+                        </button>
+                      ) : null}
+                      {canResumeRun ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void stream.resumeActiveRun();
+                          }}
+                          disabled={runControlBusy}
+                          className="rounded-control bg-text px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-text/90 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {resumingRun
+                            ? "Continuing..."
+                            : taskBoardIntervention
+                              ? "Continue"
+                              : "Resume"}
+                        </button>
+                      ) : null}
+                      {canStopRun ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void stream.stopActiveRun();
+                          }}
+                          disabled={runControlBusy}
+                          className="rounded-control border border-border bg-bg px-3 py-2 text-sm font-medium text-text transition-colors hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {stoppingRun ? "Stopping..." : "Stop"}
+                        </button>
+                      ) : null}
                     </div>
                   </div>
-                ) : null}
-              </>
-            )}
+                </div>
+              ) : null}
+            </Activity>
           </div>
         </div>
 
@@ -893,7 +903,7 @@ function ConversationWorkCard({
           <div
             className={`inline-flex min-w-0 items-center gap-1.5 text-sm font-medium ${conversationHeadingToneClass(cardTone)}`}
           >
-            <Activity
+            <ActivityIcon
               className={
                 active && cardTone === "running"
                   ? "size-4 shrink-0 animate-pulse"

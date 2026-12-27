@@ -225,6 +225,36 @@ async function closeMobileWorkSurfaceIfOpen(page: Page) {
   }
 }
 
+test('retrying slash commands restores the caret and keyboard selection', async ({ page, isMobile }) => {
+  await mockChatApis(page);
+  await page.route('**/api/skills**', route => route.fulfill({
+    json: { skills: [{ skill_id: 's1', skill_name: 'review', version: '1' }], next_cursor: null },
+  }));
+  await page.route('**/api/skills**', route => route.fulfill({
+    status: 503, json: { error: 'Catalog unavailable' },
+  }), { times: 1 });
+  await page.goto('/e2e/chat-view?status=idle');
+  const editor = page.locator('[data-composer-input="true"]');
+  await editor.click();
+  await page.keyboard.type('later');
+  await page.keyboard.press('Home');
+  await page.keyboard.type('/rev');
+  const retry = page.getByRole('button', { name: 'Retry', exact: true });
+  await expect(retry).toBeVisible();
+  if (isMobile) {
+    await retry.tap();
+  } else {
+    await page.keyboard.press('Tab');
+    await expect(retry).toBeFocused();
+    await page.keyboard.press('Enter');
+  }
+  await expect(page.getByRole('button', { name: /review/i })).toBeVisible();
+  await expect(editor).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(editor.locator('[data-composer-skill-token]')).toHaveText('/review');
+  await expect(editor).toContainText('later');
+});
+
 test('IME confirmation and a non-text paste leave the selected draft intact', async ({ page }) => {
   await mockChatApis(page);
   await page.goto('/e2e/chat-view?status=idle');

@@ -12,7 +12,6 @@ import { emitChatLifecycleChange } from '@/lib/chat-lifecycle-events';
 
 type ActionOptions = {
   redirectHref?: string;
-  redirectToChats?: boolean;
   replace?: boolean;
 };
 
@@ -26,7 +25,7 @@ function errorMessage(error: unknown, fallback: string) {
 }
 
 function navigateAfterChange(router: ReturnType<typeof useRouter>, options: ActionOptions) {
-  const href = options.redirectHref || (options.redirectToChats ? '/chats' : null);
+  const href = options.redirectHref;
   if (!href) {
     router.refresh();
     return;
@@ -96,22 +95,23 @@ export function useChatLifecycleActions({
     }
   }, [reportError, router, captureVisit]);
 
-  const clearArchived = useCallback(async (options: ActionOptions = {}) => {
+  const clearArchived = useCallback(async () => {
+    let deleted: number | null = null;
     try {
       setClearingArchived(true);
-      const isCurrent = captureVisit();
-      const result = await clearArchivedChatsRequest();
-      emitChatLifecycleChange({ action: 'clearArchived' });
-      if (isCurrent()) navigateAfterChange(router, options);
-      return result.deleted;
+      deleted = (await clearArchivedChatsRequest()).deleted;
+      return deleted;
     } catch (error) {
       const detail = errorMessage(error, 'Failed to clear archived chats.');
       reportError(`${detail} Some chats may already have been deleted. Check the archive before retrying.`);
       return null;
     } finally {
+      // Cleanup can partially succeed. Only the open chat can confirm its
+      // own removal, even when the server reports a positive count.
+      emitChatLifecycleChange({ action: 'clearArchived', deleted });
       setClearingArchived(false);
     }
-  }, [reportError, router, captureVisit]);
+  }, [reportError]);
 
   return {
     busyChatId,
