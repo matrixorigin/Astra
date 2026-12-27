@@ -30,6 +30,8 @@ import type {
   ChatListResponse,
   CreateChatRequest,
   CreateChatResponse,
+  RunTarget,
+  QueueRunInputRequest,
   QueueRunInputResponse,
   SendMessageRequest,
   SendMessageResponse,
@@ -155,7 +157,7 @@ export function sendChatMessage(chatId: string, payload: SendMessageRequest) {
   );
 }
 
-export function queueChatRunInput(chatId: string, payload: SendMessageRequest) {
+export function queueChatRunInput(chatId: string, payload: QueueRunInputRequest) {
   return requestJson<QueueRunInputResponse>(
     `/api/chats/${encodeURIComponent(chatId)}/input`,
     {
@@ -175,11 +177,12 @@ export function stopChatRun(chatId: string, binding: StopRunRequest) {
   );
 }
 
-export function resumeChatRun(chatId: string) {
+export function resumeChatRun(chatId: string, target: RunTarget) {
   return requestJson<ActiveRunMutationResponse>(
     `/api/chats/${encodeURIComponent(chatId)}/resume`,
     {
       method: "POST",
+      body: JSON.stringify(target),
     },
   );
 }

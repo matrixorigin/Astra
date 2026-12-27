@@ -258,6 +258,13 @@ export type SendMessageResponse = {
   assistantMessage: ChatMessage;
 };
 
+export type RunTarget = { sessionId: string; runId: string };
+
+export type QueueRunInputRequest = RunTarget & Pick<SendMessageRequest, "content" | "options" | "pendingMessageId"> & {
+  /** Optional assertion about the running environment. Never selects a new one. */
+  workspace?: WorkspaceSelection | null;
+};
+
 export type QueueRunInputResponse = {
   userMessage: ChatMessage;
   assistantMessage: ChatMessage;
@@ -360,8 +367,6 @@ export type SkillListResponse = {
 };
 
 /** Explicit target of a Stop request; null assistant is a runtime-only binding. */
-export type StopRunRequest = {
-  sessionId: string;
-  runId: string;
+export type StopRunRequest = RunTarget & {
   assistantMessageId: string | null;
 };

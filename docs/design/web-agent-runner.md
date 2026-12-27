@@ -101,21 +101,37 @@ Malformed or out-of-order non-critical stream events should be isolated where po
   continues to own the transcript and run binding. A run snapshot updates each
   independent field unless a newer archive, move, model or workspace change
   supersedes it. Model and environment changes save in click order per
-  field. Each picker can change while the other is saving. A pending Session
-  insert supplies the binding for edits made during creation. The first turn
-  sets `initial_model`. A saved picker choice takes precedence for `current_model`.
+  field. Each picker can change while the other is saving. A pending choice
+  stays separate from the confirmed value. Reopening the same chat while a
+  save is in flight applies only the acknowledged field to the matching user
+  and Session. A failed save falls back to the last confirmed value.
+  A pending Session insert supplies the binding for edits made during creation.
+  The first turn sets `initial_model`. A saved picker choice takes precedence
+  for `current_model`.
 - A new turn carries the environment shown in the composer, including
   `workspace: null` for Web without file access. Omitting the field inherits
   the chat preference. Binding a turn checks the selected Edge and leaves
   the preference unchanged. Only an acknowledged save updates that preference.
   The Session keeps the selected access mode. Only an omitted access mode
   uses the default. Invalid modes are rejected. Clearing the environment
-  overrides a cached Edge choice. Queued input cannot change the environment
-  of a running turn.
+  overrides a cached Edge choice.
+- Chat metadata PATCH requests share a 15-second deadline across authentication,
+  lookup, validation and persistence. Cancellation prevents dispatch of a
+  delayed write. A write already sent to the runtime may still take effect.
+  The browser allows 20 seconds for the round trip.
+- Queued input and Resume send the displayed `sessionId` and `runId` to
+  the Web chat routes. Web checks the selected conversation and rejects a
+  changed target without scanning the user's other sessions or runs.
+  A failed or cancelled lookup stops the action before dispatch.
+  For input, the existing run status read supplies the bound workspace and
+  executor. A new picker choice cannot change them. Without a verified
+  binding, plain guidance remains available and local file paths are rejected.
 - The Agents tab opens an active child by default. Collapsing its card stops
   detail polling and keeps it closed across activity updates for that run.
-  One detail request runs at a time while the page is visible. Changing the
-  selected run cancels the previous projection and transcript read.
+  One detail request runs at a time while the page and the panel or transcript
+  are visible. Switching between mobile and desktop layouts stops polling
+  hidden cards. Changing the selected run cancels the previous projection
+  and transcript read.
 - Starting Work navigates only from the originating visit. If creation
   completes after navigation, the shared notification offers a link to open it.
 - Work reads fork and deletion progress through a cancellable, authenticated
@@ -189,6 +205,9 @@ The selected binding keeps its retry budget across transport admissions;
 changing the binding or leaving an attachable lifecycle retires that budget.
 A confirmed resume retires the matching paused receipt before reconnect;
 newer applied root facts take precedence over a delayed acknowledgement.
+If the recovery read already shows a settled outcome for that Session and
+root with no pending or active turn, Web displays the recorded answer and
+stops reconnecting.
 Upstream run-observation failures do not become missing-Web-chat errors.
 
 ## Web-visible diagnostics

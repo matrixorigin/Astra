@@ -31,8 +31,8 @@ export function editChatMetadata(current: ViewDetail, change: Change): ViewDetai
   return next;
 }
 
-export function captureChatMetadata(detail: ViewDetail, modelPending: boolean) {
-  return { versions: detail[edits], modelPending };
+export function captureChatMetadata(detail: ViewDetail) {
+  return detail[edits];
 }
 
 // A run owns the transcript. Accept each unrelated server field even if
@@ -40,19 +40,19 @@ export function captureChatMetadata(detail: ViewDetail, modelPending: boolean) {
 export function mergeRunSnapshot(
   current: ViewDetail,
   snapshot: ChatDetail,
-  { versions: before, modelPending }: ReturnType<typeof captureChatMetadata>,
+  before: ReturnType<typeof captureChatMetadata>,
 ): ViewDetail {
   if (current.chat.id !== snapshot.chat.id) return current;
   const versions = current[edits];
-  if (!versions && !modelPending) return snapshot;
+  if (!versions) return snapshot;
   const result = { ...snapshot, chat: { ...snapshot.chat }, [edits]: versions };
-  if (versions?.archive !== before?.archive) result.chat.archivedAt = current.chat.archivedAt;
-  if (modelPending || versions?.model !== before?.model) result.chat.model = current.chat.model;
-  if (versions?.project !== before?.project) {
+  if (versions.archive !== before?.archive) result.chat.archivedAt = current.chat.archivedAt;
+  if (versions.model !== before?.model) result.chat.model = current.chat.model;
+  if (versions.project !== before?.project) {
     result.chat.projectId = current.chat.projectId;
     result.project = current.project;
   }
-  if (versions?.workspace !== before?.workspace) {
+  if (versions.workspace !== before?.workspace) {
     result.workspaceSelection = current.workspaceSelection;
     result.workspaceSelectionExplicit = current.workspaceSelectionExplicit;
   }

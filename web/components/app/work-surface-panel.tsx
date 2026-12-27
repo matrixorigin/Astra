@@ -17,7 +17,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ACTIVE_AGENT_SURFACE_STATUSES,
   agentInterruptionPresentation,
@@ -62,6 +62,14 @@ type AgentRunProjectionState = {
 type WorkspaceBindingLike = Partial<WorkspaceBinding> | null | undefined;
 type ExecutorBindingLike = Partial<ExecutorBinding> | null | undefined;
 
+// Match Tailwind's lg breakpoint. Only a change of layout rerenders the panel.
+function subscribeViewport(notify: () => void) {
+  window.addEventListener("resize", notify);
+  return () => window.removeEventListener("resize", notify);
+}
+
+const isDesktop = () => window.innerWidth >= 1024;
+
 export function WorkSurfacePanel({
   state,
   activeRun,
@@ -77,6 +85,8 @@ export function WorkSurfacePanel({
 }: WorkSurfacePanelProps) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const desktop = useSyncExternalStore(subscribeViewport, isDesktop, () => false);
+  const panelOpen = desktop ? !collapsed : mobileOpen;
   // No selection yet defaults to the first active agent. A null ID is an
   // explicit collapse, which survives list refreshes for this run.
   const [selection, setSelection] = useState<{
@@ -151,7 +161,7 @@ export function WorkSurfacePanel({
   const transcriptAgent = currentSelection?.transcriptOpen
     ? state.agents.find((agent) => agent.agentId === selectedAgentId)
     : undefined;
-  const showAgents = tab === "agents" && (!collapsed || mobileOpen);
+  const showAgents = panelOpen && tab === "agents";
   const projectedAgent = transcriptAgent ?? (showAgents ? selectedAgent : undefined);
 
   const selectAgent = useCallback(
@@ -162,23 +172,23 @@ export function WorkSurfacePanel({
   const openTranscript = (agentId: string) => selectAgent(agentId, true);
 
   const toggleWorkSurface = useCallback(() => {
-    if (window.innerWidth < 1024) {
+    if (!desktop) {
       setMobileOpen((value) => !value);
       return;
     }
     setCollapsed((value) => !value);
-  }, []);
+  }, [desktop]);
 
   const openWorkSurfaceTab = useCallback(
     (nextTab: WorkSurfaceTab) => {
       onTabChange(nextTab);
-      if (window.innerWidth < 1024) {
+      if (!desktop) {
         setMobileOpen(true);
         return;
       }
       setCollapsed(false);
     },
-    [onTabChange],
+    [desktop, onTabChange],
   );
 
   useEffect(() => {
@@ -243,7 +253,7 @@ export function WorkSurfacePanel({
 
   useEffect(() => {
     if (
-      tab !== "insights" ||
+      !panelOpen || tab !== "insights" ||
       insightsState.loading ||
       insightsState.payload ||
       insightsState.error
@@ -251,14 +261,14 @@ export function WorkSurfacePanel({
       return;
     }
     void loadInsights();
-  }, [insightsState, loadInsights, tab]);
+  }, [insightsState, loadInsights, panelOpen, tab]);
 
   useEffect(() => {
     if (openSignal === undefined || openSignalRef.current === openSignal) {
       return;
     }
     openSignalRef.current = openSignal;
-    if (window.innerWidth < 1024) {
+    if (!desktop) {
       setMobileOpen(true);
     } else {
       setCollapsed(false);
@@ -267,7 +277,7 @@ export function WorkSurfacePanel({
       ...current,
       [tab]: attentionCounts[tab] > 0 ? "attention" : "all",
     }));
-  }, [attentionCounts, openSignal, tab]);
+  }, [attentionCounts, desktop, openSignal, tab]);
 
   useEffect(() => {
     if (viewModes[tab] !== "attention" || attentionCounts[tab] > 0) {

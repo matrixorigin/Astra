@@ -26,7 +26,7 @@ import { useChatLifecycleActions } from "@/hooks/use-chat-lifecycle-actions";
 import {
   useStreamLifecycle,
 } from "@/hooks/use-stream-lifecycle";
-import { useWorkspaceSelection } from "@/hooks/use-workspace-selection";
+import { useChatPreferences } from "@/hooks/use-chat-preferences";
 import { useChatArchive } from "@/hooks/use-chat-archive";
 import { getChatInsights } from "@/lib/api/chats";
 import type { ChatDetail } from "@/lib/api/types";
@@ -55,7 +55,7 @@ import {
 
 // ── ChatView ─────────────────────────────────────────────────────────────────
 
-export function ChatView({ initial }: { initial: ChatDetail }) {
+export function ChatView({ initial, ownerId = "" }: { initial: ChatDetail; ownerId?: string }) {
   const [detail, setDetail] = useState(initial);
   const [moveOpen, setMoveOpen] = useState(false);
 
@@ -119,14 +119,14 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
   });
 
   // ── hooks ──────────────────────────────────────────────────────────────────
-  const ws = useWorkspaceSelection({ detail, setDetail });
+  const preferences = useChatPreferences(ownerId, detail, setDetail);
 
   const stream = useStreamLifecycle({
     detail,
     setDetail,
     isArchived,
     chatListHref,
-    workspaceSelection: ws.workspaceSelection,
+    workspaceSelection: preferences.workspaceSelection,
     canStopRun,
     canResumeRun,
     runControlBusy,
@@ -137,7 +137,7 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
     setWorkSurface,
     runAttachRetrySignal,
     setRunAttachRetrySignal,
-    refreshEdgeWorkspaces: ws.refreshEdgeWorkspaces,
+    refreshEdgeWorkspaces: preferences.refreshEdgeWorkspaces,
   });
   const hydrateWorkSurfaceForChat = stream.hydrateWorkSurfaceForChat;
   const startStream = stream.startStream;
@@ -298,7 +298,7 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
               <span>{headerRunState.label}</span>
               <span aria-hidden="true">·</span>
               <span className="truncate">
-                {detail.chat.model ?? "Default model"}
+                {preferences.model ?? "Default model"}
               </span>
             </div>
           </div>
@@ -429,24 +429,24 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
                 placeholder={composerPlaceholder}
                 initialModel={
                   detail.pendingTurn?.options.model ??
-                  detail.chat.model ??
+                  preferences.model ??
                   undefined
                 }
                 persistModelPreference={false}
-                onModelChange={stream.handleModelChange}
+                onModelChange={preferences.setModel}
                 showStop={Boolean(canStopRun && canQueueDeferredInput)}
                 stopping={stoppingRun}
                 stopDisabled={runControlBusy}
                 onStop={() => {
                   void stream.stopActiveRun();
                 }}
-                workspaceSelection={ws.workspaceSelection}
-                edgeWorkspaces={ws.edgeWorkspaces}
-                edgeWorkspacesLoading={ws.edgeWorkspacesLoading}
-                edgeWorkspacesError={ws.edgeWorkspacesError}
-                onWorkspaceSelectionChange={ws.setWorkspaceSelection}
+                workspaceSelection={preferences.workspaceSelection}
+                edgeWorkspaces={preferences.edgeWorkspaces}
+                edgeWorkspacesLoading={preferences.edgeWorkspacesLoading}
+                edgeWorkspacesError={preferences.edgeWorkspacesError}
+                onWorkspaceSelectionChange={preferences.setWorkspaceSelection}
                 onRefreshEdgeWorkspaces={() => {
-                  void ws.refreshEdgeWorkspaces();
+                  void preferences.refreshEdgeWorkspaces();
                 }}
                 projectContext={
                   detail.chat.projectId

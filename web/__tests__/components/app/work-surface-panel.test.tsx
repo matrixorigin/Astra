@@ -639,6 +639,41 @@ describe("WorkSurfacePanel", () => {
     expect(screen.queryByText("25%")).not.toBeInTheDocument();
   });
 
+  it.each([390, 1280])("stops the hidden layout's child reads after resizing from %i px", async width => {
+    const load = vi.fn().mockResolvedValue({ events: [] });
+    const resize = (size: number) => {
+      vi.stubGlobal("innerWidth", size);
+      fireEvent(window, new Event("resize"));
+    };
+    vi.useFakeTimers();
+    try {
+      resize(width);
+      render(<WorkSurfacePanel
+        state={{
+          ...createEmptyWorkSurface("session", "root"), hydrated: true,
+          agents: [{ agentId: "agent", runId: "child", description: "Review", status: "running", updatedAt: 1 }],
+        }}
+        tab="agents" defaultCollapsed={width < 1024}
+        onTabChange={vi.fn()} onRefresh={vi.fn()} onLoadAgentRun={load}
+      />);
+      if (width < 1024) fireEvent.click(screen.getByRole("button", { name: "Activity" }));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(load).toHaveBeenCalledOnce();
+
+      resize(width < 1024 ? 1024 : 1023);
+      expect(load.mock.calls[0][1].aborted).toBe(true);
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(load).toHaveBeenCalledOnce();
+
+      resize(width);
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(load).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
   it("waits for a slow agent read, backs off after failure and cancels on collapse", async () => {
     const jitter = vi.spyOn(Math, "random").mockReturnValue(0.5);
     const slow = Promise.withResolvers<never>();

@@ -572,9 +572,15 @@ describe("ChatView deferred-input unhappy paths", () => {
     expect(mockGetChat).not.toHaveBeenCalled();
   });
 
+  function modelReceipt(model: string) {
+    const detail = makeDetail(null);
+    detail.chat.model = model;
+    return detail;
+  }
+
   it("accepts an archived transcript even when a local model save finishes during the read", async () => {
     mockStreamExistingChatRun.mockImplementation(() => new Promise(() => {}));
-    mockUpdateChatModel.mockResolvedValue(makeDetail(null));
+    mockUpdateChatModel.mockResolvedValue(modelReceipt("model-b"));
     render(<ChatView initial={makeDetail()} />);
     await waitFor(() => expect(mockStreamExistingChatRun).toHaveBeenCalledOnce());
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Model B" })); });
@@ -597,7 +603,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     let rejectOlder: (reason: Error) => void = () => undefined;
     mockUpdateChatModel
       .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOlder = reject; }))
-      .mockResolvedValueOnce(makeDetail(null));
+      .mockResolvedValueOnce(modelReceipt("model-c"));
     mockStreamChatMessage.mockResolvedValue("streamed answer");
     render(<ChatView initial={makeDetail(null)} />);
 
@@ -807,8 +813,8 @@ describe("ChatView deferred-input unhappy paths", () => {
     const savedWorkspace = { kind: "server_sandbox" as const };
     const oldResponse = { ...prior, chat: { ...prior.chat, model: "model-a" }, workspaceSelection: savedWorkspace, workspaceSelectionExplicit: true };
     await act(async () => {
-      if (newestSucceeds) modelC.resolve(prior);
-      else modelB.resolve(prior);
+      if (newestSucceeds) modelC.resolve(modelReceipt("model-c"));
+      else modelB.resolve(modelReceipt("model-b"));
     });
     await act(async () => workspace.resolve(oldResponse));
     await act(async () => {
@@ -924,6 +930,56 @@ describe("ChatView deferred-input unhappy paths", () => {
     expect(JSON.parse(window.localStorage.getItem("astra.web.workspaceSelection.chat-123") ?? "null")).toEqual(sandbox);
   });
 
+  it.each(["none", "failed", "succeeded"])("sends the last confirmed pick after remount with a %s follow-up save", async outcome => {
+    const edge = { kind: "edge_workspace", edgeAgentId: "edge-A", cwd: "/fixture/A" } as const;
+    const model = deferredChatSave();
+    const clear = deferredChatSave();
+    mockUpdateChatModel.mockReturnValueOnce(model.promise);
+    mockUpdateChatWorkspaceSelection.mockReturnValueOnce(clear.promise);
+    const previous = renderRealModelChat("model-a", edge);
+    await selectRealModel("A", "B");
+    fireEvent.click(screen.getByRole("button", { name: "Choose Web" }));
+    previous.unmount();
+    renderRealModelChat("model-a", edge);
+    const saved = { ...makeDetail(null), workspaceSelectionExplicit: false };
+    const sandbox = { kind: "server_sandbox" } as const;
+    if (outcome !== "none") {
+      if (outcome === "failed") {
+        mockUpdateChatModel.mockRejectedValueOnce(new Error("model unavailable"));
+        mockUpdateChatWorkspaceSelection.mockRejectedValueOnce(new Error("save failed"));
+      } else {
+        mockUpdateChatModel.mockResolvedValueOnce(modelReceipt("model-c"));
+        mockUpdateChatWorkspaceSelection.mockResolvedValueOnce({ ...saved, workspaceSelection: sandbox, workspaceSelectionExplicit: true });
+      }
+      await selectRealModel("A", "C");
+      fireEvent.click(screen.getByRole("button", { name: "Test workspace" }));
+    }
+    await act(async () => {
+      model.resolve(modelReceipt("model-b"));
+      clear.resolve(saved);
+    });
+    await expectRealModelSend(outcome === "succeeded" ? "C" : "B", outcome === "succeeded" ? sandbox : null);
+  });
+
+  it.each(["owner", "session"])("does not apply a late save to another %s with the same chat ID", async changed => {
+    setupModelCatalog();
+    const first = deferredChatSave();
+    mockUpdateChatWorkspaceSelection.mockReturnValueOnce(first.promise);
+    const initial = modelReceipt("model-a");
+    const previous = render(<ChatView initial={initial} ownerId="original" />);
+    fireEvent.click(screen.getByRole("button", { name: "Test workspace" }));
+    previous.unmount();
+    const next = modelReceipt("model-a");
+    if (changed === "session") next.session!.backendSessionId = "other-session";
+    next.workspaceSelectionExplicit = false;
+    render(<ChatView initial={next} ownerId={changed === "owner" ? "other" : "original"} />);
+    await act(async () => first.resolve({
+      ...initial, workspaceSelection: { kind: "server_sandbox" }, workspaceSelectionExplicit: true,
+    }));
+    await screen.findByRole("button", { name: "Model A" });
+    await expectRealModelSend("A", null);
+  });
+
   it.each([false, true])("ignores an unmounted workspace save after remount (old save succeeds: %s)", async oldSucceeds => {
     const oldSave = deferredChatSave();
     const sandbox = { kind: "server_sandbox" } as const;
@@ -969,6 +1025,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockQueueChatRunInput).toHaveBeenCalledWith(
         "chat-123",
         expect.objectContaining({
+          sessionId: "chat-123", runId: "run-123",
           content: "queue this follow-up",
           options: composerPayload.options,
           pendingMessageId: expect.any(String),
@@ -2158,6 +2215,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockQueueChatRunInput).toHaveBeenCalledWith(
         "chat-123",
         expect.objectContaining({
+          sessionId: "chat-123", runId: "run-123",
           content: "queue this follow-up",
           options: composerPayload.options,
           pendingMessageId: expect.any(String),
@@ -2196,6 +2254,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockQueueChatRunInput).toHaveBeenCalledWith(
         "chat-123",
         expect.objectContaining({
+          sessionId: "chat-123", runId: "run-123",
           content: "queue this follow-up",
           options: composerPayload.options,
           pendingMessageId: expect.any(String),
@@ -2859,7 +2918,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     await user.click(screen.getByRole("button", { name: "Resume" }));
 
     await waitFor(() => {
-      expect(mockResumeChatRun).toHaveBeenCalledWith("chat-123");
+      expect(mockResumeChatRun).toHaveBeenCalledWith("chat-123", { sessionId: "chat-123", runId: "run-123" });
     });
     await waitFor(() => {
       expect(mockStreamExistingChatRun).toHaveBeenCalledWith(
@@ -3737,6 +3796,27 @@ describe("ChatView deferred-input unhappy paths", () => {
     expect(mockGetChat).toHaveBeenCalledExactlyOnceWith("chat-123");
     expect(container.querySelectorAll("[data-reasoning]")).toHaveLength(1);
     expect(mockStopChatRun).not.toHaveBeenCalled();
+  });
+
+  it.each(["same", "other run", "other session"])("reconciles a terminal snapshot during Resume (%s)", async target => {
+    const initial = makeDetail({ runId: "run-123", status: "paused", assistantMessageId: "paused" });
+    mockResumeChatRun.mockResolvedValue({ activeRun: { runId: "run-123", status: "running" } });
+    const settled = makeDetail(null);
+    if (target === "other session") settled.session!.backendSessionId = "other";
+    settled.settledRun = { runId: target === "other run" ? "other" : "run-123" };
+    settled.messages = [{ id: "answer", role: "assistant", content: "Complete result",
+      status: "complete", createdAt: "2026-06-07T00:00:00Z" }];
+    mockGetChat.mockResolvedValue(settled);
+    render(<ToastProvider><ChatView initial={initial} /></ToastProvider>);
+    await userEvent.click(screen.getByRole("button", { name: "Resume" }));
+    if (target === "same") {
+      expect(await screen.findByText("Complete result")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+    } else {
+      expect(await screen.findByText(/run changed while restoring/)).toBeVisible();
+      expect(screen.queryByText("Complete result")).toBeNull();
+    }
+    expect(mockStreamExistingChatRun).not.toHaveBeenCalled();
   });
 
   it("refreshes chat detail when a resumed run cannot reconnect to the stream", async () => {

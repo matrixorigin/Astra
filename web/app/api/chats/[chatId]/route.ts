@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { requireRuntimeUser } from '@/lib/api/auth-guard';
 import { beginChatRead, WEB_SESSION_READ_TIMEOUT_MS } from '@/lib/api/chat-read';
 import { currentUserContext } from '@/lib/auth/current-user';
-import { authRequiredResponse } from '@/lib/auth/http-error';
+import { authErrorResponse, authRequiredResponse } from '@/lib/auth/http-error';
 import { WEB_CHAT_NOT_FOUND } from '@/lib/api/errors';
 import {
   archiveChat,
@@ -42,97 +42,64 @@ export async function GET(request: NextRequest, context: { params: Promise<{ cha
 }
 
 export async function PATCH(request: NextRequest, context: { params: Promise<{ chatId: string }> }) {
-  const auth = await requireRuntimeUser();
-  if (auth.response) {
-    return auth.response;
-  }
+  // One budget from admission through persistence. A cancelled cold read must
+  // never come back later and enqueue an obsolete choice behind a newer one.
+  const deadline = AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS);
+  const signal = request.signal ? AbortSignal.any([request.signal, deadline]) : deadline;
+  const interrupted = () => NextResponse.json(
+    { error: 'The chat update was interrupted. Refresh to check the saved settings.', code: 'chat_update_interrupted' },
+    { status: deadline.aborted ? 504 : 408 },
+  );
+  const auth = await requireRuntimeUser({
+    signal, onError: error => signal.aborted ? interrupted() : authErrorResponse(error),
+  });
+  if (auth.response) return auth.response;
+
   const { chatId } = await context.params;
-  const body = (await request.json()) as {
-    projectId?: string | null;
-    archived?: boolean;
-    model?: string;
-    workspaceSelection?: WorkspaceSelection | null;
-  };
-  let detail: Awaited<ReturnType<typeof getChatHydrated>>;
+  const owner = auth.user.user_id;
+  const client = auth.client;
   try {
-    detail = getChat(auth.user.user_id, chatId) ??
-      await getChatHydrated(auth.user.user_id, chatId, auth.client);
+    const body = (await request.json()) as {
+      projectId?: string | null;
+      archived?: boolean;
+      model?: string;
+      workspaceSelection?: WorkspaceSelection | null;
+    };
+    const selection = body.workspaceSelection == null ? body.workspaceSelection
+      : normalizeWorkspaceSelection(body.workspaceSelection);
+    if (body.workspaceSelection !== undefined && selection === undefined) {
+      return NextResponse.json({ error: 'workspaceSelection must be a valid environment selection' }, { status: 400 });
+    }
+    signal.throwIfAborted();
+    let detail = getChat(owner, chatId) ?? await getChatHydrated(owner, chatId, client, signal);
+    signal.throwIfAborted();
+    if (!detail) return NextResponse.json({ error: 'chat not found' }, { status: 404 });
+    const id = detail.chat.id;
+    const key = JSON.stringify([owner, id]);
+    if (body.archived !== undefined) detail = await archiveChat(owner, id, body.archived, client, signal);
+    if (body.projectId !== undefined) detail = await moveChat(owner, id, body.projectId, client, signal);
+    const model = body.model;
+    if (model !== undefined) {
+      detail = await saveModel(key, () => updateChatModel(owner, id, model, client, signal));
+    }
+    if (selection !== undefined) {
+      detail = await saveWorkspace(key, async () => {
+        signal.throwIfAborted();
+        const live = await verifyLiveWorkspaceSelection(selection, client, signal);
+        return updateChatWorkspaceSelection(owner, id, live ?? null, client, signal);
+      });
+    }
+
+    return detail ? NextResponse.json(detail)
+      : NextResponse.json({ error: 'chat or project not found' }, { status: 404 });
   } catch (error) {
-    const message = error instanceof Error ? error.message : 'failed to load chat';
+    if (signal.aborted) return interrupted();
+    if (error instanceof RuntimeClientError && error.status) {
+      return NextResponse.json({ error: error.detail, code: error.code }, { status: error.status });
+    }
+    const message = error instanceof Error ? error.message : 'failed to update chat';
     return NextResponse.json({ error: message }, { status: 502 });
   }
-  if (!detail) {
-    return NextResponse.json({ error: 'chat not found' }, { status: 404 });
-  }
-  const selectedChatId = detail.chat.id;
-  const owner = auth.user.user_id;
-  const key = JSON.stringify([owner, selectedChatId]);
-
-  if (body.archived !== undefined) {
-    try {
-      detail = await archiveChat(auth.user.user_id, selectedChatId, body.archived, auth.client);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'failed to update archive state';
-      return NextResponse.json({ error: message }, { status: 502 });
-    }
-  }
-
-  if (Object.prototype.hasOwnProperty.call(body, 'projectId')) {
-    try {
-      detail = await moveChat(auth.user.user_id, selectedChatId, body.projectId ?? null, auth.client);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'failed to move chat';
-      return NextResponse.json({ error: message }, { status: 502 });
-    }
-  }
-
-  const model = body.model;
-  if (model !== undefined) {
-    try {
-      detail = await saveModel(key, () => updateChatModel(owner, selectedChatId, model, auth.client));
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'failed to update chat model';
-      return NextResponse.json({ error: message }, { status: 502 });
-    }
-  }
-
-  if (Object.prototype.hasOwnProperty.call(body, 'workspaceSelection')) {
-    let workspaceSelection: WorkspaceSelection | null;
-    if (body.workspaceSelection === null) {
-      workspaceSelection = null;
-    } else {
-      const normalized = normalizeWorkspaceSelection(body.workspaceSelection);
-      if (!normalized) {
-        return NextResponse.json(
-          { error: 'workspaceSelection must be a valid environment selection' },
-          { status: 400 },
-        );
-      }
-      workspaceSelection = normalized;
-    }
-    try {
-      const deadline = AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS);
-      detail = await saveWorkspace(key, async () => {
-        deadline.throwIfAborted();
-        const live = await verifyLiveWorkspaceSelection(workspaceSelection, auth.client, deadline);
-        return updateChatWorkspaceSelection(owner, selectedChatId, live ?? null, auth.client, deadline);
-      });
-    } catch (error) {
-      if (error instanceof RuntimeClientError && error.status) {
-        return NextResponse.json(
-          { error: error.detail, code: error.code },
-          { status: error.status },
-        );
-      }
-      const message = error instanceof Error ? error.message : 'failed to update chat environment';
-      return NextResponse.json({ error: message }, { status: 502 });
-    }
-  }
-
-  if (!detail) {
-    return NextResponse.json({ error: 'chat or project not found' }, { status: 404 });
-  }
-  return NextResponse.json(detail);
 }
 
 export async function DELETE(_request: NextRequest, context: { params: Promise<{ chatId: string }> }) {

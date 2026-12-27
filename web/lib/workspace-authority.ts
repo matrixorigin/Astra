@@ -1,5 +1,6 @@
 import type {
   ExecutorBinding,
+  RunStatus,
   WorkspaceBindingRequest,
 } from "@astra/sdk";
 import type { WorkspaceAuthority, WorkspaceSelection } from "@/lib/api/types";
@@ -148,6 +149,18 @@ export function messageWorkspace(requested: unknown, stored?: WorkspaceSelection
   return requested === null ? null : normalizeWorkspaceSelection(requested);
 }
 
+// Status describes the immutable run-start binding. Missing or incomplete
+// evidence cannot grant access to the host, even if the picker names an Edge.
+export function runWorkspace({ workspace, executor }: Pick<RunStatus, "workspace" | "executor">) {
+  if (workspace?.kind === "none") return null;
+  if (workspace?.authority !== "read_write" && workspace?.authority !== "read_only") return undefined;
+  if (workspace.kind === "server_sandbox") return { kind: "server_sandbox", authority: workspace.authority } as const;
+  if (workspace.kind !== "edge_workspace" || executor?.kind !== "edge_agent") return undefined;
+  return normalizeWorkspaceSelection({
+    kind: workspace.kind, authority: workspace.authority, cwd: workspace.cwd, edgeAgentId: executor.executor_id,
+  });
+}
+
 export function sameWorkspaceSelection(
   left: WorkspaceSelection | null | undefined,
   right: WorkspaceSelection | null | undefined,
@@ -165,7 +178,6 @@ export function sameWorkspaceSelection(
     right.kind === "edge_workspace" &&
     left.edgeAgentId === right.edgeAgentId &&
     left.cwd === right.cwd &&
-    (left.displayName ?? null) === (right.displayName ?? null) &&
     selectedWorkspaceAuthority(left) === selectedWorkspaceAuthority(right)
   );
 }

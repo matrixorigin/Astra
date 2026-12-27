@@ -30,7 +30,13 @@ import {
   getRuntimeClient,
   requireRuntimeClient,
 } from "@/lib/runtime-client/server";
-import { normalizeWorkspaceSelection } from "@/lib/workspace-authority";
+import {
+  messageWorkspace,
+  normalizeWorkspaceSelection,
+  runWorkspace,
+  sameWorkspaceSelection,
+  validateWorkspaceAuthority,
+} from "@/lib/workspace-authority";
 import type {
   ChatDetail,
   StopRunRequest,
@@ -43,6 +49,8 @@ import type {
   ProjectDetail,
   ProjectListResponse,
   ProjectSummary,
+  QueueRunInputRequest,
+  RunTarget,
   RecentItem,
   SearchResponse,
   SidebarData,
@@ -50,6 +58,7 @@ import type {
 } from "@/lib/api/types";
 import {
   makeActiveRunRecord,
+  sameChatRun,
   sameRunBinding,
   type ChatRunBinding,
   mergeRunStreamBinding,
@@ -142,11 +151,8 @@ function discardChatStreamProjection(chat: ChatRecord) {
   chat.streamProjection = undefined;
 }
 
-export class StaleDeferredRunError extends Error {
-  constructor(message = "No active run is available for deferred input.") {
-    super(message);
-    this.name = "StaleDeferredRunError";
-  }
+function runChanged(message: string) {
+  return new WebApiError(409, message, "run_changed");
 }
 
 type ProjectRecord = ProjectDetail["project"];
@@ -968,21 +974,32 @@ function findAssistantMessageAfter(
   return undefined;
 }
 
+// Input and Resume target the displayed root. The route has already hydrated
+// this conversation. A directory refresh here could select a different run.
+function selectedRun(chat: ChatRecord, requested: RunTarget) {
+  const binding = storedRunBinding(chat);
+  if (!binding || binding.runId !== requested.runId || binding.sessionId !== requested.sessionId) {
+    throw runChanged("The selected run changed. Review this chat before trying again.");
+  }
+  return binding;
+}
+
+export function deferredInputTooLarge(content: string) {
+  // Count code points only when the UTF-16 length is ambiguous.
+  return content.length > MAX_DEFERRED_INPUT_CHARS &&
+    (content.length > 2 * MAX_DEFERRED_INPUT_CHARS || [...content].length > MAX_DEFERRED_INPUT_CHARS);
+}
+
 export async function queueDeferredRunInput(
   ownerUserId: string,
   chatId: string,
-  payload: {
-    content: string;
-    options?: ComposerOptions;
-    pendingMessageId?: string;
-  },
+  payload: QueueRunInputRequest,
   admittedClient?: WebRuntimeClient,
+  signal?: AbortSignal,
 ) {
-  if ([...payload.content].length > MAX_DEFERRED_INPUT_CHARS) {
+  if (deferredInputTooLarge(payload.content)) {
     throw new Error("Deferred input is too large.");
   }
-  await syncBackendSessions(ownerUserId, admittedClient);
-
   // Re-read chat after every async boundary to avoid TOCTOU races.
   function findChat(): ChatRecord | undefined {
     return getStore(ownerUserId).chats.find((item) => item.id === chatId);
@@ -992,9 +1009,7 @@ export async function queueDeferredRunInput(
   if (!chat) {
     return null;
   }
-  if (!chat.activeRun?.runId) {
-    throw new StaleDeferredRunError();
-  }
+  const target = selectedRun(chat, payload);
 
   const userMessageId =
     typeof payload.pendingMessageId === "string" &&
@@ -1010,7 +1025,7 @@ export async function queueDeferredRunInput(
   const previous = existingResponse(chat);
   if (previous) return previous;
 
-  const activeRunId = chat.activeRun.runId;
+  const activeRunId = target.runId;
   const client = admittedClient ?? await requireRuntimeClient({
     auth: "required",
     operation: `submit deferred run input for ${activeRunId}`,
@@ -1018,31 +1033,33 @@ export async function queueDeferredRunInput(
 
   // Verify chat hasn't changed after obtaining the client.
   chat = findChat();
-  if (!chat?.activeRun || chat.activeRun.runId !== activeRunId) {
-    throw new StaleDeferredRunError(
-      "The run changed before input could be submitted.",
-    );
+  if (!chat?.activeRun || !sameChatRun(storedRunBinding(chat), target)) {
+    throw runChanged("The run changed before input could be submitted.");
   }
 
   let runStatus: RunStatus;
   try {
-    runStatus = await client.sdk.getRunStatus(activeRunId);
+    runStatus = await client.sdk.getRunStatus(activeRunId, signal);
   } catch (error) {
+    signal?.throwIfAborted();
     if (
       error instanceof RuntimeClientError &&
       error.status &&
       [404, 409, 410].includes(error.status)
     ) {
-      chat.activeRun = undefined;
-      throw new StaleDeferredRunError("The previous run is no longer active.");
+      const current = findChat();
+      if (current && sameChatRun(storedRunBinding(current), target)) current.activeRun = undefined;
+      throw runChanged("The previous run is no longer active.");
     }
     throw error;
   }
 
-  // Verify chat hasn't changed after getRunStatus.
+  // Honour cancellation up to dispatch. Once submitted, the receipt still
+  // belongs to this run even if the browser has disconnected.
+  signal?.throwIfAborted();
   chat = findChat();
-  if (!chat?.activeRun || chat.activeRun.runId !== activeRunId) {
-    throw new StaleDeferredRunError("The run changed during status check.");
+  if (!chat?.activeRun || !sameChatRun(storedRunBinding(chat), target)) {
+    throw runChanged("The run changed during status check.");
   }
 
   if (
@@ -1050,8 +1067,23 @@ export async function queueDeferredRunInput(
     !runBlocksChatTurn(runStatus.status)
   ) {
     chat.activeRun = undefined;
-    throw new StaleDeferredRunError("The previous run is no longer active.");
+    throw runChanged("The previous run is no longer active.");
   }
+  const bound = runWorkspace(runStatus);
+  if (payload.workspace !== undefined) {
+    const requested = messageWorkspace(payload.workspace);
+    if (requested === undefined) {
+      throw new WebApiError(400, "workspace must be a valid file environment selection", "invalid_workspace_selection");
+    }
+    if (bound === undefined || !sameWorkspaceSelection(requested, bound)) {
+      throw new WebApiError(409,
+        "An active run's workspace cannot be changed with deferred input. Stop the run, select the workspace, and start again.",
+        "workspace_active_run_immutable");
+    }
+  }
+  const error = validateWorkspaceAuthority(payload.content, bound);
+  if (error) throw new WebApiError(error.status, error.error, error.code);
+
   const nextEventIndex = normalizeNextEventIndex(runStatus.eventsCount);
   if (nextEventIndex === null) throw new Error("The run did not supply a valid continuation cursor.");
   const accepted = existingResponse(chat);
@@ -1097,7 +1129,7 @@ export async function queueDeferredRunInput(
         if (current && sameRunBinding(storedRunBinding(current), submittedBinding)) {
           current.activeRun = undefined;
         }
-        throw new StaleDeferredRunError("The previous run is no longer active.");
+        throw runChanged("The previous run is no longer active.");
       }
       throw error;
     }
@@ -1105,9 +1137,8 @@ export async function queueDeferredRunInput(
 
   // Final verification after submitRunInput.
   chat = findChat();
-  if (!chat?.activeRun || chat.activeRun.runId !== activeRunId ||
-    backendSessionIdForChat(chat) !== runStatus.sessionId) {
-    throw new StaleDeferredRunError("The run changed after input submission.");
+  if (!chat?.activeRun || !sameChatRun(storedRunBinding(chat), target)) {
+    throw runChanged("The run changed after input submission.");
   }
 
   const concurrent = existingResponse(chat);
@@ -1253,28 +1284,27 @@ export async function stopActiveRun(
     ...(contextNotSaved !== undefined ? { contextNotSaved } : {}) } : null;
 }
 
-export async function resumeActiveRun(ownerUserId: string, chatId: string, admittedClient?: WebRuntimeClient) {
-  await syncBackendSessions(ownerUserId, admittedClient);
+export async function resumeActiveRun(
+  ownerUserId: string,
+  chatId: string,
+  requested: RunTarget,
+  admittedClient?: WebRuntimeClient,
+) {
   const store = getStore(ownerUserId);
   const chat = store.chats.find((item) => item.id === chatId);
   if (!chat) {
     return null;
   }
-  if (!chat.activeRun?.runId) {
-    throw new Error("No paused run is available to resume.");
-  }
-  if (chat.activeRun.status.trim().toLowerCase() !== "paused") {
-    throw new Error("Only paused runs can be resumed.");
+  const binding = selectedRun(chat, requested);
+  if (chat.activeRun?.status.trim().toLowerCase() !== "paused") {
+    throw new WebApiError(409, "Only paused runs can be resumed.");
   }
 
-  const runId = chat.activeRun.runId;
-  const sessionId = backendSessionIdForChat(chat);
-  const assistantMessageId = chat.activeRun.assistantMessageId;
-  const binding = storedRunBinding(chat)!;
+  const { runId, sessionId, assistantMessageId } = binding;
   const currentChat = () => {
     const current = getStore(ownerUserId).chats.find(item => item.id === chatId);
     if (!current || !sameRunBinding(storedRunBinding(current), binding)) {
-      throw new Error("The run changed while resume was in progress.");
+      throw runChanged("The run changed while resume was in progress.");
     }
     return current;
   };
@@ -1427,6 +1457,7 @@ async function saveChatPreference(
   const store = getStore(ownerUserId);
   const chat = store.chats.find(item => item.id === chatId);
   if (!chat) return null;
+  signal?.throwIfAborted();
   const creating = store.pendingSessionCreations?.get(chatId);
   const sessionId = creating ? await observeSessionCreation(creating, signal) : chat.backendSessionId;
   if (sessionId) {
@@ -1442,13 +1473,14 @@ export async function updateChatModel(
   chatId: string,
   model: string,
   client?: WebRuntimeClient,
+  signal = AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS),
 ) {
   const normalized = model.trim();
   if (!normalized) return null;
   return saveChatPreference(ownerUserId, chatId, {
     metadata: { current_model: normalized },
     fields: { model: normalized },
-  }, client, AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS));
+  }, client, signal);
 }
 
 export async function updateChatWorkspaceSelection(
@@ -1471,12 +1503,13 @@ export async function moveChat(
   chatId: string,
   projectId: string | null,
   client?: WebRuntimeClient,
+  signal?: AbortSignal,
 ) {
   if (projectId !== null && !getStore(ownerUserId).projects.some(project => project.id === projectId)) return null;
   return saveChatPreference(ownerUserId, chatId, {
     metadata: { project_id: projectId },
     fields: { projectId, lastMessageAt: nowIso() },
-  }, client);
+  }, client, signal);
 }
 
 export async function archiveChat(
@@ -1484,13 +1517,14 @@ export async function archiveChat(
   chatId: string,
   archived: boolean,
   client?: WebRuntimeClient,
+  signal?: AbortSignal,
 ) {
   const chat = getStore(ownerUserId).chats.find((item) => item.id === chatId);
   if (!chat) {
     return null;
   }
   const binding = { id: chat.id, backendSessionId: chat.backendSessionId };
-  await updateBackendSessionArchive(chat, archived, client);
+  await updateBackendSessionArchive(chat, archived, client, signal);
   if (!commitChatMetadata(ownerUserId, binding, { archivedAt: archived ? nowIso() : null })) return null;
   return getChat(ownerUserId, chatId);
 }
@@ -2282,6 +2316,7 @@ async function updateBackendSessionArchive(
   chat: ChatRecord,
   archived: boolean,
   admittedClient?: WebRuntimeClient,
+  signal?: AbortSignal,
 ): Promise<void> {
   const sessionId = backendSessionIdForChat(chat);
   const client = admittedClient ?? await requireRuntimeClient({
@@ -2289,9 +2324,8 @@ async function updateBackendSessionArchive(
     operation: `update persisted session ${sessionId} archive state`,
   });
   try {
-    await client.sdk.updateRuntimeSession(sessionId, {
-      status: archived ? "archived" : "active",
-    });
+    signal?.throwIfAborted();
+    await client.sdk.updateRuntimeSession(sessionId, { status: archived ? "archived" : "active" }, { signal });
   } catch (error) {
     throw runtimeOperationError(
       `Cannot update persisted session ${sessionId}`,
@@ -2311,6 +2345,7 @@ async function patchSessionMetadata(
     operation: `update persisted session ${sessionId} metadata`,
   });
   try {
+    signal?.throwIfAborted();
     await client.sdk.updateRuntimeSession(sessionId, { metadata_patch: patch }, { signal });
   } catch (error) {
     throw runtimeOperationError(`Cannot update persisted session ${sessionId} metadata`, error);
