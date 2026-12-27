@@ -40,6 +40,12 @@ The repository validator covers local documentation links, JSON and shell
 syntax, pinned GitHub Actions, mirrored agent instructions, accidental tracked
 artifacts, executable script modes, and monitoring metric references.
 
+The live Harness workflow retries model setup once after three seconds for
+structured network, timeout, rate limit or upstream probe errors. A second
+failure stops setup. Credentials, quota, rejected requests and malformed
+responses require investigation before another attempt. No case runs until
+setup succeeds.
+
 Rust CI uses the pinned toolchain's default linker. On x86-64 Linux, Rust uses
 its bundled LLD; no separate linker installation or Ubuntu package-index refresh
 is needed.

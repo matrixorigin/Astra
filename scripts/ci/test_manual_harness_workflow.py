@@ -203,19 +203,24 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
 
     def test_seed_retry_only_for_structured_transient_probe_errors(self):
         from harness_seed_failure import classify, RETRYABLE
-        for code, status in (("model_probe_timeout", "504 Gateway Timeout"),
-                             ("model_probe_network", "502 Bad Gateway"),
-                             ("model_probe_rate_limited", "429 Too Many Requests"),
-                             ("model_probe_credentials_or_access", "400 Bad Request"),
-                             ("model_probe_quota_exhausted", "400 Bad Request"),
-                             ("model_probe_configuration", "400 Bad Request")):
+        for code, status, retry in (
+            ("model_probe_timeout", "504 Gateway Timeout", True),
+            ("model_probe_network", "502 Bad Gateway", True),
+            ("model_probe_upstream", "502 Bad Gateway", True),
+            ("model_probe_rate_limited", "429 Too Many Requests", True),
+            ("model_probe_response", "502 Bad Gateway", False),
+            ("model_probe_credentials_or_access", "400 Bad Request", False),
+            ("model_probe_quota_exhausted", "400 Bad Request", False),
+            ("model_probe_request_rejected", "400 Bad Request", False),
+            ("model_probe_configuration", "400 Bad Request", False),
+        ):
             body = json.dumps({"error_code": code, "detail": "secret"})
             for line in (
                 f'  model check failed for kimi-k3.1-pro: HTTP {status}: ' + body,
                 f'  could not set up or confirm model kimi-k3.1-pro: request failed ({status[:3]}): ' + body,
             ):
                 self.assertEqual(classify(line, "kimi-k3.1-pro"), code)
-            self.assertEqual(code in RETRYABLE, code in ("model_probe_timeout", "model_probe_network", "model_probe_rate_limited"))
+            self.assertEqual(code in RETRYABLE, retry)
         self.assertEqual(classify('secret model_probe_timeout', 'kimi-k3.1-pro'), 'unknown')
         self.assertEqual(classify('  model check failed for other: HTTP 504 Gateway Timeout: {"error_code":"model_probe_timeout"}', 'kimi-k3.1-pro'), 'unknown')
         self.assertEqual(classify('  could not set up or confirm model kimi-k3.1-pro: request failed (504): {"error_code":[]}', 'kimi-k3.1-pro'), 'unknown')
@@ -224,13 +229,16 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
         section = WORKFLOW.read_text().split("- name: Register model through the normal admin flow\n", 1)[1]
         block = section.split("run: |\n", 1)[1].split("\n      - ", 1)[0]
         script = "\n".join(line[10:] for line in block.splitlines())
-        errors = (
-            ('  could not set up or confirm model kimi-k3.1-pro: request failed (504): {"error_code":"model_probe_timeout","detail":"secret-sentinel"}', True),
-            ('  model check failed for kimi-k3.1-pro: HTTP 504 Gateway Timeout: {"error_code":"model_probe_timeout","detail":"secret-sentinel"}', True),
-            ('  model check failed for kimi-k3.1-pro: HTTP 400 Bad Request: {"error_code":"model_probe_quota_exhausted","detail":"secret-sentinel"}', False),
-        )
-        for error, retry in errors:
-            with self.subTest(error=error), tempfile.TemporaryDirectory() as tmp:
+        script = 'sleep() { echo "$1" >> "$RUNNER_TEMP/delays"; }\n' + script
+        for failure, status, failures, attempts in (
+            ("model_probe_upstream", 502, 1, 2),
+            ("model_probe_upstream", 502, 2, 2),
+            ("model_probe_timeout", 504, 1, 2),
+            ("model_probe_quota_exhausted", 400, 1, 1),
+        ):
+            with self.subTest(failure=failure, failures=failures), tempfile.TemporaryDirectory() as tmp:
+                error = f'  could not set up or confirm model kimi-k3.1-pro: request failed ({status}): ' + json.dumps(
+                    {"error_code": failure, "detail": "secret-sentinel"})
                 root = Path(tmp)
                 private = root / "harness"
                 private.mkdir()
@@ -242,8 +250,9 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                 cli.parent.mkdir(parents=True)
                 cli.write_text(
                     '#!/bin/bash\n'
-                    'if [ "$2" = model ] && [ ! -e "$RUNNER_TEMP/attempted" ]; then\n'
-                    '    touch "$RUNNER_TEMP/attempted"\n'
+                    '[ "$2" = model ] || exit 0\n'
+                    'echo attempt >> "$RUNNER_TEMP/attempts"\n'
+                    'if (( $(wc -l < "$RUNNER_TEMP/attempts") <= FAILURES )); then\n'
                     '    echo "$PROBE_FAILURE" >&2\n'
                     '    exit 3\n'
                     'fi\n'
@@ -251,13 +260,16 @@ class ManualHarnessWorkflowTests(unittest.TestCase):
                 cli.chmod(0o700)
                 result = subprocess.run(["bash", "-euo", "pipefail", "-c", script], cwd=root,
                     env={**os.environ, "RUNNER_TEMP": str(root), "HARNESS_MODEL": "kimi-k3.1-pro",
-                         "GITHUB_OUTPUT": str(root / "outputs"), "PROBE_FAILURE": error},
+                         "GITHUB_OUTPUT": str(root / "outputs"), "PROBE_FAILURE": error, "FAILURES": str(failures)},
                     capture_output=True, text=True, timeout=10)
-                self.assertEqual(result.returncode, 0 if retry else 3, result.stderr)
-                self.assertEqual("retrying once" in result.stdout, retry)
-                if not retry:
+                self.assertEqual((root / "attempts").read_text().splitlines(), ["attempt"] * attempts)
+                delays = root / "delays"
+                self.assertEqual(delays.read_text().splitlines() if delays.exists() else [], ["3"] * (attempts - 1))
+                self.assertEqual(result.returncode, 3 if failures >= attempts else 0, result.stderr)
+                if result.returncode:
+                    self.assertIn(f"error_code={failure}", (root / "outputs").read_text())
+                if failure == "model_probe_quota_exhausted":
                     self.assertIn("balance and billing limits", result.stdout)
-                    self.assertIn("error_code=model_probe_quota_exhausted", (root / "outputs").read_text())
                 self.assertNotIn("secret-sentinel", result.stdout + result.stderr)
                 self.assertFalse((private / "models.yaml").exists())
 

@@ -6,18 +6,19 @@ import re
 import sys
 
 
-CODES = {
+RETRYABLE = {
     "model_probe_timeout",
     "model_probe_network",
     "model_probe_rate_limited",
+    "model_probe_upstream",
+}
+CODES = RETRYABLE | {
     "model_probe_credentials_or_access",
     "model_probe_quota_exhausted",
     "model_probe_request_rejected",
     "model_probe_configuration",
     "model_probe_response",
-    "model_probe_upstream",
 }
-RETRYABLE = {"model_probe_timeout", "model_probe_network", "model_probe_rate_limited"}
 
 
 def classify(text, model):
