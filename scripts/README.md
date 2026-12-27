@@ -364,6 +364,9 @@ Operational helpers for health checks, backup/restore, and deployment.
 
 Backup, restore and health checks use the configured MatrixOne TCP host
 and port. Explicit connection settings override defaults from `.env`.
+An empty host, port, user or password stops the command before connection.
+Unset host, port and user default to `localhost`, `6001` and `root` when
+absent from `.env`. A password is required.
 Backup and restore match the runtime database name by prepending
 `ASTRA_DATABASE_PREFIX` to `ASTRA_DATABASE`. Only an unset base defaults to
 `astra_runtime`. Explicit empty values override `.env`, so an empty base

@@ -155,6 +155,27 @@ class BackupTest(unittest.TestCase):
                     self.assertIn("database name", result.stderr)
                     self.assertFalse((self.root / "invoked").exists())
 
+    def test_empty_connection_settings_cannot_redirect_a_restore_to_dotenv(self):
+        settings = {
+            "MATRIXONE_HOST": "database.example",
+            "MATRIXONE_PORT": "17500",
+            "MATRIXONE_USER": "fixture",
+            "MATRIXONE_PASSWORD": "fixture",
+        }
+        (self.root / ".env").write_text("".join(f"{key}={value}\n" for key, value in settings.items()))
+        self.stub("mysql", "touch invoked")
+        dump = self.root / "fixture.sql"
+        dump.write_text("SELECT 1;\n")
+        for name in settings:
+            with self.subTest(name=name):
+                result = subprocess.run(
+                    [OPS / "restore.sh", dump], cwd=self.root, env={**self.env, name: ""},
+                    input="yes\n", text=True, capture_output=True, timeout=10,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(name, result.stderr)
+                self.assertFalse((self.root / "invoked").exists())
+
     def test_host_clients_use_the_configured_tcp_port_on_localhost(self):
         self.stub("curl", "exit 0")
         self.stub("docker", 'echo invoked >> docker.log; echo unrelated')

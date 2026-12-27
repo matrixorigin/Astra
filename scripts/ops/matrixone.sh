@@ -1,27 +1,30 @@
 # Shared target selection for host-side backup, restore and health checks.
 
 load_matrixone_config() {
-    # Explicit invocation settings take precedence over local development defaults.
-    local host="${MATRIXONE_HOST:-}" port="${MATRIXONE_PORT:-}" user="${MATRIXONE_USER:-}"
-    local password="${MATRIXONE_PASSWORD:-}" database prefix
-    # The runtime defaults only unset names. An empty component is intentional.
+    # Only unset inputs inherit .env or defaults. Preserve empty overrides so
+    # validation sees them before a client can connect to a different target.
+    local host port user password database prefix
+    if [[ ${MATRIXONE_HOST+x} ]]; then host="$MATRIXONE_HOST"; fi
+    if [[ ${MATRIXONE_PORT+x} ]]; then port="$MATRIXONE_PORT"; fi
+    if [[ ${MATRIXONE_USER+x} ]]; then user="$MATRIXONE_USER"; fi
+    if [[ ${MATRIXONE_PASSWORD+x} ]]; then password="$MATRIXONE_PASSWORD"; fi
     if [[ ${ASTRA_DATABASE+x} ]]; then database="$ASTRA_DATABASE"; fi
     if [[ ${ASTRA_DATABASE_PREFIX+x} ]]; then prefix="$ASTRA_DATABASE_PREFIX"; fi
     if [[ -f .env ]]; then
         source ./.env
     fi
-    DB_HOST="${host:-${MATRIXONE_HOST:-localhost}}"
-    DB_PORT="${port:-${MATRIXONE_PORT:-6001}}"
-    DB_USER="${user:-${MATRIXONE_USER:-root}}"
-    DB_PASSWORD="${password:-${MATRIXONE_PASSWORD:-}}"
+    DB_HOST="${host-${MATRIXONE_HOST-localhost}}"
+    DB_PORT="${port-${MATRIXONE_PORT-6001}}"
+    DB_USER="${user-${MATRIXONE_USER-root}}"
+    DB_PASSWORD="${password-${MATRIXONE_PASSWORD-}}"
     DB_NAME="${prefix-${ASTRA_DATABASE_PREFIX-}}${database-${ASTRA_DATABASE-astra_runtime}}"
     local LC_ALL=C
     if (( ${#DB_NAME} < 1 || ${#DB_NAME} > 64 )); then
         echo "Error: the effective MatrixOne database name must be 1 to 64 bytes." >&2
         return 1
     fi
-    if [[ -z "$DB_PASSWORD" ]]; then
-        echo "Error: MATRIXONE_PASSWORD is required." >&2
+    if [[ -z "$DB_HOST" || -z "$DB_USER" || -z "$DB_PASSWORD" ]]; then
+        echo "Error: MATRIXONE_HOST, MATRIXONE_USER and MATRIXONE_PASSWORD must be nonempty." >&2
         return 1
     fi
     if [[ ! "$DB_PORT" =~ ^[1-9][0-9]{0,4}$ ]] || (( DB_PORT > 65535 )); then
