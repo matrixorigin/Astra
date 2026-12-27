@@ -29,7 +29,6 @@ import {
   resolveModelOfferingSelection,
   requireSelectedOfferingId,
   setChatActiveRun as setStoredActiveRun,
-  updateChatWorkspaceSelection,
   updateStreamingAssistantMessage as updateStoredAssistant,
 } from "@/lib/api/web-store";
 import { fetchSessionArtifacts } from "@/lib/api/stream-artifacts";
@@ -51,9 +50,8 @@ import type {
   SettledChatRun,
 } from "@/lib/api/types";
 import {
-  normalizeWorkspaceSelection,
+  messageWorkspace,
   resolveWorkspaceBindings,
-  sameWorkspaceSelection,
   validateWorkspaceAuthority,
 } from "@/lib/workspace-authority";
 import { verifyLiveWorkspaceSelection } from "@/lib/workspace-selection-server";
@@ -84,7 +82,6 @@ async function readSendMessageRequest(
     content: chat.pendingTurn.content,
     options: chat.pendingTurn.options,
     pendingMessageId: chat.pendingTurn.messageId,
-    ...(chat.workspaceSelection ? { workspace: chat.workspaceSelection } : {}),
   };
 }
 
@@ -667,17 +664,8 @@ export async function POST(
     body.options?.webSearch,
   );
   const runtime = auth.client;
-  const hasRequestedWorkspace = Object.prototype.hasOwnProperty.call(
-    body,
-    "workspace",
-  );
-  const storedWorkspaceSelection = normalizeWorkspaceSelection(
-    chat.workspaceSelection,
-  );
-  const requestedWorkspaceSelection = normalizeWorkspaceSelection(
-    body.workspace,
-  );
-  if (hasRequestedWorkspace && !requestedWorkspaceSelection) {
+  const workspaceSelection = messageWorkspace(body.workspace, chat.workspaceSelection);
+  if (workspaceSelection === undefined) {
     return NextResponse.json(
       {
         error: "workspace must be a valid file environment selection",
@@ -686,8 +674,6 @@ export async function POST(
       { status: 400 },
     );
   }
-  const workspaceSelection =
-    requestedWorkspaceSelection ?? storedWorkspaceSelection;
   const workspaceAuthorityError = validateWorkspaceAuthority(
     body.content,
     workspaceSelection,
@@ -707,10 +693,7 @@ export async function POST(
 
   let started;
   try {
-    started = beginStreamingMessage(ownerUserId, chatId, {
-      ...body,
-      workspaceSelection: workspaceSelection ?? undefined,
-    });
+    started = beginStreamingMessage(ownerUserId, chatId, body);
   } catch (error) {
     if (!(error instanceof ChatStreamProjectionError)) throw error;
     return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
@@ -727,26 +710,9 @@ export async function POST(
         runtime,
         signal,
       );
-      if (
-        liveWorkspaceSelection &&
-        !sameWorkspaceSelection(liveWorkspaceSelection, storedWorkspaceSelection)
-      ) {
-        const updated = await updateChatWorkspaceSelection(
-          ownerUserId,
-          chatId,
-          liveWorkspaceSelection,
-          auth.client,
-          signal,
-        );
-        if (!updated) {
-          throw new Error("chat not found");
-        }
-      }
-      const effectiveWorkspaceSelection =
-        liveWorkspaceSelection ?? null;
-      const workspaceBindings = resolveWorkspaceBindings(
-        effectiveWorkspaceSelection,
-      );
+      // This turn owns a binding, not the chat preference. A slow verification
+      // must never overwrite a subsequent picker change.
+      const workspaceBindings = resolveWorkspaceBindings(liveWorkspaceSelection ?? null);
       const requestedModel = requireSelectedOfferingId(
         body.options?.model ?? chat.chat.model,
       );

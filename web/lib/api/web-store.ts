@@ -30,10 +30,7 @@ import {
   getRuntimeClient,
   requireRuntimeClient,
 } from "@/lib/runtime-client/server";
-import {
-  normalizeWorkspaceSelection,
-  sameWorkspaceSelection,
-} from "@/lib/workspace-authority";
+import { normalizeWorkspaceSelection } from "@/lib/workspace-authority";
 import type {
   ChatDetail,
   StopRunRequest,
@@ -465,25 +462,6 @@ function hasContinuingStream(chat: ChatRecord): boolean {
     state.runLifecycle !== "paused" && !state.terminalStatus;
 }
 
-function workspaceSelectionMetadata(selection: WorkspaceSelection) {
-  if (selection.kind === "server_sandbox") {
-    return { kind: "server_sandbox" };
-  }
-  return {
-    kind: "edge_workspace",
-    edgeAgentId: selection.edgeAgentId,
-    displayName: selection.displayName ?? null,
-    cwd: selection.cwd,
-  };
-}
-
-function hasWorkspaceSelectionMetadata(session: RuntimeSessionResponse) {
-  return Object.prototype.hasOwnProperty.call(
-    session.metadata ?? {},
-    WORKSPACE_SELECTION_METADATA_KEY,
-  );
-}
-
 function seedStore(): Store {
   const now = nowIso();
   const projectId = "project-web-agent";
@@ -860,7 +838,6 @@ export function beginStreamingMessage(
     content: string;
     options?: ComposerOptions;
     pendingMessageId?: string;
-    workspaceSelection?: WorkspaceSelection;
   },
 ) {
   const store = getStore(ownerUserId);
@@ -910,8 +887,7 @@ export function beginStreamingMessage(
   chat.lastMessagePreview = payload.content;
   commitChatMetadata(ownerUserId, chat, {
     title: chat.title ?? titleFromMessage(payload.content),
-    ...(payload.options?.model ? { model: payload.options.model } : {}),
-    ...(payload.workspaceSelection ? { workspaceSelection: payload.workspaceSelection } : {}),
+    model: chat.model ?? payload.options?.model ?? null,
   });
   if (chat.projectId) {
     touchProjectInStore(store, chat.projectId);
@@ -1436,6 +1412,31 @@ function commitChatMetadata(
   return true;
 }
 
+// An in-flight Session insert already captured the old preferences. Wait
+// for its binding before patching. An unsent chat carries edits on creation.
+async function saveChatPreference(
+  ownerUserId: string,
+  chatId: string,
+  edit: {
+    metadata: Record<string, unknown>;
+    fields: Pick<ChatRecord, "workspaceSelection"> | { projectId: string | null; lastMessageAt: string } | { model: string };
+  },
+  client?: WebRuntimeClient,
+  signal?: AbortSignal,
+) {
+  const store = getStore(ownerUserId);
+  const chat = store.chats.find(item => item.id === chatId);
+  if (!chat) return null;
+  const creating = store.pendingSessionCreations?.get(chatId);
+  const sessionId = creating ? await observeSessionCreation(creating, signal) : chat.backendSessionId;
+  if (sessionId) {
+    if (creating && !store.chats.some(item => item.id === chatId && item.backendSessionId === sessionId)) return null;
+    await patchSessionMetadata(sessionId, edit.metadata, client, signal);
+  }
+  const binding = { id: chatId, backendSessionId: sessionId };
+  return commitChatMetadata(ownerUserId, binding, edit.fields) ? getChat(ownerUserId, chatId) : null;
+}
+
 export async function updateChatModel(
   ownerUserId: string,
   chatId: string,
@@ -1443,18 +1444,11 @@ export async function updateChatModel(
   client?: WebRuntimeClient,
 ) {
   const normalized = model.trim();
-  if (!normalized) {
-    return null;
-  }
-  const store = getStore(ownerUserId);
-  const chat = store.chats.find((item) => item.id === chatId);
-  if (!chat) {
-    return null;
-  }
-  const binding = { id: chat.id, backendSessionId: chat.backendSessionId };
-  await patchSessionMetadata(backendSessionIdForChat(chat), { current_model: normalized }, client);
-  if (!commitChatMetadata(ownerUserId, binding, { model: normalized })) return null;
-  return getChat(ownerUserId, chatId);
+  if (!normalized) return null;
+  return saveChatPreference(ownerUserId, chatId, {
+    metadata: { current_model: normalized },
+    fields: { model: normalized },
+  }, client, AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS));
 }
 
 export async function updateChatWorkspaceSelection(
@@ -1464,28 +1458,12 @@ export async function updateChatWorkspaceSelection(
   client?: WebRuntimeClient,
   signal?: AbortSignal,
 ) {
-  const normalized: WorkspaceSelection | null =
-    selection === null
-      ? null
-      : (normalizeWorkspaceSelection(selection) ?? null);
-  if (selection !== null && normalized === null) return null;
-  const store = getStore(ownerUserId);
-  const chat = store.chats.find((item) => item.id === chatId);
-  if (!chat) {
-    return null;
-  }
-
-  if (sameWorkspaceSelection(chat.workspaceSelection, normalized)) {
-    return getChat(ownerUserId, chatId);
-  }
-  const binding = { id: chat.id, backendSessionId: chat.backendSessionId };
-  if (chat.backendSessionId) {
-    await patchSessionMetadata(chat.backendSessionId, {
-      [WORKSPACE_SELECTION_METADATA_KEY]: normalized ? workspaceSelectionMetadata(normalized) : null,
-    }, client, signal);
-  }
-  if (!commitChatMetadata(ownerUserId, binding, { workspaceSelection: normalized ?? undefined })) return null;
-  return getChat(ownerUserId, chatId);
+  const workspace = selection === null ? null : normalizeWorkspaceSelection(selection);
+  if (workspace === undefined) return null;
+  return saveChatPreference(ownerUserId, chatId, {
+    metadata: { [WORKSPACE_SELECTION_METADATA_KEY]: workspace },
+    fields: { workspaceSelection: workspace ?? undefined },
+  }, client, signal);
 }
 
 export async function moveChat(
@@ -1494,22 +1472,11 @@ export async function moveChat(
   projectId: string | null,
   client?: WebRuntimeClient,
 ) {
-  const store = getStore(ownerUserId);
-  if (projectId !== null && !store.projects.some(project => project.id === projectId)) return null;
-  const chat = store.chats.find(item => item.id === chatId);
-  if (!chat) return null;
-
-  // An in-flight creation already captured the previous project. Wait for its
-  // binding before patching. An unsent chat will carry the move on creation.
-  const creating = store.pendingSessionCreations?.get(chatId);
-  const sessionId = creating ? await creating : chat.backendSessionId;
-  if (sessionId) {
-    if (creating && !store.chats.some(item => item.id === chatId && item.backendSessionId === sessionId)) return null;
-    await patchSessionMetadata(sessionId, { project_id: projectId }, client);
-  }
-  const binding = { id: chatId, backendSessionId: sessionId };
-  if (!commitChatMetadata(ownerUserId, binding, { projectId, lastMessageAt: nowIso() })) return null;
-  return getChat(ownerUserId, chatId);
+  if (projectId !== null && !getStore(ownerUserId).projects.some(project => project.id === projectId)) return null;
+  return saveChatPreference(ownerUserId, chatId, {
+    metadata: { project_id: projectId },
+    fields: { projectId, lastMessageAt: nowIso() },
+  }, client);
 }
 
 export async function archiveChat(
@@ -1690,11 +1657,13 @@ export async function ensureChatBackendSession(
   let creation = pending.get(chatId);
   if (!creation) {
     const binding = { id: chat.id, backendSessionId: chat.backendSessionId };
+    const initialModel = requireSelectedOfferingId(params.model ?? chat.model);
     creation = createBackendSession({
       chatId: chat.id,
       title: chat.title,
       projectId: chat.projectId,
-      model: requireSelectedOfferingId(params.model ?? chat.model),
+      initialModel,
+      currentModel: chat.model ?? initialModel,
       workspaceSelection: chat.workspaceSelection,
       runtime: params.runtime,
     }).then(({ sessionId }) => {
@@ -1706,6 +1675,10 @@ export async function ensureChatBackendSession(
     }).finally(() => pending.delete(chatId));
     pending.set(chatId, creation);
   }
+  return observeSessionCreation(creation, signal);
+}
+
+async function observeSessionCreation(creation: Promise<string>, signal?: AbortSignal) {
   if (!signal) return creation;
 
   let detach!: () => void;
@@ -1810,11 +1783,9 @@ function chatRecordFromBackendSession(
     null;
   const title = session.title ?? existing?.title ?? null;
   const archivedAt = session.status === "archived" ? updatedAt : null;
-  const workspaceSelection = hasWorkspaceSelectionMetadata(session)
-    ? normalizeWorkspaceSelection(
-        session.metadata?.[WORKSPACE_SELECTION_METADATA_KEY],
-      )
-    : existing?.workspaceSelection;
+  // A null metadata patch removes the key. Its absence on a fresh Session
+  // snapshot must clear an older Edge choice, including on a warm Web node.
+  const workspaceSelection = normalizeWorkspaceSelection(session.metadata?.[WORKSPACE_SELECTION_METADATA_KEY]);
 
   if (existing?.streamProjection?.sessionId && existing.streamProjection.sessionId !== session.session_id) {
     discardChatStreamProjection(existing);
@@ -2254,7 +2225,8 @@ async function createBackendSession(params: {
   chatId: string;
   title: string | null;
   projectId: string | null;
-  model: string;
+  initialModel: string;
+  currentModel: string;
   workspaceSelection?: WorkspaceSelection;
   runtime?: WebRuntimeClient;
 }): Promise<{ sessionId: string }> {
@@ -2273,15 +2245,9 @@ async function createBackendSession(params: {
         source: WEB_CHAT_SOURCE,
         web_chat_id: params.chatId,
         project_id: params.projectId,
-        initial_model: params.model,
-        current_model: params.model,
-        ...(params.workspaceSelection
-          ? {
-              [WORKSPACE_SELECTION_METADATA_KEY]: workspaceSelectionMetadata(
-                params.workspaceSelection,
-              ),
-            }
-          : {}),
+        initial_model: params.initialModel,
+        current_model: params.currentModel,
+        ...(params.workspaceSelection ? { [WORKSPACE_SELECTION_METADATA_KEY]: params.workspaceSelection } : {}),
       },
     });
   } catch (error) {

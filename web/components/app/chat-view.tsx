@@ -127,7 +127,6 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
     isArchived,
     chatListHref,
     workspaceSelection: ws.workspaceSelection,
-    workspaceSelectionExplicit: ws.workspaceSelectionExplicit,
     canStopRun,
     canResumeRun,
     runControlBusy,

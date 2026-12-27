@@ -64,10 +64,14 @@ export function createChat(payload: CreateChatRequest) {
   });
 }
 
-export function getChat(chatId: string, signal?: AbortSignal) {
+function chatRequestSignal(signal?: AbortSignal) {
   const deadline = AbortSignal.timeout(20_000);
+  return signal ? AbortSignal.any([signal, deadline]) : deadline;
+}
+
+export function getChat(chatId: string, signal?: AbortSignal) {
   return requestJson<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`, {
-    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+    signal: chatRequestSignal(signal),
   });
 }
 
@@ -77,11 +81,12 @@ export function getChatWorkSurface(chatId: string) {
   );
 }
 
-export function getChatWorkSurfaceRun(chatId: string, runId: string) {
+export function getChatWorkSurfaceRun(chatId: string, runId: string, signal: AbortSignal) {
   return requestJson<WorkSurfaceRunResponse>(
     `/api/chats/${encodeURIComponent(
       chatId,
     )}/work-surface/runs/${encodeURIComponent(runId)}`,
+    { signal: chatRequestSignal(signal) },
   );
 }
 
@@ -110,6 +115,7 @@ export function updateChatModel(chatId: string, model: string) {
   return requestJson<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`, {
     method: "PATCH",
     body: JSON.stringify({ model }),
+    signal: chatRequestSignal(),
   });
 }
 
@@ -120,6 +126,7 @@ export function updateChatWorkspaceSelection(
   return requestJson<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`, {
     method: "PATCH",
     body: JSON.stringify({ workspaceSelection }),
+    signal: chatRequestSignal(),
   });
 }
 

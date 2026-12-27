@@ -1151,6 +1151,67 @@ function metadataWriter(runtime: ReturnType<typeof setup>) {
   return sdk.updateRuntimeSession;
 }
 
+function chooseWorkspace(workspaceSelection: object | null) {
+  return PATCHDetail(new Request("http://web.test/api/chats/session", {
+    method: "PATCH", body: JSON.stringify({ workspaceSelection }),
+  }) as never, { params: Promise.resolve({ chatId: "session" }) });
+}
+
+it("orders a Web clear behind an earlier Edge check and restores the final choice", async () => {
+  const runtime = setup();
+  await getChatHydrated("owner", "session");
+  const lookup = deferred<{ edges: { edge_agent_id: string; workspace_dir: string }[] }>();
+  const get = vi.fn().mockReturnValueOnce(lookup.promise);
+  Object.assign(runtime, { get });
+  const writer = metadataWriter(runtime);
+  const first = chooseWorkspace({ kind: "edge_workspace", edgeAgentId: "edge", cwd: "/project", authority: "read_only" });
+  await vi.waitFor(() => expect(get).toHaveBeenCalledOnce());
+  const clear = chooseWorkspace(null);
+  // Let both PATCH handlers reach the write boundary while Edge is still unresolved.
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(writer).not.toHaveBeenCalled();
+  lookup.resolve({ edges: [{ edge_agent_id: "edge", workspace_dir: "/project" }] });
+  expect((await first).status).toBe(200);
+  expect((await clear).status).toBe(200);
+  const writes = writer.mock.calls.map(([, body]) => body.metadata_patch.workspace_selection);
+  expect(writes).toEqual([expect.objectContaining({ kind: "edge_workspace", authority: "read_only" }), null]);
+  expect(getChat("owner", "session")?.workspaceSelectionExplicit).toBe(false);
+
+  // Runtime removes the key on clear. A warm reader must forget the saved Edge too.
+  const saved = conversation();
+  saved.session = { ...session, metadata: { ...session.metadata, workspace_selection: writes[0] } };
+  runtime.sdk.getSessionConversation.mockResolvedValueOnce(saved);
+  expect((await getChatHydrated("owner", "session"))?.workspaceSelection?.authority).toBe("read_only");
+  expect((await getChatHydrated("owner", "session"))?.workspaceSelectionExplicit).toBe(false);
+});
+
+it("opens a Web turn without Edge authority while the preference clear is still pending", async () => {
+  const runtime = setup();
+  const saved = conversation("old", "completed");
+  saved.session = { ...session, metadata: { ...session.metadata, workspace_selection:
+    { kind: "edge_workspace", edgeAgentId: "edge", cwd: "/project" } } };
+  runtime.sdk.getSessionConversation.mockResolvedValue(saved);
+  await getChatHydrated("owner", "session");
+  const write = deferred<typeof session>();
+  const writer = metadataWriter(runtime).mockReturnValueOnce(write.promise);
+  const clearing = chooseWorkspace(null);
+  await vi.waitFor(() => expect(writer).toHaveBeenCalledOnce());
+  const response = await POSTStream(new Request("http://web.test/api/chats/session/stream", {
+    method: "POST", body: JSON.stringify({ content: "summarize", workspace: null, options: { model: "offering" } }),
+  }) as never, { params: Promise.resolve({ chatId: "session" }) });
+  await response.text();
+  write.resolve(session);
+  expect((await clearing).status).toBe(200);
+  expect(response.status).toBe(200);
+  expect(runtime.fetchResponse).toHaveBeenCalledWith("/chat/stream", expect.objectContaining({
+    json: expect.objectContaining({
+      workspace_binding: expect.objectContaining({ kind: "none", authority: "none" }),
+      executor_binding: expect.objectContaining({ kind: "server_local" }),
+    }),
+  }));
+  expect(writer).toHaveBeenCalledOnce();
+});
+
 it("commits an acknowledged model to the current shell after a reader replaces it", async () => {
   const runtime = setup();
   await getChatHydrated("owner", "session");
@@ -1239,17 +1300,31 @@ it("binds the current shell after Session creation overlaps a metadata commit an
   runtime.sdk.getSessionConversation.mockResolvedValue(conversation("old", "completed"));
   await getChatHydrated("owner", "session");
   getStore("owner").chats[0].backendSessionId = null;
+  await updateChatModel("owner", "session", "saved-before-creation");
   const creation = deferred<typeof session>();
   runtime.sdk.createRuntimeSession.mockReturnValueOnce(creation.promise);
   const creating = ensureChatBackendSession("owner", "session", { model: "offering" });
   await vi.waitFor(() => expect(runtime.sdk.createRuntimeSession).toHaveBeenCalledTimes(1));
+  expect(runtime.sdk.createRuntimeSession).toHaveBeenCalledWith(expect.objectContaining({
+    metadata: expect.objectContaining({ initial_model: "offering", current_model: "saved-before-creation" }),
+  }));
   const project = createProject("owner", { name: "new project" });
   const writer = metadataWriter(runtime);
   const moving = moveChat("owner", "session", project.id);
+  const workspace = { kind: "server_sandbox", authority: "read_only" } as const;
+  const selecting = updateChatWorkspaceSelection("owner", "session", workspace);
+  const switching = updateChatModel("owner", "session", "next-offering");
   expect(writer).not.toHaveBeenCalled();
   creation.resolve(session);
-  await moving;
-  expect(writer.mock.calls.map(call => call.slice(0, 2))).toEqual([["session", { metadata_patch: { project_id: project.id } }]]);
+  await Promise.all([moving, selecting, switching]);
+  expect(writer).toHaveBeenCalledTimes(3);
+  expect(writer.mock.calls.map(call => call.slice(0, 2))).toEqual(expect.arrayContaining([
+    ["session", { metadata_patch: { project_id: project.id } }],
+    ["session", { metadata_patch: { workspace_selection: workspace } }],
+    ["session", { metadata_patch: { current_model: "next-offering" } }],
+  ]));
+  expect(getChat("owner", "session")?.chat.model).toBe("next-offering");
+  expect(getChat("owner", "session")?.workspaceSelection).toEqual(workspace);
   expect(await creating).toBe("session");
   expect(getChat("owner", "session")?.session?.backendSessionId).toBe("session");
   expect(getChat("owner", "session")?.chat.projectId).toBe(project.id);
@@ -1261,8 +1336,11 @@ it("binds the current shell after Session creation overlaps a metadata commit an
   expect(response.status).toBe(200);
   await response.text();
   expect(runtime.sdk.createRuntimeSession).toHaveBeenCalledTimes(1);
-  const calls = runtime.fetchResponse.mock.calls as unknown as Array<[string, { json?: { session_id?: string } }]>;
-  expect(calls.find(([path]) => path === "/chat/stream")?.[1].json?.session_id).toBe("session");
+  expect(runtime.fetchResponse).toHaveBeenCalledWith("/chat/stream", expect.objectContaining({
+    json: expect.objectContaining({ session_id: "session", model_selection: { offering_id: "offering" } }),
+  }));
+  expect(getChat("owner", "session")?.chat.model).toBe("next-offering");
+  expect(getChat("owner", "session")?.workspaceSelection).toEqual(workspace);
 });
 
 it.each(["running", "completed"])("fences a missing Session across A-B-A metadata commits (%s)", async status => {

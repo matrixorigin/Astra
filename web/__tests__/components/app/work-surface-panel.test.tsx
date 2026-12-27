@@ -224,7 +224,7 @@ describe("WorkSurfacePanel", () => {
     );
 
     await waitFor(() =>
-      expect(onLoadAgentRun).toHaveBeenCalledWith("child-run-1"),
+      expect(onLoadAgentRun).toHaveBeenCalledWith("child-run-1", expect.any(AbortSignal)),
     );
     await user.click(
       await screen.findByRole("button", { name: /Open transcript/i }),
@@ -344,7 +344,7 @@ describe("WorkSurfacePanel", () => {
     expect(
       await screen.findByText("Nested security finding"),
     ).toBeInTheDocument();
-    expect(onLoadAgentRun).toHaveBeenCalledWith("run-security");
+    expect(onLoadAgentRun).toHaveBeenCalledWith("run-security", expect.any(AbortSignal));
 
     await user.click(screen.getByRole("button", { name: "Main conversation" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -594,7 +594,7 @@ describe("WorkSurfacePanel", () => {
       screen.getAllByText("latest card live output").length,
     ).toBeGreaterThan(0);
     await waitFor(() => {
-      expect(loadAgentRun).toHaveBeenCalledWith("run-new");
+      expect(loadAgentRun).toHaveBeenCalledWith("run-new", expect.any(AbortSignal));
     });
     expect(await screen.findByText("Runtime")).toBeInTheDocument();
     expect(screen.getAllByText("MacBook Pro").length).toBeGreaterThan(0);
@@ -639,8 +639,10 @@ describe("WorkSurfacePanel", () => {
     expect(screen.queryByText("25%")).not.toBeInTheDocument();
   });
 
-  it("stops reading a collapsed agent across refreshes and selects again for a new run", async () => {
-    const load = vi.fn().mockResolvedValue({ events: [] });
+  it("waits for a slow agent read, backs off after failure and cancels on collapse", async () => {
+    const jitter = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const slow = Promise.withResolvers<never>();
+    const load = vi.fn().mockReturnValueOnce(slow.promise).mockResolvedValue({ events: [] });
     const panel = (runId: string, updatedAt: number) => (
       <WorkSurfacePanel
         state={{
@@ -665,18 +667,32 @@ describe("WorkSurfacePanel", () => {
       const { rerender } = render(panel("first", 1));
       const card = () => screen.getByRole("button", { name: /Inspect output/ });
       expect(card()).toHaveAttribute("aria-expanded", "true");
+      await act(() => vi.advanceTimersByTimeAsync(7_500));
+      expect(load).toHaveBeenCalledOnce();
+      const [, signal] = load.mock.calls[0];
+      expect(signal.aborted).toBe(false);
+      await act(async () => slow.reject(new Error("Temporarily unavailable")));
+      await act(() => vi.advanceTimersByTimeAsync(4_999));
+      expect(load).toHaveBeenCalledOnce();
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(load).toHaveBeenCalledTimes(2);
+      await act(() => vi.advanceTimersByTimeAsync(2_500));
+      expect(load).toHaveBeenCalledTimes(3);
       fireEvent.click(card());
+      expect(signal.aborted).toBe(true);
       rerender(panel("first", 2));
       await act(async () => {
         await vi.advanceTimersByTimeAsync(5_000);
       });
       expect(card()).toHaveAttribute("aria-expanded", "false");
-      expect(load.mock.calls).toEqual([["child-first"]]);
+      expect(load).toHaveBeenCalledTimes(3);
 
       rerender(panel("next", 3));
+      await act(() => vi.advanceTimersByTimeAsync(0));
       expect(card()).toHaveAttribute("aria-expanded", "true");
-      expect(load).toHaveBeenLastCalledWith("child-next");
+      expect(load).toHaveBeenLastCalledWith("child-next", expect.any(AbortSignal));
     } finally {
+      jitter.mockRestore();
       vi.useRealTimers();
     }
   });
@@ -731,9 +747,9 @@ describe("WorkSurfacePanel", () => {
     expect(await screen.findByText("First active agent")).toBeInTheDocument();
     expect(screen.getByText("Latest active agent")).toBeInTheDocument();
     await waitFor(() => {
-      expect(loadAgentRun).toHaveBeenCalledWith("run-first");
+      expect(loadAgentRun).toHaveBeenCalledWith("run-first", expect.any(AbortSignal));
     });
-    expect(loadAgentRun).not.toHaveBeenCalledWith("run-latest");
+    expect(loadAgentRun).not.toHaveBeenCalledWith("run-latest", expect.any(AbortSignal));
   });
 
   it("renders cancelled tool cards without a failure notice", () => {

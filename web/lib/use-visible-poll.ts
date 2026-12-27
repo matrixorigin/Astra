@@ -7,7 +7,9 @@ type UseVisiblePollOptions = {
   intervalMs: number | null;
   maximumIntervalMs?: number;
   immediate?: boolean;
-  refresh: () => Promise<boolean>;
+  /** Reset the observation when the selected resource changes at the same cadence. */
+  resourceKey?: string | null;
+  refresh: (signal: AbortSignal) => Promise<boolean>;
 };
 
 /** Refresh only while visible. A null interval leaves refresh event-driven. */
@@ -16,6 +18,7 @@ export function useVisiblePoll({
   intervalMs,
   maximumIntervalMs = 60_000,
   immediate = false,
+  resourceKey,
   refresh,
 }: UseVisiblePollOptions) {
   const refreshRef = useRef(refresh);
@@ -29,7 +32,8 @@ export function useVisiblePoll({
   useEffect(() => {
     if (!enabled) return;
 
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     let queued = false;
     let failures = 0;
     let timer: number | null = null;
@@ -46,7 +50,7 @@ export function useVisiblePoll({
 
     const schedule = (delay: number, latestDelay = Infinity) => {
       clearTimer();
-      if (cancelled || document.visibilityState !== "visible") return;
+      if (signal.aborted || document.visibilityState !== "visible") return;
       timer = window.setTimeout(() => {
         timer = null;
         void run();
@@ -54,7 +58,7 @@ export function useVisiblePoll({
     };
 
     async function run() {
-      if (cancelled || document.visibilityState !== "visible") return;
+      if (signal.aborted || document.visibilityState !== "visible") return;
       clearTimer();
       if (inFlight.current !== null) {
         // Keep one follow-up even across effect resets. A cadence change or
@@ -63,17 +67,17 @@ export function useVisiblePoll({
         queued = true;
         await inFlight.current;
         queued = false;
-        if (cancelled || document.visibilityState !== "visible") return;
+        if (signal.aborted || document.visibilityState !== "visible") return;
       }
       const request = Promise.resolve().then(() => {
         // Cleanup or a visibility change can run before this microtask.
-        if (cancelled || document.visibilityState !== "visible") return null;
-        return refreshRef.current();
+        if (signal.aborted || document.visibilityState !== "visible") return null;
+        return refreshRef.current(signal);
       }).catch(() => false);
       inFlight.current = request;
       const succeeded = await request;
       inFlight.current = null;
-      if (succeeded === null || cancelled || queued || intervalMs === null) return;
+      if (succeeded === null || signal.aborted || queued || intervalMs === null) return;
       if (succeeded) {
         failures = 0;
         schedule(intervalMs);
@@ -97,12 +101,12 @@ export function useVisiblePoll({
     }
 
     return () => {
-      cancelled = true;
+      controller.abort();
       trigger.current = null;
       clearTimer();
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [enabled, immediate, intervalMs, maximumIntervalMs]);
+  }, [enabled, immediate, intervalMs, maximumIntervalMs, resourceKey]);
 
   return useCallback(() => trigger.current?.(), []);
 }

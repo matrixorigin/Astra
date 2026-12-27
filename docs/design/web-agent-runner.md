@@ -100,11 +100,22 @@ Malformed or out-of-order non-critical stream events should be isolated where po
   failed check immediately or return to the page to resume it. The stream
   continues to own the transcript and run binding. A run snapshot updates each
   independent field unless a newer archive, move, model or workspace change
-  supersedes it. A pending model selection stays visible. Only a workspace
-  save response acknowledges that write. An older run read cannot redirect
-  the next message to a previously selected environment.
+  supersedes it. Model and environment changes save in click order per
+  field. Each picker can change while the other is saving. A pending Session
+  insert supplies the binding for edits made during creation. The first turn
+  sets `initial_model`. A saved picker choice takes precedence for `current_model`.
+- A new turn carries the environment shown in the composer, including
+  `workspace: null` for Web without file access. Omitting the field inherits
+  the chat preference. Binding a turn checks the selected Edge and leaves
+  the preference unchanged. Only an acknowledged save updates that preference.
+  The Session keeps the selected access mode. Only an omitted access mode
+  uses the default. Invalid modes are rejected. Clearing the environment
+  overrides a cached Edge choice. Queued input cannot change the environment
+  of a running turn.
 - The Agents tab opens an active child by default. Collapsing its card stops
   detail polling and keeps it closed across activity updates for that run.
+  One detail request runs at a time while the page is visible. Changing the
+  selected run cancels the previous projection and transcript read.
 - Starting Work navigates only from the originating visit. If creation
   completes after navigation, the shared notification offers a link to open it.
 - Work reads fork and deletion progress through a cancellable, authenticated
@@ -123,8 +134,11 @@ Malformed or out-of-order non-critical stream events should be isolated where po
   A confirmed outcome takes precedence over a late stop response. Only the
   originating visit navigates to a new approach. A pending deletion remains
   available for a manual check after a transient failure, even if its row
-  leaves the current page. When a write is unconfirmed, manual archive,
-  restore and deletion retries reuse the original request ID and revisions.
+  leaves the current page. A fork or deletion conflict can occur after
+  admission. Manual retries keep the original request ID and payload until
+  the operation is resolved. Archive and restore retries survive unrelated
+  Work edits. A newer branch revision invalidates earlier archive and restore
+  requests and requires fresh confirmation for permanent deletion.
 - The skill picker commits the page and its continuation together. Failed or
   cyclic pages leave the preceding results available for an explicit retry.
   Retrying a slash command lookup restores the caret at the end of the query.

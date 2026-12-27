@@ -8,7 +8,7 @@ import {
 import type { SendMessageRequest } from "@/lib/api/types";
 import { RuntimeClientError } from "@/lib/runtime-client";
 import {
-  normalizeWorkspaceSelection,
+  messageWorkspace,
   sameWorkspaceSelection,
   validateWorkspaceAuthority,
 } from "@/lib/workspace-authority";
@@ -52,17 +52,8 @@ export async function POST(
       { status: 409 },
     );
   }
-  const storedWorkspaceSelection = normalizeWorkspaceSelection(
-    chat.workspaceSelection,
-  );
-  const hasRequestedWorkspace = Object.prototype.hasOwnProperty.call(
-    body,
-    "workspace",
-  );
-  const requestedWorkspaceSelection = normalizeWorkspaceSelection(
-    body.workspace,
-  );
-  if (hasRequestedWorkspace && !requestedWorkspaceSelection) {
+  const workspace = messageWorkspace(body.workspace, chat.workspaceSelection);
+  if (workspace === undefined) {
     return NextResponse.json(
       {
         error: "workspace must be a valid file environment selection",
@@ -71,10 +62,7 @@ export async function POST(
       { status: 400 },
     );
   }
-  if (
-    requestedWorkspaceSelection &&
-    !sameWorkspaceSelection(requestedWorkspaceSelection, storedWorkspaceSelection)
-  ) {
+  if (!sameWorkspaceSelection(workspace, chat.workspaceSelection)) {
     return NextResponse.json(
       {
         error:
@@ -84,10 +72,7 @@ export async function POST(
       { status: 409 },
     );
   }
-  const workspaceAuthorityError = validateWorkspaceAuthority(
-    body.content,
-    requestedWorkspaceSelection ?? storedWorkspaceSelection,
-  );
+  const workspaceAuthorityError = validateWorkspaceAuthority(body.content, workspace);
   if (workspaceAuthorityError) {
     return NextResponse.json(
       {

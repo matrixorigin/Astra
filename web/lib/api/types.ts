@@ -249,7 +249,8 @@ export type SendMessageRequest = {
   options?: ComposerOptions;
   pendingMessageId?: string;
   clientMessageId?: string;
-  workspace?: WorkspaceSelection;
+  /** Omit to inherit the chat environment. null explicitly selects Web. */
+  workspace?: WorkspaceSelection | null;
 };
 
 export type SendMessageResponse = {

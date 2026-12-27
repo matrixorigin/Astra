@@ -1006,17 +1006,21 @@ test("a late fork offers a link without navigating away from another page", asyn
   expect(refresh).not.toHaveBeenCalled();
 });
 
-test.each([403, 404, 429, 503])("retries the same fork request after HTTP %i and a newer committed turn", async (status) => {
+test.each([
+  [403, null], [404, null], [429, null], [503, null],
+  [409, "work_fork_conflict"], [409, "work_fork_cursor_conflict"],
+  [400, "invalid_work_fork_request"], [409, "idempotency_mismatch"],
+] as const)("retries the same fork after HTTP %i (%s) and a newer committed turn", async (status, code) => {
   const transcript = transcriptWithHead();
   const { rerender } = render(
     <TestWorkOverviewPage initial={snapshot()} transcript={transcript} />,
   );
   createBranch
-    .mockResolvedValueOnce({ ok: false, status, code: null, retryable: status >= 500 })
+    .mockResolvedValueOnce({ ok: false, status, code, retryable: status >= 500 })
     .mockResolvedValueOnce({ ok: true, operation: forkOperation() });
 
   fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" }));
-  await screen.findByText("Alternative creation was not confirmed. It is safe to try again.");
+  await screen.findByText(/Retrying uses the same request and saved turn/);
 
   const next = snapshot();
   next.report.overview.delivery_branch.branch_revision = 2;
@@ -1255,13 +1259,17 @@ function archiveWindow(revision: number, day: number, more = true) {
   };
 }
 
-test.each(["Restore", "Delete"])("retries the original %s request after an unconfirmed write and archive refresh", async action => {
+test.each([
+  ["Restore", 404, null],
+  ["Delete", 404, null],
+  ["Delete", 409, "work_branch_deletion_conflict"],
+] as const)("retries the original %s request after HTTP %i and archive refresh", async (action, status, code) => {
   const initial = snapshot();
   const view = (revision: number) => <TestWorkOverviewPage
     initial={initial} archivedBranches={archiveWindow(revision, 2, false)}
   />;
   const page = render(view(3));
-  const failure = { ok: false, status: 404, code: null, retryable: false } as const;
+  const failure = { ok: false, status, code, retryable: false } as const;
   const mutation = action === "Restore" ? changeRetention : deleteBranch;
   mutation.mockResolvedValueOnce(failure).mockResolvedValueOnce(failure);
   const submit = async () => {
@@ -1276,6 +1284,50 @@ test.each(["Restore", "Delete"])("retries the original %s request after an uncon
   expect(mutation).toHaveBeenCalledTimes(2);
   expect(mutation.mock.calls[0][0].expectedWorkRevision).toBe(3);
   expect(mutation.mock.calls[1]).toEqual(mutation.mock.calls[0]);
+});
+
+test.each(["lost", "delayed"])("a %s restore reply cannot apply to a rearchived approach", async timing => {
+  const initial = snapshot();
+  const view = (revision: number) => {
+    const page = archiveWindow(revision + 1, 2, false);
+    page.branches[0].branch_revision = revision;
+    return <TestWorkOverviewPage initial={initial} archivedBranches={page} />;
+  };
+  const page = render(view(2));
+  const first = Promise.withResolvers<Awaited<ReturnType<typeof changeRetention>>>();
+  changeRetention.mockReturnValueOnce(first.promise);
+  await clickApproachAction("Restore");
+  const original = changeRetention.mock.calls[0][0];
+  if (timing === "lost") await act(async () => first.reject(new Error("Response lost after commit")));
+
+  // A restore and a subsequent archive each advanced the branch revision.
+  page.rerender(view(4));
+  if (timing === "delayed") {
+    await act(async () => first.resolve({ ok: true, receipt: {
+      schema_version: 1, work_id: original.workId, branch_id: original.branchId,
+      kind: "restore", request_id: original.requestId,
+      work_revision: 4, branch_revision: 3, outcome: "applied",
+    } }));
+  }
+  expect(push).not.toHaveBeenCalled();
+  expect(refresh).not.toHaveBeenCalled();
+  changeRetention.mockRejectedValueOnce(new Error("Offline"));
+  await clickApproachAction("Restore");
+  const retry = changeRetention.mock.calls[1][0];
+  expect(retry.requestId).not.toBe(original.requestId);
+  expect(retry).toMatchObject({ expectedWorkRevision: 5, expectedBranchRevision: 4 });
+});
+
+test("requires confirmation again when the archived branch changes before deletion", async () => {
+  const initial = snapshot();
+  const page = render(<TestWorkOverviewPage initial={initial} archivedBranches={archiveWindow(3, 2)} />);
+  await clickApproachAction("Delete");
+  expect(screen.getByRole("button", { name: "Delete permanently" })).toBeVisible();
+  const next = archiveWindow(5, 2);
+  next.branches[0].branch_revision = 4;
+  page.rerender(<TestWorkOverviewPage initial={initial} archivedBranches={next} />);
+  expect(screen.queryByRole("button", { name: "Delete permanently" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled();
 });
 
 test("an archive page requested during deletion cannot restore the deleted row at the same revision", async () => {

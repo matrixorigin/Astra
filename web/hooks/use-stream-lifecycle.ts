@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { captureChatMetadata, editChatMetadata, mergeRunSnapshot } from "@/lib/chat-metadata";
+import { captureChatMetadata, editChatMetadata, mergeRunSnapshot, orderedChatSaves } from "@/lib/chat-metadata";
 import { emitChatLifecycleChange } from "@/lib/chat-lifecycle-events";
 import { appendExplainFact, markExplainGap, beginExplainRepair, finishExplainRepair } from "@/lib/explain-analyze-observation";
 import {
@@ -55,6 +55,7 @@ import {
 import { useToast } from "@/components/ui/toast";
 import { useVisiblePoll } from "@/lib/use-visible-poll";
 
+const saveModel = orderedChatSaves();
 const STREAM_RECONCILE_INITIAL_DELAY_MS = 3_000;
 const STREAM_RECONCILE_INTERVAL_MS = 5_000;
 const STOP_RECONCILE_INITIAL_DELAY_MS = 500;
@@ -185,7 +186,6 @@ export interface UseStreamLifecycleParams {
   isArchived: boolean;
   chatListHref: string;
   workspaceSelection: WorkspaceSelection | null;
-  workspaceSelectionExplicit: boolean;
   canStopRun: boolean;
   canResumeRun: boolean;
   runControlBusy: boolean;
@@ -218,7 +218,7 @@ export interface UseStreamLifecycleReturn {
   stopActiveRun: () => void;
   resumeActiveRun: () => Promise<void>;
   hydrateWorkSurfaceForChat: (options?: { silent?: boolean }) => Promise<void>;
-  loadAgentRunProjection: (runId: string) => Promise<WorkSurfaceRunResponse>;
+  loadAgentRunProjection: (runId: string, signal: AbortSignal) => Promise<WorkSurfaceRunResponse>;
   handleModelChange: (model: string) => void;
 }
 
@@ -234,7 +234,6 @@ export function useStreamLifecycle(
     isArchived,
     chatListHref,
     workspaceSelection,
-    workspaceSelectionExplicit,
     canStopRun,
     canResumeRun,
     runControlBusy,
@@ -270,7 +269,7 @@ export function useStreamLifecycle(
   const runControlMutationRef = useRef(false);
   const modelSavesRef = useRef(new Map<string, {
     confirmedModel: string | null;
-    pending: Array<{ model: string }>;
+    latest: Promise<ChatDetail>;
   }>());
   const detailRef = useRef(detail);
   detailRef.current = detail;
@@ -628,7 +627,7 @@ export function useStreamLifecycle(
   );
 
   const loadAgentRunProjection = useCallback(
-    (runId: string) => getChatWorkSurfaceRun(detail.chat.id, runId),
+    (runId: string, signal: AbortSignal) => getChatWorkSurfaceRun(detail.chat.id, runId, signal),
     [detail.chat.id],
   );
 
@@ -999,7 +998,7 @@ export function useStreamLifecycle(
         ...current,
         chat: {
           ...current.chat,
-          model: options.model,
+          model: current.chat.model ?? options.model,
         },
         pendingTurn: pendingMessageId ? undefined : current.pendingTurn,
         messages: appendUser
@@ -1010,9 +1009,7 @@ export function useStreamLifecycle(
         content: text,
         options,
         ...(pendingMessageId ? { pendingMessageId } : { clientMessageId: userMessage.id }),
-        ...(workspaceSelectionExplicit && workspaceSelection
-          ? { workspace: workspaceSelection }
-          : {}),
+        workspace: workspaceSelection,
       };
       try {
         await streamChatMessage(detail.chat.id, streamPayload, {
@@ -1345,7 +1342,6 @@ export function useStreamLifecycle(
       setWorkSurface,
       stopReconcile,
       workspaceSelection,
-      workspaceSelectionExplicit,
       router,
     ],
   );
@@ -1611,38 +1607,25 @@ export function useStreamLifecycle(
     (model: string) => {
       const chatId = detail.chat.id;
       const saves = modelSavesRef.current;
-      const state = saves.get(chatId) ?? {
-        confirmedModel: detail.chat.model ?? null,
-        pending: [],
-      };
+      const request = saveModel(chatId, () => updateChatModel(chatId, model));
+      const state = saves.get(chatId) ?? { confirmedModel: detail.chat.model ?? null, latest: request };
+      state.latest = request;
       saves.set(chatId, state);
-      const attempt = { model };
-      state.pending.push(attempt);
       setDetail(current => current.chat.id === chatId ? editChatMetadata(current, { model }) : current);
 
-      // An older failure may not undo a newer selection. Remove failed choices
-      // from the fallback chain so consecutive failures cannot restore one.
+      // Saves finish in order. Keep the last success as the fallback while
+      // the newest choice stays visible and usable for the next turn.
       const finish = (succeeded: boolean) => {
-        const index = state.pending.indexOf(attempt);
-        if (index < 0) return;
-        const visibleAttempt = state.pending.at(-1);
-        if (succeeded) {
-          state.confirmedModel = model;
-          state.pending.splice(0, index + 1);
-        } else {
-          state.pending.splice(index, 1);
-          if (visibleAttempt === attempt) {
-            const fallback = state.pending.at(-1)?.model ?? state.confirmedModel;
-            setDetail((current) =>
-              current.chat.id === chatId && current.chat.model === model
-                ? editChatMetadata(current, { model: fallback })
-                : current,
-            );
-          }
+        if (succeeded) state.confirmedModel = model;
+        if (state.latest !== request) return;
+        saves.delete(chatId);
+        if (!succeeded) {
+          setDetail(current => current.chat.id === chatId && current.chat.model === model
+            ? editChatMetadata(current, { model: state.confirmedModel })
+            : current);
         }
-        if (state.pending.length === 0) saves.delete(chatId);
       };
-      void updateChatModel(chatId, model).then(() => finish(true), () => finish(false));
+      void request.then(() => finish(true), () => finish(false));
     },
     [detail.chat.id, detail.chat.model, setDetail],
   );

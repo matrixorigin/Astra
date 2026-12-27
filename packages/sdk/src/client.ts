@@ -2092,6 +2092,7 @@ export class AstraClient {
   async getSessionTranscript(
     sessionId: string,
     params: RuntimeTranscriptParams = {},
+    init: Pick<RequestInit, "signal"> = {},
   ): Promise<RuntimeTranscriptResponse> {
     const q = buildQueryString({
       ...(params.before_seq !== undefined
@@ -2101,6 +2102,7 @@ export class AstraClient {
     });
     return this.fetch<RuntimeTranscriptResponse>(
       `${sessionTranscriptPath(sessionId)}${q}`,
+      init,
     );
   }
 

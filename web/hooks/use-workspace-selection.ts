@@ -1,81 +1,26 @@
 "use client";
 
-import { editChatMetadata } from "@/lib/chat-metadata";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { editChatMetadata, orderedChatSaves } from "@/lib/chat-metadata";
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { getEdgeStatus, updateChatWorkspaceSelection } from "@/lib/api/chats";
 import { isNotFoundError } from "@/lib/api/errors";
 import type { ChatDetail, WorkspaceSelection } from "@/lib/api/types";
 import { readPreference, savePreference } from "@/lib/utils/local-preferences";
+import { normalizeWorkspaceSelection } from "@/lib/workspace-authority";
+import { usePageVisit } from "@/hooks/use-page-visit";
 import { useToast } from "@/components/ui/toast";
 
 const WORKSPACE_SELECTION_STORAGE_KEY = "astra.web.workspaceSelection";
+const saveWorkspace = orderedChatSaves();
 
-export type WorkspaceSelectionState = {
-  selection: WorkspaceSelection | null;
-  explicit: boolean;
-};
-
-function workspaceSelectionStorageKey(chatId: string) {
-  return `${WORKSPACE_SELECTION_STORAGE_KEY}.${chatId}`;
-}
-
-function defaultWorkspaceSelection(): WorkspaceSelection | null {
-  return null;
-}
-
-function defaultWorkspaceSelectionState(): WorkspaceSelectionState {
-  return { selection: defaultWorkspaceSelection(), explicit: false };
-}
-
-export function readStoredWorkspaceSelectionState(
-  chatId: string,
-): WorkspaceSelectionState {
-  const raw = readPreference(workspaceSelectionStorageKey(chatId));
-  if (!raw) {
-    return defaultWorkspaceSelectionState();
-  }
+function storedWorkspace(key: string) {
+  const raw = readPreference(key);
+  if (!raw) return null;
   try {
-    const value = JSON.parse(raw) as WorkspaceSelection;
-    if (value.kind === "server_sandbox") {
-      return { selection: value, explicit: true };
-    }
-    if (
-      value.kind === "edge_workspace" &&
-      value.edgeAgentId?.trim() &&
-      value.cwd?.trim()
-    ) {
-      return { selection: value, explicit: true };
-    }
+    return normalizeWorkspaceSelection(JSON.parse(raw)) ?? null;
   } catch {
-    // Fall through to the implicit server sandbox display default.
+    return null;
   }
-  return defaultWorkspaceSelectionState();
-}
-
-export function workspaceSelectionStateFromDetail(
-  detail: ChatDetail,
-): WorkspaceSelectionState {
-  return resolveSelection(detail.chat.id, detail.workspaceSelection, detail.workspaceSelectionExplicit);
-}
-
-function resolveSelection(
-  chatId: string,
-  selection: ChatDetail["workspaceSelection"],
-  explicit: ChatDetail["workspaceSelectionExplicit"],
-): WorkspaceSelectionState {
-  return selection && explicit !== false
-    ? { selection, explicit: true }
-    : readStoredWorkspaceSelectionState(chatId);
-}
-
-function storeWorkspaceSelectionState(
-  chatId: string,
-  state: WorkspaceSelectionState,
-) {
-  savePreference(
-    workspaceSelectionStorageKey(chatId),
-    state.explicit && state.selection ? JSON.stringify(state.selection) : null,
-  );
 }
 
 export interface UseWorkspaceSelectionParams {
@@ -87,10 +32,22 @@ export function useWorkspaceSelection(params: UseWorkspaceSelectionParams) {
   const { detail, setDetail } = params;
   const { addToast } = useToast();
 
-  const [workspaceSelectionState, setWorkspaceSelectionState] =
-    useState<WorkspaceSelectionState>(() =>
-      workspaceSelectionStateFromDetail(detail),
-    );
+  const chatId = detail.chat.id;
+  const storageKey = `${WORKSPACE_SELECTION_STORAGE_KEY}.${chatId}`;
+  const captureVisit = usePageVisit(chatId);
+  // The detail owns confirmed choices. Only a partial detail can fall back
+  // to the browser preference. An explicit clear always means Web.
+  const confirmed = useMemo(() => {
+    if (detail.workspaceSelectionExplicit === false) return null;
+    return detail.workspaceSelection ?? storedWorkspace(storageKey);
+  }, [detail.workspaceSelection, detail.workspaceSelectionExplicit, storageKey]);
+  const [pending, setPending] = useState<{ chatId: string; selection: WorkspaceSelection | null } | null>(null);
+  const latest = useRef(pending);
+
+  useEffect(() => {
+    savePreference(storageKey, confirmed ? JSON.stringify(confirmed) : null);
+  }, [storageKey, confirmed]);
+
   const [edgeWorkspaces, setEdgeWorkspaces] = useState<
     Awaited<ReturnType<typeof getEdgeStatus>>["edges"]
   >([]);
@@ -99,80 +56,29 @@ export function useWorkspaceSelection(params: UseWorkspaceSelectionParams) {
     null,
   );
 
-  const savesRef = useRef({
-    chatId: detail.chat.id,
-    latestRequestId: 0,
-    latestPending: false,
-    confirmedRequestId: 0,
-    confirmed: workspaceSelectionState,
-    detailEcho: undefined as WorkspaceSelectionState | undefined,
-  });
-  if (savesRef.current.chatId !== detail.chat.id) {
-    savesRef.current = {
-      chatId: detail.chat.id,
-      latestRequestId: 0,
-      latestPending: false,
-      confirmedRequestId: 0,
-      confirmed: workspaceSelectionStateFromDetail(detail),
-      detailEcho: undefined,
-    };
-  }
-
-  useLayoutEffect(() => () => {
-    // Invalidate closures, not just a mounted flag: Strict Mode can run
-    // cleanup followed by setup on the same instance.
-    savesRef.current = { ...savesRef.current, latestPending: false, detailEcho: undefined };
-  }, []);
-
-  const setWorkspaceSelection = useCallback(
-    (selection: WorkspaceSelection | null) => {
-      const saves = savesRef.current;
-      const chatId = detail.chat.id;
-      if (saves.chatId !== chatId) return;
-      const requestId = ++saves.latestRequestId;
-      saves.latestPending = true;
-      setWorkspaceSelectionState({ selection, explicit: Boolean(selection) });
-
-      void updateChatWorkspaceSelection(chatId, selection)
-        .then((updated) => {
-          if (savesRef.current !== saves) return;
-          if (updated.chat.id !== chatId) throw new Error("Failed to save the selected environment.");
-          if (requestId < saves.confirmedRequestId) return;
-          const confirmedSelection = updated.workspaceSelectionExplicit === false
-            ? null : updated.workspaceSelection ?? null;
-          const confirmed = { selection: confirmedSelection, explicit: Boolean(confirmedSelection) };
-          saves.confirmedRequestId = requestId;
-          saves.confirmed = confirmed;
-          if (requestId === saves.latestRequestId) saves.latestPending = false;
-          // Publish every confirmed fallback to the detail, even while the
-          // picker displays a newer optimistic choice. Ignore our own echo.
-          saves.detailEcho = confirmed;
-          setDetail(current => current.chat.id === chatId ? editChatMetadata(current, {
-            workspaceSelection: confirmed.selection ?? undefined,
-            workspaceSelectionExplicit: confirmed.explicit,
-          }) : current);
-          if (!saves.latestPending) setWorkspaceSelectionState(confirmed);
-          storeWorkspaceSelectionState(chatId, confirmed);
-        })
-        .catch((error) => {
-          if (savesRef.current !== saves || saves.latestRequestId !== requestId) return;
-          saves.latestPending = false;
-          // Restore visible and stored preference; a rejected save cannot
-          // write an older workspace into an independently refreshed detail.
-          setWorkspaceSelectionState(saves.confirmed);
-          storeWorkspaceSelectionState(chatId, saves.confirmed);
-          addToast(
-            `Environment was not updated. ${
-              error instanceof Error
-                ? error.message
-                : "Failed to save the selected environment."
-            }`,
-            "warning",
-          );
-        });
-    },
-    [addToast, detail.chat.id, setDetail],
-  );
+  const setWorkspaceSelection = useCallback((selection: WorkspaceSelection | null) => {
+    const choice = { chatId, selection };
+    const isCurrent = captureVisit();
+    latest.current = choice;
+    setPending(choice);
+    void saveWorkspace(chatId, () => updateChatWorkspaceSelection(chatId, selection))
+      .then(updated => {
+        if (updated.chat.id !== chatId) throw new Error("Failed to save the selected environment.");
+        const saved = updated.workspaceSelectionExplicit === false ? undefined : updated.workspaceSelection;
+        setDetail(current => current.chat.id !== chatId ? current : editChatMetadata(current, {
+          workspaceSelection: saved,
+          workspaceSelectionExplicit: Boolean(saved),
+        }));
+      })
+      .catch(error => {
+        if (latest.current === choice && isCurrent()) {
+          addToast(`Environment was not updated. ${error instanceof Error ? error.message : "Failed to save the selected environment."}`, "warning");
+        }
+      })
+      .finally(() => {
+        if (latest.current === choice) setPending(null);
+      });
+  }, [addToast, captureVisit, chatId, setDetail]);
 
   const refreshEdgeWorkspaces = useCallback(async () => {
     setEdgeWorkspacesLoading(true);
@@ -195,39 +101,13 @@ export function useWorkspaceSelection(params: UseWorkspaceSelectionParams) {
     }
   }, []);
 
-  // A same-chat server snapshot can update the fallback while the newer
-  // optimistic workspace remains visible.
-  useEffect(() => {
-    const saves = savesRef.current;
-    if (saves.chatId !== detail.chat.id) return;
-    const echo = saves.detailEcho;
-    saves.detailEcho = undefined;
-    if (echo && (echo.selection ?? undefined) === detail.workspaceSelection &&
-        echo.explicit === detail.workspaceSelectionExplicit) return;
-    if (saves.latestPending && detail.workspaceSelection === undefined &&
-        detail.workspaceSelectionExplicit === undefined) return;
-    const nextState = saves.latestPending && detail.workspaceSelectionExplicit === false
-      ? { selection: null, explicit: false }
-      : resolveSelection(detail.chat.id, detail.workspaceSelection, detail.workspaceSelectionExplicit);
-    // A read can supply a fallback, but cannot acknowledge a pending save.
-    saves.confirmed = nextState;
-    if (!saves.latestPending) setWorkspaceSelectionState(nextState);
-    storeWorkspaceSelectionState(detail.chat.id, nextState);
-  }, [
-    detail.chat.id,
-    detail.workspaceSelection,
-    detail.workspaceSelectionExplicit,
-  ]);
-
   // Load edge workspaces on mount
   useEffect(() => {
     void refreshEdgeWorkspaces();
   }, [refreshEdgeWorkspaces]);
 
   return {
-    workspaceSelection: workspaceSelectionState.selection,
-    workspaceSelectionExplicit: workspaceSelectionState.explicit,
-    workspaceSelectorDisabled: false, // caller computes this from ui state
+    workspaceSelection: pending?.chatId === chatId ? pending.selection : confirmed,
     edgeWorkspaces,
     edgeWorkspacesLoading,
     edgeWorkspacesError,

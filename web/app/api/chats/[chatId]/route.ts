@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { requireRuntimeUser } from '@/lib/api/auth-guard';
-import { beginChatRead } from '@/lib/api/chat-read';
+import { beginChatRead, WEB_SESSION_READ_TIMEOUT_MS } from '@/lib/api/chat-read';
 import { currentUserContext } from '@/lib/auth/current-user';
 import { authRequiredResponse } from '@/lib/auth/http-error';
 import { WEB_CHAT_NOT_FOUND } from '@/lib/api/errors';
@@ -17,6 +17,10 @@ import type { WorkspaceSelection } from '@/lib/api/types';
 import { normalizeWorkspaceSelection } from '@/lib/workspace-authority';
 import { RuntimeClientError } from '@/lib/runtime-client';
 import { verifyLiveWorkspaceSelection } from '@/lib/workspace-selection-server';
+import { orderedChatSaves } from '@/lib/chat-metadata';
+
+const saveWorkspace = orderedChatSaves();
+const saveModel = orderedChatSaves();
 
 export async function GET(request: NextRequest, context: { params: Promise<{ chatId: string }> }) {
   const { chatId } = await context.params;
@@ -61,6 +65,8 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ c
     return NextResponse.json({ error: 'chat not found' }, { status: 404 });
   }
   const selectedChatId = detail.chat.id;
+  const owner = auth.user.user_id;
+  const key = JSON.stringify([owner, selectedChatId]);
 
   if (body.archived !== undefined) {
     try {
@@ -80,9 +86,10 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ c
     }
   }
 
-  if (body.model !== undefined) {
+  const model = body.model;
+  if (model !== undefined) {
     try {
-      detail = await updateChatModel(auth.user.user_id, selectedChatId, body.model, auth.client);
+      detail = await saveModel(key, () => updateChatModel(owner, selectedChatId, model, auth.client));
     } catch (error) {
       const message = error instanceof Error ? error.message : 'failed to update chat model';
       return NextResponse.json({ error: message }, { status: 502 });
@@ -104,13 +111,12 @@ export async function PATCH(request: NextRequest, context: { params: Promise<{ c
       workspaceSelection = normalized;
     }
     try {
-      if (workspaceSelection?.kind === 'edge_workspace') {
-        const runtime = auth.client;
-        workspaceSelection =
-          (await verifyLiveWorkspaceSelection(workspaceSelection, runtime)) ??
-          null;
-      }
-      detail = await updateChatWorkspaceSelection(auth.user.user_id, selectedChatId, workspaceSelection, auth.client);
+      const deadline = AbortSignal.timeout(WEB_SESSION_READ_TIMEOUT_MS);
+      detail = await saveWorkspace(key, async () => {
+        deadline.throwIfAborted();
+        const live = await verifyLiveWorkspaceSelection(workspaceSelection, auth.client, deadline);
+        return updateChatWorkspaceSelection(owner, selectedChatId, live ?? null, auth.client, deadline);
+      });
     } catch (error) {
       if (error instanceof RuntimeClientError && error.status) {
         return NextResponse.json(

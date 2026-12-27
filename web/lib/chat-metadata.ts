@@ -58,3 +58,20 @@ export function mergeRunSnapshot(
   }
   return result;
 }
+
+// Serialize only writes to the same field on the same chat. The browser
+// preserves click order across visits. Web also orders verification and
+// persistence for concurrent requests admitted by the same instance.
+export function orderedChatSaves() {
+  const pending = new Map<string, Promise<unknown>>();
+  return async function save<T>(key: string, write: () => Promise<T>): Promise<T> {
+    const previous = pending.get(key);
+    const current = previous ? previous.then(write, write) : write();
+    pending.set(key, current);
+    try {
+      return await current;
+    } finally {
+      if (pending.get(key) === current) pending.delete(key);
+    }
+  };
+}

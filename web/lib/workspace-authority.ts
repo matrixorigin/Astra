@@ -31,10 +31,6 @@ const CASE_INSENSITIVE_LOCAL_ROOTS = [
   "/private/var/",
 ];
 
-function workspaceAuthority(value: unknown): WorkspaceAuthority | undefined {
-  return value === "read_only" || value === "read_write" ? value : undefined;
-}
-
 function selectedWorkspaceAuthority(selection: WorkspaceSelection) {
   return selection.authority ?? DEFAULT_SELECTED_WORKSPACE_AUTHORITY;
 }
@@ -108,7 +104,9 @@ export function normalizeWorkspaceSelection(
     return undefined;
   }
   const raw = value as Record<string, unknown>;
-  const authority = workspaceAuthority(raw.authority);
+  const { authority } = raw;
+  // Only an omitted authority can use the default access mode.
+  if (authority !== undefined && authority !== "read_only" && authority !== "read_write") return undefined;
   if (raw.kind === "server_sandbox") {
     return {
       kind: "server_sandbox",
@@ -141,6 +139,13 @@ export function normalizeWorkspaceSelection(
     cwd,
     ...(authority ? { authority } : {}),
   };
+}
+
+// An omitted selection inherits the chat. null explicitly selects Web.
+// Reserve undefined for invalid input so that neither route silently falls back.
+export function messageWorkspace(requested: unknown, stored?: WorkspaceSelection) {
+  if (requested === undefined) return stored ?? null;
+  return requested === null ? null : normalizeWorkspaceSelection(requested);
 }
 
 export function sameWorkspaceSelection(

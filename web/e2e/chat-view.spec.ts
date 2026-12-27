@@ -325,12 +325,48 @@ async function holdQueueRefresh(page: Page) {
   return reply.resolve;
 }
 
-test('the next message uses the workspace confirmed during a queue refresh', async ({ page }) => {
+async function mockLaptop(page: Page) {
   await mockChatApis(page);
   const workspace = { kind: 'edge_workspace', edgeAgentId: 'edge-1', displayName: 'Laptop', cwd: '/work/project' };
   await page.route('**/api/edges/status', route => route.fulfill({ json: { edges: [{
     edge_agent_id: workspace.edgeAgentId, hostname: workspace.displayName, workspace_dir: workspace.cwd,
   }] } }));
+  return workspace;
+}
+
+test('switching back to Web takes effect before either preference save returns', async ({ page }) => {
+  const laptop = await mockLaptop(page);
+  const saving = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const writes: unknown[] = [];
+  await page.route('**/api/chats/chat-e2e', async route => {
+    if (route.request().method() !== 'PATCH') return route.fallback();
+    const { workspaceSelection } = route.request().postDataJSON();
+    writes.push(workspaceSelection);
+    saving.resolve();
+    await release.promise;
+    await route.fulfill({ json: {
+      chat: { id: 'chat-e2e' }, workspaceSelection, workspaceSelectionExplicit: Boolean(workspaceSelection),
+    } });
+  });
+  await page.goto('/e2e/chat-view?status=idle');
+  await page.getByRole('button', { name: 'Environment: Web' }).click();
+  await page.getByRole('button', { name: /Laptop/ }).click();
+  await saving.promise;
+  await page.getByRole('button', { name: 'Environment: Laptop' }).click();
+  await page.getByRole('button', { name: /Web Chat, web, memory/ }).click();
+  await typeComposerMessage(page, 'Summarize our conversation');
+  const sent = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/chats/chat-e2e/stream'));
+  await page.getByRole('button', { name: 'Send message' }).click();
+  expect((await sent).postDataJSON().workspace).toBeNull();
+  expect(writes).toEqual([laptop]);
+  release.resolve();
+  await expect.poll(() => writes).toEqual([laptop, null]);
+  await expect(page.getByRole('button', { name: 'Environment: Web' })).toBeVisible();
+});
+
+test('the next message uses the workspace confirmed during a queue refresh', async ({ page }) => {
+  const workspace = await mockLaptop(page);
   await page.route('**/api/chats/chat-e2e', route => {
     if (route.request().method() !== 'PATCH') return route.fallback();
     expect(route.request().postDataJSON()).toEqual({ workspaceSelection: workspace });

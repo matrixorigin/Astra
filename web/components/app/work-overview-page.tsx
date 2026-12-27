@@ -152,13 +152,9 @@ function forkRejected(error: WorkActionError, resuming: boolean) {
   if (error.retryable) return false;
   if (operationMissing("fork", error)) return true;
   if (error.status === 409 && (error.code === "work_archived" || error.code === "work_branch_deleting")) return true;
-  // A rejected resume can leave the previously accepted operation running.
-  if (resuming) return false;
-  if (error.status === 400) {
-    return error.code === "invalid_work_fork_request" || error.code === "invalid_work_branch_creation_request";
-  }
-  return error.status === 409 && (error.code === "idempotency_mismatch" ||
-    error.code === "work_fork_conflict" || error.code === "work_fork_cursor_conflict");
+  // Only the Web action's own validation proves this POST never reached
+  // admission. The Session coordinator can return 400 or 409 after admission.
+  return !resuming && error.status === 400 && error.code === "invalid_work_branch_creation_request";
 }
 
 function retentionRejected(error: WorkActionError) {
@@ -166,7 +162,7 @@ function retentionRejected(error: WorkActionError) {
   if (error.status === 404) return error.code === "work_branch_not_found" || operationMissing("deletion", error);
   return error.status === 409 && [
     "work_branch_active", "work_branch_deleting", "work_delivery_branch_protected",
-    "work_branch_retention_conflict", "work_branch_deletion_conflict", "idempotency_mismatch",
+    "work_branch_retention_conflict", "idempotency_mismatch",
   ].includes(error.code);
 }
 
@@ -215,7 +211,7 @@ export function WorkOverviewPage({
   const [archivePage, setArchivePage] = useState(archivedBranches ?? null);
   const [archivePageLoading, setArchivePageLoading] = useState(false);
   const archiveGeneration = useRef(0);
-  const [deletionConfirmation, setDeletionConfirmation] = useState<string | null>(null);
+  const [deletionConfirmation, setDeletionConfirmation] = useState<WorkArchivedBranchEntryV1 | null>(null);
   const [deletionOperation, setDeletionOperation] =
     useState<WorkBranchDeletionOperationV1 | null>(null);
   const [deletionCheckError, setDeletionCheckError] = useState<string | null>(null);
@@ -364,6 +360,22 @@ export function WorkOverviewPage({
   useEffect(() => {
     setArchivePage(archivedBranches ?? null);
   }, [archivedBranches]);
+
+  // A later archive/restore cycle requires a new intent. A Work-only refresh
+  // does not. Deletion has its own durable operation and advances the branch
+  // revision on admission, so it must retain its request until resolved.
+  useLayoutEffect(() => {
+    const requests = retentionRequests.current;
+    if (!requests.size) return;
+    const expire = (key: string, revision: number) => {
+      const request = requests.get(key);
+      if (request && revision > request.expectedBranchRevision) requests.delete(key);
+    };
+    expire(`archive:${branchId}`, selectedBranch.branch_revision);
+    for (const branch of archivePage?.branches ?? []) {
+      expire(`restore:${branch.branch_id}`, branch.branch_revision);
+    }
+  }, [archivePage, branchId, selectedBranch.branch_revision]);
 
   // Pending and completed deletion can share a Work revision. Invalidate
   // reads whenever their displayed page is replaced, even at that revision.
@@ -596,7 +608,6 @@ export function WorkOverviewPage({
     if (retentionPending || (kind !== "archive" && deletionOperation?.state === "pending")) return;
     const isCurrent = captureVisit();
     const key = `${kind}:${branch.branch_id}`;
-    // The request ID covers both revisions, even across an archive refresh.
     const request = retentionRequests.current.get(key) ?? {
       workId,
       branchId: branch.branch_id,
@@ -611,6 +622,7 @@ export function WorkOverviewPage({
       const result = await (kind === "delete"
         ? deleteWorkBranchAction(request)
         : changeWorkBranchRetentionAction({ ...request, kind })).catch(() => null);
+      if (retentionRequests.current.get(key) !== request) return;
       if (!result || (!result.ok && !retentionRejected(result))) {
         setRetentionError("The change was not confirmed. You can safely try the same action again.");
         return;
@@ -713,7 +725,7 @@ export function WorkOverviewPage({
     } else if (fork.pending) {
       setFork({ request, pending: fork.pending, error: "Resume was not confirmed. Check progress before trying again." });
     } else {
-      setFork({ request, error: "Alternative creation was not confirmed. It is safe to try again." });
+      setFork({ request, error: "Alternative creation was not confirmed. Retrying uses the same request and saved turn." });
     }
   }
 
@@ -1010,7 +1022,8 @@ export function WorkOverviewPage({
                       if (deletionProgress && deletionOperation?.branch_id === branch.branch_id) {
                         return null;
                       }
-                      const confirming = deletionConfirmation === branch.branch_id;
+                      const confirming = deletionConfirmation?.branch_id === branch.branch_id &&
+                        deletionConfirmation.branch_revision === branch.branch_revision;
                       return (
                         <li
                           key={branch.branch_id}
@@ -1073,7 +1086,7 @@ export function WorkOverviewPage({
                                     deletionOperation?.state === "pending"
                                   }
                                   onClick={() =>
-                                    setDeletionConfirmation(branch.branch_id)
+                                    setDeletionConfirmation(branch)
                                   }
                                 >
                                   Delete

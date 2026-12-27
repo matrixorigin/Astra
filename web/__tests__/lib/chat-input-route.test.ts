@@ -146,7 +146,7 @@ describe("chat deferred input route workspace authority", () => {
     expect(mockQueueDeferredRunInput).not.toHaveBeenCalled();
   });
 
-  it("rejects attempts to change workspace with deferred input", async () => {
+  it.each([null, { kind: "server_sandbox" }])("rejects changing an active Edge run to %j", async workspace => {
     mockGetChatHydrated.mockResolvedValue(
       activeChat({
         kind: "edge_workspace",
@@ -160,7 +160,7 @@ describe("chat deferred input route workspace authority", () => {
     const response = await POST(
       postInput({
         content: "continue",
-        workspace: { kind: "server_sandbox" },
+        workspace,
       }),
       { params: Promise.resolve({ chatId: "chat-1" }) },
     );
