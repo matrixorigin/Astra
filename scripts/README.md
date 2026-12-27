@@ -356,6 +356,15 @@ maintainer.
 ### `scripts/ops/*.sh`
 Operational helpers for health checks, backup/restore, and deployment.
 
+Backup, restore and health checks use the configured MatrixOne TCP host
+and port. Explicit connection settings override defaults from `.env`.
+The scripts prefer the host `mysql` or `mysqldump` client. If that client is
+missing, `localhost` and `127.0.0.1` can use a local Docker daemon over a Unix
+socket. Exactly one Compose MatrixOne container must publish its SQL port
+`6001` on the requested IPv4 loopback port or on all IPv4 interfaces. An
+ambiguous or missing mapping stops the operation. A failed command is never
+reissued against a different target.
+
 `backup.sh` reserves the timestamp in the destination directory and publishes
 a private compressed archive only after the dump and compression succeed.
 A competing export with the same name fails without replacing the first.
