@@ -55,6 +55,7 @@ const markdownComponents: Components = {
 };
 
 function CodeBlock({ children }: { children: ReactNode }) {
+  const { addToast } = useToast();
   const [copied, setCopied] = useState(false);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const codeText = extractText(children).replace(/\n$/, "");
@@ -77,8 +78,9 @@ function CodeBlock({ children }: { children: ReactNode }) {
         clearTimeout(timeoutRef.current);
       }
       timeoutRef.current = setTimeout(() => setCopied(false), 1400);
-    } catch (error) {
-      console.warn("Failed to copy code block", error);
+    } catch {
+      setCopied(false);
+      addToast("Unable to copy this code.", "error");
     }
   };
 

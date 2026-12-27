@@ -1,5 +1,6 @@
-import { render } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { MessageBubble } from "@/components/app/message-bubble";
+import { ToastProvider } from "@/components/ui/toast";
 
 function renderAnswer(content: string) {
   return render(
@@ -12,10 +13,34 @@ function renderAnswer(content: string) {
         status: "complete",
       }}
     />,
+    { wrapper: ToastProvider },
   ).container;
 }
 
 describe("MessageBubble assistant Markdown", () => {
+  it("reports a failed code copy, clears the previous success and allows retry", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    try {
+      renderAnswer("~~~js\nconst answer = 42;\n~~~");
+      const button = screen.getByRole("button", { name: "Copy code" });
+      fireEvent.click(button);
+      await screen.findByRole("button", { name: "Code copied" });
+
+      writeText.mockRejectedValueOnce(new Error("Write failed"));
+      fireEvent.click(button);
+      expect(await screen.findByRole("alert")).toHaveTextContent("Unable to copy this code.");
+      expect(button).toHaveAccessibleName("Copy code");
+
+      fireEvent.click(button);
+      await screen.findByRole("button", { name: "Code copied" });
+      expect(writeText).toHaveBeenCalledTimes(3);
+      expect(writeText).toHaveBeenLastCalledWith("const answer = 42;");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("renders an indented code block at the start of an answer", () => {
     const view = renderAnswer('    print("ok")');
     expect(view.querySelector("pre code")?.textContent).toBe('print("ok")\n');
