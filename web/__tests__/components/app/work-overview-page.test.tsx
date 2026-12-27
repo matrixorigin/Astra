@@ -1310,6 +1310,69 @@ test.each(["success", "conflict", "reject"])(
   },
 );
 
+test.each([
+  { name: "another row", page: archiveWindow(4, 3, false) },
+  { name: "an empty archive", page: { ...archiveWindow(4, 3, false), branches: [] } },
+  { name: "an unavailable archive", page: null },
+])("keeps deletion progress reachable when a refresh returns $name", async ({ page }) => {
+  vi.useFakeTimers();
+  try {
+    const operation = {
+      schema_version: 1 as const,
+      operation_id: "deletion-1",
+      work_id: "work-1",
+      branch_id: "archived-2",
+      work_revision: 4,
+      branch_revision: 3,
+      created_at: "2026-08-02T00:01:00Z",
+    };
+    deleteBranch.mockResolvedValueOnce({
+      ok: true,
+      operation: {
+        ...operation, state: "pending", phase: "session_cleanup", outcome: "pending", completed_at: null,
+      },
+    });
+    observeDeletion.mockReset().mockResolvedValueOnce({
+      ok: false, status: 503, code: "work_branch_deletion_unavailable", retryable: true,
+    }).mockResolvedValueOnce({
+      ok: true,
+      operation: {
+        ...operation, state: "succeeded", phase: "complete", outcome: "deleted",
+        completed_at: "2026-08-02T00:01:01Z",
+      },
+    });
+
+    const initial = snapshot();
+    const { rerender } = render(
+      <TestWorkOverviewPage initial={initial} archivedBranches={archiveWindow(3, 2, false)} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+    });
+    expect(screen.getByRole("button", { name: "Check progress" })).toBeVisible();
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(screen.getByText(/safe to check again/)).toBeVisible();
+
+    rerender(<TestWorkOverviewPage initial={initial} archivedBranches={page} />);
+    if (page?.branches.length) expect(screen.getByRole("button", { name: "Restore" })).toBeDisabled();
+    expect(screen.getByText("Removing session history…")).toBeVisible();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Check progress" }));
+    });
+    expect(observeDeletion).toHaveBeenLastCalledWith({
+      workId: "work-1", branchId: "archived-2", operationId: "deletion-1",
+    });
+    expect(deleteBranch).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Check progress" })).toBeNull();
+    expect(screen.queryByText(/safe to check again/)).toBeNull();
+    if (page?.branches.length) expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("keeps a converging deletion visible as typed operation progress", async () => {
   const value = snapshot();
   const branchProps = mainBranchProps(value);

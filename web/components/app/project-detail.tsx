@@ -1,6 +1,8 @@
 'use client';
 
 import { Edit3, FilePlus2, Plus } from 'lucide-react';
+import Link from 'next/link';
+import { usePageVisit } from '@/hooks/use-page-visit';
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
@@ -25,6 +27,7 @@ type FileError = 'unconfirmed' | 'refresh-error';
 
 export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
   const router = useRouter();
+  const captureVisit = usePageVisit(initial.project.id);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const refreshGeneration = useRef(0);
   // A newer project read inherits the outstanding file-list confirmation.
@@ -101,9 +104,9 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
   return (
     <div className="grid h-full overflow-y-auto overscroll-contain grid-cols-[minmax(0,1fr)_var(--right-panel-width)] gap-0 max-lg:grid-cols-1">
       <section className="min-w-0 px-8 py-8">
-        <button type="button" onClick={() => router.back()} className="mb-5 text-sm text-text-secondary hover:text-text">
+        <Link href="/projects" className="mb-5 inline-block text-sm text-text-secondary hover:text-text">
           ← All projects
-        </button>
+        </Link>
         {refreshFailed && (
           <div role="alert" className="mb-4 text-sm text-danger">
             Could not refresh this project. Showing the last available details.
@@ -134,6 +137,7 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
           onWorkspaceSelectionChange={setWorkspaceSelection}
           onRefreshEdgeWorkspaces={refreshEdgeWorkspaces}
           onSubmit={async ({ text, options }) => {
+            const isCurrent = captureVisit();
             setBusy(true);
             try {
               const result = await createChat({
@@ -148,7 +152,7 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
                 projectId: detail.project.id,
                 workspaceSelection,
               });
-              router.push(`/projects/${detail.project.id}/chats/${result.chatId}`);
+              if (isCurrent()) router.push(`/projects/${detail.project.id}/chats/${result.chatId}`);
             } finally {
               setBusy(false);
             }

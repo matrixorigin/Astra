@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { listSkills } from '@/lib/api/skills';
 import type { SkillSummary } from '@/lib/api/types';
 import type { RuntimeSkillListCursor } from '@astra/sdk';
@@ -10,101 +10,70 @@ type UseSkillCatalogOptions = {
   maxItems?: number;
 };
 
-function mergeByName(current: readonly SkillSummary[], incoming: readonly SkillSummary[]) {
-  const byName = new Map(current.map((skill) => [skill.name, skill]));
-  for (const skill of incoming) {
-    byName.set(skill.name, skill);
-  }
-  return [...byName.values()].sort((left, right) => left.name.localeCompare(right.name));
-}
+type Catalog = {
+  items: SkillSummary[];
+  nextCursor: RuntimeSkillListCursor | null;
+};
 
 export function useSkillCatalog({
   pageSize = 100,
   maxItems = 5_000,
 }: UseSkillCatalogOptions = {}) {
-  const [items, setItems] = useState<SkillSummary[]>([]);
-  const [nextCursor, setNextCursor] = useState<RuntimeSkillListCursor | null>(null);
+  const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [loading, setLoading] = useState(false);
-  const [loadedInitial, setLoadedInitial] = useState(false);
-  const [loadedAll, setLoadedAll] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const inFlight = useRef(false);
 
-  const loadPage = useCallback(async (cursor: RuntimeSkillListCursor | null, replace = false) => {
+  // The picker requests a page at a time. Slash completion loads a bounded
+  // catalog. Commit the items and cursor together so a retry resumes safely.
+  const load = useCallback(async (mode: 'page' | 'all') => {
+    if (inFlight.current || catalog?.nextCursor === null) return;
+    inFlight.current = true;
     setLoading(true);
     setError(null);
     try {
-      const response = await listSkills({ limit: pageSize, cursor });
-      setItems((current) => replace ? mergeByName([], response.items) : mergeByName(current, response.items));
-      setNextCursor(response.nextCursor);
-      setLoadedInitial(true);
-      if (response.nextCursor === null) {
-        setLoadedAll(true);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load skills.');
-    } finally {
-      setLoading(false);
-    }
-  }, [pageSize]);
-
-  const loadInitial = useCallback(async () => {
-    if (loadedInitial || loading) {
-      return;
-    }
-    await loadPage(null, true);
-  }, [loadPage, loadedInitial, loading]);
-
-  const loadNextPage = useCallback(async () => {
-    if (nextCursor === null || loading) {
-      return;
-    }
-    await loadPage(nextCursor);
-  }, [loadPage, loading, nextCursor]);
-
-  const loadAll = useCallback(async () => {
-    if (loadedAll || loading) {
-      return;
-    }
-
-    setLoading(true);
-    setError(null);
-    try {
-      const byName = new Map(items.map((skill) => [skill.name, skill]));
-      let cursor = loadedInitial ? nextCursor : null;
-      let loadedCount = byName.size;
-
-      while (loadedCount < maxItems) {
-        const response = await listSkills({ limit: pageSize, cursor });
-        for (const skill of response.items) {
+      const byName = new Map(catalog?.items.map(skill => [skill.name, skill]));
+      let cursor = catalog?.nextCursor ?? null;
+      const seen = new Set<string>();
+      // Count rows, including multiple versions of the same skill, against
+      // the automatic lookup budget. A manual page always remains available.
+      let remaining = maxItems;
+      do {
+        if (cursor) {
+          const key = JSON.stringify([cursor.skill_name, cursor.version, cursor.skill_id]);
+          if (seen.has(key)) throw new Error('The skill catalog returned a repeated page.');
+          seen.add(key);
+        }
+        const limit = mode === 'all' ? Math.min(pageSize, remaining) : pageSize;
+        const page = await listSkills({ limit, cursor });
+        for (const skill of page.items) {
           byName.set(skill.name, skill);
+          if (mode === 'all' && --remaining === 0) break;
         }
-        loadedCount = byName.size;
-        if (response.nextCursor === null || response.items.length === 0) {
-          cursor = null;
-          break;
-        }
-        cursor = response.nextCursor;
-      }
-
-      setItems([...byName.values()].sort((left, right) => left.name.localeCompare(right.name)));
-      setNextCursor(cursor);
-      setLoadedInitial(true);
-      setLoadedAll(cursor === null || loadedCount >= maxItems);
+        cursor = page.nextCursor;
+        if (mode === 'page') break;
+        if (!page.items.length || remaining <= 0) cursor = null;
+      } while (cursor);
+      const items = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
+      setCatalog({ items, nextCursor: cursor });
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load skills.');
+      setError(err instanceof Error && err.message ? err.message : 'Failed to load skills.');
     } finally {
+      inFlight.current = false;
       setLoading(false);
     }
-  }, [items, loadedAll, loadedInitial, loading, maxItems, nextCursor, pageSize]);
+  }, [catalog, maxItems, pageSize]);
+
+  const loadNextPage = useCallback(() => load('page'), [load]);
+  const loadAll = useCallback(() => load('all'), [load]);
 
   return {
-    items,
-    nextCursor,
+    items: catalog?.items ?? [],
+    nextCursor: catalog?.nextCursor ?? null,
+    loadedInitial: catalog !== null,
+    loadedAll: catalog?.nextCursor === null,
     loading,
     error,
-    loadedInitial,
-    loadedAll,
-    loadInitial,
     loadNextPage,
     loadAll,
   };

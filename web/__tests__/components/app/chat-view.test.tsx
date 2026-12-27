@@ -538,6 +538,53 @@ describe("ChatView deferred-input unhappy paths", () => {
     await expectRealModelSend(newestSucceeds ? "C" : "B", { kind: "server_sandbox" });
   });
 
+  it.each(["getItem", "removeItem", "setItem"] as const)("opens the chat when the workspace cache blocks %s", (method) => {
+    const blocked = vi.spyOn(Storage.prototype, method).mockImplementation(() => {
+      if (method === "setItem") throw new DOMException("Storage full", "QuotaExceededError");
+      throw new DOMException("Storage disabled", "SecurityError");
+    });
+    try {
+      const initial = makeDetail(null);
+      if (method === "setItem") {
+        initial.workspaceSelection = { kind: "server_sandbox" };
+        initial.workspaceSelectionExplicit = true;
+      }
+      render(<ChatView initial={initial} />);
+      expect(blocked.mock.calls[0]?.[0]).toBe("astra.web.workspaceSelection.chat-123");
+      expect(screen.getByRole("button", { name: "Submit composer" })).toBeEnabled();
+      expect(mockUpdateChatWorkspaceSelection).not.toHaveBeenCalled();
+    } finally {
+      blocked.mockRestore();
+    }
+  });
+
+  it("uses the confirmed environment on the next turn when the workspace cache is full", async () => {
+    const key = "astra.web.workspaceSelection.chat-123";
+    const confirmed = {
+      kind: "edge_workspace", edgeAgentId: "edge-A", displayName: "Edge A (confirmed)", cwd: "/canonical/A",
+    } as const;
+    mockUpdateChatWorkspaceSelection.mockResolvedValueOnce({
+      ...makeDetail(null), workspaceSelection: confirmed, workspaceSelectionExplicit: true,
+    });
+    renderRealModelChat("model-a", { kind: "server_sandbox" });
+    await screen.findByRole("button", { name: "Model A" });
+    expect(window.localStorage.getItem(key)).toContain("server_sandbox");
+    const write = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+      throw new DOMException("Storage full", "QuotaExceededError");
+    });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Select Edge A" }));
+      await screen.findByText("Edge A (confirmed)");
+      expect(write).toHaveBeenCalledWith(key, JSON.stringify(confirmed));
+      expect(write).toHaveBeenCalledOnce();
+      expect(window.localStorage.getItem(key)).toBeNull();
+      expect(mockUpdateChatWorkspaceSelection).toHaveBeenCalledOnce();
+      await expectRealModelSend("A", confirmed);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
   it.each(["both fail", "older succeeds first", "older succeeds last"] as const)(
     "restores only a confirmed workspace after overlapping saves (%s)",
     async (order) => {

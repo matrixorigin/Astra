@@ -2,6 +2,7 @@
 
 import { isImeConfirmation } from "@/lib/utils/keyboard";
 import { ArrowRight, Target } from "lucide-react";
+import { usePageVisit } from "@/hooks/use-page-visit";
 import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
 import { startWorkAction } from "@/app/(workspace)/works/actions";
@@ -15,6 +16,7 @@ export function WorkStartPage() {
   const [error, setError] = useState<string | null>(null);
   const pending = useRef<PendingStart | null>(null);
   const router = useRouter();
+  const captureVisit = usePageVisit();
 
   async function start() {
     const normalizedGoal = goal.trim();
@@ -25,13 +27,14 @@ export function WorkStartPage() {
         requestId: `web-start-work:${crypto.randomUUID()}`,
       };
     }
+    const isCurrent = captureVisit();
     setBusy(true);
     setError(null);
     try {
       const result = await startWorkAction(pending.current);
       if (!result.ok) {
         if (result.status === 401) {
-          router.push("/login?next=/works");
+          if (isCurrent()) router.push("/login?next=/works");
           return;
         }
         setError(
@@ -41,7 +44,7 @@ export function WorkStartPage() {
         );
         return;
       }
-      router.push(`/works/${encodeURIComponent(result.workId)}`);
+      if (isCurrent()) router.push(`/works/${encodeURIComponent(result.workId)}`);
       // Navigation may leave this page interactive after the Work is created.
       pending.current = null;
       setGoal("");

@@ -45,7 +45,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
   const { collapsed, toggle } = useSidebar();
   const [sidebar, setSidebar] = useState<SidebarData | "unavailable" | null>(null);
   const data = sidebar === "unavailable" ? null : sidebar;
-  const lifecycle = useChatLifecycleActions();
+  const lifecycle = useChatLifecycleActions({ pageKey: pathname });
 
   const readSidebar = useCallback(async () => {
     try {

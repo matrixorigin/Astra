@@ -4,6 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatc
 import { getEdgeStatus, updateChatWorkspaceSelection } from "@/lib/api/chats";
 import { isNotFoundError } from "@/lib/api/errors";
 import type { ChatDetail, WorkspaceSelection } from "@/lib/api/types";
+import { readPreference, savePreference } from "@/lib/utils/local-preferences";
 import { useToast } from "@/components/ui/toast";
 
 const WORKSPACE_SELECTION_STORAGE_KEY = "astra.web.workspaceSelection";
@@ -28,10 +29,7 @@ function defaultWorkspaceSelectionState(): WorkspaceSelectionState {
 export function readStoredWorkspaceSelectionState(
   chatId: string,
 ): WorkspaceSelectionState {
-  if (typeof window === "undefined") {
-    return defaultWorkspaceSelectionState();
-  }
-  const raw = window.localStorage.getItem(workspaceSelectionStorageKey(chatId));
+  const raw = readPreference(workspaceSelectionStorageKey(chatId));
   if (!raw) {
     return defaultWorkspaceSelectionState();
   }
@@ -56,26 +54,26 @@ export function readStoredWorkspaceSelectionState(
 export function workspaceSelectionStateFromDetail(
   detail: ChatDetail,
 ): WorkspaceSelectionState {
-  if (
-    detail.workspaceSelection &&
-    detail.workspaceSelectionExplicit !== false
-  ) {
-    return { selection: detail.workspaceSelection, explicit: true };
-  }
-  return readStoredWorkspaceSelectionState(detail.chat.id);
+  return resolveSelection(detail.chat.id, detail.workspaceSelection, detail.workspaceSelectionExplicit);
+}
+
+function resolveSelection(
+  chatId: string,
+  selection: ChatDetail["workspaceSelection"],
+  explicit: ChatDetail["workspaceSelectionExplicit"],
+): WorkspaceSelectionState {
+  return selection && explicit !== false
+    ? { selection, explicit: true }
+    : readStoredWorkspaceSelectionState(chatId);
 }
 
 function storeWorkspaceSelectionState(
   chatId: string,
   state: WorkspaceSelectionState,
 ) {
-  if (!state.explicit || !state.selection) {
-    window.localStorage.removeItem(workspaceSelectionStorageKey(chatId));
-    return;
-  }
-  window.localStorage.setItem(
+  savePreference(
     workspaceSelectionStorageKey(chatId),
-    JSON.stringify(state.selection),
+    state.explicit && state.selection ? JSON.stringify(state.selection) : null,
   );
 }
 
@@ -221,7 +219,7 @@ export function useWorkspaceSelection(params: UseWorkspaceSelectionParams) {
         detail.workspaceSelectionExplicit === undefined) return;
     const nextState = saves.latestPending && detail.workspaceSelectionExplicit === false
       ? { selection: null, explicit: false }
-      : workspaceSelectionStateFromDetail(detail);
+      : resolveSelection(detail.chat.id, detail.workspaceSelection, detail.workspaceSelectionExplicit);
     saves.confirmedRequestId = saves.latestRequestId;
     saves.confirmed = nextState;
     if (!saves.latestPending) setWorkspaceSelectionState(nextState);

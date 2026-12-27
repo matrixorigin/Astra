@@ -86,7 +86,7 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
   const pendingStartedRef = useRef<string | null>(null);
 
   // ── misc ───────────────────────────────────────────────────────────────────
-  const lifecycle = useChatLifecycleActions({ onChatUpdated: setDetail });
+  const lifecycle = useChatLifecycleActions({ pageKey: detail.chat.id, onChatUpdated: setDetail });
   const { addToast } = useToast();
 
   // ── derived ────────────────────────────────────────────────────────────────

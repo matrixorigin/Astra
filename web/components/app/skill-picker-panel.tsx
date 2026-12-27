@@ -35,7 +35,7 @@ export function SkillPickerPanel({ selected, onChange, onBack }: SkillPickerPane
     nextCursor,
     loading,
     error,
-    loadInitial,
+    loadedInitial,
     loadNextPage,
   } = useSkillCatalog({ pageSize: PAGE_SIZE });
 
@@ -52,8 +52,8 @@ export function SkillPickerPanel({ selected, onChange, onBack }: SkillPickerPane
   }, [items, query]);
 
   useEffect(() => {
-    void loadInitial();
-  }, [loadInitial]);
+    if (!loadedInitial && !error) void loadNextPage();
+  }, [loadedInitial, error, loadNextPage]);
 
   function toggle(skillName: string) {
     const next = selectedSet(selected);
@@ -108,8 +108,13 @@ export function SkillPickerPanel({ selected, onChange, onBack }: SkillPickerPane
       ) : null}
 
       {error ? (
-        <div className="mt-3 rounded-control border border-danger/20 bg-danger/5 px-3 py-2 text-xs text-danger">
+        <div role="alert" className="mt-3 rounded-control border border-danger/20 bg-danger/5 px-3 py-2 text-xs text-danger">
           {error}
+          {!loadedInitial ? (
+            <button type="button" className="ml-2 underline" onClick={() => void loadNextPage()}>
+              Retry
+            </button>
+          ) : null}
         </div>
       ) : null}
 
@@ -151,7 +156,7 @@ export function SkillPickerPanel({ selected, onChange, onBack }: SkillPickerPane
           );
         })}
 
-        {!loading && filtered.length === 0 ? (
+        {!loading && !error && filtered.length === 0 ? (
           <p className="px-3 py-6 text-center text-sm text-text-muted">
             {items.length === 0 ? 'No skills are available.' : 'No loaded skills match this search.'}
           </p>

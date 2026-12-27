@@ -1,5 +1,7 @@
 'use client';
 
+import { readPreference, savePreference } from '@/lib/utils/local-preferences';
+import { graphemePrefix } from '@/lib/utils/graphemes';
 import { isImeConfirmation } from '@/lib/utils/keyboard';
 import { SendHorizontal, Square } from 'lucide-react';
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react';
@@ -305,15 +307,13 @@ export function Composer({
     if (!webAccess.available) setWebSearch(false);
   }, [webAccess.available]);
 
-
-
   useEffect(() => {
-    const storedThinking = window.localStorage.getItem('astra.composer.thinking');
-    const storedModel = persistModelPreference ? window.localStorage.getItem('astra.composer.model') : null;
+    const storedThinking = readPreference('astra.composer.thinking');
+    const storedModel = persistModelPreference ? readPreference('astra.composer.model') : null;
     if (storedThinking !== null) {
       setThinking(storedThinking === 'true');
     }
-    window.localStorage.removeItem('astra.composer.activeSkills');
+    savePreference('astra.composer.activeSkills', null);
     if (initialModel) {
       hadChatModel.current = true;
       setModel(initialModel);
@@ -329,20 +329,10 @@ export function Composer({
     }
   }, [initialModel, persistModelPreference]);
 
-  useEffect(() => {
-    window.localStorage.setItem('astra.composer.thinking', String(thinking));
-  }, [thinking]);
-
-  useEffect(() => {
-    if (!persistModelPreference) {
-      return;
-    }
-    window.localStorage.setItem('astra.composer.model', model);
-  }, [model, persistModelPreference]);
-
   function handleModelChange(nextModel: string) {
     setModelAvailable(true);
     setModel(nextModel);
+    if (persistModelPreference) savePreference('astra.composer.model', nextModel);
     onModelChange?.(nextModel);
   }
 
@@ -502,9 +492,8 @@ export function Composer({
     },
   }), [disabled, submitting]);
 
-  function restoreEditor(snapshot: EditorSnapshot) {
-    const editor = editorRef.current;
-    if (editor) {
+  function restoreEditor(editor: HTMLDivElement | null, snapshot: EditorSnapshot) {
+    if (editor?.isConnected) {
       editor.innerHTML = snapshot.html;
     }
     setText(snapshot.text);
@@ -561,7 +550,8 @@ export function Composer({
         },
       });
     } catch {
-      restoreEditor(snapshot);
+      // Activity detaches the ref while hidden but keeps the submitted editor mounted.
+      restoreEditor(editor, snapshot);
     } finally {
       setSubmitting(false);
       requestAnimationFrame(() => editorRef.current?.focus());
@@ -599,7 +589,7 @@ export function Composer({
           onFocus={saveSelection}
           onPaste={(event) => {
             event.preventDefault();
-            insertPlainTextAtSelection(event.clipboardData.getData('text/plain').slice(0, maxLength));
+            insertPlainTextAtSelection(graphemePrefix(event.clipboardData.getData('text/plain'), maxLength));
           }}
           onMouseDown={(event) => {
             const token = (event.target as HTMLElement).closest<HTMLElement>(SKILL_TOKEN_SELECTOR);
@@ -654,6 +644,7 @@ export function Composer({
           items={slashCommands}
           loading={skillsLoading}
           error={skillsError}
+          onRetry={loadAllSkills}
           activeIndex={activeSlashIndex}
           onSelect={selectSlashCommand}
         />
@@ -688,7 +679,10 @@ export function Composer({
             onDefaultChange={handleDefaultModelChange}
             onModelAvailabilityChange={setModelAvailable}
             thinking={thinking}
-            onThinkingChange={setThinking}
+            onThinkingChange={(enabled) => {
+              setThinking(enabled);
+              savePreference('astra.composer.thinking', String(enabled));
+            }}
           />
         </div>
         {showStop ? (

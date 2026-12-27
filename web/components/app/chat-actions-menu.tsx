@@ -31,7 +31,7 @@ export function ChatActionsMenu({
   const [confirmingDelete, setConfirmingDelete] = useState(false);
   const [localBusy, setLocalBusy] = useState(false);
   const pendingRef = useRef(false);
-  const lifecycle = useChatLifecycleActions({ onChatUpdated });
+  const lifecycle = useChatLifecycleActions({ pageKey: active ? chatId : undefined, onChatUpdated });
   const busy = localBusy || lifecycle.busyChatId === chatId;
   const activeRedirect = active ? { redirectHref: afterMutationHref ?? '/chats', replace: true } : undefined;
 

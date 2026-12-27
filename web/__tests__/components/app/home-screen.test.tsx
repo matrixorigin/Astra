@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { WorkspaceSelection } from "@/lib/api/types";
 
@@ -90,7 +90,7 @@ vi.mock("@/components/app/composer", () => ({
                 thinking: true,
                 activeSkills: [],
               },
-            })
+            }).catch(() => {})
           }
         >
           Submit
@@ -117,6 +117,22 @@ describe("HomeScreen environment selection", () => {
       chatId: "chat-1",
       messageId: "message-1",
     });
+  });
+
+  it.each(["success", "sign-in"])("ignores late %s navigation after leaving Home", async (outcome) => {
+    const { HomeScreen } = await import("@/components/app/home-screen");
+    const request = Promise.withResolvers<{ chatId: string; messageId: string }>();
+    apiMock.createChat.mockReturnValueOnce(request.promise);
+    const view = render(<HomeScreen />);
+    await userEvent.setup().click(screen.getByRole("button", { name: "Submit" }));
+    expect(apiMock.createChat).toHaveBeenCalledOnce();
+    view.unmount();
+    await act(async () => {
+      if (outcome === "success") request.resolve({ chatId: "other", messageId: "m" });
+      else request.reject(new Error("AUTH_REQUIRED"));
+    });
+    expect(routerMock.replace).not.toHaveBeenCalled();
+    expect(routerMock.push).not.toHaveBeenCalled();
   });
 
   it("loads edge workspaces before the first message and carries the selected workspace into chat creation", async () => {

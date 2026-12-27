@@ -80,6 +80,12 @@ async function save() {
   await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 }
 
+it('links All projects to the project list regardless of browser history', async () => {
+  const f = setup();
+  await f.resolveRead(0, 'Original text');
+  expect(screen.getByRole('link', { name: /All projects/ })).toHaveAttribute('href', '/projects');
+});
+
 describe('ProjectDetail instruction refresh ordering', () => {
   it('applies a completed refresh and a subsequent save in order', async () => {
     const f = setup();

@@ -9,6 +9,7 @@ import {
   Workflow,
   type LucideIcon,
 } from 'lucide-react';
+import { usePageVisit } from '@/hooks/use-page-visit';
 import { useRouter } from 'next/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Composer, type ComposerHandle } from '@/components/app/composer';
@@ -57,6 +58,7 @@ const journeys: Journey[] = [
 
 export function HomeScreen() {
   const router = useRouter();
+  const captureVisit = usePageVisit();
   const composerRef = useRef<ComposerHandle>(null);
   const [busy, setBusy] = useState(false);
   const [workspaceSelection, setWorkspaceSelection] =
@@ -132,6 +134,7 @@ export function HomeScreen() {
               onWorkspaceSelectionChange={setWorkspaceSelection}
               onRefreshEdgeWorkspaces={refreshEdgeWorkspaces}
               onSubmit={async ({ text, options }) => {
+                const isCurrent = captureVisit();
                 setBusy(true);
                 try {
                   const result = await createChat({
@@ -146,9 +149,9 @@ export function HomeScreen() {
                     projectId: null,
                     workspaceSelection,
                   });
-                  router.replace(`/chats/${result.chatId}`);
+                  if (isCurrent()) router.replace(`/chats/${result.chatId}`);
                 } catch (error) {
-                  if (isAuthRequiredError(error)) {
+                  if (isCurrent() && isAuthRequiredError(error)) {
                     router.push('/login?next=/');
                     return;
                   }
