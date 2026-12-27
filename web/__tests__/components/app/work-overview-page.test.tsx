@@ -23,14 +23,12 @@ vi.mock("@/app/(workspace)/works/[workId]/actions", () => ({
   forceTakeoverWorkBranchAction: vi.fn(),
   getWorkReauthenticationOptionsAction: vi.fn().mockResolvedValue({ method: "password" }),
   createWorkBranchAction: vi.fn(),
-  observeWorkBranchCreationAction: vi.fn(),
   abortWorkBranchCreationAction: vi.fn(),
   compareWorkBranchesAction: vi.fn(),
   selectWorkDeliveryAction: vi.fn(),
   changeWorkBranchRetentionAction: vi.fn(),
   loadArchivedWorkBranchesAction: vi.fn(),
   deleteWorkBranchAction: vi.fn(),
-  observeWorkBranchDeletionAction: vi.fn(),
   refreshWorkBranchActivityAction: vi.fn(),
   refreshWorkTaskGraphAction: vi.fn(),
   loadWorkTaskGraphPageAction: vi.fn(),
@@ -46,8 +44,6 @@ import {
   createWorkBranchAction,
   deleteWorkBranchAction,
   loadArchivedWorkBranchesAction,
-  observeWorkBranchCreationAction,
-  observeWorkBranchDeletionAction,
   refreshWorkBranchActivityAction,
   refreshWorkTaskGraphAction,
   refreshWorkBranchInteractionsAction,
@@ -127,14 +123,13 @@ function alternativeBranchProps(initial: WorkOverviewSnapshot) {
 }
 
 const createBranch = vi.mocked(createWorkBranchAction);
-const observeBranch = vi.mocked(observeWorkBranchCreationAction);
 const abortBranch = vi.mocked(abortWorkBranchCreationAction);
 const compareBranches = vi.mocked(compareWorkBranchesAction);
 const selectDelivery = vi.mocked(selectWorkDeliveryAction);
 const changeRetention = vi.mocked(changeWorkBranchRetentionAction);
 const loadArchivedBranches = vi.mocked(loadArchivedWorkBranchesAction);
 const deleteBranch = vi.mocked(deleteWorkBranchAction);
-const observeDeletion = vi.mocked(observeWorkBranchDeletionAction);
+const observeProgress = vi.fn<typeof fetch>();
 const refreshActivity = vi.mocked(refreshWorkBranchActivityAction);
 const refreshTaskGraph = vi.mocked(refreshWorkTaskGraphAction);
 const refreshInteractions = vi.mocked(refreshWorkBranchInteractionsAction);
@@ -362,8 +357,11 @@ function comparison(
   };
 }
 
+afterEach(() => vi.unstubAllGlobals());
+
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.stubGlobal("fetch", observeProgress.mockReset());
   refreshActivity.mockResolvedValue({ ok: true, activity: idleActivity });
   refreshTaskGraph.mockResolvedValue({ ok: true, page: snapshot().taskGraph });
   Object.defineProperty(globalThis.crypto, "randomUUID", {
@@ -1253,8 +1251,8 @@ test("an archive page requested during deletion cannot restore the deleted row a
       ...operation, state: "pending", phase: "session_cleanup", outcome: "pending", completed_at: null,
     },
   });
-  const progress = Promise.withResolvers<Awaited<ReturnType<typeof observeDeletion>>>();
-  observeDeletion.mockReturnValueOnce(progress.promise);
+  const progress = Promise.withResolvers<Response>();
+  observeProgress.mockReturnValueOnce(progress.promise);
   const completed = {
     ok: true,
     operation: {
@@ -1271,7 +1269,7 @@ test("an archive page requested during deletion cannot restore the deleted row a
   fireEvent.click(screen.getByRole("button", { name: "Check progress" }));
   fireEvent.click(screen.getByRole("button", { name: "Show more archived" }));
   expect(loadArchivedBranches).toHaveBeenCalledTimes(1);
-  await act(async () => progress.resolve(completed));
+  await act(async () => progress.resolve(Response.json(completed)));
   await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
   expect(screen.queryByText("Archived Aug 2, 2026")).not.toBeInTheDocument();
 
@@ -1327,7 +1325,7 @@ async function startArchivedDeletion() {
     },
   });
   const initial = snapshot();
-  const { rerender } = render(
+  const { rerender, unmount } = render(
     <TestWorkOverviewPage initial={initial} archivedBranches={archiveWindow(3, 2, false)} />,
   );
   fireEvent.click(screen.getByRole("button", { name: "Delete" }));
@@ -1335,16 +1333,69 @@ async function startArchivedDeletion() {
     fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
   });
   expect(screen.getByRole("button", { name: "Check progress" })).toBeVisible();
-  return { operation, rerender, initial };
+  return { operation, rerender, unmount, initial };
 }
+
+test("leaving during a manual check cancels only the read and ignores a late receipt", async () => {
+  const { operation, unmount } = await startArchivedDeletion();
+  const pending = Promise.withResolvers<Response>();
+  observeProgress.mockReturnValueOnce(pending.promise);
+  fireEvent.click(screen.getByRole("button", { name: "Check progress" }));
+  const signal = observeProgress.mock.calls[0][1]?.signal;
+  expect(signal?.aborted).toBe(false);
+  unmount();
+  expect(signal?.aborted).toBe(true);
+  await act(async () => pending.resolve(Response.json({
+    ok: true, operation: {
+      ...operation, state: "succeeded", phase: "complete", outcome: "deleted",
+      completed_at: "2026-08-02T00:01:01Z",
+    },
+  })));
+  expect(refresh).not.toHaveBeenCalled();
+  expect(deleteBranch).toHaveBeenCalledOnce();
+});
+
+test("a stalled progress read aborts and allows retry without repeating deletion", async () => {
+  vi.useFakeTimers();
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+  try {
+    const { operation } = await startArchivedDeletion();
+    observeProgress.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+      const signal = init!.signal!;
+      signal.addEventListener("abort", () => reject(signal.reason));
+    })).mockResolvedValueOnce(Response.json({
+      ok: true,
+      operation: {
+        ...operation, state: "succeeded", phase: "complete", outcome: "deleted",
+        completed_at: "2026-08-02T00:01:01Z",
+      },
+    }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(screen.getByRole("button", { name: "Checking…" })).toBeDisabled();
+    expect(timeout).toHaveBeenCalledWith(20_000);
+    await act(async () => deadline.abort(new DOMException("Deadline exceeded", "TimeoutError")));
+    expect(screen.getByText(/safe to check again/)).toBeVisible();
+    expect(observeProgress).toHaveBeenCalledOnce();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Check progress" })); });
+    expect(observeProgress).toHaveBeenCalledTimes(2);
+    expect(observeProgress.mock.calls[1][0]).toEqual(observeProgress.mock.calls[0][0]);
+    expect(deleteBranch).toHaveBeenCalledOnce();
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(screen.queryByText("Removing session history…")).toBeNull();
+  } finally {
+    timeout.mockRestore();
+    vi.useRealTimers();
+  }
+});
 
 test("releases archived actions when deletion can no longer be observed", async () => {
   vi.useFakeTimers();
   try {
     const { rerender } = await startArchivedDeletion();
-    observeDeletion.mockReset().mockResolvedValue({
+    observeProgress.mockResolvedValueOnce(Response.json({
       ok: false, status: 404, code: "work_branch_deletion_not_found", retryable: false,
-    });
+    }, { status: 404 }));
     await act(async () => { await vi.advanceTimersByTimeAsync(500); });
     expect(refresh).toHaveBeenCalledOnce();
     rerender(<TestWorkOverviewPage initial={snapshot()} archivedBranches={archiveWindow(5, 3, false)} />);
@@ -1353,7 +1404,7 @@ test("releases archived actions when deletion can no longer be observed", async 
     expect(screen.queryByRole("button", { name: "Check progress" })).toBeNull();
     expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled();
-    expect(observeDeletion).toHaveBeenCalledOnce();
+    expect(observeProgress).toHaveBeenCalledOnce();
     expect(deleteBranch).toHaveBeenCalledOnce();
   } finally {
     vi.useRealTimers();
@@ -1368,15 +1419,15 @@ test.each([
   vi.useFakeTimers();
   try {
     const { operation, initial, rerender } = await startArchivedDeletion();
-    observeDeletion.mockReset().mockResolvedValueOnce({
+    observeProgress.mockResolvedValueOnce(Response.json({
       ok: false, status: 503, code: "work_branch_deletion_unavailable", retryable: true,
-    }).mockResolvedValueOnce({
+    }, { status: 503 })).mockResolvedValueOnce(Response.json({
       ok: true,
       operation: {
         ...operation, state: "succeeded", phase: "complete", outcome: "deleted",
         completed_at: "2026-08-02T00:01:01Z",
       },
-    });
+    }));
 
     await act(async () => { await vi.advanceTimersByTimeAsync(500); });
     expect(screen.getByText(/safe to check again/)).toBeVisible();
@@ -1387,9 +1438,10 @@ test.each([
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Check progress" }));
     });
-    expect(observeDeletion).toHaveBeenLastCalledWith({
-      workId: "work-1", branchId: "archived-2", operationId: "deletion-1",
-    });
+    expect(observeProgress).toHaveBeenLastCalledWith(
+      "/api/works/work-1/branches/archived-2/operations/deletion/deletion-1",
+      expect.objectContaining({ cache: "no-store" }),
+    );
     expect(deleteBranch).toHaveBeenCalledTimes(1);
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: "Check progress" })).toBeNull();
@@ -1418,12 +1470,6 @@ test("keeps a converging deletion visible as typed operation progress", async ()
       created_at: "2026-08-02T00:01:00Z",
       completed_at: null,
     },
-  });
-  observeDeletion.mockResolvedValue({
-    ok: false,
-    status: 503,
-    code: "work_branch_deletion_unavailable",
-    retryable: true,
   });
   render(
     <WorkOverviewPage
@@ -1665,7 +1711,7 @@ test("keeps pending creation observable and stops the same durable operation", a
     completed_at: null,
   });
   createBranch.mockResolvedValue({ ok: true, operation: pending });
-  observeBranch.mockResolvedValue({ ok: true, operation: pending });
+  observeProgress.mockImplementation(async () => Response.json({ ok: true, operation: pending }));
   abortBranch.mockResolvedValue({ ok: true });
   render(
     <TestWorkOverviewPage
@@ -1695,7 +1741,7 @@ test("bounds background observation when durable creation remains pending", asyn
       completed_at: null,
     });
     createBranch.mockResolvedValue({ ok: true, operation: pending });
-    observeBranch.mockResolvedValue({ ok: true, operation: pending });
+    observeProgress.mockImplementation(async () => Response.json({ ok: true, operation: pending }));
     render(
       <TestWorkOverviewPage
         initial={snapshot()}
@@ -1712,7 +1758,7 @@ test("bounds background observation when durable creation remains pending", asyn
       });
     }
 
-    expect(observeBranch).toHaveBeenCalledTimes(6);
+    expect(observeProgress).toHaveBeenCalledTimes(6);
     expect(screen.getByText(/taking longer than expected/i)).toBeVisible();
     expect(screen.getByRole("button", { name: "Start a separate approach" })).toBeEnabled();
   } finally {

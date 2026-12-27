@@ -40,8 +40,6 @@ import {
   createWorkBranchAction,
   deleteWorkBranchAction,
   loadArchivedWorkBranchesAction,
-  observeWorkBranchCreationAction,
-  observeWorkBranchDeletionAction,
   selectWorkDeliveryAction,
   refreshWorkBranchActivityAction,
 } from "@/app/(workspace)/works/[workId]/actions";
@@ -54,7 +52,7 @@ import { WorkTranscriptCard } from "@/components/app/work-transcript-card";
 import { WorkTaskGraph } from "@/components/app/work-task-graph";
 import { WorkExecutionCard } from "@/components/app/work-execution-card";
 import type { WorkOverviewSnapshot } from "@/lib/work-overview";
-import type { WorkActionError } from "@/lib/work-action-error";
+import { useBranchProgress } from "@/hooks/use-branch-progress";
 import { cn } from "@/lib/utils/cn";
 import { useVisiblePoll } from "@/lib/use-visible-poll";
 
@@ -79,8 +77,6 @@ const deliveryLabels: Record<
   },
 };
 
-const FORK_POLL_DELAYS_MS = [500, 1_000, 2_000, 4_000, 4_000, 4_000] as const;
-const DELETION_POLL_DELAYS_MS = [500, 1_000, 2_000, 4_000, 4_000, 4_000] as const;
 const ARCHIVE_DATE_FORMATTER = new Intl.DateTimeFormat("en", {
   dateStyle: "medium",
   timeZone: "UTC",
@@ -156,7 +152,6 @@ export function WorkOverviewPage({
   const actionIds = useRef(new Map<string, string>());
   const [forkRequest, setForkRequest] =
     useState<Parameters<typeof createWorkBranchAction>[0] | null>(null);
-  const forkPollAttempt = useRef(0);
   const [forkOperation, setForkOperation] =
     useState<WorkBranchCreationOperationV1 | null>(null);
   const [forkStarting, setForkStarting] = useState(false);
@@ -178,8 +173,6 @@ export function WorkOverviewPage({
   const [deletionOperation, setDeletionOperation] =
     useState<WorkBranchDeletionOperationV1 | null>(null);
   const [deletionCheckError, setDeletionCheckError] = useState<string | null>(null);
-  const deletionPollAttempt = useRef(0);
-  const checkingDeletion = useRef(false);
   const comparisonGeneration = useRef(0);
   const eventHeadRef = useRef(initial.report.overview.event_head);
   const initialEventHeadRef = useRef(initial.report.overview.event_head);
@@ -335,173 +328,105 @@ export function WorkOverviewPage({
     };
   }, [archivePage]);
 
-  const acceptDeletionOperation = useCallback(
-    (operation: WorkBranchDeletionOperationV1) => {
-      setDeletionCheckError(null);
-      if (operation.state === "pending") {
-        setDeletionConfirmation(null);
-        setDeletionOperation({ ...operation });
-        setArchivePage((current) =>
-          current && current.work_revision < operation.work_revision
-            ? { ...current, work_revision: operation.work_revision }
-            : current,
-        );
-        return;
-      }
-      setDeletionOperation(null);
+  function acceptDeletionOperation(operation: WorkBranchDeletionOperationV1) {
+    setDeletionCheckError(null);
+    if (operation.state === "pending") {
       setDeletionConfirmation(null);
-      actionIds.current.delete(`delete:${operation.branch_id}`);
-      if (operation.state === "succeeded" && operation.outcome === "deleted") {
-        setArchivePage((current) =>
-          current
-            ? {
-                ...current,
-                work_revision: Math.max(current.work_revision, operation.work_revision),
-                branches: current.branches.filter(
-                  (branch) => branch.branch_id !== operation.branch_id,
-                ),
-              }
-            : current,
-        );
-        toast.addToast("Archived approach permanently deleted.", "info");
-        router.refresh();
-        return;
-      }
-      setRetentionError(
-        operation.outcome === "delivery_branch_protected"
-          ? "The Main result cannot be deleted. Loading the current approaches."
-          : "The Work changed before deletion began. Loading the current approaches.",
-      );
-      router.refresh();
-    },
-    [router, toast],
-  );
-
-  const observeDeletion = useCallback(async () => {
-    if (deletionOperation?.state !== "pending" || checkingDeletion.current) return;
-    // The timer and the manual button observe the same operation.
-    checkingDeletion.current = true;
-    try {
-      const result = await observeWorkBranchDeletionAction({
-        workId: overview.work_id,
-        branchId: deletionOperation.branch_id,
-        operationId: deletionOperation.operation_id,
-      });
-      if (result.ok) {
-        acceptDeletionOperation(result.operation);
-        return;
-      }
-      if (!result.retryable) {
-        // A router refresh preserves client state. Release the stale operation
-        // without treating a missing receipt as successful deletion.
-        setDeletionOperation(null);
-        setDeletionCheckError(null);
-        setRetentionError("Deletion could not be confirmed. Refreshing archived approaches.");
-        router.refresh();
-        return;
-      }
-    } catch {
-      // A lost observation leaves the same durable operation safe to check.
-    } finally {
-      checkingDeletion.current = false;
-    }
-    setDeletionCheckError("Could not load deletion progress. It is safe to check again.");
-  }, [acceptDeletionOperation, deletionOperation, overview.work_id, router]);
-
-  useEffect(() => {
-    if (deletionOperation?.state !== "pending") return;
-    const delay = DELETION_POLL_DELAYS_MS[deletionPollAttempt.current];
-    if (delay === undefined) return;
-    const timer = window.setTimeout(() => {
-      deletionPollAttempt.current += 1;
-      void observeDeletion();
-    }, delay);
-    return () => window.clearTimeout(timer);
-  }, [deletionOperation, observeDeletion]);
-
-  const acceptForkOperation = useCallback(
-    (operation: WorkBranchCreationOperationV1) => {
-      if (operation.state === "pending") {
-        // Observation may return referentially identical data; each durable
-        // observation still advances the bounded polling schedule.
-        setForkOperation({ ...operation });
-        return;
-      }
-      setForkOperation(null);
-      setForkRequest(null);
-      if (operation.state === "succeeded" && operation.outcome === "created") {
-        router.push(
-          `/works/${encodeURIComponent(overview.work_id)}?branch=${encodeURIComponent(operation.child_branch_id)}`,
-        );
-        return;
-      }
-      if (
-        operation.outcome === "branch_revision_conflict" ||
-        operation.outcome === "cursor_conflict"
-      ) {
-        setForkError(
-          "This approach advanced before the alternative was created. Loading its latest saved turn.",
-        );
-        router.refresh();
-        return;
-      }
-      setForkError(
-        operation.outcome === "capacity_exceeded"
-          ? "This Work already has the maximum number of active alternatives."
-          : "Alternative creation stopped before it became visible.",
-      );
-    },
-    [overview.work_id, router],
-  );
-
-  useEffect(() => {
-    if (forkOperation?.state !== "pending") return;
-    const pollDelay = FORK_POLL_DELAYS_MS[forkPollAttempt.current];
-    if (pollDelay === undefined) {
-      setForkOperation(null);
-      setForkError(
-        "The alternative is taking longer than expected. Try again to check the same durable request.",
+      setDeletionOperation(operation);
+      setArchivePage((current) =>
+        current && current.work_revision < operation.work_revision
+          ? { ...current, work_revision: operation.work_revision }
+          : current,
       );
       return;
     }
-    let cancelled = false;
-    const timer = window.setTimeout(async () => {
-      try {
-        forkPollAttempt.current += 1;
-        const result = await observeWorkBranchCreationAction({
-          workId: overview.work_id,
-          originBranchId: branchId,
-          operationId: forkOperation.operation_id,
-        });
-        if (cancelled) return;
-        if (!result.ok) {
-          setForkOperation(null);
-          setForkError(
-            result.retryable
-              ? "The alternative is still being created. Try again to check its durable result."
-              : "The alternative could not be observed.",
-          );
-          return;
-        }
-        acceptForkOperation(result.operation);
-      } catch {
-        if (!cancelled) {
-          setForkOperation(null);
-          setForkError(
-            "The alternative is still being created. Try again to check its durable result.",
-          );
-        }
+    setDeletionOperation(null);
+    setDeletionConfirmation(null);
+    actionIds.current.delete(`delete:${operation.branch_id}`);
+    if (operation.state === "succeeded" && operation.outcome === "deleted") {
+      setArchivePage((current) =>
+        current
+          ? {
+              ...current,
+              work_revision: Math.max(current.work_revision, operation.work_revision),
+              branches: current.branches.filter(
+                (branch) => branch.branch_id !== operation.branch_id,
+              ),
+            }
+          : current,
+      );
+      toast.addToast("Archived approach permanently deleted.", "info");
+      router.refresh();
+      return;
+    }
+    setRetentionError(
+      operation.outcome === "delivery_branch_protected"
+        ? "The Main result cannot be deleted. Loading the current approaches."
+        : "The Work changed before deletion began. Loading the current approaches.",
+    );
+    router.refresh();
+  }
+
+  const deletionCheck = useBranchProgress(deletionOperation, {
+    onProgress: acceptDeletionOperation,
+    onFailure(retryable) {
+      if (retryable) {
+        setDeletionCheckError("Could not load deletion progress. It is safe to check again.");
+        return;
       }
-    }, pollDelay);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [acceptForkOperation, branchId, forkOperation, overview.work_id]);
+      setDeletionOperation(null);
+      setDeletionCheckError(null);
+      setRetentionError("Deletion could not be confirmed. Refreshing archived approaches.");
+      router.refresh();
+    },
+  });
+
+  function acceptForkOperation(operation: WorkBranchCreationOperationV1) {
+    if (operation.state === "pending") {
+      setForkOperation(operation);
+      return;
+    }
+    setForkOperation(null);
+    setForkRequest(null);
+    if (operation.state === "succeeded" && operation.outcome === "created") {
+      router.push(
+        `/works/${encodeURIComponent(overview.work_id)}?branch=${encodeURIComponent(operation.child_branch_id)}`,
+      );
+      return;
+    }
+    if (
+      operation.outcome === "branch_revision_conflict" ||
+      operation.outcome === "cursor_conflict"
+    ) {
+      setForkError(
+        "This approach advanced before the alternative was created. Loading its latest saved turn.",
+      );
+      router.refresh();
+      return;
+    }
+    setForkError(
+      operation.outcome === "capacity_exceeded"
+        ? "This Work already has the maximum number of active alternatives."
+        : "Alternative creation stopped before it became visible.",
+    );
+  }
+
+  useBranchProgress(forkOperation, {
+    onProgress: acceptForkOperation,
+    onFailure(retryable) {
+      setForkOperation(null);
+      setForkError(retryable
+        ? "The alternative is still being created. Try again to check its durable result."
+        : "The alternative could not be observed.");
+    },
+    onExhausted() {
+      setForkOperation(null);
+      setForkError("The alternative is taking longer than expected. Try again to check the same durable request.");
+    },
+  });
 
   useEffect(() => {
     setForkRequest(null);
-    forkPollAttempt.current = 0;
     setForkOperation(null);
     setForkError(null);
   }, [branchId]);
@@ -688,7 +613,6 @@ export function WorkOverviewPage({
       actionIds.current.get(actionKey) ??
       `work-branch:delete:${crypto.randomUUID()}`;
     actionIds.current.set(actionKey, requestId);
-    deletionPollAttempt.current = 0;
     setRetentionPending(branch.branch_id);
     setRetentionError(null);
     try {
@@ -786,7 +710,6 @@ export function WorkOverviewPage({
     }
     setForkError(null);
     setForkStarting(true);
-    forkPollAttempt.current = 0;
     try {
       const result = await createWorkBranchAction(request);
       if (!result.ok) {
@@ -824,7 +747,6 @@ export function WorkOverviewPage({
         return;
       }
       setForkRequest(null);
-      forkPollAttempt.current = 0;
       setForkOperation(null);
       setForkError("Alternative creation stopped before it became visible.");
     } catch {
@@ -880,8 +802,8 @@ export function WorkOverviewPage({
       <span className="min-w-0 truncate text-xs text-text-secondary">
         {deletionProgressLabel(deletionOperation.phase)}
       </span>
-      <Button size="sm" variant="ghost" onClick={() => void observeDeletion()}>
-        Check progress
+      <Button size="sm" variant="ghost" disabled={deletionCheck.checking} onClick={deletionCheck.check}>
+        {deletionCheck.checking ? "Checking…" : "Check progress"}
       </Button>
     </div>
   ) : null;
@@ -1083,7 +1005,7 @@ export function WorkOverviewPage({
                   onSelect={() => void selectComparedResult()}
                 />
               ) : null}
-              {deletionCheckError && deletionProgress ? (
+              {deletionCheckError && deletionProgress && !deletionCheck.checking ? (
                 <p role="alert" className="mt-2 text-xs leading-5 text-danger">
                   {deletionCheckError}
                 </p>

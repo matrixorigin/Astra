@@ -10,6 +10,17 @@ import type {
 
 const WORK_ACTIVITY_WINDOW = 12;
 
+export function canonicalWorkIdentity(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length >= 1 &&
+    value.length <= 64 &&
+    value !== "." &&
+    value !== ".." &&
+    /^[A-Za-z0-9._-]+$/.test(value)
+  );
+}
+
 export type WorkOverviewSnapshot = {
   report: WorkObservationReportV1;
   taskGraph: WorkTaskGraphPageV2;
