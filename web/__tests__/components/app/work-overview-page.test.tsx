@@ -362,6 +362,8 @@ afterEach(() => vi.unstubAllGlobals());
 
 beforeEach(() => {
   vi.clearAllMocks();
+  createBranch.mockReset();
+  abortBranch.mockReset();
   vi.stubGlobal("fetch", observeProgress.mockReset());
   refreshActivity.mockResolvedValue({ ok: true, activity: idleActivity });
   refreshTaskGraph.mockResolvedValue({ ok: true, page: snapshot().taskGraph });
@@ -1723,6 +1725,85 @@ test("discards a comparison response after the selected branch changes", async (
 
 const pendingFork = forkOperation({ state: "pending", outcome: "pending", completed_at: null });
 
+async function clickApproachAction(name: string) {
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name })); });
+}
+
+async function exhaustForkChecks() {
+  for (const delay of [500, 1_000, 2_000, 4_000, 4_000, 4_000, 61_000]) {
+    await act(() => vi.advanceTimersByTimeAsync(delay));
+  }
+}
+
+test("resumes a stalled fork only on request, using the original saved turn and request ID", async () => {
+  vi.useFakeTimers();
+  try {
+    createBranch.mockRejectedValueOnce(new Error("Lost reply"))
+      .mockResolvedValueOnce({ ok: true, operation: pendingFork })
+      .mockRejectedValueOnce(new Error("Lost resume reply"))
+      .mockResolvedValueOnce({ ok: true, operation: forkOperation() });
+    observeProgress.mockImplementation(async () => Response.json({ ok: true, operation: pendingFork }));
+    const page = render(<TestWorkOverviewPage initial={snapshot()} transcript={transcriptWithHead()} />);
+    await clickApproachAction("Start a separate approach");
+    await clickApproachAction("Start a separate approach");
+    expect(screen.queryByRole("button", { name: "Resume creation" })).toBeNull();
+    // Even after the executor lease expires, observation alone cannot restart the writer.
+    await exhaustForkChecks();
+    expect(observeProgress).toHaveBeenCalledTimes(6);
+    expect(createBranch).toHaveBeenCalledTimes(2);
+    const advanced = snapshot();
+    advanced.report.overview.delivery_branch.branch_revision++;
+    page.rerender(<TestWorkOverviewPage initial={advanced} transcript={null} />);
+    await clickApproachAction("Resume creation");
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(observeProgress).toHaveBeenCalledTimes(6);
+    await clickApproachAction("Check progress");
+    expect(observeProgress.mock.calls.at(-1)?.[0]).toBe("/api/works/work-1/branches/branch-1/operations/fork/fork-1");
+    expect(createBranch).toHaveBeenCalledTimes(3);
+    await clickApproachAction("Resume creation");
+    expect(createBranch).toHaveBeenCalledTimes(4);
+    for (const call of createBranch.mock.calls.slice(1)) expect(call).toEqual(createBranch.mock.calls[0]);
+    expect(push).toHaveBeenCalledExactlyOnceWith("/works/work-1?branch=branch-2");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each([
+  { action: "check", reads: 1, writes: 1 },
+  { action: "stop", reads: 0, writes: 1 },
+  { action: "resume", reads: 6, writes: 2 },
+])("releases the fork after a permanent $action failure", async ({ action, reads, writes }) => {
+  vi.useFakeTimers();
+  try {
+    const gone = { ok: false, status: 404, code: "work_fork_not_found", retryable: false } as const;
+    createBranch.mockResolvedValueOnce({ ok: true, operation: pendingFork });
+    render(<TestWorkOverviewPage initial={snapshot()} transcript={transcriptWithHead()} />);
+    await clickApproachAction("Start a separate approach");
+    if (action === "check") {
+      observeProgress.mockResolvedValueOnce(Response.json(gone, { status: gone.status }));
+    } else if (action === "stop") {
+      abortBranch.mockResolvedValueOnce(gone);
+      await clickApproachAction("Stop creating");
+    } else {
+      observeProgress.mockImplementation(async () => Response.json({ ok: true, operation: pendingFork }));
+      await exhaustForkChecks();
+      createBranch.mockResolvedValueOnce({ ok: false, status: 409, code: "work_archived", retryable: false });
+      await clickApproachAction("Resume creation");
+    }
+    await act(() => vi.advanceTimersByTimeAsync(500));
+    expect(screen.getByText(/creation could not be confirmed/i)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Start a separate approach" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Stop creating" })).toBeNull();
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(push).not.toHaveBeenCalled();
+    expect(createBranch).toHaveBeenCalledTimes(writes);
+    expect(observeProgress).toHaveBeenCalledTimes(reads);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("keeps the pending creation and stops the same operation after returning", async () => {
   createBranch.mockResolvedValue({ ok: true, operation: pendingFork });
   abortBranch.mockResolvedValue({ ok: true });
@@ -1755,7 +1836,7 @@ test.each(["failure", "success"])("a late stop %s cannot replace a confirmed abo
       ok: true, operation: forkOperation({ state: "aborted", outcome: "aborted" }),
     }));
     render(<TestWorkOverviewPage initial={snapshot()} transcript={transcriptWithHead()} />);
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" })); });
+    await clickApproachAction("Start a separate approach");
     fireEvent.click(screen.getByRole("button", { name: "Stop creating" }));
     expect(abortBranch).toHaveBeenCalledOnce();
     await act(() => vi.advanceTimersByTimeAsync(500));
@@ -1765,9 +1846,7 @@ test.each(["failure", "success"])("a late stop %s cannot replace a confirmed abo
       expect(screen.getByText(/Alternative creation stopped/)).toBeVisible();
     } else {
       createBranch.mockResolvedValueOnce({ ok: true, operation: { ...pendingFork, operation_id: "fork-2" } });
-      await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" }));
-      });
+      await clickApproachAction("Start a separate approach");
       await act(async () => stop.resolve({ ok: true }));
       expect(screen.getByRole("button", { name: "Stop creating" })).toBeEnabled();
       expect(screen.queryByText(/Alternative creation stopped/)).toBeNull();
@@ -1784,19 +1863,15 @@ test.each(["timeout", "exhaustion"])("rechecks the same fork after %s without re
     observeProgress.mockImplementation(async () => Response.json({ ok: true, operation: pendingFork }));
     if (reason === "timeout") observeProgress.mockRejectedValueOnce(new DOMException("Timed out", "TimeoutError"));
     render(<TestWorkOverviewPage initial={snapshot()} transcript={transcriptWithHead()} />);
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" }));
-    });
-    for (const delay of [500, 1_000, 2_000, 4_000, 4_000, 4_000, 10_000]) {
-      await act(() => vi.advanceTimersByTimeAsync(delay));
-    }
+    await clickApproachAction("Start a separate approach");
+    await exhaustForkChecks();
     const checks = reason === "timeout" ? 1 : 6;
     expect(observeProgress).toHaveBeenCalledTimes(checks);
     expect(screen.getByText(reason === "timeout" ? /could not load creation progress/i : /taking longer than expected/i)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Start a separate approach" })).toBeNull();
 
     observeProgress.mockResolvedValueOnce(Response.json({ ok: true, operation: forkOperation() }));
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Check progress" })); });
+    await clickApproachAction("Check progress");
     expect(observeProgress).toHaveBeenCalledTimes(checks + 1);
     expect(observeProgress.mock.calls.at(-1)?.[0]).toBe("/api/works/work-1/branches/branch-1/operations/fork/fork-1");
     expect(createBranch).toHaveBeenCalledOnce();

@@ -121,12 +121,12 @@ function branchActivityLabel(activity: WorkBranchActivityResponseV1["activity"])
   }
 }
 
-// Retry the original input only until the server returns an operation ID.
-// Thereafter both progress checks and stop requests address that operation.
+// Reads and stops address the operation. Only the original request can
+// reclaim creation after its executor leaves, even if the branch has advanced.
 type ForkCreation = {
   request?: Parameters<typeof createWorkBranchAction>[0];
   pending?: { operation: WorkBranchCreationOperationV1; isCurrent: () => boolean };
-  busy?: boolean;
+  busy?: "create" | "stop";
   error?: string;
   notice?: string;
 };
@@ -136,6 +136,8 @@ function branchHref(workId: string, branchId: string) {
 }
 
 const FORK_STOPPED = { notice: "Alternative creation stopped." };
+const FORK_UNCONFIRMED = { error: "Alternative creation could not be confirmed. Review the current approaches." };
+const FORK_DELAYED = "The alternative is taking longer than expected. Check progress or resume creation from the same saved turn.";
 
 export function WorkOverviewPage({
   initial,
@@ -394,11 +396,7 @@ export function WorkOverviewPage({
     },
   });
 
-  function acceptForkOperation(operation: WorkBranchCreationOperationV1, isCurrent: () => boolean) {
-    if (operation.state === "pending") {
-      setFork({ pending: { operation, isCurrent } });
-      return;
-    }
+  function finishFork(operation: WorkBranchCreationOperationV1, isCurrent: () => boolean) {
     if (operation.state === "succeeded" && operation.outcome === "created") {
       setFork({});
       const href = branchHref(operation.work_id, operation.child_branch_id);
@@ -422,23 +420,28 @@ export function WorkOverviewPage({
       : { error: "This Work already has the maximum number of active alternatives." });
   }
 
-  function reportForkDelay(error: string) {
+  function reportForkDelay(message: Pick<ForkCreation, "error" | "notice">) {
     setFork(current => current.pending && current.pending === fork.pending
-      ? { ...current, error }
+      ? { request: current.request, pending: current.pending, busy: current.busy, ...message }
       : current);
   }
 
   const forkCheck = useBranchProgress(fork.pending?.operation ?? null, {
     onProgress(operation) {
       if (fork.pending && operation.state !== "pending") {
-        acceptForkOperation(operation, fork.pending.isCurrent);
+        finishFork(operation, fork.pending.isCurrent);
       }
     },
-    onFailure() {
-      reportForkDelay("Could not load creation progress. Check again to see the result.");
+    onFailure(retryable) {
+      if (!retryable) {
+        setFork(FORK_UNCONFIRMED);
+        router.refresh();
+        return;
+      }
+      reportForkDelay({ error: "Could not load creation progress. Check again to see the result." });
     },
     onExhausted() {
-      reportForkDelay("The alternative is taking longer than expected. Check progress again.");
+      reportForkDelay({ notice: FORK_DELAYED });
     },
   });
 
@@ -706,10 +709,10 @@ export function WorkOverviewPage({
   }
 
   async function createAlternative() {
-    if (fork.busy || fork.pending) return;
+    if (fork.busy || forkCheck.checking) return;
     let request = fork.request;
     if (!request) {
-      if (!committedHead || committedHead.completed_turn === 0) return;
+      if (fork.pending || !committedHead || committedHead.completed_turn === 0) return;
       request = {
         workId,
         originBranchId: branchId,
@@ -719,12 +722,21 @@ export function WorkOverviewPage({
       };
     }
     const isCurrent = captureVisit();
-    setFork({ busy: true });
+    // Keep the pending operation mounted. A resume must not restart polling.
+    setFork({ request, pending: fork.pending, busy: "create" });
     const result = await createWorkBranchAction(request).catch(() => null);
     if (result?.ok) {
-      acceptForkOperation(result.operation, isCurrent);
+      const { operation } = result;
+      if (operation.state === "pending") {
+        setFork({ request, pending: { operation, isCurrent }, notice: fork.pending ? FORK_DELAYED : undefined });
+      } else {
+        finishFork(operation, isCurrent);
+      }
     } else if (result?.retryable === false) {
-      setFork({ error: "An alternative cannot be created from the current saved turn." });
+      setFork(fork.pending ? FORK_UNCONFIRMED : { error: "An alternative cannot be created from the current saved turn." });
+      if (fork.pending && isCurrent()) router.refresh();
+    } else if (fork.pending) {
+      setFork({ request, pending: fork.pending, error: "Resume was not confirmed. Check progress before trying again." });
     } else {
       setFork({ request, error: "Alternative creation did not finish. It is safe to try again." });
     }
@@ -733,18 +745,21 @@ export function WorkOverviewPage({
   async function stopAlternativeCreation() {
     const { pending } = fork;
     if (!pending || fork.busy) return;
-    setFork({ pending, busy: true });
+    const isCurrent = captureVisit();
+    setFork({ request: fork.request, pending, busy: "stop" });
     const result = await abortWorkBranchCreationAction({
       workId,
       originBranchId: branchId,
       operationId: pending.operation.operation_id,
     }).catch(() => null);
+    const missing = result?.ok === false && !result.retryable && result.status === 404;
+    if (missing && isCurrent()) router.refresh();
     setFork(current => {
       // A progress read can settle this operation before the stop reply arrives.
       if (current.pending !== pending) return current;
-      return result?.ok ? FORK_STOPPED : {
-        pending, error: "The stop was not confirmed. Check progress before trying again.",
-      };
+      if (result?.ok) return FORK_STOPPED;
+      if (missing) return FORK_UNCONFIRMED;
+      return { request: current.request, pending, error: "The stop was not confirmed. Check progress before trying again." };
     });
   }
 
@@ -921,7 +936,7 @@ export function WorkOverviewPage({
                     </p>
                   ) : null}
                 </div>
-                <div className="flex shrink-0 items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   {!isDeliveryBranch ? (
                     <Button
                       size="sm"
@@ -950,14 +965,19 @@ export function WorkOverviewPage({
                       {comparisonLoading ? "Comparing…" : "Compare with Main result"}
                     </Button>
                   ) : null}
-                  {fork.pending ? (
+                  {fork.pending && fork.busy !== "create" ? (
                     <>
-                      {fork.error && (
+                      {(fork.error || fork.notice) && (
                         <Button size="sm" variant="ghost" disabled={forkCheck.checking} onClick={forkCheck.check}>
                           {forkCheck.checking ? "Checking…" : "Check progress"}
                         </Button>
                       )}
-                      <Button size="sm" variant="ghost" disabled={fork.busy} onClick={stopAlternativeCreation}>
+                      {fork.notice && (
+                        <Button size="sm" disabled={forkCheck.checking || Boolean(fork.busy)} onClick={createAlternative}>
+                          Resume creation
+                        </Button>
+                      )}
+                      <Button size="sm" variant="ghost" disabled={Boolean(fork.busy)} onClick={stopAlternativeCreation}>
                         {fork.busy ? "Stopping…" : "Stop creating"}
                       </Button>
                     </>
@@ -966,10 +986,10 @@ export function WorkOverviewPage({
                       size="sm"
                       variant="secondary"
                       leadingIcon={GitFork}
-                      disabled={!canFork || fork.busy}
+                      disabled={!canFork || Boolean(fork.busy)}
                       onClick={() => void createAlternative()}
                     >
-                      {fork.busy ? "Creating…" : "Start a separate approach"}
+                      {fork.pending ? "Resuming…" : fork.busy ? "Creating…" : "Start a separate approach"}
                     </Button>
                   )}
                 </div>

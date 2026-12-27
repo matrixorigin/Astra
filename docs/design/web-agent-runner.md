@@ -98,12 +98,20 @@ Malformed or out-of-order non-critical stream events should be isolated where po
   unconfirmed until a matching read or notification arrives. The composer
   keeps the draft and pauses submission during recovery. Users can retry a
   failed check immediately or return to the page to resume it. The stream
-  continues to own the transcript and run binding.
+  continues to own the transcript and run binding. When a run snapshot arrives
+  after an archive, move or model change, Web applies the recovered conversation
+  and keeps the newer chat metadata.
 - Work reads fork and deletion progress through a cancellable, authenticated
   GET for the exact Work, branch and operation. The upstream read has a
   15-second deadline and the browser allows 20 seconds for the round trip.
-  Leaving cancels the read. A retained page keeps the pending fork and its
-  operation ID. Users can recheck progress without resubmitting creation.
+  Leaving cancels the read. A retained page keeps the pending fork's operation
+  ID and original request. **Check progress** only reads that operation.
+  If bounded checks still report it as pending, **Resume creation** reuses the
+  exact request ID, branch revision and saved cursor so the Server can reclaim
+  an expired executor lease. Web never replays the write automatically.
+  A lost resume reply leaves the same operation available to check. If the
+  operation is gone, Web releases the controls and refreshes the approaches
+  without claiming creation or cancellation succeeded.
   A confirmed outcome takes precedence over a late stop response. Only the
   originating visit navigates to a new approach. A pending deletion remains
   available for a manual check after a transient failure, even if its row

@@ -140,6 +140,21 @@ function streamBinding(detail: ChatDetail): StreamBinding | null {
   return binding?.assistantMessageId ? { ...binding, assistantMessageId: binding.assistantMessageId } : null;
 }
 
+function hasStreamContinuation(run: NonNullable<ChatDetail["activeRun"]>, messages: ChatMessage[]) {
+  const { assistantMessageId, nextEventIndex } = run;
+  return nextEventIndex != null && Number.isSafeInteger(nextEventIndex) && nextEventIndex >= 0 &&
+    !!assistantMessageId && messages.some(message => message.id === assistantMessageId && message.role === "assistant");
+}
+
+// A run read can still resolve the transcript after an archive, move or model
+// change. Keep metadata committed since the read began, including batched updates.
+function mergeRunSnapshot(current: ChatDetail, snapshot: ChatDetail, atRead: ChatDetail["chat"]): ChatDetail {
+  if (current.chat.id !== snapshot.chat.id) return current;
+  return current.chat === atRead
+    ? snapshot
+    : { ...snapshot, chat: current.chat, project: current.project };
+}
+
 function retainAssistantOutput(current: ChatDetail, recovered: ChatDetail): ChatDetail {
   const previous = current.activeRun;
   const next = recovered.activeRun;
@@ -212,9 +227,7 @@ export interface UseStreamLifecycleReturn {
   resumeActiveRun: () => Promise<void>;
   hydrateWorkSurfaceForChat: (options?: { silent?: boolean }) => Promise<void>;
   loadAgentRunProjection: (runId: string) => Promise<WorkSurfaceRunResponse>;
-  refresh: () => Promise<void>;
   handleModelChange: (model: string) => void;
-
 }
 
 export function useStreamLifecycle(
@@ -665,6 +678,7 @@ export function useStreamLifecycle(
     const lease = claimAttachedRun(binding);
     let receiving = true;
     let activeBinding = binding;
+    const chatAtAttach = detailRef.current.chat;
     const displayed = detailRef.current.messages.find(message => message.id === binding.assistantMessageId);
     const displayedEventIndex = displayed?.displayedEventIndex ?? nextEventIndex;
     let streamCursor = nextEventIndex;
@@ -713,7 +727,7 @@ export function useStreamLifecycle(
         signal,
         onChatSettled: settled => {
           if (!canReceive() || settled.chat?.id !== chatId) return false;
-          updateDetail(settled);
+          updateDetail(current => mergeRunSnapshot(current, settled, chatAtAttach));
           clearRunApprovals();
           return true;
         },
@@ -808,13 +822,13 @@ export function useStreamLifecycle(
       }
       if (handleProjectionFailure(error, activeBinding.assistantMessageId, assistantPatcher, updateDetail)) return;
       assistantPatcher.flushNow();
+      const chatAtRead = detailRef.current.chat;
       const refreshed = error instanceof WebApiError && error.phase === "conversation"
         ? null : await getChat(chatId, signal).catch(() => null);
       if (!canReceive()) return;
       const scheduled = scheduleAutoAttachRetry(activeBinding);
       if (refreshed) {
-        const recovered = refreshed;
-        updateDetail(current => retainAssistantOutput(current, recovered));
+        updateDetail(current => mergeRunSnapshot(current, retainAssistantOutput(current, refreshed), chatAtRead));
       }
       if (!scheduled) {
         addToast(error instanceof Error ? error.message : "The active run stream could not be reconnected.", "warning");
@@ -957,21 +971,25 @@ export function useStreamLifecycle(
           (!streamSessionId || sessionId === streamSessionId) &&
           (!current.session?.backendSessionId || sessionId === current.session.backendSessionId);
       };
-      let pendingRead: Promise<ChatDetail> | undefined;
-      const readCurrentChat = () => pendingRead ??= getChat(detail.chat.id, signal)
-        .finally(() => { pendingRead = undefined; });
+      let pendingRead: { chat: ChatDetail["chat"]; result: Promise<ChatDetail> } | undefined;
+      const readCurrentChat = () => pendingRead ??= {
+        chat: detailRef.current.chat,
+        result: getChat(detail.chat.id, signal).finally(() => { pendingRead = undefined; }),
+      };
       if (pendingMessageId) {
         const reconcile = async () => {
           if (!canReceive()) return;
           const timer = reconcileTimerRef.current;
-          const refreshed = await readCurrentChat().catch(() => null);
+          const read = readCurrentChat();
+          const refreshed = await read.result.catch(() => null);
           if (!canReceive() || reconcileTimerRef.current !== timer) return;
           if (refreshed && sameConversation(refreshed, detailRef.current) &&
               hasSettledTurn(refreshed, streamRunId, userMessage.id, currentUserId)) {
             stopReconcile();
             setStartingRun(false);
             setStoppingRun(false);
-            updateDetail(current => sameConversation(refreshed, current) ? refreshed : current);
+            updateDetail(current => sameConversation(refreshed, current)
+              ? mergeRunSnapshot(current, refreshed, read.chat) : current);
             controller.abort();
           } else {
             reconcileTimerRef.current = window.setTimeout(reconcile, STREAM_RECONCILE_INTERVAL_MS);
@@ -1246,7 +1264,8 @@ export function useStreamLifecycle(
             return !sameRunBinding(binding, streamBinding(current)) || cursor > (current.activeRun?.nextEventIndex ?? -1);
           };
           let chatMissing = false;
-          let refreshed = await readCurrentChat().catch((cause: unknown) => {
+          let read = readCurrentChat();
+          let refreshed = await read.result.catch((cause: unknown) => {
             chatMissing = isWebChatNotFoundError(cause);
             return null;
           });
@@ -1255,7 +1274,8 @@ export function useStreamLifecycle(
           // The shared poll can predate admission or the Session insert.
           if (reusedRead && observed.activeRun?.nextEventIndex == null &&
               (chatMissing || (refreshed && !coversStream(refreshed, observed)))) {
-            refreshed = await readCurrentChat().catch(() => null);
+            read = readCurrentChat();
+            refreshed = await read.result.catch(() => null);
             if (!canReceive()) return;
             observed = detailRef.current;
           }
@@ -1263,7 +1283,8 @@ export function useStreamLifecycle(
           const binding = streamBinding(recovered ?? observed);
           const scheduled = !!binding && scheduleAutoAttachRetry(binding);
           if (recovered) {
-            updateDetail(current => coversStream(recovered, current) ? retainAssistantOutput(current, recovered) : current);
+            updateDetail(current => coversStream(recovered, current)
+              ? mergeRunSnapshot(current, retainAssistantOutput(current, recovered), read.chat) : current);
             if (!recovered.activeRun) return;
           }
           if (!scheduled) addToast(error.detail, "warning");
@@ -1359,9 +1380,11 @@ export function useStreamLifecycle(
           });
       } catch (error) {
         if (error instanceof WebApiError && error.status === 409) {
+          const chatAtRead = detailRef.current.chat;
           const refreshed = await getChat(detail.chat.id).catch(() => null);
           if (refreshed?.chat.id === detail.chat.id) {
-            setDetail(current => matchesRequestedBinding(current) ? refreshed : current);
+            setDetail(current => matchesRequestedBinding(current)
+              ? mergeRunSnapshot(current, refreshed, chatAtRead) : current);
           }
         }
         addToast(
@@ -1536,33 +1559,26 @@ export function useStreamLifecycle(
         throw new Error("Resume response did not match the requested run.");
       }
       const responseRun = result.activeRun;
-      let resumedActiveRun = responseRun;
-      let messages = detailRef.current.messages;
-      let refreshedDetail: ChatDetail | undefined;
-      const hasContinuation = () => !!resumedActiveRun.assistantMessageId &&
-        messages.some(message => message.id === resumedActiveRun.assistantMessageId && message.role === "assistant") &&
-        Number.isSafeInteger(resumedActiveRun.nextEventIndex) && resumedActiveRun.nextEventIndex! >= 0;
-      if (!hasContinuation()) {
-        let refreshed: ChatDetail;
-        try {
-          refreshed = await getChat(detail.chat.id);
-        } catch (error) {
-          setDetail(current => sameCurrentRun(current) ? { ...current,
-            activeRun: { ...responseRun, nextEventIndex: undefined } } : current);
-          throw error;
-        }
-        if (!sameCurrentRun()) return;
-        if (refreshed.activeRun?.runId !== requestedRunId ||
-          refreshed.session?.backendSessionId !== requestedSessionId) {
-          throw new Error("The run changed while restoring its stream binding.");
-        }
-        refreshedDetail = refreshed;
-        resumedActiveRun = refreshed.activeRun;
-        messages = refreshed.messages;
+      if (hasStreamContinuation(responseRun, detailRef.current.messages)) {
+        setDetail(current => sameCurrentRun(current) ? { ...current, activeRun: responseRun } : current);
+        return;
       }
-      setDetail(current => sameCurrentRun(current)
-        ? { ...(refreshedDetail ?? current), activeRun: resumedActiveRun } : current);
-      if (!hasContinuation()) {
+      const chatAtRead = detailRef.current.chat;
+      let refreshed: ChatDetail;
+      try {
+        refreshed = await getChat(detail.chat.id);
+      } catch (error) {
+        setDetail(current => sameCurrentRun(current) ? { ...current,
+          activeRun: { ...responseRun, nextEventIndex: undefined } } : current);
+        throw error;
+      }
+      if (!sameCurrentRun()) return;
+      if (refreshed.chat.id !== binding.chatId || refreshed.activeRun?.runId !== requestedRunId ||
+        refreshed.session?.backendSessionId !== requestedSessionId) {
+        throw new Error("The run changed while restoring its stream binding.");
+      }
+      setDetail(current => sameCurrentRun(current) ? mergeRunSnapshot(current, refreshed, chatAtRead) : current);
+      if (!hasStreamContinuation(refreshed.activeRun, refreshed.messages)) {
         throw new WebApiError(409,
           "The run resumed, but its stream continuation is unavailable. Reopen the session to inspect its recorded state.",
           "stream_continuation_unavailable");
@@ -1592,11 +1608,6 @@ export function useStreamLifecycle(
       setResumingRun(false);
     }
   }, [addToast, canResumeRun, chatListHref, detail, setDetail, setResumingRun, router]);
-
-  // -- Refresh --
-  const refresh = useCallback(async () => {
-    setDetail(await getChat(detail.chat.id));
-  }, [detail.chat.id, setDetail]);
 
   // -- Model change --
   const handleModelChange = useCallback(
@@ -1708,7 +1719,6 @@ export function useStreamLifecycle(
     resumeActiveRun,
     hydrateWorkSurfaceForChat,
     loadAgentRunProjection,
-    refresh,
     handleModelChange,
   };
 }

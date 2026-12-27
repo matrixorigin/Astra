@@ -527,6 +527,50 @@ describe("ChatView deferred-input unhappy paths", () => {
     expect(screen.getByRole("button", { name: "Submit composer" })).toBeEnabled();
   });
 
+  it("recovers a finished turn without undoing a newer archive confirmation", async () => {
+    const stale = Promise.withResolvers<ChatDetail>();
+    const archived = makeDetail(null);
+    archived.chat.archivedAt = "2026-06-07T01:00:00Z";
+    mockStreamExistingChatRun.mockImplementation(() => new Promise(() => {}));
+    mockQueueChatRunInput.mockRejectedValueOnce(new WebApiError(409, "No active run"));
+    mockGetChat.mockReturnValueOnce(stale.promise).mockResolvedValueOnce(archived);
+    render(<ChatView initial={makeDetail()} />);
+    await userEvent.setup().click(screen.getByRole("button", { name: "Submit composer" }));
+    expect(mockGetChat).toHaveBeenCalledOnce();
+    await act(async () => emitChatLifecycleChange({ action: "archive", chatId: archived.chat.id }));
+    expect(screen.getByText("This chat is archived.")).toBeVisible();
+
+    const finished = makeDetail(null);
+    finished.messages.push({
+      id: "assistant-live", role: "assistant", content: "Finished work", status: "complete",
+      createdAt: "2026-06-07T00:59:00Z",
+    });
+    await act(async () => stale.resolve(finished));
+    expect(screen.getByText("Finished work")).toBeVisible();
+    expect(screen.getByText("This chat is archived.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Submit composer" })).toBeNull();
+    expect(mockGetChat).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])("applies the settled archive state unless superseded (unarchived: %s)", async (unarchived) => {
+    mockStreamExistingChatRun.mockImplementation(() => new Promise(() => {}));
+    render(<ChatView initial={makeDetail()} />);
+    await waitFor(() => expect(mockStreamExistingChatRun).toHaveBeenCalledOnce());
+    const settled = makeDetail(null);
+    settled.chat.archivedAt = "2026-06-07T01:00:00Z";
+    const chatId = settled.chat.id;
+    act(() => {
+      if (unarchived) {
+        emitChatLifecycleChange({ action: "archive", chatId, archivedAt: settled.chat.archivedAt });
+        emitChatLifecycleChange({ action: "unarchive", chatId, archivedAt: null });
+      }
+      expect(mockStreamExistingChatRun.mock.calls[0][2].onChatSettled?.(settled)).toBe(true);
+    });
+    if (unarchived) expect(screen.getByRole("button", { name: "Submit composer" })).toBeEnabled();
+    else expect(screen.getByText("This chat is archived.")).toBeVisible();
+    expect(mockGetChat).not.toHaveBeenCalled();
+  });
+
   it("keeps a newer model on the next turn when an older model save fails", async () => {
     const user = userEvent.setup();
     composerUsesInitialModel = true;
