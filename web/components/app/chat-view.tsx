@@ -86,7 +86,7 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
   const pendingStartedRef = useRef<string | null>(null);
 
   // ── misc ───────────────────────────────────────────────────────────────────
-  const lifecycle = useChatLifecycleActions({ pageKey: detail.chat.id, onChatUpdated: setDetail });
+  const lifecycle = useChatLifecycleActions({ pageKey: detail.chat.id });
   const { addToast } = useToast();
 
   // ── derived ────────────────────────────────────────────────────────────────
@@ -257,41 +257,47 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
     return () => window.clearTimeout(timer);
   }, [detail.pendingTurn, isArchived, startStream]);
 
-  // Chat lifecycle subscription
-  useEffect(
-    () =>
-      subscribeChatLifecycleChange((event) => {
-        if (event.action === "create" || event.action === "move") return;
-        if (event.action === "clearArchived") {
-          if (isArchived) {
-            router.replace(chatListHref);
-          }
-          return;
-        }
-        if (event.chatId !== detail.chat.id) {
-          return;
-        }
-        if (event.action === "delete") {
-          router.replace(chatListHref);
-          return;
-        }
-        if (event.chat) {
-          setDetail(event.chat);
-          return;
-        }
-        void getChat(detail.chat.id)
-          .then(setDetail)
-          .catch((error: unknown) => {
-            addToast(
-              error instanceof Error
-                ? error.message
-                : "Failed to refresh chat state.",
-              "error",
-            );
-          });
-      }),
-    [addToast, chatListHref, detail.chat.id, isArchived, router],
-  );
+  // Only the stream owns the transcript. Archive responses can predate both
+  // the current run and the current visit to this chat.
+  useEffect(() => {
+    let refresh: AbortController | undefined;
+    const unsubscribe = subscribeChatLifecycleChange((event) => {
+      if (event.action === "create" || event.action === "move") return;
+      if (event.action === "clearArchived") {
+        if (isArchived) router.replace(chatListHref);
+        return;
+      }
+      if (event.chatId !== detail.chat.id) return;
+      refresh?.abort();
+      if (event.action === "delete") {
+        router.replace(chatListHref);
+        return;
+      }
+      const applyArchive = (archivedAt: string | null) => {
+        setDetail((current) => current.chat.id === event.chatId
+          ? { ...current, chat: { ...current.chat, archivedAt } }
+          : current);
+      };
+      if (event.archivedAt !== undefined) {
+        applyArchive(event.archivedAt);
+        return;
+      }
+      const controller = new AbortController();
+      refresh = controller;
+      void getChat(event.chatId, controller.signal)
+        .then(({ chat }) => {
+          if (!controller.signal.aborted && chat.id === event.chatId) applyArchive(chat.archivedAt ?? null);
+        })
+        .catch((error: unknown) => {
+          if (controller.signal.aborted) return;
+          addToast(error instanceof Error ? error.message : "Failed to refresh archive state.", "error");
+        });
+    });
+    return () => {
+      refresh?.abort();
+      unsubscribe();
+    };
+  }, [addToast, chatListHref, detail.chat.id, isArchived, router]);
 
   // ── handlers kept at component level ───────────────────────────────────────
   function handleMoved({ chat, project }: ChatDetail) {
@@ -353,7 +359,6 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
             active
             afterMutationHref={chatListHref}
             onMove={() => setMoveOpen(true)}
-            onChatUpdated={setDetail}
             trigger={
               <IconButton
                 icon={MoreVertical}

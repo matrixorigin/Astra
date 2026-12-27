@@ -10,6 +10,7 @@ import { TuiEntityMark } from '@/components/app/tui-entity-mark';
 import { UserBadge } from '@/components/app/user-badge';
 import { IconButton } from '@/components/ui/icon-button';
 import { Modal } from '@/components/ui/modal';
+import { useToast } from '@/components/ui/toast';
 import { SidebarSection } from '@/components/ui/sidebar-section';
 import { useChatLifecycleActions } from '@/hooks/use-chat-lifecycle-actions';
 import { useSidebar } from '@/hooks/use-sidebar';
@@ -63,10 +64,20 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
     refresh: readSidebar,
   });
 
-  useEffect(
-    () => subscribeChatLifecycleChange(reloadSidebar),
-    [reloadSidebar],
-  );
+  const { addToast } = useToast();
+  useEffect(() => subscribeChatLifecycleChange((event) => {
+    reloadSidebar();
+    if (event.action !== 'create' || !event.background) return;
+    const { href, started } = event.background;
+    addToast(
+      <>
+        {started ? 'Your request started in another chat.' : 'Could not confirm whether your request started.'}{' '}
+        <Link href={href} prefetch={false} className="font-medium underline">Open chat</Link>
+      </>,
+      started ? 'info' : 'warning',
+      10_000,
+    );
+  }), [addToast, reloadSidebar]);
 
   return (
     <aside className={cn('astra-sidebar hidden h-screen shrink-0 p-3 md:flex md:flex-col', collapsed ? 'w-sidebar-collapsed' : 'w-sidebar')}>

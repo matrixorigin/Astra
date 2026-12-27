@@ -1310,6 +1310,56 @@ test.each(["success", "conflict", "reject"])(
   },
 );
 
+async function startArchivedDeletion() {
+  const operation = {
+    schema_version: 1 as const,
+    operation_id: "deletion-1",
+    work_id: "work-1",
+    branch_id: "archived-2",
+    work_revision: 4,
+    branch_revision: 3,
+    created_at: "2026-08-02T00:01:00Z",
+  };
+  deleteBranch.mockResolvedValueOnce({
+    ok: true,
+    operation: {
+      ...operation, state: "pending", phase: "session_cleanup", outcome: "pending", completed_at: null,
+    },
+  });
+  const initial = snapshot();
+  const { rerender } = render(
+    <TestWorkOverviewPage initial={initial} archivedBranches={archiveWindow(3, 2, false)} />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+  });
+  expect(screen.getByRole("button", { name: "Check progress" })).toBeVisible();
+  return { operation, rerender, initial };
+}
+
+test("releases archived actions when deletion can no longer be observed", async () => {
+  vi.useFakeTimers();
+  try {
+    const { rerender } = await startArchivedDeletion();
+    observeDeletion.mockReset().mockResolvedValue({
+      ok: false, status: 404, code: "work_branch_deletion_not_found", retryable: false,
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(refresh).toHaveBeenCalledOnce();
+    rerender(<TestWorkOverviewPage initial={snapshot()} archivedBranches={archiveWindow(5, 3, false)} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(19_000); });
+    expect(screen.getByText(/deletion could not be confirmed/i)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Check progress" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled();
+    expect(observeDeletion).toHaveBeenCalledOnce();
+    expect(deleteBranch).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test.each([
   { name: "another row", page: archiveWindow(4, 3, false) },
   { name: "an empty archive", page: { ...archiveWindow(4, 3, false), branches: [] } },
@@ -1317,21 +1367,7 @@ test.each([
 ])("keeps deletion progress reachable when a refresh returns $name", async ({ page }) => {
   vi.useFakeTimers();
   try {
-    const operation = {
-      schema_version: 1 as const,
-      operation_id: "deletion-1",
-      work_id: "work-1",
-      branch_id: "archived-2",
-      work_revision: 4,
-      branch_revision: 3,
-      created_at: "2026-08-02T00:01:00Z",
-    };
-    deleteBranch.mockResolvedValueOnce({
-      ok: true,
-      operation: {
-        ...operation, state: "pending", phase: "session_cleanup", outcome: "pending", completed_at: null,
-      },
-    });
+    const { operation, initial, rerender } = await startArchivedDeletion();
     observeDeletion.mockReset().mockResolvedValueOnce({
       ok: false, status: 503, code: "work_branch_deletion_unavailable", retryable: true,
     }).mockResolvedValueOnce({
@@ -1342,15 +1378,6 @@ test.each([
       },
     });
 
-    const initial = snapshot();
-    const { rerender } = render(
-      <TestWorkOverviewPage initial={initial} archivedBranches={archiveWindow(3, 2, false)} />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
-    });
-    expect(screen.getByRole("button", { name: "Check progress" })).toBeVisible();
     await act(async () => { await vi.advanceTimersByTimeAsync(500); });
     expect(screen.getByText(/safe to check again/)).toBeVisible();
 

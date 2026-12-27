@@ -13,7 +13,12 @@ type UseSkillCatalogOptions = {
 type Catalog = {
   items: SkillSummary[];
   nextCursor: RuntimeSkillListCursor | null;
+  consumed: ReadonlySet<string>;
 };
+
+function cursorKey(cursor: RuntimeSkillListCursor) {
+  return JSON.stringify([cursor.skill_name, cursor.version, cursor.skill_id]);
+}
 
 export function useSkillCatalog({
   pageSize = 100,
@@ -34,28 +39,27 @@ export function useSkillCatalog({
     try {
       const byName = new Map(catalog?.items.map(skill => [skill.name, skill]));
       let cursor = catalog?.nextCursor ?? null;
-      const seen = new Set<string>();
+      const consumed = new Set(catalog?.consumed);
       // Count rows, including multiple versions of the same skill, against
       // the automatic lookup budget. A manual page always remains available.
       let remaining = maxItems;
       do {
-        if (cursor) {
-          const key = JSON.stringify([cursor.skill_name, cursor.version, cursor.skill_id]);
-          if (seen.has(key)) throw new Error('The skill catalog returned a repeated page.');
-          seen.add(key);
-        }
         const limit = mode === 'all' ? Math.min(pageSize, remaining) : pageSize;
         const page = await listSkills({ limit, cursor });
+        if (cursor) consumed.add(cursorKey(cursor));
+        cursor = page.nextCursor;
+        if (cursor && consumed.has(cursorKey(cursor))) {
+          throw new Error('The skill catalog returned a repeated page.');
+        }
         for (const skill of page.items) {
           byName.set(skill.name, skill);
           if (mode === 'all' && --remaining === 0) break;
         }
-        cursor = page.nextCursor;
         if (mode === 'page') break;
         if (!page.items.length || remaining <= 0) cursor = null;
       } while (cursor);
       const items = [...byName.values()].sort((a, b) => a.name.localeCompare(b.name));
-      setCatalog({ items, nextCursor: cursor });
+      setCatalog({ items, nextCursor: cursor, consumed });
     } catch (err) {
       setError(err instanceof Error && err.message ? err.message : 'Failed to load skills.');
     } finally {

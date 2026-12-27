@@ -74,6 +74,32 @@ it("keeps the loaded skills and retries a failed next page with the same cursor"
   expect(request.mock.calls[2][0]).toEqual(request.mock.calls[1][0]);
 });
 
+it("rejects a cursor cycle across manual pages and retries from the last good page", async () => {
+  const reports = { skill_id: "2", skill_name: "reports", version: "1" };
+  const graphs = { skill_id: "3", skill_name: "graphs", version: "1" };
+  const request = vi.fn()
+    .mockResolvedValueOnce(Response.json({ skills: [charts], next_cursor: charts }))
+    .mockResolvedValueOnce(Response.json({ skills: [reports], next_cursor: reports }))
+    .mockResolvedValueOnce(Response.json({ skills: [graphs], next_cursor: charts }))
+    .mockResolvedValueOnce(Response.json({ skills: [graphs], next_cursor: null }));
+  vi.stubGlobal("fetch", request);
+  const click = openMenu();
+  await click("Open add menu");
+  await click("Skills");
+  await click("Load more skills");
+  await click("Load more skills");
+  expect(screen.getByRole("alert")).toHaveTextContent(/repeated page/i);
+  expect(screen.getByRole("button", { name: /reports/ })).toBeVisible();
+  expect(screen.queryByRole("button", { name: /graphs/ })).toBeNull();
+  expect(request).toHaveBeenCalledTimes(3);
+
+  await click("Load more skills");
+  expect(request.mock.calls[3][0]).toEqual(request.mock.calls[2][0]);
+  expect(screen.getByRole("button", { name: /graphs/ })).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Load more skills" })).toBeNull();
+});
+
 it("bounds automatic pagination even when every page returns another version of one skill", async () => {
   const page = (version: string) => {
     const item = { ...charts, version };

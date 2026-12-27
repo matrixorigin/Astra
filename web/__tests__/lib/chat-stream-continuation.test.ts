@@ -15,7 +15,7 @@ import { requireRuntimeClient } from "@/lib/runtime-client";
 import { getStore, getChat, claimChatStreamProjection, withChatStreamProjection,
   releaseChatStreamProjection, beginStreamingMessage, createChatWithMessage, queueDeferredRunInput, resumeActiveRun, stopActiveRun, updateStreamingAssistantMessage, setChatActiveRun, getChatHydrated } from "@/lib/api/web-store";
 import { WebRuntimeClient, getRuntimeClient as getStoreRuntimeClient, requireRuntimeClient as requireStoreRuntimeClient } from "@/lib/runtime-client/server";
-import { streamExistingChatRun, streamChatMessage } from "@/lib/api/chats";
+import { startPendingChat, streamExistingChatRun, streamChatMessage } from "@/lib/api/chats";
 import { isNotFoundError, isWebChatNotFoundError } from "@/lib/api/errors";
 import { RuntimeClientError } from "@/lib/runtime-client/errors";
 
@@ -327,6 +327,44 @@ it("binds POST continuation after creating a distinct backend session", async ()
   expect(response.status).toBe(200);
   await response.text();
   expect(selectedMessage().content).toBe("Partial answer\n\nSave failed");
+});
+
+it("admits a pending first turn once and keeps the run attachable after the submitting page leaves", async () => {
+  const first = backend([bootstrap], true);
+  const client = runtime(first);
+  const { chatId, messageId } = await createChatWithMessage("owner", {
+    message: payload.content, model: payload.options.model, options: payload.options,
+  });
+  vi.spyOn(globalThis, "fetch").mockImplementation((path, init) => POST(
+    new Request(new URL(String(path), "http://web.test"), init) as never,
+    { params: Promise.resolve({ chatId }) },
+  ));
+
+  await expect(startPendingChat(chatId)).resolves.toBe(true);
+  await vi.waitFor(() => expect(first.releaseLock).toHaveBeenCalled());
+  const detail = getChat("owner", chatId)!;
+  expect(detail.pendingTurn).toBeUndefined();
+  expect(detail.activeRun).toMatchObject({ runId: "root", status: "running" });
+  expect(detail.messages.map(message => message.role)).toEqual(["user", "assistant"]);
+  expect(detail.messages[0].id).toBe(messageId);
+  await expect(startPendingChat(chatId)).resolves.toBe(false);
+  expect(client.fetchResponse).toHaveBeenCalledExactlyOnceWith("/chat/stream", expect.objectContaining({
+    json: expect.objectContaining({
+      message: payload.content, context: expect.objectContaining({ client_message_id: messageId }),
+    }),
+  }));
+
+  assistantId = detail.activeRun!.assistantMessageId!;
+  const resumed = runtime(backend([
+    bootstrap, { type: "text_delta", content: "Recovered answer", index: 0 },
+    { owner_generation: 4, type: "run_finished", run_id: "root", status: "completed", index: 1 },
+  ]));
+  vi.mocked(globalThis.fetch).mockResolvedValue(await attach(0, chatId));
+  await expect(streamExistingChatRun(chatId, "root", {}, {
+    sessionId: "session", assistantMessageId: assistantId, nextEventIndex: 0,
+  })).resolves.toBe("Recovered answer");
+  expect(resumed.fetchResponse).toHaveBeenCalledExactlyOnceWith("/chat/runs/root/stream?last_index=0", expect.anything());
+  expect(getChat("owner", chatId)?.activeRun).toBeUndefined();
 });
 
 it.each(["disconnect", "idle deadline"])("shares a pending Session creation after a first-stream %s", async cause => {

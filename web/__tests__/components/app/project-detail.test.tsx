@@ -111,7 +111,7 @@ describe('ProjectDetail instruction refresh ordering', () => {
     await f.resolveRead(0, 'Original text');
     edit('Saved text');
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-    act(() => { emitChatLifecycleChange({ action: 'create' }); });
+    act(() => { emitChatLifecycleChange({ action: 'create', chatId: 'new-chat' }); });
     const read = () => f.resolveRead(1, 'Original text', 'Renamed project');
     if (first === 'read') await read();
     await f.resolveSave('Saved text');
@@ -145,7 +145,7 @@ describe('ProjectDetail instruction refresh ordering', () => {
     await f.resolveRead(0, 'Fresh text');
     expect(screen.getByText('Fresh text')).toBeInTheDocument();
     edit('My unsaved draft');
-    act(() => { emitChatLifecycleChange({ action: 'create' }); });
+    act(() => { emitChatLifecycleChange({ action: 'create', chatId: 'new-chat' }); });
     expect(f.readCount()).toBe(2);
     await f.resolveRead(1, 'Latest server instructions');
     expect(screen.getByRole('textbox')).toHaveValue('My unsaved draft');

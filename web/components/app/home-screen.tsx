@@ -9,12 +9,10 @@ import {
   Workflow,
   type LucideIcon,
 } from 'lucide-react';
-import { usePageVisit } from '@/hooks/use-page-visit';
-import { useRouter } from 'next/navigation';
+import { useNewChat } from '@/hooks/use-new-chat';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Composer, type ComposerHandle } from '@/components/app/composer';
-import { createChat, getEdgeStatus } from '@/lib/api/chats';
-import { isAuthRequiredError } from '@/lib/api/errors';
+import { getEdgeStatus } from '@/lib/api/chats';
 import type { EdgeStatusResponse, WorkspaceSelection } from '@/lib/api/types';
 import { cn } from '@/lib/utils/cn';
 
@@ -57,12 +55,10 @@ const journeys: Journey[] = [
 ];
 
 export function HomeScreen() {
-  const router = useRouter();
-  const captureVisit = usePageVisit();
   const composerRef = useRef<ComposerHandle>(null);
-  const [busy, setBusy] = useState(false);
   const [workspaceSelection, setWorkspaceSelection] =
     useState<WorkspaceSelection | null>(null);
+  const { busy, submit } = useNewChat(null, workspaceSelection);
   const [edgeWorkspaces, setEdgeWorkspaces] =
     useState<EdgeStatusResponse['edges']>([]);
   const [edgeWorkspacesLoading, setEdgeWorkspacesLoading] = useState(false);
@@ -133,33 +129,7 @@ export function HomeScreen() {
               edgeWorkspacesError={edgeWorkspacesError}
               onWorkspaceSelectionChange={setWorkspaceSelection}
               onRefreshEdgeWorkspaces={refreshEdgeWorkspaces}
-              onSubmit={async ({ text, options }) => {
-                const isCurrent = captureVisit();
-                setBusy(true);
-                try {
-                  const result = await createChat({
-                    message: text,
-                    model: options.model,
-                    options: {
-                      webSearch: options.webSearch,
-                      thinking: options.thinking,
-                      activeSkills: options.activeSkills,
-                      activeTools: options.activeTools,
-                    },
-                    projectId: null,
-                    workspaceSelection,
-                  });
-                  if (isCurrent()) router.replace(`/chats/${result.chatId}`);
-                } catch (error) {
-                  if (isCurrent() && isAuthRequiredError(error)) {
-                    router.push('/login?next=/');
-                    return;
-                  }
-                  throw error;
-                } finally {
-                  setBusy(false);
-                }
-              }}
+              onSubmit={submit}
             />
           </section>
 

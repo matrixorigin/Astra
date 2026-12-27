@@ -7,7 +7,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { StrictMode, type ReactNode } from "react";
+import { Activity, StrictMode, type ReactNode } from "react";
 import type { WorkTaskGraphPageV2 } from "@astra/sdk";
 import { emitChatLifecycleChange, subscribeChatLifecycleChange } from "@/lib/chat-lifecycle-events";
 import { listModels } from "@/lib/api/models";
@@ -16,6 +16,7 @@ import { ToastProvider } from "@/components/ui/toast";
 import { WEB_CHAT_NOT_FOUND, WebApiError } from "@/lib/api/errors";
 import type { ChatDetail, ComposerOptions, WorkspaceSelection } from "@/lib/api/types";
 import {
+  archiveChat,
   getEdgeStatus,
   getChat,
   getChatInsights,
@@ -77,13 +78,8 @@ let composerPayload: {
   },
 };
 
-vi.mock("next/navigation", () => ({
-  useRouter: () => ({
-    push: pushMock,
-    replace: replaceMock,
-    refresh: refreshMock,
-  }),
-}));
+const router = { push: pushMock, replace: replaceMock, refresh: refreshMock };
+vi.mock("next/navigation", () => ({ useRouter: () => router }));
 
 vi.mock("next/link", () => ({
   __esModule: true,
@@ -119,10 +115,6 @@ vi.mock("lucide-react", async (importOriginal) => {
     X: Icon,
   };
 });
-
-vi.mock("@/components/app/chat-actions-menu", () => ({
-  ChatActionsMenu: () => null,
-}));
 
 vi.mock("@/components/app/chat-dot-navigator", () => ({
   ChatDotNavigator: () => null,
@@ -170,12 +162,19 @@ vi.mock("@/hooks/use-skill-catalog", () => ({
 
 vi.mock("@/lib/api/models", () => ({ listModels: vi.fn() }));
 
-vi.mock("@/hooks/use-chat-lifecycle-actions", () => ({
-  useChatLifecycleActions: () => ({
-    busyChatId: null,
-    unarchive: vi.fn(),
-  }),
-}));
+// Simulate a concurrent snapshot from the stream owner, independently of
+// which user action is awaiting a response. Archive events carry no transcript.
+let replaceSnapshot: (detail: ChatDetail) => void;
+vi.mock("@/hooks/use-stream-lifecycle", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/use-stream-lifecycle")>();
+  return {
+    ...actual,
+    useStreamLifecycle(params: import("@/hooks/use-stream-lifecycle").UseStreamLifecycleParams) {
+      replaceSnapshot = params.setDetail;
+      return actual.useStreamLifecycle(params);
+    },
+  };
+});
 
 vi.mock("@/components/app/composer", async (importOriginal) => {
   const { Composer } = await importOriginal<typeof import("@/components/app/composer")>();
@@ -230,6 +229,7 @@ vi.mock("@/components/app/composer", async (importOriginal) => {
 });
 
 vi.mock("@/lib/api/chats", () => ({
+  archiveChat: vi.fn(),
   getEdgeStatus: vi.fn(),
   getRuntimeCapabilities: vi.fn(async () => ({ tools: [] })),
   getChat: vi.fn(),
@@ -382,6 +382,79 @@ describe("ChatView deferred-input unhappy paths", () => {
     window.localStorage.clear();
     window.alert = vi.fn();
     HTMLElement.prototype.scrollTo = vi.fn();
+  });
+
+  async function archiveFromMenu() {
+    useActualComposer = true;
+    vi.mocked(listModels).mockResolvedValue({
+      items: [], accesses: [], defaultOfferingId: null, catalogRevision: "sha256:catalog",
+      observedAt: "2026-06-07T00:00:00Z", source: "astra",
+    });
+    const user = userEvent.setup();
+    const request = Promise.withResolvers<ChatDetail>();
+    const initial = makeDetail(null);
+    const archived = makeDetail(null);
+    archived.chat.archivedAt = "2026-06-07T01:00:00Z";
+    vi.mocked(archiveChat).mockReturnValueOnce(request.promise);
+    const tree = (mode: "visible" | "hidden") => <Activity mode={mode}><ChatView initial={initial} /></Activity>;
+    const page = render(tree("visible"));
+    await user.click(screen.getByRole("button", { name: "Chat menu" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Archive" }));
+    expect(archiveChat).toHaveBeenCalledWith("chat-123", true);
+
+    return { user, request, initial, archived, page, tree };
+  }
+
+  it("preserves newer messages and an unsent draft when an earlier visit finishes archiving", async () => {
+    const { page, initial, request, archived } = await archiveFromMenu();
+    page.unmount();
+    const fresh = makeDetail(null);
+    fresh.messages.push({
+      id: "fresh", role: "assistant", content: "Fresh transcript", status: "complete",
+      createdAt: "2026-06-07T02:00:00Z",
+    });
+    render(<ChatView initial={fresh} />);
+    // The refreshed archive metadata is correct even if the history lags.
+    mockGetChat.mockResolvedValue(initial);
+    const editor = screen.getByRole("textbox");
+    editor.textContent = "Unsent draft";
+    fireEvent.input(editor);
+    await act(async () => request.resolve(archived));
+
+    expect(replaceMock).not.toHaveBeenCalled();
+    expect(mockGetChat).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Fresh transcript")).toBeVisible();
+    expect(screen.getByRole("textbox")).toHaveTextContent("Unsent draft");
+  });
+
+  it("releases the archive menu when navigation no longer unmounts it", async () => {
+    const { user, request, initial, archived, page, tree } = await archiveFromMenu();
+    page.rerender(tree("hidden"));
+    page.rerender(tree("visible"));
+    mockGetChat.mockResolvedValue(archived);
+    await act(async () => request.resolve(archived));
+    expect(replaceMock).not.toHaveBeenCalled();
+
+    vi.mocked(archiveChat).mockResolvedValueOnce(initial);
+    await user.click(screen.getByRole("button", { name: "Chat menu" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Unarchive" }));
+    expect(archiveChat).toHaveBeenLastCalledWith("chat-123", false);
+    expect(mockGetChat).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("textbox")).toBeVisible();
+  });
+
+  it("ignores an older archive read even if it resolves after cancellation", async () => {
+    const read = Promise.withResolvers<ChatDetail>();
+    mockGetChat.mockReturnValueOnce(read.promise);
+    const stale = makeDetail(null);
+    stale.chat.archivedAt = "2026-06-07T01:00:00Z";
+    render(<ChatView initial={makeDetail(null)} />);
+    act(() => emitChatLifecycleChange({ action: "archive", chatId: "chat-123" }));
+    act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", archivedAt: null }));
+    expect(mockGetChat).toHaveBeenCalledOnce();
+    expect(mockGetChat.mock.calls[0][1]?.aborted).toBe(true);
+    await act(async () => read.resolve(stale));
+    expect(screen.getByRole("button", { name: "Submit composer" })).toBeEnabled();
   });
 
   it("keeps a newer model on the next turn when an older model save fails", async () => {
@@ -634,7 +707,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Select Edge B" }));
-    act(() => emitChatLifecycleChange({ action: "unarchive", chatId: initial.chat.id, chat: refreshed }));
+    act(() => replaceSnapshot(refreshed));
     expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Edge B");
     await act(async () => saveB.reject(new Error("B failed")));
 
@@ -1536,7 +1609,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     }
     if (scope === "message") next.activeRun!.runId = "run-123";
     next.messages[0].content = "Selected queue replacement B";
-    const replace = () => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: next });
+    const replace = () => replaceSnapshot(next);
     if (!batched) act(replace);
     await act(async () => {
       if (batched) replace();
@@ -1558,7 +1631,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     await user.click(screen.getByRole("button", { name: "Submit composer" }));
     const next = makeDetail({ runId: "root-b", status: "running", assistantMessageId: "assistant-b", nextEventIndex: 12 });
     next.messages[0].content = "Selected B after queue error";
-    act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: next }));
+    act(() => replaceSnapshot(next));
     await act(async () => reject(new WebApiError(status, "queue response failed")));
     expect(screen.getByText("Selected B after queue error")).toBeInTheDocument();
     expect(pushMock).not.toHaveBeenCalled();
@@ -2151,9 +2224,9 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(screen.getByRole("button", { name: "Stop run" })).toBeEnabled();
       const paused = { ...initial, activeRun: { ...initial.activeRun!, status: "paused" } };
       mockGetChat.mockResolvedValue(paused);
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: paused }));
+      act(() => replaceSnapshot(paused));
       mockGetChat.mockResolvedValue(initial);
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: initial }));
+      act(() => replaceSnapshot(initial));
       for (let elapsed = 0; elapsed <= 20_000 && mockStreamExistingChatRun.mock.calls.length < 10; elapsed += 1_000) {
         await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
       }
@@ -2711,9 +2784,9 @@ describe("ChatView deferred-input unhappy paths", () => {
     render(<ChatView initial={initial} />);
     await user.click(screen.getByRole("button", { name: "Resume" }));
     if (point === "refresh") await waitFor(() => expect(mockGetChat).toHaveBeenCalled());
-    const replaceBinding = () => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: {
+    const replaceBinding = () => replaceSnapshot({
       ...initial, activeRun: { runId: "run-123", status: "running", assistantMessageId: "assistant-b", nextEventIndex: 12 },
-    } });
+    });
     if (committed) act(replaceBinding);
     await act(async () => {
       if (!committed) replaceBinding();
@@ -2760,7 +2833,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       if (mode === "replaced") {
         const next = makeDetail({ runId: "root-b", status: "running", assistantMessageId: "assistant-b", nextEventIndex: 12 });
         next.messages[0].content = "Selected B";
-        act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: next }));
+        act(() => replaceSnapshot(next));
         await act(async () => { await vi.advanceTimersByTimeAsync(0); });
         expect(mockStreamExistingChatRun).toHaveBeenCalledOnce();
         replacement = mockStreamExistingChatRun.mock.calls[0][2].signal;
@@ -3261,7 +3334,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       await waitFor(() => expect(mockStreamExistingChatRun).toHaveBeenCalledOnce());
       const old = mockStreamExistingChatRun.mock.calls[0][2];
       act(() => old.onText?.("Pending stale A"));
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: next }));
+      act(() => replaceSnapshot(next));
       await waitFor(() => expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(2));
       const current = mockStreamExistingChatRun.mock.calls[1][2];
       expect(old.signal?.aborted).toBe(true);
@@ -3274,9 +3347,9 @@ describe("ChatView deferred-input unhappy paths", () => {
         if (change === "message") finish();
         else fail(change === "root" ? new WebApiError(500, "Stale failure", "canonical_persistence_failed") : new Error("stale socket"));
       });
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: {
+      act(() => replaceSnapshot({
         ...next, activeRun: { ...next.activeRun!, status: "waiting", nextEventIndex: 20 },
-      } }));
+      }));
       expect(current.signal?.aborted).toBe(false);
       expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(2);
       expect(screen.getByText("Saved A")).toBeInTheDocument();
@@ -3299,7 +3372,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockStreamExistingChatRun).toHaveBeenCalledOnce();
       const next = { ...first, activeRun: { ...first.activeRun!, assistantMessageId: "assistant-next", nextEventIndex: 12 },
         messages: [{ id: "assistant-next", role: "assistant" as const, content: "New answer", createdAt: "2026-06-07T00:00:01Z", status: "streaming" as const }] };
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: next }));
+      act(() => replaceSnapshot(next));
       await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
       expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(2);
       expect(mockStreamExistingChatRun.mock.calls[1][3]).toMatchObject({ assistantMessageId: "assistant-next", nextEventIndex: 12 });
@@ -3548,7 +3621,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       await act(async () => reply());
       await waitFor(() => expect(mockGetChat).toHaveBeenCalledOnce());
     }
-    if (replaced) act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: next }));
+    if (replaced) act(() => replaceSnapshot(next));
     await act(async () => { if (point === "reply") reply(); else refresh(initial); });
     if (replaced) {
       expect(screen.getByText("Selected answer B")).toBeInTheDocument();
@@ -3572,7 +3645,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     render(<ChatView initial={makeDetail()} />);
     await userEvent.setup().click(screen.getByRole("button", { name: "Stop run" }));
     const next = makeDetail({ ...defaultActiveRun, runId: "new-root", assistantMessageId: "assistant-b" });
-    act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: next }));
+    act(() => replaceSnapshot(next));
     expect(screen.getByRole("button", { name: "Stop run" })).toBeEnabled();
     await userEvent.setup().click(screen.getByRole("button", { name: "Stop run" }));
     await act(async () => settleA());
@@ -3614,7 +3687,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockGetChat).toHaveBeenCalledOnce();
       const newer = makeDetail({ ...defaultActiveRun, status: "cancelling", nextEventIndex: 12 });
       newer.messages[0].content = "Newer cancelling output";
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: newer }));
+      act(() => replaceSnapshot(newer));
       await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
       expect(mockGetChat).toHaveBeenCalledOnce();
       await act(async () => settle(makeDetail()));
@@ -3623,7 +3696,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockGetChat).toHaveBeenCalledTimes(2);
       const next = makeDetail({ ...defaultActiveRun, runId: "new-root", assistantMessageId: "assistant-b" });
       next.messages[0].content = "Successor output";
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: next }));
+      act(() => replaceSnapshot(next));
       await act(async () => settle(makeDetail()));
       await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
       expect(mockGetChat).toHaveBeenCalledTimes(2);
@@ -3646,7 +3719,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     const terminal = makeDetail(null);
     terminal.messages = [{ id: "assistant-live", role: "assistant", content: "New canonical result",
       createdAt: "2026-06-07T00:00:00Z", status: "complete" }];
-    act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: terminal }));
+    act(() => replaceSnapshot(terminal));
     await act(async () => { if (point === "ACK") settle(); else refresh(makeDetail()); });
     expect(screen.getByText("New canonical result")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Stop run" })).not.toBeInTheDocument();
@@ -3723,7 +3796,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(500); });
       const current = makeDetail({ ...defaultActiveRun, status: "cancelling", nextEventIndex: 12 });
       current.messages[0].content = "Newer partial output";
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: current }));
+      act(() => replaceSnapshot(current));
       await act(async () => polls[0](initial));
       expect(screen.getByText("Newer partial output")).toBeInTheDocument();
       await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
@@ -3759,7 +3832,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(2);
       blocked.messages[0].status = "complete";
       blocked.messages[0].content = "Blocked output";
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: { ...blocked } }));
+      act(() => replaceSnapshot({ ...blocked }));
       await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
       expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(2);
       expect(mockGetChat).toHaveBeenCalledOnce();

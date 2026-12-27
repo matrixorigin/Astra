@@ -69,7 +69,11 @@ describe.each(['archive', 'delete', 'clearArchived'] as const)('%s', (action) =>
 it('refreshes the list for a background archive without a redirect', async () => {
   history.replaceState(null, '', '/chats');
   const { result } = renderHook(() => useChatLifecycleActions());
+  const changed = vi.fn();
+  const unsubscribe = subscribeChatLifecycleChange(changed);
   await act(async () => { await result.current.archive('a'); });
+  unsubscribe();
+  expect(changed).toHaveBeenCalledExactlyOnceWith({ action: 'archive', chatId: 'a', archivedAt: timestamp });
   expect(router.refresh).toHaveBeenCalledTimes(1);
   expect(router.push).not.toHaveBeenCalled();
   expect(router.replace).not.toHaveBeenCalled();
@@ -78,15 +82,17 @@ it('refreshes the list for a background archive without a redirect', async () =>
 it('keeps a later visit to the same path independent of an old archive response', async () => {
   const request = Promise.withResolvers<Awaited<ReturnType<typeof archiveChat>>>();
   vi.mocked(archiveChat).mockReturnValueOnce(request.promise);
-  const onChatUpdated = vi.fn();
+  const changed = vi.fn();
+  const unsubscribe = subscribeChatLifecycleChange(changed);
   const { result, rerender } = renderHook(
-    (pageKey: string) => useChatLifecycleActions({ pageKey, onChatUpdated }),
+    (pageKey: string) => useChatLifecycleActions({ pageKey }),
     { initialProps: 'a' },
   );
   act(() => { void result.current.archive('a', redirect); });
   rerender('b');
   rerender('a');
   await act(async () => request.resolve(archived));
-  expect(onChatUpdated).not.toHaveBeenCalled();
+  unsubscribe();
+  expect(changed).toHaveBeenCalledExactlyOnceWith({ action: 'archive', chatId: 'a' });
   expect(router.replace).not.toHaveBeenCalled();
 });

@@ -9,7 +9,6 @@ import {
   deleteChat as deleteChatRequest,
 } from '@/lib/api/chats';
 import { emitChatLifecycleChange } from '@/lib/chat-lifecycle-events';
-import type { ChatDetail } from '@/lib/api/types';
 
 type ActionOptions = {
   redirectHref?: string;
@@ -19,7 +18,6 @@ type ActionOptions = {
 
 type UseChatLifecycleActionsOptions = {
   pageKey?: string;
-  onChatUpdated?: (chat: ChatDetail) => void;
   onError?: (message: string) => void;
 };
 
@@ -38,7 +36,6 @@ function navigateAfterChange(router: ReturnType<typeof useRouter>, options: Acti
 }
 
 export function useChatLifecycleActions({
-  onChatUpdated,
   pageKey,
   onError,
 }: UseChatLifecycleActionsOptions = {}) {
@@ -63,23 +60,22 @@ export function useChatLifecycleActions({
     try {
       setBusyChatId(chatId);
       const isCurrent = captureVisit();
-      const chat = await archiveChatRequest(chatId, archived);
-      if (isCurrent()) onChatUpdated?.(chat);
+      const detail = await archiveChatRequest(chatId, archived);
       emitChatLifecycleChange({
         action: archived ? 'archive' : 'unarchive',
         chatId,
-        archived,
-        chat,
+        // A new visit may already have observed a newer archive state.
+        ...(isCurrent() ? { archivedAt: detail.chat.archivedAt ?? null } : {}),
       });
       if (isCurrent()) navigateAfterChange(router, options);
-      return chat;
+      return true;
     } catch (error) {
       reportError(errorMessage(error, 'Failed to update archive state.'));
-      return null;
+      return false;
     } finally {
       setBusyChatId(null);
     }
-  }, [onChatUpdated, reportError, router, captureVisit]);
+  }, [reportError, router, captureVisit]);
 
   const permanentlyDelete = useCallback(async (
     chatId: string,
@@ -120,7 +116,6 @@ export function useChatLifecycleActions({
   return {
     busyChatId,
     clearingArchived,
-    setArchived,
     archive: (chatId: string, options?: ActionOptions) => setArchived(chatId, true, options),
     unarchive: (chatId: string, options?: ActionOptions) => setArchived(chatId, false, options),
     permanentlyDelete,

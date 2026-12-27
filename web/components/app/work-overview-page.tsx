@@ -387,23 +387,25 @@ export function WorkOverviewPage({
         branchId: deletionOperation.branch_id,
         operationId: deletionOperation.operation_id,
       });
-      if (!result.ok) {
-        setDeletionCheckError(
-          result.retryable
-            ? "Deletion is still converging. Its durable state is safe to check again."
-            : "Deletion can no longer be observed. Loading the current approaches.",
-        );
-        if (!result.retryable) router.refresh();
+      if (result.ok) {
+        acceptDeletionOperation(result.operation);
         return;
       }
-      acceptDeletionOperation(result.operation);
+      if (!result.retryable) {
+        // A router refresh preserves client state. Release the stale operation
+        // without treating a missing receipt as successful deletion.
+        setDeletionOperation(null);
+        setDeletionCheckError(null);
+        setRetentionError("Deletion could not be confirmed. Refreshing archived approaches.");
+        router.refresh();
+        return;
+      }
     } catch {
-      setDeletionCheckError(
-        "Deletion is still converging. Its durable state is safe to check again.",
-      );
+      // A lost observation leaves the same durable operation safe to check.
     } finally {
       checkingDeletion.current = false;
     }
+    setDeletionCheckError("Could not load deletion progress. It is safe to check again.");
   }, [acceptDeletionOperation, deletionOperation, overview.work_id, router]);
 
   useEffect(() => {

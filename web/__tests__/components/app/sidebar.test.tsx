@@ -1,13 +1,14 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { Sidebar } from "@/components/app/sidebar";
+import { ToastProvider } from "@/components/ui/toast";
 import { clearArchivedChats, getChat } from "@/lib/api/chats";
 import { getSidebarData } from "@/lib/api/sidebar";
 import type { ChatDetail, SidebarData } from "@/lib/api/types";
 import { emitChatLifecycleChange } from "@/lib/chat-lifecycle-events";
 
 vi.mock("next/link", () => ({
-  default: ({ href, children, ...props }: { href: string; children: ReactNode }) => (
+  default: ({ href, children, prefetch: _prefetch, ...props }: { href: string; children: ReactNode; prefetch?: boolean }) => (
     <a href={href} {...props}>
       {children}
     </a>
@@ -137,6 +138,17 @@ test("applies both sidebar clicks when React batches the updates", async () => {
   } finally {
     window.localStorage.removeItem(key);
   }
+});
+
+test.each([true, false])("offers a direct link after leaving a new chat (run confirmed %s)", async (started) => {
+  render(<ToastProvider><Sidebar onSearch={vi.fn()} /></ToastProvider>);
+  await screen.findByText("No recent chats");
+  const href = "/projects/p1/chats/c1";
+  await act(async () => {
+    emitChatLifecycleChange({ action: "create", chatId: "c1", background: { href, started } });
+  });
+  expect(screen.getByText(started ? /request started in another chat/i : /could not confirm/i)).toBeVisible();
+  expect(screen.getByRole("link", { name: "Open chat" })).toHaveAttribute("href", href);
 });
 
 test("idle sidebars do not poll and visible invalidations share one refresh", async () => {

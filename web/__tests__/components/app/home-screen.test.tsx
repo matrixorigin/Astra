@@ -9,6 +9,7 @@ const routerMock = vi.hoisted(() => ({
 
 const apiMock = vi.hoisted(() => ({
   createChat: vi.fn(),
+  startPendingChat: vi.fn().mockResolvedValue(true),
   getEdgeStatus: vi.fn(),
 }));
 
@@ -133,6 +134,11 @@ describe("HomeScreen environment selection", () => {
     });
     expect(routerMock.replace).not.toHaveBeenCalled();
     expect(routerMock.push).not.toHaveBeenCalled();
+    if (outcome === "success") {
+      expect(apiMock.startPendingChat).toHaveBeenCalledExactlyOnceWith("other");
+    } else {
+      expect(apiMock.startPendingChat).not.toHaveBeenCalled();
+    }
   });
 
   it("loads edge workspaces before the first message and carries the selected workspace into chat creation", async () => {
@@ -163,5 +169,6 @@ describe("HomeScreen environment selection", () => {
       }),
     );
     expect(routerMock.replace).toHaveBeenCalledWith("/chats/chat-1");
+    expect(apiMock.startPendingChat).not.toHaveBeenCalled();
   });
 });

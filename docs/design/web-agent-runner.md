@@ -87,6 +87,21 @@ Malformed or out-of-order non-critical stream events should be isolated where po
   place so the transcript and unsent input stay mounted. Persisted chats patch
   the bound Session's project metadata before publishing the move. A move
   during Session creation waits for that binding.
+- When the user stays on Home or a project, the destination chat sends the
+  first message. If the user navigates away before creation returns, the
+  submitting page asks the same stream endpoint to consume the stored pending
+  turn. It stops observing at the root run ID and offers a link back to the
+  chat. An interrupted response before that ID leaves the start unconfirmed.
+  The browser does not resubmit automatically.
+- Archive notifications update only archive metadata. A notification from
+  an earlier visit invalidates that field in the open chat. The live transcript,
+  draft and run binding remain under their existing owners.
+- Work keeps a pending deletion available for a manual check after transient
+  failures, even if its row leaves the current page. A permanent observation
+  failure releases the other actions and refreshes the archive without
+  reporting success or repeating the deletion.
+- The skill picker commits the page and its continuation together. Failed or
+  cyclic pages leave the preceding results available for an explicit retry.
 - Chat and project lists use non-negative decimal offsets and positive decimal
   limits within the JavaScript safe integer range. Invalid values return HTTP
   400. A continuation belongs to its query and sort order. A failed page can
