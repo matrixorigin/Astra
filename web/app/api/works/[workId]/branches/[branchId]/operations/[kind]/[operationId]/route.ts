@@ -1,5 +1,4 @@
-import { requireRuntimeClient } from "@/lib/runtime-client";
-import { classifyWorkActionError, WORK_OBSERVATION_TIMEOUT_MS } from "@/lib/work-action-error";
+import { observeWork } from "@/lib/work-observation";
 import { canonicalWorkIdentity } from "@/lib/work-overview";
 
 type Params = { workId: string; branchId: string; kind: string; operationId: string };
@@ -15,17 +14,13 @@ export async function GET(request: Request, context: { params: Promise<Params> }
     }, { status: 400 });
   }
 
-  const signal = AbortSignal.any([request.signal, AbortSignal.timeout(WORK_OBSERVATION_TIMEOUT_MS)]);
-  try {
-    const { sdk } = await requireRuntimeClient({ auth: "required", operation: "observe Work branch operation" });
-    signal.throwIfAborted();
-    const operation = kind === "fork"
+  const result = await observeWork("observe Work branch operation", async (sdk, signal) => ({
+    operation: kind === "fork"
       ? await sdk.getWorkBranchForkOperation(workId, branchId, operationId, { signal })
-      : await sdk.getWorkBranchDeletionOperation(workId, branchId, operationId, { signal });
-    return Response.json({ ok: true, operation }, { headers: { "Cache-Control": "no-store" } });
-  } catch (error) {
-    const known = classifyWorkActionError(signal.aborted ? signal.reason : error);
-    if (!known) throw error;
-    return Response.json(known, { status: known.status });
-  }
+      : await sdk.getWorkBranchDeletionOperation(workId, branchId, operationId, { signal }),
+  }), request.signal);
+  return Response.json(result, {
+    status: result.ok ? 200 : result.status,
+    headers: { "Cache-Control": "no-store" },
+  });
 }

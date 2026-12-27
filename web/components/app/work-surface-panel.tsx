@@ -77,10 +77,13 @@ export function WorkSurfacePanel({
 }: WorkSurfacePanelProps) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
-  const [transcriptAgentId, setTranscriptAgentId] = useState<string | null>(
-    null,
-  );
+  // No selection yet defaults to the first active agent. A null ID is an
+  // explicit collapse, which survives list refreshes for this run.
+  const [selection, setSelection] = useState<{
+    runId: string | null;
+    agentId: string | null;
+    transcriptOpen: boolean;
+  }>();
   const [viewModes, setViewModes] = useState<
     Record<WorkSurfaceTab, WorkSurfaceViewMode>
   >({
@@ -140,13 +143,23 @@ export function WorkSurfacePanel({
   const insightCount = insightRecommendationCount(insightsState.payload);
   const visibleRunStatus = activeRun?.status ?? state.runStatus;
   const workbenchActivity = workbenchActivitySummary(state);
+  const currentSelection = selection?.runId === state.runId ? selection : undefined;
+  const selectedAgentId = currentSelection?.agentId;
   const selectedAgent = selectedAgentId
     ? visibleAgents.find((agent) => agent.agentId === selectedAgentId)
     : undefined;
-  const transcriptAgent = transcriptAgentId
-    ? state.agents.find((agent) => agent.agentId === transcriptAgentId)
+  const transcriptAgent = currentSelection?.transcriptOpen
+    ? state.agents.find((agent) => agent.agentId === selectedAgentId)
     : undefined;
-  const projectedAgent = transcriptAgent ?? selectedAgent;
+  const showAgents = tab === "agents" && (!collapsed || mobileOpen);
+  const projectedAgent = transcriptAgent ?? (showAgents ? selectedAgent : undefined);
+
+  const selectAgent = useCallback(
+    (agentId: string | null, transcriptOpen = false) =>
+      setSelection({ runId: state.runId, agentId, transcriptOpen }),
+    [state.runId],
+  );
+  const openTranscript = (agentId: string) => selectAgent(agentId, true);
 
   const toggleWorkSurface = useCallback(() => {
     if (window.innerWidth < 1024) {
@@ -169,26 +182,13 @@ export function WorkSurfacePanel({
   );
 
   useEffect(() => {
-    if (tab !== "agents") {
+    if (!showAgents || selectedAgentId === null || selectedAgent || transcriptAgent) {
       return;
     }
-    if (!visibleAgents.length) {
-      if (selectedAgentId) {
-        setSelectedAgentId(null);
-      }
-      return;
-    }
-    if (
-      selectedAgentId &&
-      visibleAgents.some((agent) => agent.agentId === selectedAgentId)
-    ) {
-      return;
-    }
-    const firstActive =
-      visibleAgents.find((agent) => isAgentActive(agent.status)) ??
-      visibleAgents[0];
-    setSelectedAgentId(firstActive?.agentId ?? null);
-  }, [selectedAgentId, visibleAgents, tab]);
+    const first =
+      visibleAgents.find((agent) => isAgentActive(agent.status)) ?? visibleAgents[0];
+    if (first) selectAgent(first.agentId);
+  }, [showAgents, selectedAgentId, selectedAgent, transcriptAgent, visibleAgents, selectAgent]);
 
   useEffect(() => {
     if (!projectedAgent?.runId) {
@@ -449,18 +449,13 @@ export function WorkSurfacePanel({
           <AgentBoard
             agents={visibleAgents}
             loading={state.loading}
-            selectedAgentId={selectedAgentId}
+            selectedAgentId={selectedAgentId ?? null}
             rootRunId={state.runId}
             agentRunDetails={agentRunDetails}
             onSelectAgent={(agentId) =>
-              setSelectedAgentId((current) =>
-                current === agentId ? null : agentId,
-              )
+              selectAgent(selectedAgentId === agentId ? null : agentId)
             }
-            onOpenTranscript={(agentId) => {
-              setSelectedAgentId(agentId);
-              setTranscriptAgentId(agentId);
-            }}
+            onOpenTranscript={openTranscript}
           />
         ) : null}
         {tab === "tools" ? (
@@ -561,11 +556,8 @@ export function WorkSurfacePanel({
               ? agentRunDetails[transcriptAgent.runId]
               : undefined
           }
-          onSelectAgent={(agentId) => {
-            setSelectedAgentId(agentId);
-            setTranscriptAgentId(agentId);
-          }}
-          onClose={() => setTranscriptAgentId(null)}
+          onSelectAgent={openTranscript}
+          onClose={() => selectAgent(transcriptAgent.agentId)}
         />
       ) : null}
     </>

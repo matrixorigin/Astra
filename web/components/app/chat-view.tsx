@@ -1,5 +1,6 @@
 "use client";
 
+import { editChatMetadata } from "@/lib/chat-metadata";
 import {
   Activity as ActivityIcon,
   Bot,
@@ -259,11 +260,9 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
   // ── handlers kept at component level ───────────────────────────────────────
   function handleMoved({ chat, project }: ChatDetail) {
     // Keep the live transcript and unsent draft mounted across a move.
-    setDetail(current => ({
-      ...current,
-      chat: { ...current.chat, projectId: chat.projectId },
-      project,
-    }));
+    setDetail(current => current.chat.id === chat.id
+      ? editChatMetadata(current, { projectId: chat.projectId, project })
+      : current);
     const url = new URL(window.location.href);
     const prefix = chat.projectId ? `/projects/${encodeURIComponent(chat.projectId)}` : "";
     url.pathname = `${prefix}/chats/${encodeURIComponent(chat.id)}`;

@@ -302,8 +302,7 @@ test('a failed archive check keeps the draft through retry and unarchive', async
   expect(reads).toBe(2);
 });
 
-test('a late queue refresh keeps the archive read-only and the rejected draft recoverable', async ({ page }) => {
-  await mockChatApis(page);
+async function holdQueueRefresh(page: Page) {
   await page.route('**/api/chats/chat-e2e/input', route =>
     route.fulfill({ status: 409, json: { error: 'No active run' } }));
   const read = Promise.withResolvers<void>();
@@ -314,6 +313,7 @@ test('a late queue refresh keeps the archive read-only and the rejected draft re
     await reply.promise;
     await route.fulfill({ json: {
       chat: { id: 'chat-e2e', archivedAt: null, model: 'sonnet-4.6-adaptive' },
+      workspaceSelection: { kind: 'server_sandbox' }, workspaceSelectionExplicit: true,
       messages: [{ id: 'reply', role: 'assistant', content: 'Final answer', status: 'complete',
         createdAt: '2026-06-07T00:00:00Z' }],
     } });
@@ -322,12 +322,44 @@ test('a late queue refresh keeps the archive read-only and the rejected draft re
   await typeComposerMessage(page, 'Keep this follow-up');
   await page.getByRole('button', { name: 'Send message' }).click();
   await read.promise;
+  return reply.resolve;
+}
+
+test('the next message uses the workspace confirmed during a queue refresh', async ({ page }) => {
+  await mockChatApis(page);
+  const workspace = { kind: 'edge_workspace', edgeAgentId: 'edge-1', displayName: 'Laptop', cwd: '/work/project' };
+  await page.route('**/api/edges/status', route => route.fulfill({ json: { edges: [{
+    edge_agent_id: workspace.edgeAgentId, hostname: workspace.displayName, workspace_dir: workspace.cwd,
+  }] } }));
+  await page.route('**/api/chats/chat-e2e', route => {
+    if (route.request().method() !== 'PATCH') return route.fallback();
+    expect(route.request().postDataJSON()).toEqual({ workspaceSelection: workspace });
+    return route.fulfill({ json: {
+      chat: { id: 'chat-e2e' }, workspaceSelection: workspace, workspaceSelectionExplicit: true,
+    } });
+  });
+  const release = await holdQueueRefresh(page);
+  await page.getByRole('button', { name: 'Environment: Web' }).click();
+  await page.getByRole('button', { name: /Laptop/ }).click();
+  const stored = () => page.evaluate(() => localStorage.getItem('astra.web.workspaceSelection.chat-e2e'));
+  await expect.poll(stored).toBe(JSON.stringify(workspace));
+  release();
+  await expect(transcriptMessage(page, 'Final answer')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Environment: Laptop' })).toBeVisible();
+  const sent = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/chats/chat-e2e/stream'));
+  await page.getByRole('button', { name: 'Send message' }).click();
+  expect((await sent).postDataJSON().workspace).toEqual(workspace);
+});
+
+test('a late queue refresh keeps the archive read-only and the rejected draft recoverable', async ({ page }) => {
+  await mockChatApis(page);
+  const release = await holdQueueRefresh(page);
   await page.evaluate(() => window.dispatchEvent(new CustomEvent('astra:chat-lifecycle', {
     detail: { action: 'archive', chatId: 'chat-e2e', archivedAt: '2026-06-07T01:00:00Z' },
   })));
   const editor = page.locator('[data-composer-input="true"]');
   await expect(editor).toBeHidden();
-  reply.resolve();
+  release();
   await expect(transcriptMessage(page, 'Final answer')).toBeVisible();
   await expect(editor).toBeHidden();
   await page.getByRole('button', { name: 'Unarchive' }).click();
@@ -815,9 +847,12 @@ test('agent cards expand into live child run details with runtime metadata', asy
   await surface.getByRole('button', { name: /Agents/ }).click();
   const agent = surface.getByRole('button', { name: /Child of Main conversation code review/ });
   await expect(agent).toHaveAttribute('aria-expanded', 'true');
+  await expect(surface.getByText('Child run events')).toBeVisible();
   await agent.click();
+  await expect(agent).toHaveAttribute('aria-expanded', 'false');
   await expect(surface.getByText('Child run events')).not.toBeVisible();
   await agent.click();
+  await expect(agent).toHaveAttribute('aria-expanded', 'true');
 
   await expect(surface.getByText('Live activity')).toBeVisible();
   await expect(surface.getByText('Child run events')).toBeVisible();

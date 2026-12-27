@@ -1,5 +1,6 @@
 "use client";
 
+import { editChatMetadata } from "@/lib/chat-metadata";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { getChat } from "@/lib/api/chats";
@@ -24,7 +25,7 @@ export function useChatArchive(
     setError(null);
     setChecking(false);
     setDetail(current => current.chat.id === id
-      ? { ...current, chat: { ...current.chat, archivedAt: value } }
+      ? editChatMetadata(current, { archivedAt: value })
       : current);
   }, [id, setDetail]);
 

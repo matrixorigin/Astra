@@ -367,9 +367,10 @@ beforeEach(() => {
   vi.stubGlobal("fetch", observeProgress.mockReset());
   refreshActivity.mockResolvedValue({ ok: true, activity: idleActivity });
   refreshTaskGraph.mockResolvedValue({ ok: true, page: snapshot().taskGraph });
+  let sequence = 0;
   Object.defineProperty(globalThis.crypto, "randomUUID", {
     configurable: true,
-    value: vi.fn(() => "00000000-0000-4000-8000-000000000001"),
+    value: vi.fn(() => `00000000-0000-4000-8000-${String(++sequence).padStart(12, "0")}`),
   });
 });
 
@@ -1005,17 +1006,17 @@ test("a late fork offers a link without navigating away from another page", asyn
   expect(refresh).not.toHaveBeenCalled();
 });
 
-test("retries the same fork request after the committed turn advances", async () => {
+test.each([403, 404, 429, 503])("retries the same fork request after HTTP %i and a newer committed turn", async (status) => {
   const transcript = transcriptWithHead();
   const { rerender } = render(
     <TestWorkOverviewPage initial={snapshot()} transcript={transcript} />,
   );
   createBranch
-    .mockResolvedValueOnce({ ok: false, status: 503, code: "unavailable", retryable: true })
+    .mockResolvedValueOnce({ ok: false, status, code: null, retryable: status >= 500 })
     .mockResolvedValueOnce({ ok: true, operation: forkOperation() });
 
   fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" }));
-  await screen.findByText("Alternative creation did not finish. It is safe to try again.");
+  await screen.findByText("Alternative creation was not confirmed. It is safe to try again.");
 
   const next = snapshot();
   next.report.overview.delivery_branch.branch_revision = 2;
@@ -1254,6 +1255,29 @@ function archiveWindow(revision: number, day: number, more = true) {
   };
 }
 
+test.each(["Restore", "Delete"])("retries the original %s request after an unconfirmed write and archive refresh", async action => {
+  const initial = snapshot();
+  const view = (revision: number) => <TestWorkOverviewPage
+    initial={initial} archivedBranches={archiveWindow(revision, 2, false)}
+  />;
+  const page = render(view(3));
+  const failure = { ok: false, status: 404, code: null, retryable: false } as const;
+  const mutation = action === "Restore" ? changeRetention : deleteBranch;
+  mutation.mockResolvedValueOnce(failure).mockResolvedValueOnce(failure);
+  const submit = async () => {
+    if (action === "Delete" && !screen.queryByRole("button", { name: "Delete permanently" })) {
+      await clickApproachAction("Delete");
+    }
+    await clickApproachAction(action === "Delete" ? "Delete permanently" : "Restore");
+  };
+  await submit();
+  page.rerender(view(5));
+  await submit();
+  expect(mutation).toHaveBeenCalledTimes(2);
+  expect(mutation.mock.calls[0][0].expectedWorkRevision).toBe(3);
+  expect(mutation.mock.calls[1]).toEqual(mutation.mock.calls[0]);
+});
+
 test("an archive page requested during deletion cannot restore the deleted row at the same revision", async () => {
   const operation = {
     schema_version: 1 as const,
@@ -1431,16 +1455,16 @@ test("releases archived actions when deletion can no longer be observed", async 
 });
 
 test.each([
-  { name: "another row", page: archiveWindow(4, 3, false) },
-  { name: "an empty archive", page: { ...archiveWindow(4, 3, false), branches: [] } },
-  { name: "an unavailable archive", page: null },
-])("keeps deletion progress reachable when a refresh returns $name", async ({ page }) => {
+  { name: "another row", page: archiveWindow(4, 3, false), status: 403 },
+  { name: "an empty archive", page: { ...archiveWindow(4, 3, false), branches: [] }, status: 404 },
+  { name: "an unavailable archive", page: null, status: 503 },
+])("keeps deletion progress reachable when a refresh returns $name", async ({ page, status }) => {
   vi.useFakeTimers();
   try {
     const { operation, initial, rerender } = await startArchivedDeletion();
     observeProgress.mockResolvedValueOnce(Response.json({
-      ok: false, status: 503, code: "work_branch_deletion_unavailable", retryable: true,
-    }, { status: 503 })).mockResolvedValueOnce(Response.json({
+      ok: false, status, code: null, retryable: status >= 500,
+    }, { status })).mockResolvedValueOnce(Response.json({
       ok: true,
       operation: {
         ...operation, state: "succeeded", phase: "complete", outcome: "deleted",
@@ -1856,18 +1880,24 @@ test.each(["failure", "success"])("a late stop %s cannot replace a confirmed abo
   }
 });
 
-test.each(["timeout", "exhaustion"])("rechecks the same fork after %s without resubmitting", async (reason) => {
+test.each(["timeout", "exhaustion", 401, 403, 404, 408, 429, 503])(
+  "rechecks the same fork after %s without resubmitting", async (reason) => {
   vi.useFakeTimers();
   try {
     createBranch.mockResolvedValue({ ok: true, operation: pendingFork });
     observeProgress.mockImplementation(async () => Response.json({ ok: true, operation: pendingFork }));
     if (reason === "timeout") observeProgress.mockRejectedValueOnce(new DOMException("Timed out", "TimeoutError"));
+    if (typeof reason === "number") {
+      observeProgress.mockResolvedValueOnce(Response.json({
+        ok: false, status: reason, code: null, retryable: reason >= 500,
+      }, { status: reason }));
+    }
     render(<TestWorkOverviewPage initial={snapshot()} transcript={transcriptWithHead()} />);
     await clickApproachAction("Start a separate approach");
     await exhaustForkChecks();
-    const checks = reason === "timeout" ? 1 : 6;
+    const checks = reason === "exhaustion" ? 6 : 1;
     expect(observeProgress).toHaveBeenCalledTimes(checks);
-    expect(screen.getByText(reason === "timeout" ? /could not load creation progress/i : /taking longer than expected/i)).toBeVisible();
+    expect(screen.getByText(reason === "exhaustion" ? /taking longer than expected/i : /could not load creation progress/i)).toBeVisible();
     expect(screen.queryByRole("button", { name: "Start a separate approach" })).toBeNull();
 
     observeProgress.mockResolvedValueOnce(Response.json({ ok: true, operation: forkOperation() }));

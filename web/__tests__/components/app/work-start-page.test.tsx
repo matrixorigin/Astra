@@ -8,9 +8,10 @@ vi.mock("next/navigation", () => ({
 }));
 
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { StrictMode } from "react";
+import { Activity, StrictMode } from "react";
 import { startWorkAction } from "@/app/(workspace)/works/actions";
 import { WorkStartPage } from "@/components/app/work-start-page";
+import { ToastProvider } from "@/components/ui/toast";
 
 const startWork = vi.mocked(startWorkAction);
 
@@ -85,6 +86,23 @@ test.each([
   fireEvent.click(screen.getByRole("button", { name: "Start Work" }));
   await waitFor(() => expect(push).toHaveBeenCalledWith("/works/new-work"));
   expect(push).toHaveBeenCalledTimes(1);
+});
+
+test("links to a completed Work without redirecting a returning visitor or repeating the start", async () => {
+  const result = Promise.withResolvers<Awaited<ReturnType<typeof startWork>>>();
+  startWork.mockReturnValueOnce(result.promise);
+  const view = (mode: "visible" | "hidden") =>
+    <ToastProvider><Activity mode={mode}><WorkStartPage /></Activity></ToastProvider>;
+  const page = render(view("visible"));
+  fireEvent.change(screen.getByLabelText("Work goal"), { target: { value: "First goal" } });
+  fireEvent.click(screen.getByRole("button", { name: "Start Work" }));
+  page.rerender(view("hidden"));
+  page.rerender(view("visible"));
+  await act(async () => { result.resolve({ ok: true, workId: "work-1", branchId: "branch-1" }); });
+  expect(push).not.toHaveBeenCalled();
+  expect(screen.getByRole("link", { name: "Open the new Work" })).toHaveAttribute("href", "/works/work-1");
+  expect(screen.getByRole("button", { name: "Start Work" })).toBeDisabled();
+  expect(startWork).toHaveBeenCalledOnce();
 });
 
 test("redirects to login for a 401 while the start page is still active", async () => {

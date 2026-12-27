@@ -1,6 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
+import { captureChatMetadata, editChatMetadata, mergeRunSnapshot } from "@/lib/chat-metadata";
 import { emitChatLifecycleChange } from "@/lib/chat-lifecycle-events";
 import { appendExplainFact, markExplainGap, beginExplainRepair, finishExplainRepair } from "@/lib/explain-analyze-observation";
 import {
@@ -146,15 +147,6 @@ function hasStreamContinuation(run: NonNullable<ChatDetail["activeRun"]>, messag
     !!assistantMessageId && messages.some(message => message.id === assistantMessageId && message.role === "assistant");
 }
 
-// A run read can still resolve the transcript after an archive, move or model
-// change. Keep metadata committed since the read began, including batched updates.
-function mergeRunSnapshot(current: ChatDetail, snapshot: ChatDetail, atRead: ChatDetail["chat"]): ChatDetail {
-  if (current.chat.id !== snapshot.chat.id) return current;
-  return current.chat === atRead
-    ? snapshot
-    : { ...snapshot, chat: current.chat, project: current.project };
-}
-
 function retainAssistantOutput(current: ChatDetail, recovered: ChatDetail): ChatDetail {
   const previous = current.activeRun;
   const next = recovered.activeRun;
@@ -282,6 +274,10 @@ export function useStreamLifecycle(
   }>());
   const detailRef = useRef(detail);
   detailRef.current = detail;
+  const captureMetadata = useCallback(() => {
+    const current = detailRef.current;
+    return captureChatMetadata(current, modelSavesRef.current.has(current.chat.id));
+  }, []);
   const [pendingApprovals, setPendingApprovals] = useState<PendingRunApproval[]>([]);
   const pendingApproval = pendingApprovals[0] ?? null;
   const [approvalResponsePending, setApprovalResponsePending] = useState(false);
@@ -678,7 +674,7 @@ export function useStreamLifecycle(
     const lease = claimAttachedRun(binding);
     let receiving = true;
     let activeBinding = binding;
-    const chatAtAttach = detailRef.current.chat;
+    const metadataAtAttach = captureMetadata();
     const displayed = detailRef.current.messages.find(message => message.id === binding.assistantMessageId);
     const displayedEventIndex = displayed?.displayedEventIndex ?? nextEventIndex;
     let streamCursor = nextEventIndex;
@@ -727,7 +723,7 @@ export function useStreamLifecycle(
         signal,
         onChatSettled: settled => {
           if (!canReceive() || settled.chat?.id !== chatId) return false;
-          updateDetail(current => mergeRunSnapshot(current, settled, chatAtAttach));
+          updateDetail(current => mergeRunSnapshot(current, settled, metadataAtAttach));
           clearRunApprovals();
           return true;
         },
@@ -822,13 +818,13 @@ export function useStreamLifecycle(
       }
       if (handleProjectionFailure(error, activeBinding.assistantMessageId, assistantPatcher, updateDetail)) return;
       assistantPatcher.flushNow();
-      const chatAtRead = detailRef.current.chat;
+      const metadataAtRead = captureMetadata();
       const refreshed = error instanceof WebApiError && error.phase === "conversation"
         ? null : await getChat(chatId, signal).catch(() => null);
       if (!canReceive()) return;
       const scheduled = scheduleAutoAttachRetry(activeBinding);
       if (refreshed) {
-        updateDetail(current => mergeRunSnapshot(current, retainAssistantOutput(current, refreshed), chatAtRead));
+        updateDetail(current => mergeRunSnapshot(current, retainAssistantOutput(current, refreshed), metadataAtRead));
       }
       if (!scheduled) {
         addToast(error instanceof Error ? error.message : "The active run stream could not be reconnected.", "warning");
@@ -844,7 +840,7 @@ export function useStreamLifecycle(
       assistantPatcher.cancel();
       if (reattach) _setRunAttachRetrySignal(value => value + 1);
     });
-  }, [nextStreamAbortController, claimAttachedRun, setDetail, resetWorkSurfaceRun,
+  }, [captureMetadata, nextStreamAbortController, claimAttachedRun, setDetail, resetWorkSurfaceRun,
     applyWorkSurfaceStreamEvent, applyArtifactPublication, applyExplainAnalyzeEvent, markExplainAnalyzeInvalid,
     addToast, repairExplainAnalyzeFromDurable, handleApprovalRequired,
     clearPendingInteraction, reconcileRunApprovals, clearRunApprovals, setStoppingRun, router, chatListHref, handleProjectionFailure,
@@ -971,9 +967,9 @@ export function useStreamLifecycle(
           (!streamSessionId || sessionId === streamSessionId) &&
           (!current.session?.backendSessionId || sessionId === current.session.backendSessionId);
       };
-      let pendingRead: { chat: ChatDetail["chat"]; result: Promise<ChatDetail> } | undefined;
+      let pendingRead: { metadata: ReturnType<typeof captureMetadata>; result: Promise<ChatDetail> } | undefined;
       const readCurrentChat = () => pendingRead ??= {
-        chat: detailRef.current.chat,
+        metadata: captureMetadata(),
         result: getChat(detail.chat.id, signal).finally(() => { pendingRead = undefined; }),
       };
       if (pendingMessageId) {
@@ -989,7 +985,7 @@ export function useStreamLifecycle(
             setStartingRun(false);
             setStoppingRun(false);
             updateDetail(current => sameConversation(refreshed, current)
-              ? mergeRunSnapshot(current, refreshed, read.chat) : current);
+              ? mergeRunSnapshot(current, refreshed, read.metadata) : current);
             controller.abort();
           } else {
             reconcileTimerRef.current = window.setTimeout(reconcile, STREAM_RECONCILE_INTERVAL_MS);
@@ -1284,7 +1280,7 @@ export function useStreamLifecycle(
           const scheduled = !!binding && scheduleAutoAttachRetry(binding);
           if (recovered) {
             updateDetail(current => coversStream(recovered, current)
-              ? mergeRunSnapshot(current, retainAssistantOutput(current, recovered), read.chat) : current);
+              ? mergeRunSnapshot(current, retainAssistantOutput(current, recovered), read.metadata) : current);
             if (!recovered.activeRun) return;
           }
           if (!scheduled) addToast(error.detail, "warning");
@@ -1334,6 +1330,7 @@ export function useStreamLifecycle(
       handleProjectionFailure,
       scheduleAutoAttachRetry,
       chatListHref,
+      captureMetadata,
       claimAttachedRun,
       clearAttachedRun,
       detail.chat.archivedAt,
@@ -1380,11 +1377,11 @@ export function useStreamLifecycle(
           });
       } catch (error) {
         if (error instanceof WebApiError && error.status === 409) {
-          const chatAtRead = detailRef.current.chat;
+          const metadataAtRead = captureMetadata();
           const refreshed = await getChat(detail.chat.id).catch(() => null);
           if (refreshed?.chat.id === detail.chat.id) {
             setDetail(current => matchesRequestedBinding(current)
-              ? mergeRunSnapshot(current, refreshed, chatAtRead) : current);
+              ? mergeRunSnapshot(current, refreshed, metadataAtRead) : current);
           }
         }
         addToast(
@@ -1397,7 +1394,7 @@ export function useStreamLifecycle(
         setQueueingDeferredInput(false);
       }
     },
-    [addToast, detail, setDetail, setQueueingDeferredInput],
+    [addToast, captureMetadata, detail, setDetail, setQueueingDeferredInput],
   );
 
   // -- Stop active run --
@@ -1439,10 +1436,15 @@ export function useStreamLifecycle(
     const hydrate = () => {
       if (owns()) void hydrateWorkSurfaceForChat({ silent: true, isCurrent: owns });
     };
-    const applyRefresh = (refreshed: ChatDetail, snapshot: ChatDetail) => setDetail(current =>
-      owns(current) && current === snapshot && refreshed.chat.id === binding.chatId &&
-      (refreshed.session?.backendSessionId ?? refreshed.chat.id) === binding.sessionId
-        ? refreshed : current);
+    const refreshAfterStop = async (signal?: AbortSignal) => {
+      const snapshot = detailRef.current;
+      const metadata = captureMetadata();
+      const refreshed = await getChat(binding.chatId, signal);
+      if (!owns() || refreshed.chat.id !== binding.chatId ||
+          (refreshed.session?.backendSessionId ?? refreshed.chat.id) !== binding.sessionId) return;
+      setDetail(current => owns(current) && current === snapshot
+        ? mergeRunSnapshot(current, refreshed, metadata) : current);
+    };
     runControlMutationRef.current = true;
     setStoppingRun(true);
     if (sameRunBinding(attachedRunRef.current, streamBinding(detail))) clearAttachedRun(binding.runId);
@@ -1461,10 +1463,8 @@ export function useStreamLifecycle(
       const cycle = window.setTimeout(async () => {
         try {
           if (!owns() || detailRef.current.activeRun?.status !== "cancelling") return;
-          const snapshot = detailRef.current;
-          const refreshed = await getChat(binding.chatId).catch(() => null);
+          await refreshAfterStop().catch(() => null);
           if (!owns() || detailRef.current.activeRun?.status !== "cancelling") return;
-          if (refreshed) applyRefresh(refreshed, snapshot);
           hydrate();
           if (!noticeShown && Date.now() - startedAt >= STOP_RECONCILE_NOTICE_MS) {
             noticeShown = true;
@@ -1505,11 +1505,8 @@ export function useStreamLifecycle(
           router.replace(chatListHref);
           return;
         }
-        const snapshot = detailRef.current;
         try {
-          const refreshed = await getChat(binding.chatId, AbortSignal.timeout(STOP_FAILURE_REFRESH_TIMEOUT_MS));
-          if (!owns()) return;
-          applyRefresh(refreshed, snapshot);
+          await refreshAfterStop(AbortSignal.timeout(STOP_FAILURE_REFRESH_TIMEOUT_MS));
         } catch {
           setDetail(current => {
             if (!owns(current) || current.activeRun !== cancellingRun) return current;
@@ -1535,7 +1532,7 @@ export function useStreamLifecycle(
         operation.release();
       }
     })();
-  }, [addToast, canStopRun, chatListHref, clearAttachedRun, detail,
+  }, [addToast, canStopRun, captureMetadata, chatListHref, clearAttachedRun, detail,
     hydrateWorkSurfaceForChat, setDetail, setStoppingRun, stopReconcile, router]);
 
   // -- Resume active run --
@@ -1563,7 +1560,7 @@ export function useStreamLifecycle(
         setDetail(current => sameCurrentRun(current) ? { ...current, activeRun: responseRun } : current);
         return;
       }
-      const chatAtRead = detailRef.current.chat;
+      const metadataAtRead = captureMetadata();
       let refreshed: ChatDetail;
       try {
         refreshed = await getChat(detail.chat.id);
@@ -1577,7 +1574,7 @@ export function useStreamLifecycle(
         refreshed.session?.backendSessionId !== requestedSessionId) {
         throw new Error("The run changed while restoring its stream binding.");
       }
-      setDetail(current => sameCurrentRun(current) ? mergeRunSnapshot(current, refreshed, chatAtRead) : current);
+      setDetail(current => sameCurrentRun(current) ? mergeRunSnapshot(current, refreshed, metadataAtRead) : current);
       if (!hasStreamContinuation(refreshed.activeRun, refreshed.messages)) {
         throw new WebApiError(409,
           "The run resumed, but its stream continuation is unavailable. Reopen the session to inspect its recorded state.",
@@ -1607,7 +1604,7 @@ export function useStreamLifecycle(
       runControlMutationRef.current = false;
       setResumingRun(false);
     }
-  }, [addToast, canResumeRun, chatListHref, detail, setDetail, setResumingRun, router]);
+  }, [addToast, canResumeRun, captureMetadata, chatListHref, detail, setDetail, setResumingRun, router]);
 
   // -- Model change --
   const handleModelChange = useCallback(
@@ -1621,13 +1618,7 @@ export function useStreamLifecycle(
       saves.set(chatId, state);
       const attempt = { model };
       state.pending.push(attempt);
-      setDetail((current) => current.chat.id !== chatId ? current : ({
-        ...current,
-        chat: {
-          ...current.chat,
-          model,
-        },
-      }));
+      setDetail(current => current.chat.id === chatId ? editChatMetadata(current, { model }) : current);
 
       // An older failure may not undo a newer selection. Remove failed choices
       // from the fallback chain so consecutive failures cannot restore one.
@@ -1644,7 +1635,7 @@ export function useStreamLifecycle(
             const fallback = state.pending.at(-1)?.model ?? state.confirmedModel;
             setDetail((current) =>
               current.chat.id === chatId && current.chat.model === model
-                ? { ...current, chat: { ...current.chat, model: fallback } }
+                ? editChatMetadata(current, { model: fallback })
                 : current,
             );
           }

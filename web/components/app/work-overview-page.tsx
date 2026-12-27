@@ -53,6 +53,7 @@ import { WorkTranscriptCard } from "@/components/app/work-transcript-card";
 import { WorkTaskGraph } from "@/components/app/work-task-graph";
 import { WorkExecutionCard } from "@/components/app/work-execution-card";
 import type { WorkOverviewSnapshot } from "@/lib/work-overview";
+import type { WorkActionError } from "@/lib/work-action-error";
 import { useBranchProgress } from "@/hooks/use-branch-progress";
 import { usePageVisit } from "@/hooks/use-page-visit";
 import { cn } from "@/lib/utils/cn";
@@ -139,6 +140,36 @@ const FORK_STOPPED = { notice: "Alternative creation stopped." };
 const FORK_UNCONFIRMED = { error: "Alternative creation could not be confirmed. Review the current approaches." };
 const FORK_DELAYED = "The alternative is taking longer than expected. Check progress or resume creation from the same saved turn.";
 
+// Retry advice applies to the failed request. Only a matching resource error
+// establishes that a previously accepted operation can no longer be observed.
+function operationMissing(kind: "fork" | "deletion", error: WorkActionError | null) {
+  if (!error || error.status !== 404 || error.retryable) return false;
+  if (kind === "deletion") return error.code === "work_branch_deletion_not_found";
+  return error.code === "work_fork_not_found" || error.code === "branch_not_found";
+}
+
+function forkRejected(error: WorkActionError, resuming: boolean) {
+  if (error.retryable) return false;
+  if (operationMissing("fork", error)) return true;
+  if (error.status === 409 && (error.code === "work_archived" || error.code === "work_branch_deleting")) return true;
+  // A rejected resume can leave the previously accepted operation running.
+  if (resuming) return false;
+  if (error.status === 400) {
+    return error.code === "invalid_work_fork_request" || error.code === "invalid_work_branch_creation_request";
+  }
+  return error.status === 409 && (error.code === "idempotency_mismatch" ||
+    error.code === "work_fork_conflict" || error.code === "work_fork_cursor_conflict");
+}
+
+function retentionRejected(error: WorkActionError) {
+  if (error.retryable || !error.code) return false;
+  if (error.status === 404) return error.code === "work_branch_not_found" || operationMissing("deletion", error);
+  return error.status === 409 && [
+    "work_branch_active", "work_branch_deleting", "work_delivery_branch_protected",
+    "work_branch_retention_conflict", "work_branch_deletion_conflict", "idempotency_mismatch",
+  ].includes(error.code);
+}
+
 export function WorkOverviewPage({
   initial,
   attachment: initialAttachment,
@@ -169,7 +200,7 @@ export function WorkOverviewPage({
   const [workEventsHealth, setWorkEventsHealth] = useState<
     "live" | "delayed" | "refreshing" | "unavailable"
   >("live");
-  const actionIds = useRef(new Map<string, string>());
+  const retentionRequests = useRef(new Map<string, Parameters<typeof deleteWorkBranchAction>[0]>());
   const [fork, setFork] = useState<ForkCreation>({});
   const captureVisit = usePageVisit(selectedBranch.branch_id);
   const [comparison, setComparison] =
@@ -357,7 +388,6 @@ export function WorkOverviewPage({
     }
     setDeletionOperation(null);
     setDeletionConfirmation(null);
-    actionIds.current.delete(`delete:${operation.branch_id}`);
     if (operation.state === "succeeded" && operation.outcome === "deleted") {
       setArchivePage((current) =>
         current
@@ -384,8 +414,8 @@ export function WorkOverviewPage({
 
   const deletionCheck = useBranchProgress(deletionOperation, {
     onProgress: acceptDeletionOperation,
-    onFailure(retryable) {
-      if (retryable) {
+    onFailure(error) {
+      if (!operationMissing("deletion", error)) {
         setDeletionCheckError("Could not load deletion progress. It is safe to check again.");
         return;
       }
@@ -432,8 +462,8 @@ export function WorkOverviewPage({
         finishFork(operation, fork.pending.isCurrent);
       }
     },
-    onFailure(retryable) {
-      if (!retryable) {
+    onFailure(error) {
+      if (operationMissing("fork", error)) {
         setFork(FORK_UNCONFIRMED);
         router.refresh();
         return;
@@ -559,106 +589,51 @@ export function WorkOverviewPage({
   }
 
   async function changeBranchRetention(
-    kind: "archive" | "restore",
+    kind: "archive" | "restore" | "delete",
     branch: Pick<WorkArchivedBranchEntryV1, "branch_id" | "branch_revision">,
     expectedWorkRevision: number,
   ) {
-    if (retentionPending) return;
+    if (retentionPending || (kind !== "archive" && deletionOperation?.state === "pending")) return;
     const isCurrent = captureVisit();
-    const actionKey = `${kind}:${branch.branch_id}`;
-    const requestId =
-      actionIds.current.get(actionKey) ??
-      `work-branch:${kind}:${crypto.randomUUID()}`;
-    actionIds.current.set(actionKey, requestId);
+    const key = `${kind}:${branch.branch_id}`;
+    // The request ID covers both revisions, even across an archive refresh.
+    const request = retentionRequests.current.get(key) ?? {
+      workId,
+      branchId: branch.branch_id,
+      requestId: `work-branch:${kind}:${crypto.randomUUID()}`,
+      expectedWorkRevision,
+      expectedBranchRevision: branch.branch_revision,
+    };
+    retentionRequests.current.set(key, request);
     setRetentionPending(branch.branch_id);
     setRetentionError(null);
     try {
-      const result = await changeWorkBranchRetentionAction({
-        workId: overview.work_id,
-        branchId: branch.branch_id,
-        requestId,
-        expectedWorkRevision,
-        expectedBranchRevision: branch.branch_revision,
-        kind,
-      });
+      const result = await (kind === "delete"
+        ? deleteWorkBranchAction(request)
+        : changeWorkBranchRetentionAction({ ...request, kind })).catch(() => null);
+      if (!result || (!result.ok && !retentionRejected(result))) {
+        setRetentionError("The change was not confirmed. You can safely try the same action again.");
+        return;
+      }
+      retentionRequests.current.delete(key);
       if (!result.ok) {
-        if (result.status === 409 && result.code === "work_branch_active") {
-          setRetentionError(
-            "This approach still has a running turn. Let it finish or stop it before archiving.",
-          );
-        } else if (result.status === 409 || result.status === 404) {
-          actionIds.current.delete(actionKey);
-          setRetentionError(
-            "The Work changed before this action completed. Loading the current approaches.",
-          );
+        setDeletionConfirmation(null);
+        if (result.code === "work_branch_active") {
+          setRetentionError("This approach still has a running turn. Let it finish or stop it before archiving.");
+        } else {
+          setRetentionError("The Work changed before this action completed. Review the current approaches.");
           if (isCurrent()) router.refresh();
-        } else {
-          setRetentionError(
-            result.retryable
-              ? "The change was not confirmed. You can safely try the same action again."
-              : "This approach cannot be changed in the current Work state.",
-          );
         }
         return;
       }
-      actionIds.current.delete(actionKey);
+      if ("operation" in result) {
+        acceptDeletionOperation(result.operation);
+        return;
+      }
       if (!isCurrent()) return;
-      toast.addToast(
-        kind === "archive" ? "Approach archived." : "Approach restored.",
-        "info",
-      );
-      const targetBranchId =
-        kind === "archive" ? deliveryBranch.branch_id : branch.branch_id;
-      router.push(branchHref(workId, targetBranchId));
+      toast.addToast(kind === "archive" ? "Approach archived." : "Approach restored.", "info");
+      router.push(branchHref(workId, kind === "archive" ? deliveryBranch.branch_id : branch.branch_id));
       router.refresh();
-    } catch {
-      setRetentionError(
-        "The change was not confirmed. You can safely try the same action again.",
-      );
-    } finally {
-      setRetentionPending(null);
-    }
-  }
-
-  async function deleteArchivedBranch(branch: WorkArchivedBranchEntryV1) {
-    if (retentionPending || deletionOperation?.state === "pending") return;
-    const actionKey = `delete:${branch.branch_id}`;
-    const requestId =
-      actionIds.current.get(actionKey) ??
-      `work-branch:delete:${crypto.randomUUID()}`;
-    actionIds.current.set(actionKey, requestId);
-    setRetentionPending(branch.branch_id);
-    setRetentionError(null);
-    try {
-      const result = await deleteWorkBranchAction({
-        workId: overview.work_id,
-        branchId: branch.branch_id,
-        requestId,
-        expectedWorkRevision: archivePage?.work_revision ?? branchCatalog.work_revision,
-        expectedBranchRevision: branch.branch_revision,
-      });
-      if (!result.ok) {
-        if (result.status === 409 || result.status === 404) {
-          actionIds.current.delete(actionKey);
-          setDeletionConfirmation(null);
-          setRetentionError(
-            "The Work changed before deletion began. Loading the current approaches.",
-          );
-          router.refresh();
-        } else {
-          setRetentionError(
-            result.retryable
-              ? "Deletion was not confirmed. You can safely retry the same durable request."
-              : "This archived approach cannot be deleted in its current state.",
-          );
-        }
-        return;
-      }
-      acceptDeletionOperation(result.operation);
-    } catch {
-      setRetentionError(
-        "Deletion was not confirmed. You can safely retry the same durable request.",
-      );
     } finally {
       setRetentionPending(null);
     }
@@ -732,13 +707,13 @@ export function WorkOverviewPage({
       } else {
         finishFork(operation, isCurrent);
       }
-    } else if (result?.retryable === false) {
+    } else if (result && forkRejected(result, Boolean(fork.pending))) {
       setFork(fork.pending ? FORK_UNCONFIRMED : { error: "An alternative cannot be created from the current saved turn." });
       if (fork.pending && isCurrent()) router.refresh();
     } else if (fork.pending) {
       setFork({ request, pending: fork.pending, error: "Resume was not confirmed. Check progress before trying again." });
     } else {
-      setFork({ request, error: "Alternative creation did not finish. It is safe to try again." });
+      setFork({ request, error: "Alternative creation was not confirmed. It is safe to try again." });
     }
   }
 
@@ -752,7 +727,7 @@ export function WorkOverviewPage({
       originBranchId: branchId,
       operationId: pending.operation.operation_id,
     }).catch(() => null);
-    const missing = result?.ok === false && !result.retryable && result.status === 404;
+    const missing = result?.ok === false && operationMissing("fork", result);
     if (missing && isCurrent()) router.refresh();
     setFork(current => {
       // A progress read can settle this operation before the stop reply arrives.
@@ -1060,7 +1035,7 @@ export function WorkOverviewPage({
                                   variant="ghost"
                                   leadingIcon={Trash2}
                                   disabled={retentionPending !== null}
-                                  onClick={() => void deleteArchivedBranch(branch)}
+                                  onClick={() => void changeBranchRetention("delete", branch, archivePage.work_revision)}
                                 >
                                   {retentionPending === branch.branch_id
                                     ? "Deleting…"

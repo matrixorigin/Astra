@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { WorkSurfacePanel } from "@/components/app/work-surface-panel";
@@ -637,6 +637,48 @@ describe("WorkSurfacePanel", () => {
     expect(screen.getByText("Turn budget")).toBeInTheDocument();
     expect(screen.getByText("2/8")).toBeInTheDocument();
     expect(screen.queryByText("25%")).not.toBeInTheDocument();
+  });
+
+  it("stops reading a collapsed agent across refreshes and selects again for a new run", async () => {
+    const load = vi.fn().mockResolvedValue({ events: [] });
+    const panel = (runId: string, updatedAt: number) => (
+      <WorkSurfacePanel
+        state={{
+          ...createEmptyWorkSurface("session-1", runId),
+          hydrated: true,
+          agents: [{
+            agentId: "review",
+            runId: `child-${runId}`,
+            description: "Inspect output",
+            status: "running",
+            updatedAt,
+          }],
+        }}
+        tab="agents"
+        onTabChange={vi.fn()}
+        onRefresh={vi.fn()}
+        onLoadAgentRun={load}
+      />
+    );
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(panel("first", 1));
+      const card = () => screen.getByRole("button", { name: /Inspect output/ });
+      expect(card()).toHaveAttribute("aria-expanded", "true");
+      fireEvent.click(card());
+      rerender(panel("first", 2));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(card()).toHaveAttribute("aria-expanded", "false");
+      expect(load.mock.calls).toEqual([["child-first"]]);
+
+      rerender(panel("next", 3));
+      expect(card()).toHaveAttribute("aria-expanded", "true");
+      expect(load).toHaveBeenLastCalledWith("child-next");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("opens the first active subagent instead of chasing latest timestamps", async () => {

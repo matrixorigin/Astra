@@ -3,10 +3,12 @@
 import { isImeConfirmation } from "@/lib/utils/keyboard";
 import { ArrowRight, Target } from "lucide-react";
 import { usePageVisit } from "@/hooks/use-page-visit";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
 import { startWorkAction } from "@/app/(workspace)/works/actions";
 import { Button } from "@/components/ui/button";
+import { useToast } from "@/components/ui/toast";
 
 type PendingStart = { goal: string; requestId: string };
 
@@ -16,6 +18,7 @@ export function WorkStartPage() {
   const [error, setError] = useState<string | null>(null);
   const pending = useRef<PendingStart | null>(null);
   const router = useRouter();
+  const { addToast } = useToast();
   const captureVisit = usePageVisit();
 
   async function start() {
@@ -39,17 +42,19 @@ export function WorkStartPage() {
         }
         setError(
           result.retryable
-            ? "Work was not created. You can safely try again."
+            ? "Work creation was not confirmed. You can safely try again."
             : "This goal could not be used to start Work.",
         );
         return;
       }
-      if (isCurrent()) router.push(`/works/${encodeURIComponent(result.workId)}`);
+      const href = `/works/${encodeURIComponent(result.workId)}`;
+      if (isCurrent()) router.push(href);
+      else addToast(<Link href={href} prefetch={false} className="underline">Open the new Work</Link>, "info", 10_000);
       // Navigation may leave this page interactive after the Work is created.
       pending.current = null;
       setGoal("");
     } catch {
-      setError("Work was not created. You can safely try again.");
+      setError("Work creation was not confirmed. You can safely try again.");
     } finally {
       setBusy(false);
     }

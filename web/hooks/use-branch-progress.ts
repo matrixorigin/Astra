@@ -37,7 +37,7 @@ export function useBranchProgress<T extends BranchOperation>(
   operation: T | null,
   callbacks: {
     onProgress: (next: T) => void;
-    onFailure: (retryable: boolean) => void;
+    onFailure: (error: WorkActionError | null) => void;
     onExhausted?: () => void;
   },
 ) {
@@ -53,7 +53,7 @@ export function useBranchProgress<T extends BranchOperation>(
     } else {
       // Leave a failed observation to the user. Never retry the mutation here.
       attempt.current = BRANCH_POLL_DELAYS_MS.length;
-      callbacks.onFailure(result?.retryable ?? true);
+      callbacks.onFailure(result);
     }
   });
 

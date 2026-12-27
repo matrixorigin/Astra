@@ -1,5 +1,6 @@
 "use client";
 
+import { editChatMetadata } from "@/lib/chat-metadata";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { getEdgeStatus, updateChatWorkspaceSelection } from "@/lib/api/chats";
 import { isNotFoundError } from "@/lib/api/errors";
@@ -132,22 +133,6 @@ export function useWorkspaceSelection(params: UseWorkspaceSelectionParams) {
       saves.latestPending = true;
       setWorkspaceSelectionState({ selection, explicit: Boolean(selection) });
 
-      const applyConfirmed = (mergeDetail: boolean) => {
-        const confirmed = saves.confirmed;
-        if (mergeDetail) {
-          // Acknowledgments carry only workspace data, not a newer chat
-          // snapshot. Remember our own merge so synchronization can't fence
-          // unrelated pending writes as if an outside snapshot arrived.
-          saves.detailEcho = confirmed;
-          setDetail((current) => current.chat.id === chatId ? {
-            ...current,
-            workspaceSelection: confirmed.selection ?? undefined,
-            workspaceSelectionExplicit: confirmed.explicit,
-          } : current);
-        }
-        setWorkspaceSelectionState(confirmed);
-        storeWorkspaceSelectionState(chatId, confirmed);
-      };
       void updateChatWorkspaceSelection(chatId, selection)
         .then((updated) => {
           if (savesRef.current !== saves) return;
@@ -155,23 +140,27 @@ export function useWorkspaceSelection(params: UseWorkspaceSelectionParams) {
           if (requestId < saves.confirmedRequestId) return;
           const confirmedSelection = updated.workspaceSelectionExplicit === false
             ? null : updated.workspaceSelection ?? null;
+          const confirmed = { selection: confirmedSelection, explicit: Boolean(confirmedSelection) };
           saves.confirmedRequestId = requestId;
-          saves.confirmed = { selection: confirmedSelection, explicit: Boolean(confirmedSelection) };
+          saves.confirmed = confirmed;
           if (requestId === saves.latestRequestId) saves.latestPending = false;
-          if (saves.latestPending) {
-            // Keep the newer optimistic choice visible, but persist a
-            // rollback target that the server has actually acknowledged.
-            storeWorkspaceSelectionState(chatId, saves.confirmed);
-          } else {
-            applyConfirmed(true);
-          }
+          // Publish every confirmed fallback to the detail, even while the
+          // picker displays a newer optimistic choice. Ignore our own echo.
+          saves.detailEcho = confirmed;
+          setDetail(current => current.chat.id === chatId ? editChatMetadata(current, {
+            workspaceSelection: confirmed.selection ?? undefined,
+            workspaceSelectionExplicit: confirmed.explicit,
+          }) : current);
+          if (!saves.latestPending) setWorkspaceSelectionState(confirmed);
+          storeWorkspaceSelectionState(chatId, confirmed);
         })
         .catch((error) => {
           if (savesRef.current !== saves || saves.latestRequestId !== requestId) return;
           saves.latestPending = false;
           // Restore visible and stored preference; a rejected save cannot
           // write an older workspace into an independently refreshed detail.
-          applyConfirmed(false);
+          setWorkspaceSelectionState(saves.confirmed);
+          storeWorkspaceSelectionState(chatId, saves.confirmed);
           addToast(
             `Environment was not updated. ${
               error instanceof Error
@@ -220,7 +209,7 @@ export function useWorkspaceSelection(params: UseWorkspaceSelectionParams) {
     const nextState = saves.latestPending && detail.workspaceSelectionExplicit === false
       ? { selection: null, explicit: false }
       : resolveSelection(detail.chat.id, detail.workspaceSelection, detail.workspaceSelectionExplicit);
-    saves.confirmedRequestId = saves.latestRequestId;
+    // A read can supply a fallback, but cannot acknowledge a pending save.
     saves.confirmed = nextState;
     if (!saves.latestPending) setWorkspaceSelectionState(nextState);
     storeWorkspaceSelectionState(detail.chat.id, nextState);
