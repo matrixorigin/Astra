@@ -61,6 +61,7 @@ import {
 } from "@/lib/api/active-run-merge";
 import { settleRuntimeCancel } from "@/lib/api/runtime-cancel-settlement";
 import { WEB_SESSION_READ_TIMEOUT_MS } from "@/lib/api/chat-read";
+import { graphemePrefix } from "@/lib/utils/graphemes";
 
 type ChatRecord = ChatSummary & {
   createdAt: string;
@@ -261,7 +262,7 @@ function titleFromMessage(message: string) {
   if (!text) {
     return null;
   }
-  return text.length > 56 ? `${text.slice(0, 53)}...` : text;
+  return text.length > 56 ? `${graphemePrefix(text, 53)}...` : text;
 }
 
 export function normalizedActiveSkills(skills?: string[]) {
