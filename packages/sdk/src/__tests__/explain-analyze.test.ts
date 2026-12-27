@@ -1,12 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { explainAnalyzeMaxConcurrency, reduceExplainAnalyzeEvents } from "../index";
 import {
   explainAnalyzeFactFingerprint,
   explainAnalyzeAuxiliaryDetailsLines,
   explainAnalyzeAuxiliaryUsageLines,
-  explainAnalyzeMaxConcurrency,
   explainAnalyzeTurnOutcome,
   isExplainAnalyzeEventV1,
-  reduceExplainAnalyzeEvents,
   renderExplainAnalyzeHtml,
 } from "../explain-analyze";
 import { renderExplainAnalyzeText } from "../explain-analyze-text";
@@ -665,6 +664,27 @@ it("does not promise live updates in an empty or started-only exported snapshot"
     expect(html).not.toContain("as the run advances");
     expect(html).toContain("script-free snapshot");
   }
+});
+
+it("reports the highest peak within one clock domain even when offsets overlap across clocks", () => {
+  const graph = reduceExplainAnalyzeEvents([
+    finished("a", "tool_call", 0, 30, { clock_domain_id: "clock-a" }),
+    finished("b1", "tool_call", 0, 10, { clock_domain_id: "clock-b" }),
+    finished("b2", "tool_call", 5, 15, { clock_domain_id: "clock-b" }),
+    finished("b3", "tool_call", 20, 25, { clock_domain_id: "clock-b" }),
+    finished("c", "tool_call", 0, 30, { clock_domain_id: "clock-c" }),
+  ]);
+
+  expect(graph.integrity).toBe("consistent");
+  expect(explainAnalyzeMaxConcurrency(graph)).toBe(2);
+});
+
+it("reports no concurrency measurement when all completed spans have zero duration", () => {
+  const graph = reduceExplainAnalyzeEvents([finished("instant", "tool_call", 5, 5)]);
+
+  expect(graph.integrity).toBe("consistent");
+  expect(graph.nodes).toMatchObject([{ terminalObserved: true, durationMs: 0 }]);
+  expect(explainAnalyzeMaxConcurrency(graph)).toBeNull();
 });
 
 it("does not count context assembly inside request preparation as parallel work", () => {
