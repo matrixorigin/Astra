@@ -502,9 +502,8 @@ export function Composer({
     },
   }), [disabled, submitting]);
 
-  function restoreEditor(snapshot: EditorSnapshot) {
-    const editor = editorRef.current;
-    if (editor) {
+  function restoreEditor(editor: HTMLDivElement | null, snapshot: EditorSnapshot) {
+    if (editor?.isConnected) {
       editor.innerHTML = snapshot.html;
     }
     setText(snapshot.text);
@@ -561,7 +560,8 @@ export function Composer({
         },
       });
     } catch {
-      restoreEditor(snapshot);
+      // Activity detaches the ref while hidden but keeps the submitted editor mounted.
+      restoreEditor(editor, snapshot);
     } finally {
       setSubmitting(false);
       requestAnimationFrame(() => editorRef.current?.focus());
