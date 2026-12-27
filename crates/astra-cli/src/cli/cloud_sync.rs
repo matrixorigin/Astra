@@ -493,6 +493,9 @@ impl SyncOutboxNotices {
 }
 
 pub(crate) async fn check_startup_outbox_health(owner: &astra_services::OwnerScope) {
+    if crate::cli::runner_terminal_auth::active().is_some() {
+        return;
+    }
     let auth = crate::cli::cli_config::cli_utils::cli_owner_auth_snapshot();
     if &auth.owner_scope != owner {
         return;
@@ -652,6 +655,8 @@ static SYNC_OUTBOX_JOURNAL_INGEST_OVERFLOW: LazyLock<Mutex<JournalIngestOverflow
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum JournalIngestScheduleOutcome {
+    /// The terminal keeps a local journal only. No fallback projection is needed.
+    LocalOnly,
     Scheduled,
     Coalesced,
     RecoveryScanQueued,
@@ -663,7 +668,7 @@ impl JournalIngestScheduleOutcome {
     pub(crate) fn accepted(self) -> bool {
         matches!(
             self,
-            Self::Scheduled | Self::Coalesced | Self::RecoveryScanQueued
+            Self::LocalOnly | Self::Scheduled | Self::Coalesced | Self::RecoveryScanQueued
         )
     }
 }
@@ -890,6 +895,9 @@ pub(crate) fn schedule_sync_outbox_journal_ingestion_for_owner(
     owner_scope: &astra_services::OwnerScope,
     session_id: &str,
 ) -> JournalIngestScheduleOutcome {
+    if crate::cli::runner_terminal_auth::active().is_some() {
+        return JournalIngestScheduleOutcome::LocalOnly;
+    }
     if session_id.trim().is_empty() {
         return JournalIngestScheduleOutcome::InvalidSession;
     }
@@ -924,6 +932,9 @@ pub(crate) fn schedule_sync_outbox_journal_ingestion_for_owner(
 /// a durable journal append happened after the last in-memory hint but before
 /// the projector wrote the derived outbox record.
 pub(crate) fn schedule_sync_outbox_journal_reconcile_all() {
+    if crate::cli::runner_terminal_auth::active().is_some() {
+        return;
+    }
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
@@ -1710,6 +1721,11 @@ fn parse_bool_pref(value: &str, default: bool) -> bool {
 /// is configured (offline mode). Native auth owns its endpoint; legacy profiles
 /// retain `ASTRA_API_URL` selection.
 fn resolve_cloud_base() -> Option<String> {
+    // The Runner endpoint accepts model turns, not preference or outbox
+    // requests. Never substitute the terminal credential or a saved login.
+    if crate::cli::runner_terminal_auth::active().is_some() {
+        return None;
+    }
     session_runtime::resolve_cloud_base()
 }
 
