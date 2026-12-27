@@ -48,11 +48,12 @@ export function useSkillCatalog({
   }, [pageSize]);
 
   const loadInitial = useCallback(async () => {
-    if (loadedInitial || loading) {
+    // The picker effect runs again when loading clears. Reopening it starts a fresh attempt.
+    if (loadedInitial || loading || error !== null) {
       return;
     }
     await loadPage(null, true);
-  }, [loadPage, loadedInitial, loading]);
+  }, [error, loadPage, loadedInitial, loading]);
 
   const loadNextPage = useCallback(async () => {
     if (nextCursor === null || loading) {
