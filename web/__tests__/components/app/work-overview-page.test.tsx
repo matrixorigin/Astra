@@ -9,7 +9,7 @@ import type {
   WorkTranscriptPageV1,
 } from "@astra/sdk";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { startTransition, Suspense, use, useEffect, useState, type ComponentProps } from "react";
+import { Activity, startTransition, Suspense, use, useEffect, useState, type ComponentProps } from "react";
 import type { WorkOverviewSnapshot } from "@/lib/work-overview";
 
 const refresh = vi.fn();
@@ -50,6 +50,7 @@ import {
   selectWorkDeliveryAction,
 } from "@/app/(workspace)/works/[workId]/actions";
 import { WorkOverviewPage } from "@/components/app/work-overview-page";
+import { ToastProvider } from "@/components/ui/toast";
 
 function TestWorkOverviewPage(
   props: Omit<ComponentProps<typeof WorkOverviewPage>, "branchCatalog" | "selectedBranch">,
@@ -986,6 +987,22 @@ test("forks from a newly committed turn without reconnecting", async () => {
   expect(push).toHaveBeenCalledWith("/works/work-1?branch=branch-2");
 });
 
+test("a late fork offers a link without navigating away from another page", async () => {
+  const request = Promise.withResolvers<Awaited<ReturnType<typeof createBranch>>>();
+  createBranch.mockReturnValueOnce(request.promise);
+  const page = render(
+    <ToastProvider><TestWorkOverviewPage initial={snapshot()} transcript={transcriptWithHead()} /></ToastProvider>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" }));
+  expect(createBranch).toHaveBeenCalledOnce();
+  page.rerender(<ToastProvider>Another page</ToastProvider>);
+  await act(async () => request.resolve({ ok: true, operation: forkOperation() }));
+  expect(screen.getByRole("link", { name: "Open the new approach" }))
+    .toHaveAttribute("href", "/works/work-1?branch=branch-2");
+  expect(push).not.toHaveBeenCalled();
+  expect(refresh).not.toHaveBeenCalled();
+});
+
 test("retries the same fork request after the committed turn advances", async () => {
   const transcript = transcriptWithHead();
   const { rerender } = render(
@@ -1704,26 +1721,22 @@ test("discards a comparison response after the selected branch changes", async (
   ).not.toBeInTheDocument();
 });
 
-test("keeps pending creation observable and stops the same durable operation", async () => {
-  const pending = forkOperation({
-    state: "pending",
-    outcome: "pending",
-    completed_at: null,
-  });
-  createBranch.mockResolvedValue({ ok: true, operation: pending });
-  observeProgress.mockImplementation(async () => Response.json({ ok: true, operation: pending }));
-  abortBranch.mockResolvedValue({ ok: true });
-  render(
-    <TestWorkOverviewPage
-      initial={snapshot()}
-      transcript={transcriptWithHead()}
-    />,
-  );
+const pendingFork = forkOperation({ state: "pending", outcome: "pending", completed_at: null });
 
+test("keeps the pending creation and stops the same operation after returning", async () => {
+  createBranch.mockResolvedValue({ ok: true, operation: pendingFork });
+  abortBranch.mockResolvedValue({ ok: true });
+  const view = <TestWorkOverviewPage initial={snapshot()} transcript={transcriptWithHead()} />;
+  const page = render(<Activity mode="visible">{view}</Activity>);
   fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" }));
-  fireEvent.click(await screen.findByRole("button", { name: "Stop creating" }));
+  await screen.findByRole("button", { name: "Stop creating" });
+  page.rerender(<Activity mode="hidden">{view}</Activity>);
+  page.rerender(<Activity mode="visible">{view}</Activity>);
+  expect(screen.queryByRole("button", { name: "Start a separate approach" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Stop creating" }));
 
   await waitFor(() => expect(abortBranch).toHaveBeenCalledTimes(1));
+  expect(createBranch).toHaveBeenCalledOnce();
   expect(abortBranch).toHaveBeenCalledWith({
     workId: "work-1",
     originBranchId: "branch-1",
@@ -1732,35 +1745,62 @@ test("keeps pending creation observable and stops the same durable operation", a
   expect(screen.queryByRole("button", { name: "Stop creating" })).not.toBeInTheDocument();
 });
 
-test("bounds background observation when durable creation remains pending", async () => {
+test.each(["failure", "success"])("a late stop %s cannot replace a confirmed abort or affect a new fork", async (reply) => {
   vi.useFakeTimers();
   try {
-    const pending = forkOperation({
-      state: "pending",
-      outcome: "pending",
-      completed_at: null,
-    });
-    createBranch.mockResolvedValue({ ok: true, operation: pending });
-    observeProgress.mockImplementation(async () => Response.json({ ok: true, operation: pending }));
-    render(
-      <TestWorkOverviewPage
-        initial={snapshot()}
-        transcript={transcriptWithHead()}
-      />,
-    );
+    const stop = Promise.withResolvers<Awaited<ReturnType<typeof abortBranch>>>();
+    abortBranch.mockReturnValueOnce(stop.promise);
+    createBranch.mockResolvedValueOnce({ ok: true, operation: pendingFork });
+    observeProgress.mockResolvedValueOnce(Response.json({
+      ok: true, operation: forkOperation({ state: "aborted", outcome: "aborted" }),
+    }));
+    render(<TestWorkOverviewPage initial={snapshot()} transcript={transcriptWithHead()} />);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" })); });
+    fireEvent.click(screen.getByRole("button", { name: "Stop creating" }));
+    expect(abortBranch).toHaveBeenCalledOnce();
+    await act(() => vi.advanceTimersByTimeAsync(500));
+    expect(screen.getByText(/Alternative creation stopped/)).toBeVisible();
+    if (reply === "failure") {
+      await act(async () => stop.reject(new Error("Lost response")));
+      expect(screen.getByText(/Alternative creation stopped/)).toBeVisible();
+    } else {
+      createBranch.mockResolvedValueOnce({ ok: true, operation: { ...pendingFork, operation_id: "fork-2" } });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" }));
+      });
+      await act(async () => stop.resolve({ ok: true }));
+      expect(screen.getByRole("button", { name: "Stop creating" })).toBeEnabled();
+      expect(screen.queryByText(/Alternative creation stopped/)).toBeNull();
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
+test.each(["timeout", "exhaustion"])("rechecks the same fork after %s without resubmitting", async (reason) => {
+  vi.useFakeTimers();
+  try {
+    createBranch.mockResolvedValue({ ok: true, operation: pendingFork });
+    observeProgress.mockImplementation(async () => Response.json({ ok: true, operation: pendingFork }));
+    if (reason === "timeout") observeProgress.mockRejectedValueOnce(new DOMException("Timed out", "TimeoutError"));
+    render(<TestWorkOverviewPage initial={snapshot()} transcript={transcriptWithHead()} />);
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" }));
     });
-    for (const delay of [500, 1_000, 2_000, 4_000, 4_000, 4_000]) {
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(delay);
-      });
+    for (const delay of [500, 1_000, 2_000, 4_000, 4_000, 4_000, 10_000]) {
+      await act(() => vi.advanceTimersByTimeAsync(delay));
     }
+    const checks = reason === "timeout" ? 1 : 6;
+    expect(observeProgress).toHaveBeenCalledTimes(checks);
+    expect(screen.getByText(reason === "timeout" ? /could not load creation progress/i : /taking longer than expected/i)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Start a separate approach" })).toBeNull();
 
-    expect(observeProgress).toHaveBeenCalledTimes(6);
-    expect(screen.getByText(/taking longer than expected/i)).toBeVisible();
-    expect(screen.getByRole("button", { name: "Start a separate approach" })).toBeEnabled();
+    observeProgress.mockResolvedValueOnce(Response.json({ ok: true, operation: forkOperation() }));
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Check progress" })); });
+    expect(observeProgress).toHaveBeenCalledTimes(checks + 1);
+    expect(observeProgress.mock.calls.at(-1)?.[0]).toBe("/api/works/work-1/branches/branch-1/operations/fork/fork-1");
+    expect(createBranch).toHaveBeenCalledOnce();
+    expect(push).toHaveBeenCalledExactlyOnceWith("/works/work-1?branch=branch-2");
   } finally {
     vi.useRealTimers();
   }

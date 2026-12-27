@@ -263,8 +263,8 @@ export function Composer({
   const lastRangeRef = useRef<Range | null>(null);
   const slashRangeRef = useRef<Range | null>(null);
   const wasDisabledRef = useRef(Boolean(disabled));
-  const canSubmit =
-    text.trim().length > 0 && !submitting && !disabled && Boolean(model) && modelAvailable;
+  const readOnly = disabled || submitting;
+  const canSubmit = !readOnly && Boolean(model) && modelAvailable && text.trim().length > 0;
   const visualPlaceholder = compactComposerPlaceholder(placeholder);
   const slashCommands = useMemo(() => {
     if (slashQuery === null) {
@@ -276,7 +276,7 @@ export function Composer({
       .map(skillToSlashCommand);
     return filterSlashCommands(commands, slashQuery);
   }, [activeSkills, skillCatalogItems, slashQuery]);
-  const showSlashPanel = slashQuery !== null && !disabled && !submitting;
+  const showSlashPanel = slashQuery !== null && !readOnly;
   const edgeCapabilityRevision = (edgeWorkspaces ?? [])
     .map(
       (edge) =>
@@ -490,7 +490,7 @@ export function Composer({
   useImperativeHandle(ref, () => ({
     applyStartingPoint(prompt) {
       const editor = editorRef.current;
-      if (!editor || disabled || submitting) return;
+      if (!editor || readOnly) return;
 
       const draft = readEditor(editor);
       const edited = draft.activeSkills.length > 0 ||
@@ -503,7 +503,7 @@ export function Composer({
       resetEditor(prompt);
       if (editor.lastChild) placeCaretAfter(editor.lastChild);
     },
-  }), [disabled, submitting]);
+  }), [readOnly]);
 
   function restoreEditor(editor: HTMLDivElement | null, snapshot: EditorSnapshot) {
     if (editor?.isConnected) {
@@ -531,10 +531,7 @@ export function Composer({
   }
 
   async function submit() {
-    const trimmed = text.trim();
-    if (!trimmed || submitting || disabled || !model || !modelAvailable) {
-      return;
-    }
+    if (!canSubmit) return;
     const editor = editorRef.current;
     const snapshot: EditorSnapshot = {
       html: editor?.innerHTML ?? '',
@@ -552,7 +549,7 @@ export function Composer({
     resetEditor();
     try {
       await onSubmit({
-        text: trimmed,
+        text: text.trim(),
         attachments: [],
         options: {
           webSearch,
@@ -586,10 +583,11 @@ export function Composer({
         <div
           ref={editorRef}
           data-composer-input="true"
-          contentEditable={!disabled && !submitting}
+          contentEditable={!readOnly}
           suppressHydrationWarning
           suppressContentEditableWarning
           role="textbox"
+          aria-readonly={readOnly}
           aria-label={placeholder}
           aria-multiline="true"
           title={placeholder}
@@ -602,9 +600,11 @@ export function Composer({
           onFocus={saveSelection}
           onPaste={(event) => {
             event.preventDefault();
+            if (readOnly) return;
             insertPlainTextAtSelection(graphemePrefix(event.clipboardData.getData('text/plain'), maxLength));
           }}
           onMouseDown={(event) => {
+            if (readOnly) return;
             const token = (event.target as HTMLElement).closest<HTMLElement>(SKILL_TOKEN_SELECTOR);
             if (!token) {
               return;
@@ -669,7 +669,7 @@ export function Composer({
           webAccess={webAccess}
           onWebSearchChange={setWebSearch}
           activeSkills={activeSkills}
-          onActiveSkillsChange={handleActiveSkillsChange}
+          onActiveSkillsChange={readOnly ? undefined : handleActiveSkillsChange}
           workspaceSelection={workspaceSelection}
           edgeWorkspaces={edgeWorkspaces}
           edgeWorkspacesLoading={edgeWorkspacesLoading}

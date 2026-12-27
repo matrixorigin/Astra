@@ -94,25 +94,32 @@ Malformed or out-of-order non-critical stream events should be isolated where po
   chat. An interrupted response before that ID leaves the start unconfirmed.
   The browser does not resubmit automatically.
 - Archive notifications update only archive metadata. A retained page checks
-  for missed archive changes when shown again and resumes any interrupted
-  check. It keeps an unsent draft while the composer is hidden. The live
-  transcript and run binding stay with the stream.
+  for missed changes when shown again. An interrupted or failed check stays
+  unconfirmed until a matching read or notification arrives. The composer
+  keeps the draft and pauses submission during recovery. Users can retry a
+  failed check immediately or return to the page to resume it. The stream
+  continues to own the transcript and run binding.
 - Work reads fork and deletion progress through a cancellable, authenticated
   GET for the exact Work, branch and operation. The upstream read has a
   15-second deadline and the browser allows 20 seconds for the round trip.
-  Leaving cancels the read. A pending deletion remains available for a manual
-  check after a transient failure, even if its row leaves the current page.
-  A permanent observation failure releases the other actions and refreshes
-  the archive without reporting success or repeating the deletion.
+  Leaving cancels the read. A retained page keeps the pending fork and its
+  operation ID. Users can recheck progress without resubmitting creation.
+  A confirmed outcome takes precedence over a late stop response. Only the
+  originating visit navigates to a new approach. A pending deletion remains
+  available for a manual check after a transient failure, even if its row
+  leaves the current page. A permanent deletion progress error releases the
+  other actions and refreshes the archive without reporting success or
+  repeating the deletion.
 - The skill picker commits the page and its continuation together. Failed or
   cyclic pages leave the preceding results available for an explicit retry.
   Retrying a slash command lookup restores the caret at the end of the query.
 - Chat and project lists use non-negative decimal offsets and positive decimal
   limits within the JavaScript safe integer range. Invalid values return HTTP
-  400. A continuation belongs to its query and sort order. A failed page can
-  be retried without losing earlier results. Overlapping pages show one row
-  per ID. Offset pagination does not guarantee a snapshot during concurrent
-  writes. Star and unstar responses include the same `updatedAt` as the
+  400. The chat list announces load failures without moving focus or including
+  the retry control in the alert. A continuation belongs to its query and
+  sort order. A failed page can be retried without losing earlier results.
+  Overlapping pages show one row per ID. Offset pagination does not guarantee
+  a snapshot during concurrent writes. Star and unstar responses include the same `updatedAt` as the
   project list so a delayed response cannot replace a newer star selection.
 - Leaving a project creation form does not cancel a submitted write. If the
   form stays mounted after success, it shows a link to the created project

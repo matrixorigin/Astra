@@ -487,6 +487,32 @@ describe("ChatView deferred-input unhappy paths", () => {
     expect(screen.getByRole("button", { name: "Submit composer" })).toBeEnabled();
   });
 
+  it.each(["return", "retry"])("recovers a failed archive read on %s without resending a draft", async (trigger) => {
+    const { page, tree, request, archived, user } = await archiveFromMenu();
+    const editor = screen.getByRole("textbox");
+    editor.textContent = "Keep this draft";
+    fireEvent.input(editor);
+    page.rerender(tree("hidden"));
+    mockGetChat.mockRejectedValueOnce(new Error("Offline")).mockResolvedValue(archived);
+    await act(async () => request.resolve(archived));
+    await act(async () => page.rerender(tree("visible")));
+    expect(mockGetChat).toHaveBeenCalledTimes(1);
+    expect(editor).toHaveTextContent("Keep this draft");
+    expect(editor).toHaveAttribute("contenteditable", "false");
+    if (trigger === "return") {
+      page.rerender(tree("hidden"));
+      page.rerender(tree("visible"));
+    } else {
+      await user.click(screen.getByRole("button", { name: "Retry archive check" }));
+    }
+    expect(await screen.findByText("This chat is archived.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Retry archive check" })).toBeNull();
+    page.rerender(tree("hidden"));
+    page.rerender(tree("visible"));
+    expect(mockGetChat).toHaveBeenCalledTimes(2);
+    expect(mockStreamChatMessage).not.toHaveBeenCalled();
+  });
+
   it("ignores an older archive read even if it resolves after cancellation", async () => {
     const read = Promise.withResolvers<ChatDetail>();
     mockGetChat.mockReturnValueOnce(read.promise);

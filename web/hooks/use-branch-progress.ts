@@ -43,11 +43,13 @@ export function useBranchProgress<T extends BranchOperation>(
 ) {
   const attempt = useRef(0);
   const [checking, setChecking] = useState(false);
-  const exhausted = useEffectEvent(() => callbacks.onExhausted?.());
   const settle = useEffectEvent((result: Progress<T> | null) => {
     setChecking(false);
     if (result?.ok) {
       callbacks.onProgress(result.operation);
+      if (result.operation.state === "pending" && attempt.current >= BRANCH_POLL_DELAYS_MS.length) {
+        callbacks.onExhausted?.();
+      }
     } else {
       // Leave a failed observation to the user. Never retry the mutation here.
       attempt.current = BRANCH_POLL_DELAYS_MS.length;
@@ -63,10 +65,7 @@ export function useBranchProgress<T extends BranchOperation>(
     }
     if (!checking) {
       const delay = BRANCH_POLL_DELAYS_MS[attempt.current];
-      if (delay === undefined) {
-        exhausted();
-        return;
-      }
+      if (delay === undefined) return;
       const timer = window.setTimeout(() => {
         attempt.current++;
         setChecking(true);

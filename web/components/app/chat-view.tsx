@@ -10,7 +10,6 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import type { WorkTaskGraphPageV2 } from "@astra/sdk";
-import { useRouter } from "next/navigation";
 import { Activity, useEffect, useRef, useState } from "react";
 import { ChatActionsMenu } from "@/components/app/chat-actions-menu";
 import { ChatDotNavigator } from "@/components/app/chat-dot-navigator";
@@ -27,9 +26,8 @@ import {
   useStreamLifecycle,
 } from "@/hooks/use-stream-lifecycle";
 import { useWorkspaceSelection } from "@/hooks/use-workspace-selection";
-import { getArchiveRevision, subscribeChatLifecycleChange } from "@/lib/chat-lifecycle-events";
-import { isWebChatNotFoundError } from "@/lib/api/errors";
-import { getChat, getChatInsights } from "@/lib/api/chats";
+import { useChatArchive } from "@/hooks/use-chat-archive";
+import { getChatInsights } from "@/lib/api/chats";
 import type { ChatDetail } from "@/lib/api/types";
 import {
   deriveChatRunUiState,
@@ -47,7 +45,6 @@ import {
   type ToolSurfaceItem,
 } from "@/lib/work-surface";
 import { cn } from "@/lib/utils/cn";
-import { useToast } from "@/components/ui/toast";
 import {
   isWorkTaskOpen,
   workTaskCounts,
@@ -58,7 +55,6 @@ import {
 // ── ChatView ─────────────────────────────────────────────────────────────────
 
 export function ChatView({ initial }: { initial: ChatDetail }) {
-  const router = useRouter();
   const [detail, setDetail] = useState(initial);
   const [moveOpen, setMoveOpen] = useState(false);
 
@@ -88,7 +84,6 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
 
   // ── misc ───────────────────────────────────────────────────────────────────
   const lifecycle = useChatLifecycleActions({ pageKey: detail.chat.id });
-  const { addToast } = useToast();
 
   // ── derived ────────────────────────────────────────────────────────────────
   const latestMessage = detail.messages[detail.messages.length - 1];
@@ -96,6 +91,9 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
   const chatListHref = detail.chat.projectId
     ? `/projects/${detail.chat.projectId}`
     : "/chats";
+
+  const archive = useChatArchive(detail.chat, chatListHref, setDetail);
+  const archiveUnconfirmed = archive.checking || Boolean(archive.error);
 
   // UI state derivation (must run before hooks that depend on it)
   const {
@@ -236,7 +234,7 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
   // Process pending turn
   useEffect(() => {
     if (
-      isArchived ||
+      isArchived || archiveUnconfirmed ||
       !detail.pendingTurn ||
       pendingStartedRef.current === detail.pendingTurn.messageId
     ) {
@@ -256,59 +254,7 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
       });
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [detail.pendingTurn, isArchived, startStream]);
-
-  // Only the stream owns the transcript. An archive reply or a catch-up
-  // read can predate both the current run and the current visit.
-  const archiveRevision = useRef<number | null>(getArchiveRevision());
-  useEffect(() => {
-    const chatId = detail.chat.id;
-    let refresh: AbortController | undefined;
-
-    function applyArchive(archivedAt: string | null) {
-      setDetail((current) => current.chat.id === chatId
-        ? { ...current, chat: { ...current.chat, archivedAt } }
-        : current);
-    }
-
-    async function revalidate() {
-      refresh?.abort();
-      const controller = new AbortController();
-      refresh = controller;
-      try {
-        const { chat } = await getChat(chatId, controller.signal);
-        if (!controller.signal.aborted && chat.id === chatId) applyArchive(chat.archivedAt ?? null);
-      } catch (error) {
-        if (controller.signal.aborted) return;
-        if (isWebChatNotFoundError(error)) router.replace(chatListHref);
-        else addToast(error instanceof Error ? error.message : "Failed to refresh archive state.", "error");
-      } finally {
-        if (refresh === controller) refresh = undefined;
-      }
-    }
-
-    const unsubscribe = subscribeChatLifecycleChange((event) => {
-      if (event.action === "create" || event.action === "move") return;
-      if (event.action === "clearArchived") {
-        if (event.deleted !== 0 && (isArchived || refresh)) void revalidate();
-        return;
-      }
-      if (event.chatId !== chatId) return;
-      refresh?.abort();
-      refresh = undefined;
-      if (event.action === "delete") router.replace(chatListHref);
-      else if (event.archivedAt !== undefined) applyArchive(event.archivedAt);
-      else void revalidate();
-    });
-
-    if (archiveRevision.current !== getArchiveRevision()) void revalidate();
-    return () => {
-      // A read interrupted by hiding the page also needs to be resumed.
-      archiveRevision.current = refresh ? null : getArchiveRevision();
-      refresh?.abort();
-      unsubscribe();
-    };
-  }, [addToast, chatListHref, detail.chat.id, isArchived, router]);
+  }, [archiveUnconfirmed, detail.pendingTurn, isArchived, startStream]);
 
   // ── handlers kept at component level ───────────────────────────────────────
   function handleMoved({ chat, project }: ChatDetail) {
@@ -437,6 +383,17 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
 
         <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-bg via-bg/95 to-bg/0 px-7 pb-6 pt-12">
           <div className="pointer-events-auto mx-auto w-full max-w-[860px]">
+            {archive.checking && (
+              <p role="status" className="mb-3 text-sm text-text-muted">Checking archive status…</p>
+            )}
+            {archive.error ? (
+              <div className="mb-3 flex items-center justify-between gap-3 rounded-card border border-danger/20 bg-surface px-4 py-3 text-sm">
+                <span role="alert">Could not verify the archive status. {archive.error}</span>
+                <button type="button" className="shrink-0 underline" onClick={archive.retry}>
+                  Retry archive check
+                </button>
+              </div>
+            ) : null}
             {isArchived ? (
               <div className="rounded-[20px] border border-border bg-surface px-5 py-4 shadow-[0_0.25rem_1.25rem_rgba(28,25,23,0.06),0_0_0_0.5px_rgba(120,113,108,0.18)]">
                 <div className="flex items-center justify-between gap-4">
@@ -450,7 +407,7 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
                   </div>
                   <button
                     type="button"
-                    disabled={lifecycle.busyChatId === detail.chat.id}
+                    disabled={archiveUnconfirmed || lifecycle.busyChatId === detail.chat.id}
                     onClick={() => {
                       void lifecycle.unarchive(detail.chat.id);
                     }}
@@ -470,7 +427,7 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
                 />
               ) : null}
               <Composer
-                disabled={composerDisabled}
+                disabled={composerDisabled || archiveUnconfirmed}
                 placeholder={composerPlaceholder}
                 initialModel={
                   detail.pendingTurn?.options.model ??

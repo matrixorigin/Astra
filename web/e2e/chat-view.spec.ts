@@ -276,6 +276,32 @@ test('IME confirmation and a non-text paste leave the selected draft intact', as
   await expect(page.getByRole('button', { name: 'Send message' })).toBeEnabled();
 });
 
+test('a failed archive check keeps the draft through retry and unarchive', async ({ page }) => {
+  await mockChatApis(page);
+  await page.goto('/e2e/chat-view?status=idle');
+  const editor = page.locator('[data-composer-input="true"]');
+  await editor.fill('Unsent note');
+  await expect(page.getByRole('button', { name: 'Send message' })).toBeEnabled();
+  let reads = 0;
+  await page.route('**/api/chats/chat-e2e', route => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    if (++reads === 1) return route.fulfill({ status: 503, json: { error: 'Temporarily offline' } });
+    return route.fulfill({ json: { chat: { id: 'chat-e2e', archivedAt: '2026-06-07T01:00:00Z' } } });
+  });
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('astra:chat-lifecycle', {
+    detail: { action: 'archive', chatId: 'chat-e2e' },
+  })));
+  await expect(page.getByRole('main').getByRole('alert')).toContainText('Temporarily offline');
+  await expect(editor).not.toBeEditable();
+  await page.getByRole('button', { name: 'Retry archive check' }).click();
+  await expect(editor).toBeHidden();
+  await page.getByRole('button', { name: 'Unarchive' }).click();
+  await expect(editor).toBeEditable();
+  await expect(editor).toHaveText('Unsent note');
+  await expect(transcriptMessage(page, 'Existing message')).toBeVisible();
+  expect(reads).toBe(2);
+});
+
 test('moving a chat keeps its draft and transcript while changing the link', async ({ page }) => {
   await mockChatApis(page);
   const project = { id: 'destination', name: 'Destination' };

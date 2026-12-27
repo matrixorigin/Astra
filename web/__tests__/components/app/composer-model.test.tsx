@@ -248,15 +248,32 @@ describe("Composer submission and model selection", () => {
       defaultOfferingId: deepseekModels[0].id, catalogRevision: "sha256:catalog",
       observedAt: "2026-07-20T00:00:00Z", source: "astra" });
     const onSubmit = vi.fn().mockResolvedValue(undefined);
-    render(<Composer onSubmit={onSubmit} maxLength={maxLength} />);
+    const { rerender } = render(<Composer onSubmit={onSubmit} maxLength={maxLength} />);
     const editor = screen.getByRole("textbox");
     editor.innerHTML = '<span data-composer-skill-token="true" data-skill-name="review" contenteditable="false">/review</span> Keep this draft';
     fireEvent.input(editor);
     const send = screen.getByRole("button", { name: "Send message" });
     await waitFor(() => expect(send).toBeEnabled());
     window.getSelection()!.selectAllChildren(editor);
-    return { editor, send, onSubmit };
+    return { editor, send, onSubmit, rerender };
   }
+
+  it("protects both the text and skill tokens while the draft is read-only", async () => {
+    const { editor, send, onSubmit, rerender } = await selectDraftWithSkill();
+    rerender(<Composer onSubmit={onSubmit} disabled />);
+    expect(editor).toHaveAttribute("aria-readonly", "true");
+    fireEvent.mouseDown(screen.getByText("/review"));
+    fireEvent.paste(editor, { clipboardData: { getData: () => "replacement" } });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    rerender(<Composer onSubmit={onSubmit} />);
+    fireEvent.click(send);
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({
+      text: "/review Keep this draft", options: { activeSkills: ["review"] },
+    });
+  });
 
   it("preserves the selected draft and skills when pasting a clipboard image", async () => {
     const { editor, send, onSubmit } = await selectDraftWithSkill();
