@@ -69,7 +69,7 @@ else
         exit 1
     fi
     echo "   Using local mysqldump..."
-    MYSQL_PWD="${DB_PASSWORD}" mysqldump \
+    MYSQL_PWD="${DB_PASSWORD}" mysqldump --protocol=TCP \
         -h"${DB_HOST}" -P"${DB_PORT}" -u"${DB_USER}" \
         "${DB_NAME}" > "${TEMP_BACKUP}"
 fi

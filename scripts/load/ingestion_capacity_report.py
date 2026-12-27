@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
+from fractions import Fraction
 from pathlib import Path
-import statistics
 import sys
 
 
@@ -127,8 +127,12 @@ def evaluate(artifact: dict) -> dict:
     if len(samples) < 4 or not first or not last:
         failures.append("insufficient backlog samples")
     else:
-        backlog_growth = statistics.mean(s["resident_events"] for s in last) - statistics.mean(s["resident_events"] for s in first)
-        if backlog_growth > max(10, result["rate"] * 0.1):
+        # Rounding the two means separately can put an exact tie over budget.
+        first_mean = Fraction(sum(s["resident_events"] for s in first), len(first))
+        last_mean = Fraction(sum(s["resident_events"] for s in last), len(last))
+        growth = last_mean - first_mean
+        backlog_growth = growth.numerator if growth.denominator == 1 else float(growth)
+        if growth > max(10, Fraction(result["rate"], 10)):
             failures.append("backlog grew by more than max(10 events, 0.1s of offered work)")
         if max(s["oldest_accepted_ms"] for s in samples) > 5_000:
             failures.append("oldest accepted work exceeded the declared 5s bound")
@@ -150,7 +154,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         report = evaluate(json.loads(args.evidence.read_text()))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
         report = {"eligible_single_process_ingestion_rate": False,
                   "failures": [f"malformed evidence ({type(error).__name__})"]}
     print(json.dumps(report, indent=2))

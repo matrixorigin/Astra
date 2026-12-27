@@ -89,7 +89,7 @@ else
         exit 1
     fi
     echo "   Using local mysql..."
-    MYSQL_PWD="${DB_PASSWORD}" mysql \
+    MYSQL_PWD="${DB_PASSWORD}" mysql --protocol=TCP \
         -h"${DB_HOST}" -P"${DB_PORT}" -u"${DB_USER}" \
         "${DB_NAME}" < "${RESTORE_FILE}"
 fi
