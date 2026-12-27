@@ -358,6 +358,10 @@ Operational helpers for health checks, backup/restore, and deployment.
 
 Backup, restore and health checks use the configured MatrixOne TCP host
 and port. Explicit connection settings override defaults from `.env`.
+Backup and restore match the runtime database name by prepending
+`ASTRA_DATABASE_PREFIX` to `ASTRA_DATABASE` (default `astra_runtime`).
+Set `ASTRA_DATABASE_PREFIX=""` explicitly to override a prefix in `.env`.
+Check the resulting name in the restore confirmation before proceeding.
 The scripts prefer the host `mysql` or `mysqldump` client. If that client is
 missing, `localhost` and `127.0.0.1` can use a local Docker daemon over a Unix
 socket. Exactly one Compose MatrixOne container must publish its SQL port

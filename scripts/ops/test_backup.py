@@ -114,6 +114,29 @@ class BackupTest(unittest.TestCase):
         )
         self.assertEqual((self.root / "restored.sql").read_bytes(), b"roundtrip:roundtrip")
 
+    def test_backup_and_restore_use_the_runtime_database_name(self):
+        (self.root / ".env").write_text("ASTRA_DATABASE_PREFIX=dev_\nASTRA_DATABASE=runtime\n")
+        self.stub("mysqldump", r'printf "%s\n" "$@" > backup.args; echo "fixture SQL"')
+        self.stub("mysql", r'printf "%s\n" "$@" > restore.args; cat > restored.sql')
+        for settings, expected in (
+            ({}, "dev_runtime"),
+            ({"ASTRA_DATABASE_PREFIX": "ci_", "ASTRA_DATABASE": "other"}, "ci_other"),
+            ({"ASTRA_DATABASE_PREFIX": ""}, "runtime"),
+        ):
+            with self.subTest(settings=settings):
+                env = {**self.env, **settings}
+                subprocess.run([OPS / "backup.sh"], cwd=self.root, env=env,
+                               capture_output=True, timeout=10, check=True)
+                restore = subprocess.run(
+                    [OPS / "restore.sh", self.archive], cwd=self.root, env=env,
+                    input="yes\n", text=True, capture_output=True, timeout=10, check=True,
+                )
+                self.archive.unlink()
+                self.assertIn(f"database '{expected}'", restore.stdout)
+                for client in ("backup", "restore"):
+                    args = (self.root / f"{client}.args").read_text().splitlines()
+                    self.assertEqual(args[-1], expected)
+
     def test_host_clients_use_the_configured_tcp_port_on_localhost(self):
         self.stub("curl", "exit 0")
         self.stub("docker", 'echo invoked >> docker.log; echo unrelated')
@@ -172,7 +195,7 @@ class BackupTest(unittest.TestCase):
 
     def test_compose_fallback_only_uses_the_matching_published_port(self):
         self.compose_only()
-        self.env["CONTAINERS"] = "other\nselected"
+        self.env.update(CONTAINERS="other\nselected", ASTRA_DATABASE_PREFIX="ci_")
         sql = self.root / "input.sql"
         sql.write_text("fixture SQL")
         for script in ("backup.sh", "health_check.sh", "restore.sh"):
@@ -187,6 +210,8 @@ class BackupTest(unittest.TestCase):
             self.assertIn(" selected ", call)
             self.assertIn("-P6001", call)
             self.assertNotIn("fixture", call)
+            if "SELECT" not in call:
+                self.assertTrue(call.endswith(" ci_astra_runtime"), call)
         self.assertEqual((self.root / "restored.sql").read_text(), "fixture SQL")
         self.assertEqual(gzip.decompress(self.archive.read_bytes()), b"sample dump\n")
 

@@ -4,14 +4,19 @@ load_matrixone_config() {
     # Explicit invocation settings take precedence over local development defaults.
     local host="${MATRIXONE_HOST:-}" port="${MATRIXONE_PORT:-}" user="${MATRIXONE_USER:-}"
     local password="${MATRIXONE_PASSWORD:-}" database="${ASTRA_DATABASE:-}"
+    local prefix="${ASTRA_DATABASE_PREFIX-}" prefix_set="${ASTRA_DATABASE_PREFIX+x}"
     if [[ -f .env ]]; then
         source ./.env
+    fi
+    # An explicitly empty prefix selects the unprefixed database, even with .env.
+    if [[ -z "$prefix_set" ]]; then
+        prefix="${ASTRA_DATABASE_PREFIX-}"
     fi
     DB_HOST="${host:-${MATRIXONE_HOST:-localhost}}"
     DB_PORT="${port:-${MATRIXONE_PORT:-6001}}"
     DB_USER="${user:-${MATRIXONE_USER:-root}}"
     DB_PASSWORD="${password:-${MATRIXONE_PASSWORD:-}}"
-    DB_NAME="${database:-${ASTRA_DATABASE:-astra_runtime}}"
+    DB_NAME="${prefix}${database:-${ASTRA_DATABASE:-astra_runtime}}"
     if [[ -z "$DB_PASSWORD" ]]; then
         echo "Error: MATRIXONE_PASSWORD is required." >&2
         return 1
