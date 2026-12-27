@@ -18,6 +18,36 @@ function renderPanel() {
   return { onSelect, button: screen.getByRole('button', { name: /Reports/ }) };
 }
 
+it('keeps the active command visible in both directions without taking editor focus', () => {
+  const items = ['Reports', 'Notes', 'Charts'].map((label) => ({ ...command, id: label, label }));
+  const onSelect = vi.fn();
+  const panel = (activeIndex: number) => (
+    <>
+      <input aria-label="Editor" />
+      <SlashCommandPanel items={items} loading={false} error={null} activeIndex={activeIndex} onSelect={onSelect} />
+    </>
+  );
+  const { rerender } = render(panel(0));
+  const editor = screen.getByRole('textbox');
+  editor.focus();
+  const buttons = screen.getAllByRole('button');
+  const list = buttons[0].parentElement!;
+  // Two rows fit. Model the changing row positions as the list scrolls.
+  list.getBoundingClientRect = () => new DOMRect(0, 100, 200, 80);
+  buttons.forEach((row, index) => {
+    row.getBoundingClientRect = () => new DOMRect(0, 100 + index * 40 - list.scrollTop, 200, 40);
+  });
+
+  rerender(panel(2));
+  expect(list.scrollTop).toBe(40);
+  rerender(panel(1));
+  expect(list.scrollTop).toBe(40);
+  rerender(panel(0));
+  expect(list.scrollTop).toBe(0);
+  expect(editor).toHaveFocus();
+  expect(onSelect).not.toHaveBeenCalled();
+});
+
 it('selects exactly once on primary activation, preserving caret on press', async () => {
   const { onSelect, button } = renderPanel();
   const pressed = fireEvent.mouseDown(button, { button: 0 });
