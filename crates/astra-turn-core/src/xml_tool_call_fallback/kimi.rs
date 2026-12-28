@@ -1,18 +1,23 @@
-//! Recovery and streaming display suppression for Kimi / Moonshot native
-//! tool-call markup leaked into assistant text:
+//! Unified O(n) incremental recovery and streaming display filter for Kimi /
+//! Moonshot native tool-call markup leaked into assistant text:
 //!
 //! - Kimi K2 section/call tokens:
 //!   `<|tool_calls_section_begin|><|tool_call_begin|>functions.bash:0<|tool_call_argument_begin|>{"command":"ls"}<|tool_call_end|><|tool_calls_section_end|>`
 //! - Moonshot `<|open|>tools<|sep|>` envelopes:
 //!   `<|open|>tools<|sep|><|open|>call tool="bash"<|sep|>{"command":"ls"}<|close|>call<|sep|><|close|>tools<|sep|>`
 //!
-//! Both decoding and streaming display share the same boundary rules:
-//! - Markdown / HTML literals outside tool arguments are preserved as data.
-//! - Once a tool argument JSON value begins, its bytes are consumed opaquely
-//!   (respecting JSON strings and brace nesting) so embedded HTML, Markdown, or
-//!   control tokens cannot close a call early or corrupt surrounding prose.
-//! - Moonshot closers match the earliest `<|close|>call` / `<|close|>tools`
-//!   and consume an optional `<|sep|>` only at that exact position.
+//! Both complete decoding (`decode`) and streaming display
+//! (`DsmlToolCallStreamFilter`) run the exact same incremental state machine
+//! (`KimiStreamEngine`):
+//! - Markdown / HTML literals in outer prose AND in section gaps between calls
+//!   are recognized incrementally via `dsml::Lexer` so fenced/inline examples
+//!   never open or close real envelopes.
+//! - Once a tool call opens, its header and JSON arguments bypass Markdown/HTML
+//!   lexing completely and consume JSON opaquely (respecting JSON strings,
+//!   escapes, and `{}`/`[]` nesting).
+//! - Missing call closers are bounded by the next section closer or independent
+//!   opener so a malformed call cannot swallow subsequent prose or sections.
+//! - Every byte is scanned incrementally in O(n) with no suffix re-lexing.
 
 use super::{DegradedCallFormat, ParsedDegradedCall};
 use serde_json::{Value, json};
@@ -31,46 +36,335 @@ const OPEN_CALL_PREFIX: &str = "<|open|>call";
 const CLOSE_CALL_BARE: &str = "<|close|>call";
 const SEP: &str = "<|sep|>";
 
-const STREAM_OPENERS: [&str; 4] = [SECTION_BEGIN, CALL_BEGIN, OPEN_TOOLS, OPEN_CALL_PREFIX];
+const OPEN_CALL_WITH_SEP: &str = "<|open|>call<|sep|>";
+const CLOSE_CALL_WITH_SEP: &str = "<|close|>call<|sep|>";
+const CLOSE_TOOLS_WITH_SEP: &str = "<|close|>tools<|sep|>";
+
+/// Maximum byte length of any token plus its validating separator/char.
+const MAX_SEAM_HALF: usize = 40;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KimiToken {
+    SectionBegin,
+    SectionEnd,
+    CallBegin,
+    ArgBegin,
+    CallEnd,
+    OpenTools,
+    CloseToolsBare,
+    OpenCallPrefix,
+    CloseCallBare,
+    Sep,
+}
+
+impl KimiToken {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::SectionBegin => SECTION_BEGIN,
+            Self::SectionEnd => SECTION_END,
+            Self::CallBegin => CALL_BEGIN,
+            Self::ArgBegin => ARG_BEGIN,
+            Self::CallEnd => CALL_END,
+            Self::OpenTools => OPEN_TOOLS,
+            Self::CloseToolsBare => CLOSE_TOOLS_BARE,
+            Self::OpenCallPrefix => OPEN_CALL_PREFIX,
+            Self::CloseCallBare => CLOSE_CALL_BARE,
+            Self::Sep => SEP,
+        }
+    }
+
+    const fn partial_pattern(self) -> &'static str {
+        match self {
+            Self::OpenCallPrefix => OPEN_CALL_WITH_SEP,
+            Self::CloseCallBare => CLOSE_CALL_WITH_SEP,
+            Self::CloseToolsBare => CLOSE_TOOLS_WITH_SEP,
+            _ => self.as_str(),
+        }
+    }
+}
+
+const OUTER_OPENERS: &[KimiToken] = &[
+    KimiToken::SectionBegin,
+    KimiToken::CallBegin,
+    KimiToken::OpenTools,
+    KimiToken::OpenCallPrefix,
+];
+
+const K2_GAP_TOKENS: &[KimiToken] = &[
+    KimiToken::CallBegin,
+    KimiToken::SectionEnd,
+    KimiToken::SectionBegin,
+    KimiToken::OpenTools,
+];
+
+const OPEN_TOOLS_GAP_TOKENS: &[KimiToken] = &[
+    KimiToken::OpenCallPrefix,
+    KimiToken::CloseToolsBare,
+    KimiToken::SectionBegin,
+    KimiToken::OpenTools,
+];
+
+const K2_HEADER_SECTION_TOKENS: &[KimiToken] = &[
+    KimiToken::ArgBegin,
+    KimiToken::CallEnd,
+    KimiToken::SectionEnd,
+    KimiToken::CallBegin,
+    KimiToken::SectionBegin,
+    KimiToken::OpenTools,
+    KimiToken::OpenCallPrefix,
+];
+
+const K2_HEADER_SINGLE_TOKENS: &[KimiToken] = &[
+    KimiToken::ArgBegin,
+    KimiToken::CallEnd,
+    KimiToken::CallBegin,
+    KimiToken::SectionBegin,
+    KimiToken::OpenTools,
+    KimiToken::OpenCallPrefix,
+];
+
+const K2_AFTER_ARGS_SECTION_TOKENS: &[KimiToken] = &[
+    KimiToken::CallEnd,
+    KimiToken::SectionEnd,
+    KimiToken::CallBegin,
+    KimiToken::SectionBegin,
+    KimiToken::OpenTools,
+    KimiToken::OpenCallPrefix,
+];
+
+const K2_AFTER_ARGS_SINGLE_TOKENS: &[KimiToken] = &[
+    KimiToken::CallEnd,
+    KimiToken::CallBegin,
+    KimiToken::SectionBegin,
+    KimiToken::OpenTools,
+    KimiToken::OpenCallPrefix,
+];
+
+const OPEN_HEADER_TOOLS_TOKENS: &[KimiToken] = &[
+    KimiToken::Sep,
+    KimiToken::CloseCallBare,
+    KimiToken::CloseToolsBare,
+    KimiToken::OpenCallPrefix,
+    KimiToken::OpenTools,
+    KimiToken::SectionBegin,
+    KimiToken::CallBegin,
+];
+
+const OPEN_HEADER_SINGLE_TOKENS: &[KimiToken] = &[
+    KimiToken::Sep,
+    KimiToken::CloseCallBare,
+    KimiToken::OpenCallPrefix,
+    KimiToken::OpenTools,
+    KimiToken::SectionBegin,
+    KimiToken::CallBegin,
+];
+
+const OPEN_AFTER_ARGS_TOOLS_TOKENS: &[KimiToken] = &[
+    KimiToken::CloseCallBare,
+    KimiToken::CloseToolsBare,
+    KimiToken::OpenCallPrefix,
+    KimiToken::OpenTools,
+    KimiToken::SectionBegin,
+    KimiToken::CallBegin,
+];
+
+const OPEN_AFTER_ARGS_SINGLE_TOKENS: &[KimiToken] = &[
+    KimiToken::CloseCallBare,
+    KimiToken::OpenCallPrefix,
+    KimiToken::OpenTools,
+    KimiToken::SectionBegin,
+    KimiToken::CallBegin,
+];
 
 #[derive(Debug, Default)]
 pub(super) struct KimiDecoded {
     pub calls: Vec<ParsedDegradedCall>,
     pub strip_ranges: Vec<Range<usize>>,
     pub has_unparseable_leak: bool,
-}
-
-fn in_literal(literals: &[Range<usize>], pos: usize) -> bool {
-    literals
-        .get(literals.partition_point(|range| range.end <= pos))
-        .is_some_and(|range| range.contains(&pos))
-}
-
-fn find_outside_literals_in(
-    text: &str,
-    needle: &str,
-    from: usize,
-    limit: usize,
-    literals: &[Range<usize>],
-) -> Option<usize> {
-    let limit = limit.min(text.len());
-    let mut cursor = from;
-    while cursor < limit {
-        let rel = text[cursor..limit].find(needle)?;
-        let pos = cursor + rel;
-        if !in_literal(literals, pos) {
-            return Some(pos);
-        }
-        cursor = pos + 1;
-        while cursor < limit && !text.is_char_boundary(cursor) {
-            cursor += 1;
-        }
-    }
-    None
+    pub visible_text: String,
+    pub visible_literals: Vec<Range<usize>>,
 }
 
 fn is_valid_open_call_after(rest: &str) -> bool {
     rest.starts_with(SEP) || rest.chars().next().is_some_and(char::is_whitespace)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TokenMatch {
+    Found {
+        pos: usize,
+        token: KimiToken,
+        len: usize,
+    },
+    WaitAt(usize),
+    None,
+}
+
+/// Single-pass O(distance-to-match) scanner for any allowed Kimi token,
+/// leveraging the fact that every Kimi / Moonshot marker starts with `"<|"`.
+fn find_next_token(text: &str, from: usize, allowed: &[KimiToken], finish: bool) -> TokenMatch {
+    let mut cursor = from;
+    while let Some(rel) = text[cursor..].find("<|") {
+        let pos = cursor + rel;
+        let tail = &text[pos..];
+        for &tok in allowed {
+            let pat = tok.as_str();
+            if let Some(after) = tail.strip_prefix(pat) {
+                match tok {
+                    KimiToken::OpenCallPrefix => {
+                        if !finish && after.len() < SEP.len() && SEP.starts_with(after) {
+                            return TokenMatch::WaitAt(pos);
+                        }
+                        if !is_valid_open_call_after(after) {
+                            continue;
+                        }
+                        return TokenMatch::Found {
+                            pos,
+                            token: tok,
+                            len: pat.len(),
+                        };
+                    }
+                    KimiToken::CloseCallBare | KimiToken::CloseToolsBare => {
+                        if !finish && after.len() < SEP.len() && SEP.starts_with(after) {
+                            return TokenMatch::WaitAt(pos);
+                        }
+                        let len = if after.starts_with(SEP) {
+                            pat.len() + SEP.len()
+                        } else {
+                            pat.len()
+                        };
+                        return TokenMatch::Found {
+                            pos,
+                            token: tok,
+                            len,
+                        };
+                    }
+                    _ => {
+                        return TokenMatch::Found {
+                            pos,
+                            token: tok,
+                            len: pat.len(),
+                        };
+                    }
+                }
+            }
+        }
+        cursor = pos + 2;
+    }
+    TokenMatch::None
+}
+
+fn max_partial_suffix_len(text: &str, allowed: &[KimiToken]) -> usize {
+    let max_len = allowed
+        .iter()
+        .map(|tok| tok.partial_pattern().len().saturating_sub(1))
+        .max()
+        .unwrap_or(0)
+        .min(text.len());
+    let start_floor = text.len().saturating_sub(max_len);
+    for (idx, _) in text.char_indices() {
+        if idx < start_floor {
+            continue;
+        }
+        let tail = &text[idx..];
+        if allowed
+            .iter()
+            .any(|tok| tok.partial_pattern().starts_with(tail))
+        {
+            return tail.len();
+        }
+    }
+    0
+}
+
+fn tail_slice_max_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+fn head_slice_max_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Return the earliest split byte offset in `chunk` immediately after a
+/// candidate token in `allowed` (checking a bounded O(1) seam across
+/// `pending + lexer_tail + chunk` first, then scanning `chunk` in-place with
+/// zero allocation).
+fn earliest_split_for_lexer(
+    pending: &str,
+    lexer_tail: &str,
+    chunk: &str,
+    allowed: &[KimiToken],
+) -> Option<usize> {
+    if chunk.is_empty() {
+        return None;
+    }
+    if !pending.contains('<') && !lexer_tail.contains('<') && !chunk.contains('<') {
+        return None;
+    }
+
+    // 1. Check bounded seam across `(pending + lexer_tail)` and start of `chunk`.
+    if !pending.is_empty() || !lexer_tail.is_empty() {
+        let combined_prefix_len = pending.len() + lexer_tail.len();
+        let mut seam = String::with_capacity(MAX_SEAM_HALF * 2);
+        if combined_prefix_len <= MAX_SEAM_HALF {
+            seam.push_str(pending);
+            seam.push_str(lexer_tail);
+        } else if lexer_tail.len() >= MAX_SEAM_HALF {
+            seam.push_str(tail_slice_max_bytes(lexer_tail, MAX_SEAM_HALF));
+        } else {
+            let need_from_pending = MAX_SEAM_HALF - lexer_tail.len();
+            seam.push_str(tail_slice_max_bytes(pending, need_from_pending));
+            seam.push_str(lexer_tail);
+        }
+        let seam_prefix_len = seam.len();
+        seam.push_str(head_slice_max_bytes(chunk, MAX_SEAM_HALF));
+
+        if let TokenMatch::Found { pos, token, len } = find_next_token(&seam, 0, allowed, false) {
+            let mut end_in_seam = pos + len;
+            if token == KimiToken::OpenCallPrefix {
+                if seam[end_in_seam..].starts_with(SEP) {
+                    end_in_seam += SEP.len();
+                } else if let Some(ch) = seam[end_in_seam..].chars().next() {
+                    end_in_seam += ch.len_utf8();
+                }
+            }
+            if end_in_seam > seam_prefix_len {
+                let split = end_in_seam - seam_prefix_len;
+                if split > 0 && split <= chunk.len() && chunk.is_char_boundary(split) {
+                    return Some(split);
+                }
+            }
+        }
+    }
+
+    // 2. Scan `chunk` in-place (zero allocation, stops at the first match).
+    if let TokenMatch::Found { pos, token, len } = find_next_token(chunk, 0, allowed, false) {
+        let mut end = pos + len;
+        if token == KimiToken::OpenCallPrefix {
+            if chunk[end..].starts_with(SEP) {
+                end += SEP.len();
+            } else if let Some(ch) = chunk[end..].chars().next() {
+                end += ch.len_utf8();
+            }
+        }
+        return (end > 0 && end <= chunk.len()).then_some(end);
+    }
+
+    None
 }
 
 fn normalize_kimi_tool_name(raw: &str) -> Option<String> {
@@ -142,7 +436,6 @@ fn parse_kimi_call_attributes(attrs: &str) -> Option<String> {
         if matches!(key, "tool" | "name") {
             let normalized = normalize_kimi_tool_name(value)?;
             if selected_name.is_some() {
-                // Reject duplicate or conflicting tool/name attributes.
                 return None;
             }
             selected_name = Some(normalized);
@@ -188,7 +481,7 @@ enum JsonArgState {
 }
 
 impl JsonArgState {
-    /// Advance across `bytes`, returning the byte offset immediately after the
+    /// Advance across `s`, returning the byte offset immediately after the
     /// opaque JSON value finishes (or immediately if the first non-whitespace
     /// byte is not `{` or `[`), or `None` if more bytes are needed.
     fn advance(&mut self, s: &str) -> Option<usize> {
@@ -254,1107 +547,1321 @@ impl JsonArgState {
     }
 }
 
-/// Find the earliest occurrence of `bare` (`<|close|>call` or `<|close|>tools`)
-/// in `text[from..limit]`, consuming an immediately following `<|sep|>` only at
-/// that exact position.
-fn find_earliest_close_token(
-    text: &str,
-    bare: &str,
-    from: usize,
-    limit: usize,
-) -> Option<(usize, usize)> {
-    let limit = limit.min(text.len());
-    let rel = text[from..limit].find(bare)?;
-    let start = from + rel;
-    let after_bare = start + bare.len();
-    let end = if text[after_bare..limit].starts_with(SEP) {
-        after_bare + SEP.len()
-    } else {
-        after_bare
-    };
-    Some((start, end))
-}
-
-/// Find the byte offset after an opaque JSON argument value starting at
-/// `arg_start`, or `arg_start` if the argument does not begin with `{`/`[`, or
-/// `None` if a `{`/`[` JSON value was truncated before closing.
-fn scan_opaque_json_arg_end(text: &str, arg_start: usize) -> Option<usize> {
-    let mut scanner = JsonArgState::AwaitingStart;
-    scanner
-        .advance(&text[arg_start..])
-        .map(|rel| arg_start + rel)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CallPhase {
+    Header,
+    Args(JsonArgState),
+    AfterArgs,
 }
 
 #[derive(Debug)]
-struct SingleCallParse {
-    next_cursor: usize,
-    call: Option<ParsedDegradedCall>,
-    unparseable: bool,
+struct ActiveCall {
+    call_start: usize,
+    phase: CallPhase,
+    header_buf: String,
+    args_buf: String,
 }
 
-/// Parse a single K2 `<|tool_call_begin|>...<|tool_call_argument_begin|>...<|tool_call_end|>`
-/// starting at `start` (which already begins with `CALL_BEGIN`), consuming its
-/// JSON arguments opaquely so embedded control tokens or HTML cannot break
-/// boundaries.
-fn parse_single_k2_call(text: &str, start: usize, in_section: bool) -> SingleCallParse {
-    let after_begin = start + CALL_BEGIN.len();
-    let next_section_end = if in_section {
-        text[after_begin..]
-            .find(SECTION_END)
-            .map(|r| after_begin + r)
-    } else {
-        None
-    };
-    let next_nested_call = text[after_begin..]
-        .find(CALL_BEGIN)
-        .map(|r| after_begin + r);
-    let arg_pos = text[after_begin..].find(ARG_BEGIN).map(|r| after_begin + r);
-    let Some(arg_pos) = arg_pos else {
-        return SingleCallParse {
-            next_cursor: next_section_end.unwrap_or(text.len()),
-            call: None,
-            unparseable: true,
-        };
-    };
-    if let Some(nested) = next_nested_call
-        && nested < arg_pos
-    {
-        return SingleCallParse {
-            next_cursor: nested,
-            call: None,
-            unparseable: true,
-        };
-    }
-    if let Some(sec_end) = next_section_end
-        && sec_end < arg_pos
-    {
-        return SingleCallParse {
-            next_cursor: sec_end,
-            call: None,
-            unparseable: true,
-        };
-    }
-
-    let raw_name = &text[after_begin..arg_pos];
-    let after_arg = arg_pos + ARG_BEGIN.len();
-    let Some(search_from) = scan_opaque_json_arg_end(text, after_arg) else {
-        return SingleCallParse {
-            next_cursor: text.len(),
-            call: None,
-            unparseable: true,
-        };
-    };
-    let Some(end_rel) = text[search_from..].find(CALL_END) else {
-        return SingleCallParse {
-            next_cursor: if in_section {
-                text[search_from..]
-                    .find(SECTION_END)
-                    .map(|r| search_from + r)
-                    .unwrap_or(text.len())
-            } else {
-                text.len()
-            },
-            call: None,
-            unparseable: true,
-        };
-    };
-    let end_pos = search_from + end_rel;
-    let call_end = end_pos + CALL_END.len();
-    let raw_args = &text[after_arg..end_pos];
-    if let (Some(name), Some(args)) = (
-        normalize_kimi_tool_name(raw_name),
-        parse_json_object_args(raw_args),
-    ) {
-        SingleCallParse {
-            next_cursor: call_end,
-            call: Some(ParsedDegradedCall {
-                span: start..call_end,
-                call: make_tool_call(name, args),
-                explicit_dsml: true,
-                format: DegradedCallFormat::KimiNative,
-            }),
-            unparseable: false,
-        }
-    } else {
-        SingleCallParse {
-            next_cursor: call_end,
-            call: None,
-            unparseable: true,
+impl ActiveCall {
+    fn new(call_start: usize) -> Self {
+        Self {
+            call_start,
+            phase: CallPhase::Header,
+            header_buf: String::new(),
+            args_buf: String::new(),
         }
     }
 }
 
-/// Parse a single Moonshot `<|open|>call ...<|sep|>...<|close|>call[<|sep|>]`
-/// starting at `start` (which already begins with `OPEN_CALL_PREFIX`).
-/// Rejects malformed/nested headers so one tool's arguments can never bind to
-/// an earlier malformed header.
-fn parse_single_open_call(text: &str, start: usize, in_tools: bool) -> SingleCallParse {
-    let after_prefix = start + OPEN_CALL_PREFIX.len();
-    let next_tools_close = if in_tools {
-        find_earliest_close_token(text, CLOSE_TOOLS_BARE, after_prefix, text.len()).map(|(s, _)| s)
-    } else {
-        None
-    };
-    let next_nested_call = text[after_prefix..]
-        .find(OPEN_CALL_PREFIX)
-        .map(|r| after_prefix + r)
-        .filter(|&pos| is_valid_open_call_after(&text[pos + OPEN_CALL_PREFIX.len()..]));
-    let sep_pos = text[after_prefix..].find(SEP).map(|r| after_prefix + r);
-
-    // If a nested `<|open|>call` appears before `<|sep|>`, this header is
-    // malformed: stop before the nested opener so it is parsed independently
-    // and never lends its payload to the malformed outer header.
-    if let Some(nested) = next_nested_call
-        && sep_pos.is_none_or(|sep| nested < sep)
-    {
-        return SingleCallParse {
-            next_cursor: nested,
-            call: None,
-            unparseable: true,
-        };
-    }
-    if let Some(close_tools) = next_tools_close
-        && sep_pos.is_none_or(|sep| close_tools < sep)
-    {
-        return SingleCallParse {
-            next_cursor: close_tools,
-            call: None,
-            unparseable: true,
-        };
-    }
-    let Some(sep_pos) = sep_pos else {
-        return SingleCallParse {
-            next_cursor: text.len(),
-            call: None,
-            unparseable: true,
-        };
-    };
-
-    let attrs = &text[after_prefix..sep_pos];
-    let body_start = sep_pos + SEP.len();
-    let Some(search_from) = scan_opaque_json_arg_end(text, body_start) else {
-        return SingleCallParse {
-            next_cursor: text.len(),
-            call: None,
-            unparseable: true,
-        };
-    };
-    let Some((body_end, call_end)) =
-        find_earliest_close_token(text, CLOSE_CALL_BARE, search_from, text.len())
-    else {
-        return SingleCallParse {
-            next_cursor: if in_tools {
-                find_earliest_close_token(text, CLOSE_TOOLS_BARE, search_from, text.len())
-                    .map(|(s, _)| s)
-                    .unwrap_or(text.len())
-            } else {
-                text.len()
-            },
-            call: None,
-            unparseable: true,
-        };
-    };
-    let raw_args = &text[body_start..body_end];
-    if let (Some(name), Some(args)) = (
-        parse_kimi_call_attributes(attrs),
-        parse_json_object_args(raw_args),
-    ) {
-        SingleCallParse {
-            next_cursor: call_end,
-            call: Some(ParsedDegradedCall {
-                span: start..call_end,
-                call: make_tool_call(name, args),
-                explicit_dsml: true,
-                format: DegradedCallFormat::KimiNative,
-            }),
-            unparseable: false,
-        }
-    } else {
-        SingleCallParse {
-            next_cursor: call_end,
-            call: None,
-            unparseable: true,
-        }
-    }
-}
-
-/// Parse an entire K2 `<|tool_calls_section_begin|>...<|tool_calls_section_end|>`
-/// envelope starting at `start`. Gaps between calls honor Markdown/HTML literal
-/// ranges so fenced examples inside section markers produce no calls, while
-/// each real call's JSON argument body is consumed opaquely.
-fn parse_k2_section(text: &str, start: usize, out: &mut Vec<ParsedDegradedCall>) -> (usize, bool) {
-    let mut cursor = start + SECTION_BEGIN.len();
-    let mut count = 0usize;
-    let mut unparseable = false;
-    loop {
-        let gap = &text[cursor..];
-        let gap_literals = super::dsml::literal_ranges(gap);
-        let next_call = find_outside_literals_in(gap, CALL_BEGIN, 0, gap.len(), &gap_literals)
-            .map(|rel| cursor + rel);
-        let next_end = find_outside_literals_in(gap, SECTION_END, 0, gap.len(), &gap_literals)
-            .map(|rel| cursor + rel);
-
-        match (next_call, next_end) {
-            (Some(call_pos), Some(end_pos)) if call_pos < end_pos => {
-                let parsed = parse_single_k2_call(text, call_pos, true);
-                if let Some(call) = parsed.call {
-                    out.push(call);
-                    count += 1;
-                }
-                if parsed.unparseable {
-                    unparseable = true;
-                }
-                if parsed.next_cursor <= call_pos {
-                    return (text.len(), true);
-                }
-                cursor = parsed.next_cursor;
-            }
-            (_, Some(end_pos)) => {
-                let span_end = end_pos + SECTION_END.len();
-                return (span_end, count == 0 || unparseable);
-            }
-            (Some(call_pos), None) => {
-                let parsed = parse_single_k2_call(text, call_pos, true);
-                if let Some(call) = parsed.call {
-                    out.push(call);
-                    count += 1;
-                }
-                unparseable = true;
-                if parsed.next_cursor <= call_pos {
-                    return (text.len(), true);
-                }
-                cursor = parsed.next_cursor;
-            }
-            (None, None) => {
-                return (text.len(), true);
-            }
-        }
-    }
-}
-
-/// Parse an entire Moonshot `<|open|>tools<|sep|>...<|close|>tools[<|sep|>]`
-/// envelope starting at `start`.
-fn parse_open_tools_section(
-    text: &str,
-    start: usize,
-    out: &mut Vec<ParsedDegradedCall>,
-) -> (usize, bool) {
-    let mut cursor = start + OPEN_TOOLS.len();
-    let mut count = 0usize;
-    let mut unparseable = false;
-    loop {
-        let gap = &text[cursor..];
-        let gap_literals = super::dsml::literal_ranges(gap);
-        let next_call = {
-            let mut search = 0;
-            let mut found = None;
-            while let Some(rel) =
-                find_outside_literals_in(gap, OPEN_CALL_PREFIX, search, gap.len(), &gap_literals)
-            {
-                let after = rel + OPEN_CALL_PREFIX.len();
-                if is_valid_open_call_after(&gap[after..]) {
-                    found = Some(cursor + rel);
-                    break;
-                }
-                search = after;
-            }
-            found
-        };
-        let next_end = find_outside_literals_in(gap, CLOSE_TOOLS_BARE, 0, gap.len(), &gap_literals)
-            .map(|rel| {
-                let abs = cursor + rel;
-                let after_bare = abs + CLOSE_TOOLS_BARE.len();
-                let end = if text[after_bare..].starts_with(SEP) {
-                    after_bare + SEP.len()
-                } else {
-                    after_bare
-                };
-                (abs, end)
-            });
-
-        match (next_call, next_end) {
-            (Some(call_pos), Some((end_pos, _))) if call_pos < end_pos => {
-                let parsed = parse_single_open_call(text, call_pos, true);
-                if let Some(call) = parsed.call {
-                    out.push(call);
-                    count += 1;
-                }
-                if parsed.unparseable {
-                    unparseable = true;
-                }
-                if parsed.next_cursor <= call_pos {
-                    return (text.len(), true);
-                }
-                cursor = parsed.next_cursor;
-            }
-            (_, Some((_, span_end))) => {
-                return (span_end, count == 0 || unparseable);
-            }
-            (Some(call_pos), None) => {
-                let parsed = parse_single_open_call(text, call_pos, true);
-                if let Some(call) = parsed.call {
-                    out.push(call);
-                    count += 1;
-                }
-                unparseable = true;
-                if parsed.next_cursor <= call_pos {
-                    return (text.len(), true);
-                }
-                cursor = parsed.next_cursor;
-            }
-            (None, None) => {
-                return (text.len(), true);
-            }
-        }
-    }
-}
-
-/// Find the earliest Kimi opener candidate in `text[from..]` (ignoring Markdown
-/// literals, which the caller verifies via the outer `dsml::Lexer`).
-fn find_next_raw_opener(text: &str, from: usize) -> Option<(usize, &'static str)> {
-    let mut best: Option<(usize, &'static str)> = None;
-    for opener in STREAM_OPENERS {
-        let mut cursor = from;
-        while let Some(rel) = text[cursor..].find(opener) {
-            let pos = cursor + rel;
-            if opener == OPEN_CALL_PREFIX {
-                let after = pos + opener.len();
-                if !is_valid_open_call_after(&text[after..]) {
-                    cursor = after;
-                    continue;
-                }
-            }
-            if best.is_none_or(|(best_pos, _)| pos < best_pos) {
-                best = Some((pos, opener));
-            }
-            break;
-        }
-    }
-    best
-}
-
-/// Decode all Kimi / Moonshot tool-call envelopes in `text` while keeping
-/// surrounding Markdown/HTML literals and opaque tool JSON completely isolated:
-/// - Bytes outside Kimi envelopes are checked by `dsml::Lexer` so fenced/inline
-///   code and HTML `<pre>`/`<code>` examples are never decoded as calls.
-/// - Once a Kimi envelope opens outside literals, its entire span (including
-///   HTML tags, backticks, or control tokens inside JSON strings) is consumed
-///   without ever exposing tool JSON to the outer Markdown/HTML lexer.
-pub(super) fn decode(text: &str) -> KimiDecoded {
-    let mut decoded = KimiDecoded::default();
-    let mut sanitized_prefix = String::new();
-    let mut cursor = 0usize;
-
-    while let Some((opener_pos, opener)) = find_next_raw_opener(text, cursor) {
-        // Check whether `opener_pos` sits inside a Markdown/HTML literal in the
-        // sanitized view where all previously parsed Kimi envelopes (and their
-        // opaque JSON arguments) have been removed.
-        let check_offset = sanitized_prefix.len() + (opener_pos - cursor);
-        let opener_is_literal = if sanitized_prefix.is_empty() && cursor == 0 {
-            let literals = super::dsml::literal_ranges(text);
-            in_literal(&literals, check_offset)
-        } else {
-            let mut probe = String::with_capacity(sanitized_prefix.len() + (text.len() - cursor));
-            probe.push_str(&sanitized_prefix);
-            probe.push_str(&text[cursor..]);
-            let literals = super::dsml::literal_ranges(&probe);
-            in_literal(&literals, check_offset)
-        };
-        let opener_end = opener_pos + opener.len();
-        if opener_is_literal {
-            sanitized_prefix.push_str(&text[cursor..opener_end]);
-            cursor = opener_end;
-            continue;
-        }
-
-        // Preserve prose before this envelope in `sanitized_prefix`, omitting
-        // the envelope itself so HTML/Markdown inside tool JSON cannot pollute
-        // subsequent calls or trailing prose.
-        sanitized_prefix.push_str(&text[cursor..opener_pos]);
-
-        let (span_end, has_leak) = match opener {
-            SECTION_BEGIN => parse_k2_section(text, opener_pos, &mut decoded.calls),
-            CALL_BEGIN => {
-                let parsed = parse_single_k2_call(text, opener_pos, false);
-                if let Some(call) = parsed.call {
-                    decoded.calls.push(call);
-                }
-                (parsed.next_cursor, parsed.unparseable)
-            }
-            OPEN_TOOLS => parse_open_tools_section(text, opener_pos, &mut decoded.calls),
-            OPEN_CALL_PREFIX => {
-                let parsed = parse_single_open_call(text, opener_pos, false);
-                if let Some(call) = parsed.call {
-                    decoded.calls.push(call);
-                }
-                (parsed.next_cursor, parsed.unparseable)
-            }
-            _ => break,
-        };
-
-        decoded.strip_ranges.push(opener_pos..span_end);
-        if has_leak {
-            decoded.has_unparseable_leak = true;
-        }
-        cursor = span_end.max(opener_end);
-    }
-
-    decoded
-}
-
-pub(super) fn strip_for_display(text: &str) -> String {
-    let decoded = decode(text);
-    if decoded.strip_ranges.is_empty() {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut cursor = 0;
-    for range in decoded.strip_ranges {
-        if range.start < cursor || range.end > text.len() {
-            continue;
-        }
-        out.push_str(&text[cursor..range.start]);
-        cursor = range.end;
-    }
-    out.push_str(&text[cursor..]);
-    out
-}
-
-// ─── Streaming Display Filter ───────────────────────────────────────────────
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum K2CallStreamPhase {
-    Header,
-    Args(JsonArgState),
-    AfterArgs,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OpenCallStreamPhase {
-    Header,
-    Args(JsonArgState),
-    AfterArgs,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreamHiddenState {
-    K2Section {
-        in_call: Option<K2CallStreamPhase>,
-    },
-    SingleK2Call(K2CallStreamPhase),
-    OpenTools {
-        in_call: Option<OpenCallStreamPhase>,
-    },
-    SingleOpenCall(OpenCallStreamPhase),
-}
-
-/// Incremental display filter for Kimi / Moonshot native tool-call envelopes.
-///
-/// Outside a Kimi envelope, `push_non_literal` filters prose fragments emitted
-/// by `dsml::Lexer`. The moment an opener activates hidden mode, the enclosing
-/// `DsmlToolCallStreamFilter` routes raw bytes directly to `consume_hidden`
-/// (bypassing `dsml::Lexer` completely) until the matching closer finishes so
-/// HTML/Markdown/control tokens inside tool argument JSON never leak or corrupt
-/// outer Markdown state.
-#[derive(Debug, Default)]
-pub(super) struct KimiStreamFilter {
+#[derive(Debug)]
+struct SectionGapState {
+    lexer: super::dsml::Lexer,
     pending: String,
-    hidden: Option<StreamHiddenState>,
+    emitted_offset: usize,
+    pending_offset: usize,
 }
 
-impl KimiStreamFilter {
-    pub(super) fn is_hidden(&self) -> bool {
-        self.hidden.is_some()
+impl SectionGapState {
+    fn new(start_offset: usize) -> Self {
+        Self {
+            lexer: super::dsml::Lexer::default(),
+            pending: String::new(),
+            emitted_offset: start_offset,
+            pending_offset: start_offset,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum HiddenKind {
+    K2Section {
+        gap: SectionGapState,
+        valid_calls: usize,
+        unparseable: bool,
+        in_call: Option<ActiveCall>,
+    },
+    SingleK2Call {
+        call: ActiveCall,
+        unparseable: bool,
+    },
+    OpenTools {
+        gap: SectionGapState,
+        valid_calls: usize,
+        unparseable: bool,
+        in_call: Option<ActiveCall>,
+    },
+    SingleOpenCall {
+        call: ActiveCall,
+        unparseable: bool,
+    },
+}
+
+#[derive(Debug)]
+struct HiddenEnvelope {
+    envelope_start: usize,
+    cursor_offset: usize,
+    call_pending: String,
+    kind: HiddenKind,
+}
+
+enum CallOutcome {
+    NeedMore,
+    ClosedClean {
+        call_span: Range<usize>,
+        header: String,
+        args: String,
+        end_offset: usize,
+    },
+    ClosedMalformed {
+        end_offset: usize,
+    },
+    RestartInSection {
+        next_call_start: usize,
+    },
+    SectionClosed {
+        end_offset: usize,
+    },
+    BoundaryToOuter {
+        boundary_offset: usize,
+        remainder: String,
+    },
+}
+
+/// Unified incremental Kimi + DSML engine shared by `DsmlToolCallStreamFilter`
+/// (streaming) and `kimi::decode` (complete recovery, stripping, validation).
+#[derive(Debug)]
+pub(super) struct KimiStreamEngine {
+    collect_calls: bool,
+    outer_lexer: super::dsml::Lexer,
+    outer_pending: String,
+    outer_emitted_offset: usize,
+    outer_pending_offset: usize,
+    hidden: Option<HiddenEnvelope>,
+    decoded: KimiDecoded,
+}
+
+impl KimiStreamEngine {
+    pub(super) fn new_streaming() -> Self {
+        Self {
+            collect_calls: false,
+            outer_lexer: super::dsml::Lexer::new_streaming(),
+            outer_pending: String::new(),
+            outer_emitted_offset: 0,
+            outer_pending_offset: 0,
+            hidden: None,
+            decoded: KimiDecoded::default(),
+        }
     }
 
-    /// Return the byte offset right after the earliest candidate Kimi opener in
-    /// `chunk` (when not currently hidden), so `DsmlToolCallStreamFilter` can
-    /// feed only up to the opener into `dsml::Lexer` and immediately switch to
-    /// raw `consume_hidden` for the argument JSON that follows.
-    pub(super) fn earliest_opener_split_in(&self, chunk: &str) -> Option<usize> {
-        if self.hidden.is_some() {
-            return None;
+    fn new_decoder() -> Self {
+        Self {
+            collect_calls: true,
+            outer_lexer: super::dsml::Lexer::default(),
+            outer_pending: String::new(),
+            outer_emitted_offset: 0,
+            outer_pending_offset: 0,
+            hidden: None,
+            decoded: KimiDecoded::default(),
         }
-        // Fast path: if neither pending tail nor chunk contains '<', no opener
-        // can appear here.
-        if !self.pending.contains('<') && !chunk.contains('<') {
-            return None;
-        }
-        let mut combined = String::with_capacity(self.pending.len() + chunk.len());
-        combined.push_str(&self.pending);
-        combined.push_str(chunk);
-        let (pos, opener, _) = find_stream_opener(&combined, false)?;
-        let mut end_in_combined = pos + opener.len();
-        if opener == OPEN_CALL_PREFIX {
-            // Include the validating whitespace / `<|sep|>` byte if present.
-            if combined[end_in_combined..].starts_with(SEP) {
-                end_in_combined += SEP.len();
-            } else if let Some(ch) = combined[end_in_combined..].chars().next() {
-                end_in_combined += ch.len_utf8();
-            }
-        }
-        let split = end_in_combined.saturating_sub(self.pending.len());
-        (split > 0 && split <= chunk.len()).then_some(split)
     }
 
-    /// Feed a non-literal fragment emitted by `dsml::Lexer` when not hidden.
     pub(super) fn push(&mut self, chunk: &str, finish: bool) -> String {
-        self.pending.push_str(chunk);
-        let mut visible = String::new();
+        let mut visible_out = String::new();
+        self.drive_slice(chunk, finish, &mut visible_out);
+        visible_out
+    }
+
+    fn emit_visible(&mut self, text: &str, literal: bool, visible_out: &mut String) {
+        if text.is_empty() {
+            return;
+        }
+        if self.collect_calls {
+            let start = self.decoded.visible_text.len();
+            self.decoded.visible_text.push_str(text);
+            let end = self.decoded.visible_text.len();
+            if literal {
+                if let Some(last) = self.decoded.visible_literals.last_mut()
+                    && last.end == start
+                {
+                    last.end = end;
+                } else {
+                    self.decoded.visible_literals.push(start..end);
+                }
+            }
+        } else {
+            visible_out.push_str(text);
+        }
+    }
+
+    fn drive_slice(&mut self, mut remaining: &str, finish: bool, visible_out: &mut String) {
         loop {
             if self.hidden.is_some() {
-                let Some(_) = self.step_hidden(finish) else {
-                    return visible;
-                };
+                if let Some((span_end, after_hidden)) = self.consume_hidden(remaining, finish) {
+                    self.outer_emitted_offset = span_end;
+                    if after_hidden.is_empty() && !finish {
+                        return;
+                    }
+                    self.drive_slice(&after_hidden, finish, visible_out);
+                    return;
+                }
+                return;
+            }
+
+            if !remaining.is_empty()
+                && !self.outer_lexer.is_in_hidden_dsml()
+                && let Some(split) = earliest_split_for_lexer(
+                    &self.outer_pending,
+                    self.outer_lexer.buffered_tail(),
+                    remaining,
+                    OUTER_OPENERS,
+                )
+            {
+                let (head, tail) = remaining.split_at(split);
+                self.feed_outer_lexer(head, false, visible_out);
+                remaining = tail;
                 continue;
             }
-            if let Some((pos, opener, state)) = find_stream_opener(&self.pending, finish) {
-                visible.push_str(&self.pending[..pos]);
-                self.pending.drain(..pos + opener.len());
-                self.hidden = Some(state);
-                continue;
-            }
-            if finish {
-                visible.push_str(&self.pending);
-                self.pending.clear();
-                return visible;
-            }
-            let keep = max_partial_opener_suffix_len(&self.pending);
-            let flush_len = self.pending.len().saturating_sub(keep);
-            if flush_len > 0 {
-                visible.push_str(&self.pending[..flush_len]);
-                self.pending.drain(..flush_len);
-            }
-            return visible;
+
+            self.feed_outer_lexer(remaining, finish, visible_out);
+            return;
         }
     }
 
-    /// Consume raw bytes directly while `self.is_hidden()` is `true`, bypassing
-    /// `dsml::Lexer`. Returns `Some(remainder)` when the Kimi envelope closes
-    /// (leaving `self.is_hidden() == false`), or `None` if still inside the
-    /// hidden envelope.
-    pub(super) fn consume_hidden(&mut self, raw_chunk: &str, finish: bool) -> Option<String> {
-        debug_assert!(self.hidden.is_some());
-        self.pending.push_str(raw_chunk);
-        self.step_hidden(finish)
+    fn feed_outer_lexer(&mut self, chunk: &str, finish: bool, visible_out: &mut String) {
+        let pieces = self.outer_lexer.push_pieces(chunk, finish);
+        let mut deferred_after_hidden: Option<(usize, String)> = None;
+
+        for piece in pieces {
+            let piece_start = self.outer_emitted_offset;
+            self.outer_emitted_offset += piece.text.len();
+
+            if let Some((_, buf)) = deferred_after_hidden.as_mut() {
+                buf.push_str(&piece.text);
+                continue;
+            }
+
+            if self.hidden.is_some() {
+                if let Some((span_end, rem)) = self.consume_hidden(&piece.text, false) {
+                    deferred_after_hidden = Some((span_end, rem));
+                }
+                continue;
+            }
+
+            if !piece.visible {
+                let flushed = std::mem::take(&mut self.outer_pending);
+                self.emit_visible(&flushed, false, visible_out);
+                continue;
+            }
+
+            if piece.literal {
+                let flushed = std::mem::take(&mut self.outer_pending);
+                self.emit_visible(&flushed, false, visible_out);
+                self.emit_visible(&piece.text, true, visible_out);
+                continue;
+            }
+
+            if self.outer_pending.is_empty() {
+                self.outer_pending_offset = piece_start;
+            }
+            self.outer_pending.push_str(&piece.text);
+            self.drain_outer_pending(false, visible_out);
+        }
+
+        if let Some((span_end, rem)) = deferred_after_hidden {
+            self.outer_emitted_offset = span_end;
+            self.drive_slice(&rem, finish, visible_out);
+            return;
+        }
+
+        if finish {
+            if self.hidden.is_some() {
+                if let Some((span_end, rem)) = self.consume_hidden("", true) {
+                    self.outer_emitted_offset = span_end;
+                    self.drive_slice(&rem, true, visible_out);
+                }
+            } else {
+                self.drain_outer_pending(true, visible_out);
+            }
+        }
     }
 
-    /// Advance the hidden Kimi state machine over `self.pending`.
-    /// Returns `Some(remainder)` when `self.hidden` transitions to `None`.
-    fn step_hidden(&mut self, finish: bool) -> Option<String> {
+    fn drain_outer_pending(&mut self, finish: bool, visible_out: &mut String) {
         loop {
-            let state = self.hidden?;
-            match state {
-                StreamHiddenState::K2Section { in_call } => match in_call {
-                    None => {
-                        let next_call = self.pending.find(CALL_BEGIN);
-                        let next_end = self.pending.find(SECTION_END);
-                        match (next_call, next_end) {
-                            (Some(c), Some(e)) if c < e => {
-                                self.pending.drain(..c + CALL_BEGIN.len());
-                                self.hidden = Some(StreamHiddenState::K2Section {
-                                    in_call: Some(K2CallStreamPhase::Header),
-                                });
-                            }
-                            (_, Some(e)) => {
-                                self.pending.drain(..e + SECTION_END.len());
-                                self.hidden = None;
-                                return Some(std::mem::take(&mut self.pending));
-                            }
-                            (Some(c), None) => {
-                                self.pending.drain(..c + CALL_BEGIN.len());
-                                self.hidden = Some(StreamHiddenState::K2Section {
-                                    in_call: Some(K2CallStreamPhase::Header),
-                                });
-                            }
-                            (None, None) => {
-                                if finish {
-                                    self.pending.clear();
-                                    return None;
-                                }
-                                let keep = max_partial_suffix_len(
-                                    &self.pending,
-                                    &[CALL_BEGIN, SECTION_END],
-                                );
-                                let drop_len = self.pending.len().saturating_sub(keep);
-                                if drop_len > 0 {
-                                    self.pending.drain(..drop_len);
-                                }
-                                return None;
-                            }
-                        }
-                    }
-                    Some(phase) => {
-                        let res = self.step_k2_call_phase(phase, true, finish);
-                        match res {
-                            CallStep::NeedMore => return None,
-                            CallStep::Pause(next_phase) => {
-                                self.hidden = Some(StreamHiddenState::K2Section {
-                                    in_call: Some(next_phase),
-                                });
-                                return None;
-                            }
-                            CallStep::Updated(next_phase) => {
-                                self.hidden = Some(StreamHiddenState::K2Section {
-                                    in_call: Some(next_phase),
-                                });
-                            }
-                            CallStep::CallClosed => {
-                                self.hidden = Some(StreamHiddenState::K2Section { in_call: None });
-                            }
-                            CallStep::SectionClosed => {
-                                self.hidden = None;
-                                return Some(std::mem::take(&mut self.pending));
-                            }
-                        }
-                    }
-                },
-                StreamHiddenState::SingleK2Call(phase) => {
-                    match self.step_k2_call_phase(phase, false, finish) {
-                        CallStep::NeedMore => return None,
-                        CallStep::Pause(next_phase) => {
-                            self.hidden = Some(StreamHiddenState::SingleK2Call(next_phase));
-                            return None;
-                        }
-                        CallStep::Updated(next_phase) => {
-                            self.hidden = Some(StreamHiddenState::SingleK2Call(next_phase));
-                        }
-                        CallStep::CallClosed | CallStep::SectionClosed => {
-                            self.hidden = None;
-                            return Some(std::mem::take(&mut self.pending));
-                        }
-                    }
-                }
-                StreamHiddenState::OpenTools { in_call } => match in_call {
-                    None => {
-                        let next_call = find_valid_open_call_stream(&self.pending, finish);
-                        let next_end = self.pending.find(CLOSE_TOOLS_BARE);
-                        match (next_call, next_end) {
-                            (Some(c), Some(e)) if c < e => {
-                                self.pending.drain(..c + OPEN_CALL_PREFIX.len());
-                                self.hidden = Some(StreamHiddenState::OpenTools {
-                                    in_call: Some(OpenCallStreamPhase::Header),
-                                });
-                            }
-                            (_, Some(e)) => {
-                                let after_bare = e + CLOSE_TOOLS_BARE.len();
-                                let tail = &self.pending[after_bare..];
-                                if !finish && tail.len() < SEP.len() && SEP.starts_with(tail) {
-                                    // Wait to see whether `<|sep|>` immediately follows.
-                                    self.pending.drain(..e);
-                                    return None;
-                                }
-                                let end = if tail.starts_with(SEP) {
-                                    after_bare + SEP.len()
-                                } else {
-                                    after_bare
-                                };
-                                self.pending.drain(..end);
-                                self.hidden = None;
-                                return Some(std::mem::take(&mut self.pending));
-                            }
-                            (Some(c), None) => {
-                                self.pending.drain(..c + OPEN_CALL_PREFIX.len());
-                                self.hidden = Some(StreamHiddenState::OpenTools {
-                                    in_call: Some(OpenCallStreamPhase::Header),
-                                });
-                            }
-                            (None, None) => {
-                                if finish {
-                                    self.pending.clear();
-                                    return None;
-                                }
-                                let mut keep = max_partial_suffix_len(
-                                    &self.pending,
-                                    &[OPEN_CALL_PREFIX, CLOSE_TOOLS_BARE],
-                                );
-                                if self.pending.ends_with(OPEN_CALL_PREFIX) {
-                                    keep = keep.max(OPEN_CALL_PREFIX.len());
-                                }
-                                let drop_len = self.pending.len().saturating_sub(keep);
-                                if drop_len > 0 {
-                                    self.pending.drain(..drop_len);
-                                }
-                                return None;
-                            }
-                        }
-                    }
-                    Some(phase) => match self.step_open_call_phase(phase, true, finish) {
-                        CallStep::NeedMore => return None,
-                        CallStep::Pause(next_phase) => {
-                            self.hidden = Some(StreamHiddenState::OpenTools {
-                                in_call: Some(next_phase),
-                            });
-                            return None;
-                        }
-                        CallStep::Updated(next_phase) => {
-                            self.hidden = Some(StreamHiddenState::OpenTools {
-                                in_call: Some(next_phase),
-                            });
-                        }
-                        CallStep::CallClosed => {
-                            self.hidden = Some(StreamHiddenState::OpenTools { in_call: None });
-                        }
-                        CallStep::SectionClosed => {
-                            self.hidden = None;
-                            return Some(std::mem::take(&mut self.pending));
-                        }
-                    },
-                },
-                StreamHiddenState::SingleOpenCall(phase) => {
-                    match self.step_open_call_phase(phase, false, finish) {
-                        CallStep::NeedMore => return None,
-                        CallStep::Pause(next_phase) => {
-                            self.hidden = Some(StreamHiddenState::SingleOpenCall(next_phase));
-                            return None;
-                        }
-                        CallStep::Updated(next_phase) => {
-                            self.hidden = Some(StreamHiddenState::SingleOpenCall(next_phase));
-                        }
-                        CallStep::CallClosed | CallStep::SectionClosed => {
-                            self.hidden = None;
-                            return Some(std::mem::take(&mut self.pending));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn step_k2_call_phase(
-        &mut self,
-        phase: K2CallStreamPhase,
-        in_section: bool,
-        finish: bool,
-    ) -> CallStep<K2CallStreamPhase> {
-        match phase {
-            K2CallStreamPhase::Header => {
-                let next_arg = self.pending.find(ARG_BEGIN);
-                let next_sec = in_section.then(|| self.pending.find(SECTION_END)).flatten();
-                match (next_arg, next_sec) {
-                    (Some(a), Some(s)) if s < a => {
-                        self.pending.drain(..s + SECTION_END.len());
-                        CallStep::SectionClosed
-                    }
-                    (Some(a), _) => {
-                        self.pending.drain(..a + ARG_BEGIN.len());
-                        CallStep::Updated(K2CallStreamPhase::Args(JsonArgState::AwaitingStart))
-                    }
-                    (None, Some(s)) => {
-                        self.pending.drain(..s + SECTION_END.len());
-                        CallStep::SectionClosed
-                    }
-                    (None, None) => {
-                        if finish {
-                            self.pending.clear();
-                            return CallStep::NeedMore;
-                        }
-                        let patterns: &[&str] = if in_section {
-                            &[ARG_BEGIN, SECTION_END]
-                        } else {
-                            &[ARG_BEGIN]
-                        };
-                        let keep = max_partial_suffix_len(&self.pending, patterns);
-                        let drop_len = self.pending.len().saturating_sub(keep);
-                        if drop_len > 0 {
-                            self.pending.drain(..drop_len);
-                        }
-                        CallStep::NeedMore
-                    }
-                }
-            }
-            K2CallStreamPhase::Args(mut json) => {
-                if let Some(consumed) = json.advance(&self.pending) {
-                    self.pending.drain(..consumed);
-                    CallStep::Updated(K2CallStreamPhase::AfterArgs)
-                } else {
-                    self.pending.clear();
-                    CallStep::Pause(K2CallStreamPhase::Args(json))
-                }
-            }
-            K2CallStreamPhase::AfterArgs => {
-                let next_end = self.pending.find(CALL_END);
-                let next_sec = in_section.then(|| self.pending.find(SECTION_END)).flatten();
-                match (next_end, next_sec) {
-                    (Some(e), Some(s)) if s < e => {
-                        self.pending.drain(..s + SECTION_END.len());
-                        CallStep::SectionClosed
-                    }
-                    (Some(e), _) => {
-                        self.pending.drain(..e + CALL_END.len());
-                        CallStep::CallClosed
-                    }
-                    (None, Some(s)) => {
-                        self.pending.drain(..s + SECTION_END.len());
-                        CallStep::SectionClosed
-                    }
-                    (None, None) => {
-                        if finish {
-                            self.pending.clear();
-                            return CallStep::NeedMore;
-                        }
-                        let patterns: &[&str] = if in_section {
-                            &[CALL_END, SECTION_END]
-                        } else {
-                            &[CALL_END]
-                        };
-                        let keep = max_partial_suffix_len(&self.pending, patterns);
-                        let drop_len = self.pending.len().saturating_sub(keep);
-                        if drop_len > 0 {
-                            self.pending.drain(..drop_len);
-                        }
-                        CallStep::NeedMore
-                    }
-                }
-            }
-        }
-    }
-
-    fn step_open_call_phase(
-        &mut self,
-        phase: OpenCallStreamPhase,
-        in_tools: bool,
-        finish: bool,
-    ) -> CallStep<OpenCallStreamPhase> {
-        match phase {
-            OpenCallStreamPhase::Header => {
-                let next_sep = self.pending.find(SEP);
-                let next_nested = find_valid_open_call_stream(&self.pending, finish);
-                let next_tools = in_tools
-                    .then(|| self.pending.find(CLOSE_TOOLS_BARE))
-                    .flatten();
-                if let Some(n) = next_nested
-                    && next_sep.is_none_or(|s| n < s)
-                    && next_tools.is_none_or(|t| n < t)
-                {
-                    self.pending.drain(..n + OPEN_CALL_PREFIX.len());
-                    return CallStep::Updated(OpenCallStreamPhase::Header);
-                }
-                if let Some(t) = next_tools
-                    && next_sep.is_none_or(|s| t < s)
-                {
-                    let after_bare = t + CLOSE_TOOLS_BARE.len();
-                    let tail = &self.pending[after_bare..];
-                    if !finish && tail.len() < SEP.len() && SEP.starts_with(tail) {
-                        self.pending.drain(..t);
-                        return CallStep::NeedMore;
-                    }
-                    let end = if tail.starts_with(SEP) {
-                        after_bare + SEP.len()
-                    } else {
-                        after_bare
-                    };
-                    self.pending.drain(..end);
-                    return CallStep::SectionClosed;
-                }
-                if let Some(s) = next_sep {
-                    self.pending.drain(..s + SEP.len());
-                    return CallStep::Updated(OpenCallStreamPhase::Args(
-                        JsonArgState::AwaitingStart,
-                    ));
-                }
-                if finish {
-                    self.pending.clear();
-                    return CallStep::NeedMore;
-                }
-                let patterns: &[&str] = if in_tools {
-                    &[SEP, OPEN_CALL_PREFIX, CLOSE_TOOLS_BARE]
-                } else {
-                    &[SEP, OPEN_CALL_PREFIX]
-                };
-                let mut keep = max_partial_suffix_len(&self.pending, patterns);
-                if self.pending.ends_with(OPEN_CALL_PREFIX) {
-                    keep = keep.max(OPEN_CALL_PREFIX.len());
-                }
-                let drop_len = self.pending.len().saturating_sub(keep);
-                if drop_len > 0 {
-                    self.pending.drain(..drop_len);
-                }
-                CallStep::NeedMore
-            }
-            OpenCallStreamPhase::Args(mut json) => {
-                if let Some(consumed) = json.advance(&self.pending) {
-                    self.pending.drain(..consumed);
-                    CallStep::Updated(OpenCallStreamPhase::AfterArgs)
-                } else {
-                    self.pending.clear();
-                    CallStep::Pause(OpenCallStreamPhase::Args(json))
-                }
-            }
-            OpenCallStreamPhase::AfterArgs => {
-                let next_close = self.pending.find(CLOSE_CALL_BARE);
-                let next_tools = in_tools
-                    .then(|| self.pending.find(CLOSE_TOOLS_BARE))
-                    .flatten();
-                match (next_close, next_tools) {
-                    (Some(c), Some(t)) if t < c => {
-                        let after_bare = t + CLOSE_TOOLS_BARE.len();
-                        let tail = &self.pending[after_bare..];
-                        if !finish && tail.len() < SEP.len() && SEP.starts_with(tail) {
-                            self.pending.drain(..t);
-                            return CallStep::NeedMore;
-                        }
-                        let end = if tail.starts_with(SEP) {
-                            after_bare + SEP.len()
-                        } else {
-                            after_bare
-                        };
-                        self.pending.drain(..end);
-                        CallStep::SectionClosed
-                    }
-                    (Some(c), _) => {
-                        let after_bare = c + CLOSE_CALL_BARE.len();
-                        let tail = &self.pending[after_bare..];
-                        if !finish && tail.len() < SEP.len() && SEP.starts_with(tail) {
-                            self.pending.drain(..c);
-                            return CallStep::NeedMore;
-                        }
-                        let end = if tail.starts_with(SEP) {
-                            after_bare + SEP.len()
-                        } else {
-                            after_bare
-                        };
-                        self.pending.drain(..end);
-                        CallStep::CallClosed
-                    }
-                    (None, Some(t)) => {
-                        let after_bare = t + CLOSE_TOOLS_BARE.len();
-                        let tail = &self.pending[after_bare..];
-                        if !finish && tail.len() < SEP.len() && SEP.starts_with(tail) {
-                            self.pending.drain(..t);
-                            return CallStep::NeedMore;
-                        }
-                        let end = if tail.starts_with(SEP) {
-                            after_bare + SEP.len()
-                        } else {
-                            after_bare
-                        };
-                        self.pending.drain(..end);
-                        CallStep::SectionClosed
-                    }
-                    (None, None) => {
-                        if finish {
-                            self.pending.clear();
-                            return CallStep::NeedMore;
-                        }
-                        let patterns: &[&str] = if in_tools {
-                            &[CLOSE_CALL_BARE, CLOSE_TOOLS_BARE]
-                        } else {
-                            &[CLOSE_CALL_BARE]
-                        };
-                        let keep = max_partial_suffix_len(&self.pending, patterns);
-                        let drop_len = self.pending.len().saturating_sub(keep);
-                        if drop_len > 0 {
-                            self.pending.drain(..drop_len);
-                        }
-                        CallStep::NeedMore
-                    }
-                }
-            }
-        }
-    }
-
-    pub(super) fn flush_before_literal(&mut self) -> String {
-        if self.hidden.is_some() {
-            return String::new();
-        }
-        std::mem::take(&mut self.pending)
-    }
-}
-
-enum CallStep<P> {
-    NeedMore,
-    Pause(P),
-    Updated(P),
-    CallClosed,
-    SectionClosed,
-}
-
-fn find_valid_open_call_stream(text: &str, finish: bool) -> Option<usize> {
-    let mut from = 0;
-    while let Some(rel) = text[from..].find(OPEN_CALL_PREFIX) {
-        let pos = from + rel;
-        let after = pos + OPEN_CALL_PREFIX.len();
-        let rest = &text[after..];
-        if rest.is_empty() && !finish {
-            return None;
-        }
-        if is_valid_open_call_after(rest) {
-            return Some(pos);
-        }
-        from = after;
-    }
-    None
-}
-
-fn find_stream_opener(
-    text: &str,
-    finish: bool,
-) -> Option<(usize, &'static str, StreamHiddenState)> {
-    let mut best: Option<(usize, &'static str, StreamHiddenState)> = None;
-    for (opener, state) in [
-        (
-            SECTION_BEGIN,
-            StreamHiddenState::K2Section { in_call: None },
-        ),
-        (
-            CALL_BEGIN,
-            StreamHiddenState::SingleK2Call(K2CallStreamPhase::Header),
-        ),
-        (OPEN_TOOLS, StreamHiddenState::OpenTools { in_call: None }),
-        (
-            OPEN_CALL_PREFIX,
-            StreamHiddenState::SingleOpenCall(OpenCallStreamPhase::Header),
-        ),
-    ] {
-        let mut from = 0;
-        while let Some(rel) = text[from..].find(opener) {
-            let pos = from + rel;
-            if opener == OPEN_CALL_PREFIX {
-                let after = pos + opener.len();
-                let rest = &text[after..];
-                if rest.is_empty() && !finish {
-                    break;
-                }
-                if !is_valid_open_call_after(rest) {
-                    from = after;
+            if self.hidden.is_some() {
+                if let Some((span_end, after_hidden)) = self.consume_hidden("", finish) {
+                    self.outer_pending = after_hidden;
+                    self.outer_pending_offset = span_end;
                     continue;
                 }
+                return;
             }
-            if best.is_none_or(|(best_pos, _, _)| pos < best_pos) {
-                best = Some((pos, opener, state));
+
+            match find_next_token(&self.outer_pending, 0, OUTER_OPENERS, finish) {
+                TokenMatch::Found { pos, token, len } => {
+                    if pos > 0 {
+                        let prefix = self.outer_pending[..pos].to_owned();
+                        self.emit_visible(&prefix, false, visible_out);
+                    }
+                    let envelope_start = self.outer_pending_offset + pos;
+                    let after_opener_offset = envelope_start + len;
+                    let tail = self.outer_pending.split_off(pos + len);
+                    self.outer_pending.clear();
+                    self.enter_hidden(envelope_start, after_opener_offset, token, tail);
+                    continue;
+                }
+                TokenMatch::WaitAt(pos) => {
+                    if pos > 0 {
+                        let prefix = self.outer_pending[..pos].to_owned();
+                        self.emit_visible(&prefix, false, visible_out);
+                        self.outer_pending.drain(..pos);
+                        self.outer_pending_offset += pos;
+                    }
+                    return;
+                }
+                TokenMatch::None => {
+                    if finish {
+                        let flushed = std::mem::take(&mut self.outer_pending);
+                        self.emit_visible(&flushed, false, visible_out);
+                        return;
+                    }
+                    let keep = max_partial_suffix_len(&self.outer_pending, OUTER_OPENERS);
+                    let flush_len = self.outer_pending.len().saturating_sub(keep);
+                    if flush_len > 0 {
+                        let prefix = self.outer_pending[..flush_len].to_owned();
+                        self.emit_visible(&prefix, false, visible_out);
+                        self.outer_pending.drain(..flush_len);
+                        self.outer_pending_offset += flush_len;
+                    }
+                    return;
+                }
             }
-            break;
         }
     }
-    best
+
+    fn enter_hidden(
+        &mut self,
+        envelope_start: usize,
+        after_opener_offset: usize,
+        token: KimiToken,
+        initial_tail: String,
+    ) {
+        let kind = match token {
+            KimiToken::SectionBegin => HiddenKind::K2Section {
+                gap: SectionGapState::new(after_opener_offset),
+                valid_calls: 0,
+                unparseable: false,
+                in_call: None,
+            },
+            KimiToken::CallBegin => HiddenKind::SingleK2Call {
+                call: ActiveCall::new(envelope_start),
+                unparseable: false,
+            },
+            KimiToken::OpenTools => HiddenKind::OpenTools {
+                gap: SectionGapState::new(after_opener_offset),
+                valid_calls: 0,
+                unparseable: false,
+                in_call: None,
+            },
+            KimiToken::OpenCallPrefix => HiddenKind::SingleOpenCall {
+                call: ActiveCall::new(envelope_start),
+                unparseable: false,
+            },
+            _ => unreachable!("enter_hidden only called for outer openers"),
+        };
+        self.hidden = Some(HiddenEnvelope {
+            envelope_start,
+            cursor_offset: after_opener_offset,
+            call_pending: initial_tail,
+            kind,
+        });
+    }
+
+    fn record_closed_envelope(
+        &mut self,
+        envelope_start: usize,
+        span_end: usize,
+        unparseable: bool,
+    ) {
+        if self.collect_calls {
+            self.decoded.strip_ranges.push(envelope_start..span_end);
+            if unparseable {
+                self.decoded.has_unparseable_leak = true;
+            }
+        }
+    }
+
+    fn maybe_record_k2_call(&mut self, span: Range<usize>, header: &str, args: &str) -> bool {
+        if !self.collect_calls {
+            return true;
+        }
+        if let (Some(name), Some(parsed_args)) = (
+            normalize_kimi_tool_name(header),
+            parse_json_object_args(args),
+        ) {
+            self.decoded.calls.push(ParsedDegradedCall {
+                span,
+                call: make_tool_call(name, parsed_args),
+                explicit_dsml: true,
+                format: DegradedCallFormat::KimiNative,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    fn maybe_record_open_call(&mut self, span: Range<usize>, header: &str, args: &str) -> bool {
+        if !self.collect_calls {
+            return true;
+        }
+        if let (Some(name), Some(parsed_args)) = (
+            parse_kimi_call_attributes(header),
+            parse_json_object_args(args),
+        ) {
+            self.decoded.calls.push(ParsedDegradedCall {
+                span,
+                call: make_tool_call(name, parsed_args),
+                explicit_dsml: true,
+                format: DegradedCallFormat::KimiNative,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Consume raw bytes while inside a hidden Kimi envelope.
+    /// Returns `Some((span_end, remainder))` when the envelope closes.
+    fn consume_hidden(&mut self, raw_chunk: &str, finish: bool) -> Option<(usize, String)> {
+        let mut env = self.hidden.take()?;
+        if !raw_chunk.is_empty() {
+            env.call_pending.push_str(raw_chunk);
+        }
+
+        loop {
+            match &mut env.kind {
+                HiddenKind::K2Section {
+                    gap,
+                    valid_calls,
+                    unparseable,
+                    in_call,
+                } => {
+                    if let Some(call) = in_call.as_mut() {
+                        match step_k2_call(
+                            call,
+                            &mut env.call_pending,
+                            &mut env.cursor_offset,
+                            true,
+                            self.collect_calls,
+                            finish,
+                        ) {
+                            CallOutcome::NeedMore => {
+                                if finish {
+                                    *unparseable = true;
+                                    let end = env.cursor_offset + env.call_pending.len();
+                                    env.call_pending.clear();
+                                    self.record_closed_envelope(env.envelope_start, end, true);
+                                    return None;
+                                }
+                                self.hidden = Some(env);
+                                return None;
+                            }
+                            CallOutcome::ClosedClean {
+                                call_span,
+                                header,
+                                args,
+                                end_offset,
+                            } => {
+                                if self.maybe_record_k2_call(call_span, &header, &args) {
+                                    *valid_calls += 1;
+                                } else {
+                                    *unparseable = true;
+                                }
+                                *in_call = None;
+                                *gap = SectionGapState::new(end_offset);
+                                continue;
+                            }
+                            CallOutcome::ClosedMalformed { end_offset } => {
+                                *unparseable = true;
+                                *in_call = None;
+                                *gap = SectionGapState::new(end_offset);
+                                continue;
+                            }
+                            CallOutcome::RestartInSection { next_call_start } => {
+                                *unparseable = true;
+                                *in_call = Some(ActiveCall::new(next_call_start));
+                                continue;
+                            }
+                            CallOutcome::SectionClosed { end_offset } => {
+                                *unparseable = true;
+                                let rem = std::mem::take(&mut env.call_pending);
+                                self.record_closed_envelope(env.envelope_start, end_offset, true);
+                                return Some((end_offset, rem));
+                            }
+                            CallOutcome::BoundaryToOuter {
+                                boundary_offset,
+                                remainder,
+                            } => {
+                                *unparseable = true;
+                                self.record_closed_envelope(
+                                    env.envelope_start,
+                                    boundary_offset,
+                                    true,
+                                );
+                                return Some((boundary_offset, remainder));
+                            }
+                        }
+                    } else {
+                        let raw_for_gap = std::mem::take(&mut env.call_pending);
+                        match step_section_gap(
+                            gap,
+                            &raw_for_gap,
+                            K2_GAP_TOKENS,
+                            KimiToken::CallBegin,
+                            KimiToken::SectionEnd,
+                            finish,
+                        ) {
+                            GapOutcome::NeedMore => {
+                                if finish {
+                                    let end = gap.emitted_offset;
+                                    self.record_closed_envelope(env.envelope_start, end, true);
+                                    return None;
+                                }
+                                self.hidden = Some(env);
+                                return None;
+                            }
+                            GapOutcome::StartCall {
+                                call_start,
+                                after_opener_offset,
+                                remainder,
+                            } => {
+                                *in_call = Some(ActiveCall::new(call_start));
+                                env.cursor_offset = after_opener_offset;
+                                env.call_pending = remainder;
+                                continue;
+                            }
+                            GapOutcome::CloseSection {
+                                end_offset,
+                                remainder,
+                            } => {
+                                let has_leak = *valid_calls == 0 || *unparseable;
+                                self.record_closed_envelope(
+                                    env.envelope_start,
+                                    end_offset,
+                                    has_leak,
+                                );
+                                return Some((end_offset, remainder));
+                            }
+                            GapOutcome::OuterOpener {
+                                boundary_offset,
+                                remainder,
+                            } => {
+                                self.record_closed_envelope(
+                                    env.envelope_start,
+                                    boundary_offset,
+                                    true,
+                                );
+                                return Some((boundary_offset, remainder));
+                            }
+                        }
+                    }
+                }
+                HiddenKind::SingleK2Call { call, unparseable } => {
+                    match step_k2_call(
+                        call,
+                        &mut env.call_pending,
+                        &mut env.cursor_offset,
+                        false,
+                        self.collect_calls,
+                        finish,
+                    ) {
+                        CallOutcome::NeedMore => {
+                            if finish {
+                                let end = env.cursor_offset + env.call_pending.len();
+                                env.call_pending.clear();
+                                self.record_closed_envelope(env.envelope_start, end, true);
+                                return None;
+                            }
+                            self.hidden = Some(env);
+                            return None;
+                        }
+                        CallOutcome::ClosedClean {
+                            call_span,
+                            header,
+                            args,
+                            end_offset,
+                        } => {
+                            let ok = self.maybe_record_k2_call(call_span, &header, &args);
+                            let rem = std::mem::take(&mut env.call_pending);
+                            self.record_closed_envelope(
+                                env.envelope_start,
+                                end_offset,
+                                !ok || *unparseable,
+                            );
+                            return Some((end_offset, rem));
+                        }
+                        CallOutcome::ClosedMalformed { end_offset }
+                        | CallOutcome::SectionClosed { end_offset } => {
+                            let rem = std::mem::take(&mut env.call_pending);
+                            self.record_closed_envelope(env.envelope_start, end_offset, true);
+                            return Some((end_offset, rem));
+                        }
+                        CallOutcome::BoundaryToOuter {
+                            boundary_offset,
+                            remainder,
+                        } => {
+                            self.record_closed_envelope(env.envelope_start, boundary_offset, true);
+                            return Some((boundary_offset, remainder));
+                        }
+                        CallOutcome::RestartInSection { .. } => {
+                            unreachable!("single K2 call does not restart in section")
+                        }
+                    }
+                }
+                HiddenKind::OpenTools {
+                    gap,
+                    valid_calls,
+                    unparseable,
+                    in_call,
+                } => {
+                    if let Some(call) = in_call.as_mut() {
+                        match step_open_call(
+                            call,
+                            &mut env.call_pending,
+                            &mut env.cursor_offset,
+                            true,
+                            self.collect_calls,
+                            finish,
+                        ) {
+                            CallOutcome::NeedMore => {
+                                if finish {
+                                    *unparseable = true;
+                                    let end = env.cursor_offset + env.call_pending.len();
+                                    env.call_pending.clear();
+                                    self.record_closed_envelope(env.envelope_start, end, true);
+                                    return None;
+                                }
+                                self.hidden = Some(env);
+                                return None;
+                            }
+                            CallOutcome::ClosedClean {
+                                call_span,
+                                header,
+                                args,
+                                end_offset,
+                            } => {
+                                if self.maybe_record_open_call(call_span, &header, &args) {
+                                    *valid_calls += 1;
+                                } else {
+                                    *unparseable = true;
+                                }
+                                *in_call = None;
+                                *gap = SectionGapState::new(end_offset);
+                                continue;
+                            }
+                            CallOutcome::ClosedMalformed { end_offset } => {
+                                *unparseable = true;
+                                *in_call = None;
+                                *gap = SectionGapState::new(end_offset);
+                                continue;
+                            }
+                            CallOutcome::RestartInSection { next_call_start } => {
+                                *unparseable = true;
+                                *in_call = Some(ActiveCall::new(next_call_start));
+                                continue;
+                            }
+                            CallOutcome::SectionClosed { end_offset } => {
+                                *unparseable = true;
+                                let rem = std::mem::take(&mut env.call_pending);
+                                self.record_closed_envelope(env.envelope_start, end_offset, true);
+                                return Some((end_offset, rem));
+                            }
+                            CallOutcome::BoundaryToOuter {
+                                boundary_offset,
+                                remainder,
+                            } => {
+                                *unparseable = true;
+                                self.record_closed_envelope(
+                                    env.envelope_start,
+                                    boundary_offset,
+                                    true,
+                                );
+                                return Some((boundary_offset, remainder));
+                            }
+                        }
+                    } else {
+                        let raw_for_gap = std::mem::take(&mut env.call_pending);
+                        match step_section_gap(
+                            gap,
+                            &raw_for_gap,
+                            OPEN_TOOLS_GAP_TOKENS,
+                            KimiToken::OpenCallPrefix,
+                            KimiToken::CloseToolsBare,
+                            finish,
+                        ) {
+                            GapOutcome::NeedMore => {
+                                if finish {
+                                    let end = gap.emitted_offset;
+                                    self.record_closed_envelope(env.envelope_start, end, true);
+                                    return None;
+                                }
+                                self.hidden = Some(env);
+                                return None;
+                            }
+                            GapOutcome::StartCall {
+                                call_start,
+                                after_opener_offset,
+                                remainder,
+                            } => {
+                                *in_call = Some(ActiveCall::new(call_start));
+                                env.cursor_offset = after_opener_offset;
+                                env.call_pending = remainder;
+                                continue;
+                            }
+                            GapOutcome::CloseSection {
+                                end_offset,
+                                remainder,
+                            } => {
+                                let has_leak = *valid_calls == 0 || *unparseable;
+                                self.record_closed_envelope(
+                                    env.envelope_start,
+                                    end_offset,
+                                    has_leak,
+                                );
+                                return Some((end_offset, remainder));
+                            }
+                            GapOutcome::OuterOpener {
+                                boundary_offset,
+                                remainder,
+                            } => {
+                                self.record_closed_envelope(
+                                    env.envelope_start,
+                                    boundary_offset,
+                                    true,
+                                );
+                                return Some((boundary_offset, remainder));
+                            }
+                        }
+                    }
+                }
+                HiddenKind::SingleOpenCall { call, unparseable } => {
+                    match step_open_call(
+                        call,
+                        &mut env.call_pending,
+                        &mut env.cursor_offset,
+                        false,
+                        self.collect_calls,
+                        finish,
+                    ) {
+                        CallOutcome::NeedMore => {
+                            if finish {
+                                let end = env.cursor_offset + env.call_pending.len();
+                                env.call_pending.clear();
+                                self.record_closed_envelope(env.envelope_start, end, true);
+                                return None;
+                            }
+                            self.hidden = Some(env);
+                            return None;
+                        }
+                        CallOutcome::ClosedClean {
+                            call_span,
+                            header,
+                            args,
+                            end_offset,
+                        } => {
+                            let ok = self.maybe_record_open_call(call_span, &header, &args);
+                            let rem = std::mem::take(&mut env.call_pending);
+                            self.record_closed_envelope(
+                                env.envelope_start,
+                                end_offset,
+                                !ok || *unparseable,
+                            );
+                            return Some((end_offset, rem));
+                        }
+                        CallOutcome::ClosedMalformed { end_offset }
+                        | CallOutcome::SectionClosed { end_offset } => {
+                            let rem = std::mem::take(&mut env.call_pending);
+                            self.record_closed_envelope(env.envelope_start, end_offset, true);
+                            return Some((end_offset, rem));
+                        }
+                        CallOutcome::BoundaryToOuter {
+                            boundary_offset,
+                            remainder,
+                        } => {
+                            self.record_closed_envelope(env.envelope_start, boundary_offset, true);
+                            return Some((boundary_offset, remainder));
+                        }
+                        CallOutcome::RestartInSection { .. } => {
+                            unreachable!("single Open call does not restart in section")
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
-fn max_partial_opener_suffix_len(text: &str) -> usize {
-    let max_opener = STREAM_OPENERS.iter().map(|s| s.len()).max().unwrap_or(0);
-    let mut best = max_partial_suffix_len(text, &STREAM_OPENERS);
-    if text.ends_with(OPEN_CALL_PREFIX) {
-        best = best.max(OPEN_CALL_PREFIX.len());
-    }
-    best.min(max_opener)
+enum GapOutcome {
+    NeedMore,
+    StartCall {
+        call_start: usize,
+        after_opener_offset: usize,
+        remainder: String,
+    },
+    CloseSection {
+        end_offset: usize,
+        remainder: String,
+    },
+    OuterOpener {
+        boundary_offset: usize,
+        remainder: String,
+    },
 }
 
-fn max_partial_suffix_len(text: &str, patterns: &[&str]) -> usize {
-    let max_len = patterns
-        .iter()
-        .map(|p| p.len().saturating_sub(1))
-        .max()
-        .unwrap_or(0)
-        .min(text.len());
-    let start_floor = text.len().saturating_sub(max_len);
-    for (idx, _) in text.char_indices() {
-        if idx < start_floor {
-            continue;
+/// Literal-aware incremental scanner for bytes inside a K2 or Moonshot section
+/// gap (`in_call == None`). Uses `gap.lexer` (`dsml::Lexer`) so fenced/inline
+/// examples containing closing markers or call openers are ignored in both
+/// streaming and complete decoding.
+fn step_section_gap(
+    gap: &mut SectionGapState,
+    raw: &str,
+    allowed: &[KimiToken],
+    call_opener: KimiToken,
+    section_closer: KimiToken,
+    finish: bool,
+) -> GapOutcome {
+    let mut remaining = raw;
+    loop {
+        // If `gap.pending` is waiting on a bare `<|close|>tools` and the next
+        // raw byte cannot begin `<|sep|>`, finalize the bare close immediately
+        // before feeding trailing Markdown/HTML (e.g. `` `code` ``) into `gap.lexer`.
+        if section_closer == KimiToken::CloseToolsBare
+            && !remaining.is_empty()
+            && gap.lexer.buffered_tail().is_empty()
+            && gap.pending.ends_with(CLOSE_TOOLS_BARE)
+            && !remaining.starts_with('<')
+        {
+            if let TokenMatch::Found { pos, token, len } =
+                find_next_token(&gap.pending, 0, allowed, true)
+                && token == section_closer
+            {
+                let end_offset = gap.pending_offset + pos + len;
+                let mut rem = gap.pending.split_off(pos + len);
+                rem.push_str(remaining);
+                gap.pending.clear();
+                return GapOutcome::CloseSection {
+                    end_offset,
+                    remainder: rem,
+                };
+            }
         }
-        let tail = &text[idx..];
-        if patterns.iter().any(|pattern| pattern.starts_with(tail)) {
-            return tail.len();
+
+        let (head, tail, chunk_finish) = if !remaining.is_empty()
+            && let Some(split) = earliest_split_for_lexer(
+                &gap.pending,
+                gap.lexer.buffered_tail(),
+                remaining,
+                allowed,
+            ) {
+            let (h, t) = remaining.split_at(split);
+            (h, t, false)
+        } else {
+            (remaining, "", finish)
+        };
+
+        let pieces = gap.lexer.push_pieces(head, chunk_finish);
+        let mut iter = pieces.into_iter();
+        while let Some(piece) = iter.next() {
+            let piece_start = gap.emitted_offset;
+            gap.emitted_offset += piece.text.len();
+
+            if piece.literal {
+                gap.pending.clear();
+                continue;
+            }
+
+            if gap.pending.is_empty() {
+                gap.pending_offset = piece_start;
+            }
+            gap.pending.push_str(&piece.text);
+
+            match find_next_token(&gap.pending, 0, allowed, false) {
+                TokenMatch::Found { pos, token, len } => {
+                    let tok_abs_start = gap.pending_offset + pos;
+                    let tok_abs_end = tok_abs_start + len;
+                    let mut rem = if token == call_opener || token == section_closer {
+                        gap.pending.split_off(pos + len)
+                    } else {
+                        gap.pending.split_off(pos)
+                    };
+                    gap.pending.clear();
+                    for leftover in iter {
+                        rem.push_str(&leftover.text);
+                    }
+                    rem.push_str(tail);
+
+                    if token == call_opener {
+                        return GapOutcome::StartCall {
+                            call_start: tok_abs_start,
+                            after_opener_offset: tok_abs_end,
+                            remainder: rem,
+                        };
+                    }
+                    if token == section_closer {
+                        return GapOutcome::CloseSection {
+                            end_offset: tok_abs_end,
+                            remainder: rem,
+                        };
+                    }
+                    return GapOutcome::OuterOpener {
+                        boundary_offset: tok_abs_start,
+                        remainder: rem,
+                    };
+                }
+                TokenMatch::WaitAt(pos) => {
+                    if pos > 0 {
+                        gap.pending.drain(..pos);
+                        gap.pending_offset += pos;
+                    }
+                }
+                TokenMatch::None => {
+                    let keep = max_partial_suffix_len(&gap.pending, allowed);
+                    let drop_len = gap.pending.len().saturating_sub(keep);
+                    if drop_len > 0 {
+                        gap.pending.drain(..drop_len);
+                        gap.pending_offset += drop_len;
+                    }
+                }
+            }
+        }
+
+        if tail.is_empty() {
+            if chunk_finish {
+                if let TokenMatch::Found { pos, token, len } =
+                    find_next_token(&gap.pending, 0, allowed, true)
+                {
+                    let tok_abs_start = gap.pending_offset + pos;
+                    let tok_abs_end = tok_abs_start + len;
+                    if token == call_opener {
+                        let rem = gap.pending.split_off(pos + len);
+                        gap.pending.clear();
+                        return GapOutcome::StartCall {
+                            call_start: tok_abs_start,
+                            after_opener_offset: tok_abs_end,
+                            remainder: rem,
+                        };
+                    }
+                    if token == section_closer {
+                        let rem = gap.pending.split_off(pos + len);
+                        gap.pending.clear();
+                        return GapOutcome::CloseSection {
+                            end_offset: tok_abs_end,
+                            remainder: rem,
+                        };
+                    }
+                    let rem = gap.pending.split_off(pos);
+                    gap.pending.clear();
+                    return GapOutcome::OuterOpener {
+                        boundary_offset: tok_abs_start,
+                        remainder: rem,
+                    };
+                }
+                gap.pending.clear();
+            }
+            return GapOutcome::NeedMore;
+        }
+        remaining = tail;
+    }
+}
+
+fn step_k2_call(
+    call: &mut ActiveCall,
+    pending: &mut String,
+    cursor_offset: &mut usize,
+    in_section: bool,
+    collect_calls: bool,
+    finish: bool,
+) -> CallOutcome {
+    loop {
+        match call.phase {
+            CallPhase::Header => {
+                let allowed = if in_section {
+                    K2_HEADER_SECTION_TOKENS
+                } else {
+                    K2_HEADER_SINGLE_TOKENS
+                };
+                match find_next_token(pending, 0, allowed, finish) {
+                    TokenMatch::Found { pos, token, len } => match token {
+                        KimiToken::ArgBegin => {
+                            if collect_calls {
+                                call.header_buf.push_str(&pending[..pos]);
+                            }
+                            pending.drain(..pos + len);
+                            *cursor_offset += pos + len;
+                            call.phase = CallPhase::Args(JsonArgState::AwaitingStart);
+                            continue;
+                        }
+                        KimiToken::CallEnd => {
+                            pending.drain(..pos + len);
+                            *cursor_offset += pos + len;
+                            return CallOutcome::ClosedMalformed {
+                                end_offset: *cursor_offset,
+                            };
+                        }
+                        KimiToken::SectionEnd => {
+                            pending.drain(..pos + len);
+                            *cursor_offset += pos + len;
+                            return CallOutcome::SectionClosed {
+                                end_offset: *cursor_offset,
+                            };
+                        }
+                        KimiToken::CallBegin if in_section => {
+                            let next_start = *cursor_offset + pos;
+                            pending.drain(..pos + len);
+                            *cursor_offset += pos + len;
+                            return CallOutcome::RestartInSection {
+                                next_call_start: next_start,
+                            };
+                        }
+                        _ => {
+                            let boundary_offset = *cursor_offset + pos;
+                            let remainder = pending.split_off(pos);
+                            pending.clear();
+                            return CallOutcome::BoundaryToOuter {
+                                boundary_offset,
+                                remainder,
+                            };
+                        }
+                    },
+                    TokenMatch::WaitAt(pos) => {
+                        if pos > 0 {
+                            if collect_calls {
+                                call.header_buf.push_str(&pending[..pos]);
+                            }
+                            pending.drain(..pos);
+                            *cursor_offset += pos;
+                        }
+                        return CallOutcome::NeedMore;
+                    }
+                    TokenMatch::None => {
+                        if finish {
+                            return CallOutcome::NeedMore;
+                        }
+                        let keep = max_partial_suffix_len(pending, allowed);
+                        let drop_len = pending.len().saturating_sub(keep);
+                        if drop_len > 0 {
+                            if collect_calls {
+                                call.header_buf.push_str(&pending[..drop_len]);
+                            }
+                            pending.drain(..drop_len);
+                            *cursor_offset += drop_len;
+                        }
+                        return CallOutcome::NeedMore;
+                    }
+                }
+            }
+            CallPhase::Args(mut json) => {
+                if let Some(consumed) = json.advance(pending) {
+                    if collect_calls {
+                        call.args_buf.push_str(&pending[..consumed]);
+                    }
+                    pending.drain(..consumed);
+                    *cursor_offset += consumed;
+                    call.phase = CallPhase::AfterArgs;
+                    continue;
+                }
+                if collect_calls {
+                    call.args_buf.push_str(pending);
+                }
+                *cursor_offset += pending.len();
+                pending.clear();
+                call.phase = CallPhase::Args(json);
+                return CallOutcome::NeedMore;
+            }
+            CallPhase::AfterArgs => {
+                let allowed = if in_section {
+                    K2_AFTER_ARGS_SECTION_TOKENS
+                } else {
+                    K2_AFTER_ARGS_SINGLE_TOKENS
+                };
+                match find_next_token(pending, 0, allowed, finish) {
+                    TokenMatch::Found { pos, token, len } => match token {
+                        KimiToken::CallEnd => {
+                            if collect_calls {
+                                call.args_buf.push_str(&pending[..pos]);
+                            }
+                            pending.drain(..pos + len);
+                            *cursor_offset += pos + len;
+                            let end_offset = *cursor_offset;
+                            return CallOutcome::ClosedClean {
+                                call_span: call.call_start..end_offset,
+                                header: std::mem::take(&mut call.header_buf),
+                                args: std::mem::take(&mut call.args_buf),
+                                end_offset,
+                            };
+                        }
+                        KimiToken::SectionEnd => {
+                            pending.drain(..pos + len);
+                            *cursor_offset += pos + len;
+                            return CallOutcome::SectionClosed {
+                                end_offset: *cursor_offset,
+                            };
+                        }
+                        KimiToken::CallBegin if in_section => {
+                            let next_start = *cursor_offset + pos;
+                            pending.drain(..pos + len);
+                            *cursor_offset += pos + len;
+                            return CallOutcome::RestartInSection {
+                                next_call_start: next_start,
+                            };
+                        }
+                        _ => {
+                            let boundary_offset = *cursor_offset + pos;
+                            let remainder = pending.split_off(pos);
+                            pending.clear();
+                            return CallOutcome::BoundaryToOuter {
+                                boundary_offset,
+                                remainder,
+                            };
+                        }
+                    },
+                    TokenMatch::WaitAt(pos) => {
+                        if pos > 0 {
+                            if collect_calls {
+                                call.args_buf.push_str(&pending[..pos]);
+                            }
+                            pending.drain(..pos);
+                            *cursor_offset += pos;
+                        }
+                        return CallOutcome::NeedMore;
+                    }
+                    TokenMatch::None => {
+                        if finish {
+                            return CallOutcome::NeedMore;
+                        }
+                        let keep = max_partial_suffix_len(pending, allowed);
+                        let drop_len = pending.len().saturating_sub(keep);
+                        if drop_len > 0 {
+                            if collect_calls {
+                                call.args_buf.push_str(&pending[..drop_len]);
+                            }
+                            pending.drain(..drop_len);
+                            *cursor_offset += drop_len;
+                        }
+                        return CallOutcome::NeedMore;
+                    }
+                }
+            }
         }
     }
-    0
+}
+
+fn step_open_call(
+    call: &mut ActiveCall,
+    pending: &mut String,
+    cursor_offset: &mut usize,
+    in_tools: bool,
+    collect_calls: bool,
+    finish: bool,
+) -> CallOutcome {
+    loop {
+        match call.phase {
+            CallPhase::Header => {
+                let allowed = if in_tools {
+                    OPEN_HEADER_TOOLS_TOKENS
+                } else {
+                    OPEN_HEADER_SINGLE_TOKENS
+                };
+                match find_next_token(pending, 0, allowed, finish) {
+                    TokenMatch::Found { pos, token, len } => match token {
+                        KimiToken::Sep => {
+                            if collect_calls {
+                                call.header_buf.push_str(&pending[..pos]);
+                            }
+                            pending.drain(..pos + len);
+                            *cursor_offset += pos + len;
+                            call.phase = CallPhase::Args(JsonArgState::AwaitingStart);
+                            continue;
+                        }
+                        KimiToken::CloseCallBare => {
+                            pending.drain(..pos + len);
+                            *cursor_offset += pos + len;
+                            return CallOutcome::ClosedMalformed {
+                                end_offset: *cursor_offset,
+                            };
+                        }
+                        KimiToken::CloseToolsBare => {
+                            pending.drain(..pos + len);
+                            *cursor_offset += pos + len;
+                            return CallOutcome::SectionClosed {
+                                end_offset: *cursor_offset,
+                            };
+                        }
+                        KimiToken::OpenCallPrefix if in_tools => {
+                            let next_start = *cursor_offset + pos;
+                            pending.drain(..pos + len);
+                            *cursor_offset += pos + len;
+                            return CallOutcome::RestartInSection {
+                                next_call_start: next_start,
+                            };
+                        }
+                        _ => {
+                            let boundary_offset = *cursor_offset + pos;
+                            let remainder = pending.split_off(pos);
+                            pending.clear();
+                            return CallOutcome::BoundaryToOuter {
+                                boundary_offset,
+                                remainder,
+                            };
+                        }
+                    },
+                    TokenMatch::WaitAt(pos) => {
+                        if pos > 0 {
+                            if collect_calls {
+                                call.header_buf.push_str(&pending[..pos]);
+                            }
+                            pending.drain(..pos);
+                            *cursor_offset += pos;
+                        }
+                        return CallOutcome::NeedMore;
+                    }
+                    TokenMatch::None => {
+                        if finish {
+                            return CallOutcome::NeedMore;
+                        }
+                        let keep = max_partial_suffix_len(pending, allowed);
+                        let drop_len = pending.len().saturating_sub(keep);
+                        if drop_len > 0 {
+                            if collect_calls {
+                                call.header_buf.push_str(&pending[..drop_len]);
+                            }
+                            pending.drain(..drop_len);
+                            *cursor_offset += drop_len;
+                        }
+                        return CallOutcome::NeedMore;
+                    }
+                }
+            }
+            CallPhase::Args(mut json) => {
+                if let Some(consumed) = json.advance(pending) {
+                    if collect_calls {
+                        call.args_buf.push_str(&pending[..consumed]);
+                    }
+                    pending.drain(..consumed);
+                    *cursor_offset += consumed;
+                    call.phase = CallPhase::AfterArgs;
+                    continue;
+                }
+                if collect_calls {
+                    call.args_buf.push_str(pending);
+                }
+                *cursor_offset += pending.len();
+                pending.clear();
+                call.phase = CallPhase::Args(json);
+                return CallOutcome::NeedMore;
+            }
+            CallPhase::AfterArgs => {
+                let allowed = if in_tools {
+                    OPEN_AFTER_ARGS_TOOLS_TOKENS
+                } else {
+                    OPEN_AFTER_ARGS_SINGLE_TOKENS
+                };
+                match find_next_token(pending, 0, allowed, finish) {
+                    TokenMatch::Found { pos, token, len } => match token {
+                        KimiToken::CloseCallBare => {
+                            if collect_calls {
+                                call.args_buf.push_str(&pending[..pos]);
+                            }
+                            pending.drain(..pos + len);
+                            *cursor_offset += pos + len;
+                            let end_offset = *cursor_offset;
+                            return CallOutcome::ClosedClean {
+                                call_span: call.call_start..end_offset,
+                                header: std::mem::take(&mut call.header_buf),
+                                args: std::mem::take(&mut call.args_buf),
+                                end_offset,
+                            };
+                        }
+                        KimiToken::CloseToolsBare => {
+                            pending.drain(..pos + len);
+                            *cursor_offset += pos + len;
+                            return CallOutcome::SectionClosed {
+                                end_offset: *cursor_offset,
+                            };
+                        }
+                        KimiToken::OpenCallPrefix if in_tools => {
+                            let next_start = *cursor_offset + pos;
+                            pending.drain(..pos + len);
+                            *cursor_offset += pos + len;
+                            return CallOutcome::RestartInSection {
+                                next_call_start: next_start,
+                            };
+                        }
+                        _ => {
+                            let boundary_offset = *cursor_offset + pos;
+                            let remainder = pending.split_off(pos);
+                            pending.clear();
+                            return CallOutcome::BoundaryToOuter {
+                                boundary_offset,
+                                remainder,
+                            };
+                        }
+                    },
+                    TokenMatch::WaitAt(pos) => {
+                        if pos > 0 {
+                            if collect_calls {
+                                call.args_buf.push_str(&pending[..pos]);
+                            }
+                            pending.drain(..pos);
+                            *cursor_offset += pos;
+                        }
+                        return CallOutcome::NeedMore;
+                    }
+                    TokenMatch::None => {
+                        if finish {
+                            return CallOutcome::NeedMore;
+                        }
+                        let keep = max_partial_suffix_len(pending, allowed);
+                        let drop_len = pending.len().saturating_sub(keep);
+                        if drop_len > 0 {
+                            if collect_calls {
+                                call.args_buf.push_str(&pending[..drop_len]);
+                            }
+                            pending.drain(..drop_len);
+                            *cursor_offset += drop_len;
+                        }
+                        return CallOutcome::NeedMore;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Decode all Kimi / Moonshot tool-call envelopes in `text` in a single O(n)
+/// pass using the exact same incremental boundary state machine as streaming.
+pub(super) fn decode(text: &str) -> KimiDecoded {
+    let mut engine = KimiStreamEngine::new_decoder();
+    let _ = engine.push(text, true);
+    engine.decoded
 }

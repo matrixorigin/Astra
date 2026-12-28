@@ -8488,15 +8488,14 @@ async fn collect_llm_stream_with_usage_observer(
     }
 
     // Degraded tool-call fallback is governed by the same exact wire surface
-    // as native tool-call deltas. In particular, a text-only request carries
-    // `Some(empty)`: it must never manufacture an executable call after the
-    // stream has already passed native authorization.
-    let parsed_degraded =
-        astra_turn_core::xml_tool_call_fallback::parse_degraded_tool_calls(&full_text);
+    // as native tool-call deltas. Analyze `full_text` once and reuse the
+    // result across call recovery, stripping, and markup validation.
+    let degraded = astra_turn_core::xml_tool_call_fallback::analyze_degraded_tool_calls(&full_text);
     let text_only_degraded_response =
-        authorized_tool_names.is_some_and(HashSet::is_empty) && parsed_degraded.is_some();
-    if let Some(parsed) = parsed_degraded {
-        let admitted = parsed
+        authorized_tool_names.is_some_and(HashSet::is_empty) && !degraded.calls.is_empty();
+    if !degraded.calls.is_empty() {
+        let admitted = degraded
+            .calls
             .into_iter()
             .filter(|call| {
                 let Some(name) = tool_call_name(call).and_then(canonical_valid_tool_name) else {
@@ -8514,11 +8513,10 @@ async fn collect_llm_stream_with_usage_observer(
             tool_calls = admitted;
         }
     }
-    let had_kimi_degraded_markup = !text_only_degraded_response
-        && tool_calls.is_empty()
-        && astra_turn_core::xml_tool_call_fallback::has_kimi_degraded_tool_markup(&full_text);
+    let had_kimi_degraded_markup =
+        !text_only_degraded_response && tool_calls.is_empty() && degraded.has_kimi_markup;
     if !text_only_degraded_response {
-        full_text = astra_turn_core::xml_tool_call_fallback::strip_degraded_tool_calls(&full_text);
+        full_text = degraded.stripped_text;
     }
     reasoning = astra_turn_core::xml_tool_call_fallback::filter_dsml_tool_call_markup_for_display(
         &reasoning,
@@ -10224,15 +10222,16 @@ async fn call_llm_nonstream_attempts(
                 .as_ref()
                 .expect("native judgment contract"),
         )
+        .map(|result| (result, false))
     } else {
-        parse_nonstream_response_for_provider(
+        parse_nonstream_response_for_provider_with_kimi_markup(
             value.as_ref().expect("non-TypeSafe response was decoded"),
             provider,
             model_name,
         )
     };
-    let mut result = match parsed {
-        Ok(result) => result,
+    let (mut result, had_kimi_degraded_markup) = match parsed {
+        Ok(parsed) => parsed,
         Err(error) => {
             finish_observed_provider_error(attempt_observer, observed_attempt, &error)
                 .await
@@ -10256,32 +10255,18 @@ async fn call_llm_nonstream_attempts(
                 .is_some_and(|name| authorized_tool_names.contains(name))
         });
         if !authorized_tool_names.is_empty()
-            && matches!(
-                llm_provider_protocol(provider),
-                LlmProviderProtocol::OpenAiCompatible | LlmProviderProtocol::TypeSafeSystemOne
-            )
+            && had_kimi_degraded_markup
             && result.tool_calls.is_empty()
             && result.full_text.trim().is_empty()
         {
-            let raw_content = value
-                .as_ref()
-                .and_then(|v| v.get("choices"))
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(|c| c.get("message"))
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if astra_turn_core::xml_tool_call_fallback::has_kimi_degraded_tool_markup(raw_content) {
-                let error = astra_core::ClassifiedError::new(
-                    astra_core::ErrorKind::ProviderFailure,
-                    "Provider emitted native tool-call markup without usable text or admitted tool calls",
-                );
-                finish_observed_provider_error(attempt_observer, observed_attempt, &error)
-                    .await
-                    .map_err(with_response_evidence)?;
-                return Err(with_response_evidence(error));
-            }
+            let error = astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::ProviderFailure,
+                "Provider emitted native tool-call markup without usable text or admitted tool calls",
+            );
+            finish_observed_provider_error(attempt_observer, observed_attempt, &error)
+                .await
+                .map_err(with_response_evidence)?;
+            return Err(with_response_evidence(error));
         }
     }
     reconcile_missing_output_cap_finish_reason(&mut result, wire_output_limit);
@@ -10397,7 +10382,15 @@ fn parse_bedrock_nonstream_response(v: &Value, model_name: &str) -> LlmCallResul
     }
 }
 
+#[cfg(test)]
 fn parse_openai_compatible_nonstream_response(v: &Value, model_name: &str) -> LlmCallResult {
+    parse_openai_compatible_nonstream_response_with_kimi_markup(v, model_name).0
+}
+
+fn parse_openai_compatible_nonstream_response_with_kimi_markup(
+    v: &Value,
+    model_name: &str,
+) -> (LlmCallResult, bool) {
     let mut full_text = String::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
@@ -10437,20 +10430,19 @@ fn parse_openai_compatible_nonstream_response(v: &Value, model_name: &str) -> Ll
         .and_then(Value::as_str)
         .map(String::from);
 
-    // Degraded tool-call fallback: same recovery for non-stream responses.
-    if let Some(parsed) =
-        astra_turn_core::xml_tool_call_fallback::parse_degraded_tool_calls(&full_text)
-    {
-        if tool_calls.is_empty() {
-            astra_core::agent_warn!(
-                "llm",
-                "recovered {} tool call(s) from degraded text in content (non-stream)",
-                parsed.len()
-            );
-            tool_calls = parsed;
-        }
+    // Degraded tool-call fallback: single-pass analysis reused for recovery,
+    // stripping, and Kimi markup presence.
+    let degraded = astra_turn_core::xml_tool_call_fallback::analyze_degraded_tool_calls(&full_text);
+    if !degraded.calls.is_empty() && tool_calls.is_empty() {
+        astra_core::agent_warn!(
+            "llm",
+            "recovered {} tool call(s) from degraded text in content (non-stream)",
+            degraded.calls.len()
+        );
+        tool_calls = degraded.calls;
     }
-    full_text = astra_turn_core::xml_tool_call_fallback::strip_degraded_tool_calls(&full_text);
+    full_text = degraded.stripped_text;
+    let had_kimi_markup = degraded.has_kimi_markup;
     reasoning = astra_turn_core::xml_tool_call_fallback::filter_dsml_tool_call_markup_for_display(
         &reasoning,
     );
@@ -10463,22 +10455,25 @@ fn parse_openai_compatible_nonstream_response(v: &Value, model_name: &str) -> Ll
         }
     }
 
-    LlmCallResult {
-        provider_continuation: None,
-        judgment_provenance: None,
-        response_id: v.get("id").and_then(Value::as_str).map(String::from),
-        full_text,
-        reasoning,
-        reasoning_signature: String::new(),
-        anthropic_replay_blocks: None,
-        tool_calls,
-        usage,
-        usage_presence,
-        model_used: model_name.to_string(),
+    (
+        LlmCallResult {
+            provider_continuation: None,
+            judgment_provenance: None,
+            response_id: v.get("id").and_then(Value::as_str).map(String::from),
+            full_text,
+            reasoning,
+            reasoning_signature: String::new(),
+            anthropic_replay_blocks: None,
+            tool_calls,
+            usage,
+            usage_presence,
+            model_used: model_name.to_string(),
 
-        finish_reason,
-        effective_finish_reason: None,
-    }
+            finish_reason,
+            effective_finish_reason: None,
+        },
+        had_kimi_markup,
+    )
 }
 
 fn parse_anthropic_nonstream_response(
@@ -10660,39 +10655,42 @@ fn provider_http_error_kind_with_projection(
     }
 }
 
+#[cfg(test)]
 fn parse_nonstream_response_for_provider(
     v: &Value,
     provider: &str,
     model_name: &str,
 ) -> Result<LlmCallResult, astra_core::ClassifiedError> {
+    parse_nonstream_response_for_provider_with_kimi_markup(v, provider, model_name)
+        .map(|(result, _)| result)
+}
+
+fn parse_nonstream_response_for_provider_with_kimi_markup(
+    v: &Value,
+    provider: &str,
+    model_name: &str,
+) -> Result<(LlmCallResult, bool), astra_core::ClassifiedError> {
     match llm_provider_protocol(provider) {
         LlmProviderProtocol::OpenAiResponses => {
             unreachable!("Responses calls collect the streaming adapter's result")
         }
-        LlmProviderProtocol::BedrockConverse => Ok(parse_bedrock_nonstream_response(v, model_name)),
-        LlmProviderProtocol::AnthropicMessages => parse_anthropic_nonstream_response(v, model_name),
+        LlmProviderProtocol::BedrockConverse => {
+            Ok((parse_bedrock_nonstream_response(v, model_name), false))
+        }
+        LlmProviderProtocol::AnthropicMessages => {
+            parse_anthropic_nonstream_response(v, model_name).map(|result| (result, false))
+        }
         LlmProviderProtocol::OpenAiCompatible | LlmProviderProtocol::TypeSafeSystemOne => {
-            let raw_content = v
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(|c| c.get("message"))
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let result = parse_openai_compatible_nonstream_response(v, model_name);
-            if result.tool_calls.is_empty()
-                && result.full_text.trim().is_empty()
-                && astra_turn_core::xml_tool_call_fallback::has_kimi_degraded_tool_markup(
-                    raw_content,
-                )
+            let (result, had_kimi_markup) =
+                parse_openai_compatible_nonstream_response_with_kimi_markup(v, model_name);
+            if result.tool_calls.is_empty() && result.full_text.trim().is_empty() && had_kimi_markup
             {
                 return Err(astra_core::ClassifiedError::new(
                     astra_core::ErrorKind::ProviderFailure,
                     "Provider emitted native tool-call markup without usable text or admitted tool calls",
                 ));
             }
-            Ok(result)
+            Ok((result, had_kimi_markup))
         }
     }
 }

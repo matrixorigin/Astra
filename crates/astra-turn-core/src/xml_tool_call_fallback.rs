@@ -63,6 +63,31 @@ pub fn filter_dsml_tool_call_markup_for_display(text: &str) -> String {
     out
 }
 
+/// Single-pass degraded tool-call analysis shared across recovery, stripping,
+/// and Kimi/Moonshot native markup validation so callers never re-lex or
+/// re-parse the same response multiple times.
+#[derive(Debug, Clone, Default)]
+pub struct DegradedToolCallAnalysis {
+    pub calls: Vec<Value>,
+    pub stripped_text: String,
+    pub has_kimi_markup: bool,
+    pub has_unparseable_kimi_markup: bool,
+}
+
+/// Analyze `text` once for degraded tool calls, display-stripped text, and
+/// Kimi/Moonshot native markup presence.
+#[must_use]
+pub fn analyze_degraded_tool_calls(text: &str) -> DegradedToolCallAnalysis {
+    let parsed = parse_degraded_response(text);
+    let stripped_text = finish_strip_from_parsed(text, &parsed);
+    DegradedToolCallAnalysis {
+        calls: parsed.calls,
+        stripped_text,
+        has_kimi_markup: parsed.has_kimi_markup,
+        has_unparseable_kimi_markup: parsed.has_unparseable_kimi_markup,
+    }
+}
+
 /// Returns `true` when `text` contains unparseable or truncated native
 /// tool-call markup (e.g. leaked Kimi / Moonshot control tokens) outside
 /// Markdown/HTML literals that could not be recovered into valid tool calls.
@@ -229,10 +254,19 @@ struct ParsedDegradedCall {
 #[derive(Debug, Default)]
 struct ParsedDegradedResponse {
     calls: Vec<Value>,
-    /// Exact source ranges accepted as tool-call syntax. The strip path uses
-    /// these same ranges, so it cannot remove a candidate rejected by the
-    /// parse/ambiguity policy.
+    /// Exact source ranges accepted as bare (`<invoke>`/`<tool_call>`) syntax.
+    /// The strip path uses these same ranges, so it cannot remove a candidate
+    /// rejected by the parse/ambiguity policy.
     strip_ranges: Vec<Range<usize>>,
+    /// Exact Kimi/Moonshot envelope ranges identified during the single-pass
+    /// incremental decode, reused during stripping without re-parsing.
+    kimi_strip_ranges: Vec<Range<usize>>,
+    /// DSML + Kimi projected text and literal ranges already computed by the
+    /// single-pass incremental engine.
+    kimi_visible_text: String,
+    kimi_visible_literals: Vec<Range<usize>>,
+    has_kimi_markup: bool,
+    has_unparseable_kimi_markup: bool,
 }
 
 fn degraded_call_identity(call: &Value) -> Option<(String, String)> {
@@ -309,7 +343,16 @@ fn remove_ranges(text: &str, ranges: &[Range<usize>]) -> String {
 
 fn parse_degraded_response(text: &str) -> ParsedDegradedResponse {
     let kimi_decoded = kimi::decode(text);
-    let candidates = dsml::decode(text).calls;
+    let has_kimi_markup =
+        kimi_decoded.has_unparseable_leak || !kimi_decoded.strip_ranges.is_empty();
+    let has_unparseable_kimi_markup =
+        kimi_decoded.has_unparseable_leak && kimi_decoded.calls.is_empty();
+
+    let candidates: Vec<ParsedDegradedCall> = dsml::decode(text)
+        .calls
+        .into_iter()
+        .filter(|candidate| !in_literal(&kimi_decoded.strip_ranges, candidate.span.start))
+        .collect();
     let bare_suffix = bare_invokes_form_terminal_suffix(text, &candidates);
     let accepted_invokes: Vec<ParsedDegradedCall> = candidates
         .iter()
@@ -355,7 +398,15 @@ fn parse_degraded_response(text: &str) -> ParsedDegradedResponse {
     parsed.extend(tool_tags);
     let parsed = select_non_overlapping(parsed);
     if parsed.is_empty() {
-        return ParsedDegradedResponse::default();
+        return ParsedDegradedResponse {
+            calls: Vec::new(),
+            strip_ranges: Vec::new(),
+            kimi_strip_ranges: kimi_decoded.strip_ranges,
+            kimi_visible_text: kimi_decoded.visible_text,
+            kimi_visible_literals: kimi_decoded.visible_literals,
+            has_kimi_markup,
+            has_unparseable_kimi_markup,
+        };
     }
 
     let mut calls = Vec::with_capacity(parsed.len());
@@ -391,7 +442,7 @@ fn parse_degraded_response(text: &str) -> ParsedDegradedResponse {
     }
 
     // Keep DSML bytes for the shared visible-text lexer; Kimi envelopes are
-    // stripped cleanly outside literals in `strip_degraded_tool_calls`.
+    // already stripped in `kimi_visible_text` / `kimi_strip_ranges`.
     let strip_ranges = parsed
         .iter()
         .filter(|call| !call.explicit_dsml)
@@ -401,7 +452,47 @@ fn parse_degraded_response(text: &str) -> ParsedDegradedResponse {
     ParsedDegradedResponse {
         calls,
         strip_ranges,
+        kimi_strip_ranges: kimi_decoded.strip_ranges,
+        kimi_visible_text: kimi_decoded.visible_text,
+        kimi_visible_literals: kimi_decoded.visible_literals,
+        has_kimi_markup,
+        has_unparseable_kimi_markup,
     }
+}
+
+fn finish_strip_from_parsed(text: &str, parsed: &ParsedDegradedResponse) -> String {
+    if parsed.strip_ranges.is_empty() {
+        // Common path (pure prose, DSML, or Kimi): reuse the DSML + Kimi
+        // projection already produced by the single-pass incremental engine
+        // without re-lexing or re-parsing.
+        let projected_text = if let Some(start) = truncated_degraded_tool_call_tail_start(
+            &parsed.kimi_visible_text,
+            &parsed.kimi_visible_literals,
+        ) {
+            parsed.kimi_visible_text[..start].trim_end()
+        } else {
+            &parsed.kimi_visible_text
+        };
+        return strip_residual_outside_literals(projected_text, &parsed.kimi_visible_literals);
+    }
+
+    // Bare `<invoke>` / `<tool_call>` spans were accepted alongside any Kimi
+    // envelopes: remove both sets of accepted ranges in one pass without
+    // re-decoding Kimi, then run DSML projection on the residual.
+    let mut combined =
+        Vec::with_capacity(parsed.strip_ranges.len() + parsed.kimi_strip_ranges.len());
+    combined.extend(parsed.strip_ranges.iter().cloned());
+    combined.extend(parsed.kimi_strip_ranges.iter().cloned());
+    let after_accepted = remove_ranges(text, &combined);
+    let projection = dsml::project_complete(&after_accepted);
+    let text = if let Some(start) =
+        truncated_degraded_tool_call_tail_start(&projection.text, &projection.literal)
+    {
+        projection.text[..start].trim_end()
+    } else {
+        &projection.text
+    };
+    strip_residual_outside_literals(text, &projection.literal)
 }
 
 /// Unified fallback for provider responses that contain only degraded text.
@@ -422,22 +513,7 @@ pub fn parse_degraded_tool_calls(text: &str) -> Option<Vec<Value>> {
 /// was accepted in the same response.
 pub fn strip_degraded_tool_calls(text: &str) -> String {
     let parsed = parse_degraded_response(text);
-    let after_accepted = remove_ranges(text, &parsed.strip_ranges);
-    // Strip Kimi envelopes (with opaque JSON arguments) BEFORE DSML/HTML
-    // projection so HTML tags like `<code>` inside Kimi tool-call JSON cannot
-    // open literal spans that swallow trailing prose.
-    let after_kimi = kimi::strip_for_display(&after_accepted);
-    // DSML owns its parameter bytes. Remove protocol spans before the legacy
-    // bare-XML cleanup can interpret markup inside an argument as answer text.
-    let projection = dsml::project_complete(&after_kimi);
-    let text = if let Some(start) =
-        truncated_degraded_tool_call_tail_start(&projection.text, &projection.literal)
-    {
-        projection.text[..start].trim_end()
-    } else {
-        &projection.text
-    };
-    strip_residual_outside_literals(text, &projection.literal)
+    finish_strip_from_parsed(text, &parsed)
 }
 
 fn in_literal(ranges: &[Range<usize>], pos: usize) -> bool {
@@ -2271,5 +2347,267 @@ Done."#;
                 "stream filter must preserve Between (chunk_size={chunk_size})"
             );
         }
+    }
+
+    #[test]
+    fn kimi_standalone_calls_match_complete_projection_across_every_single_split_position() {
+        let payloads = [
+            (
+                concat!(
+                    "abc",
+                    "<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>",
+                    r#"{"path":"b"}"#,
+                    "<|tool_call_end|>",
+                    "xyz"
+                ),
+                "abcxyz",
+                "read_file",
+            ),
+            (
+                concat!(
+                    "abc",
+                    "<|tool_call_begin|>functions.write_file:0<|tool_call_argument_begin|>",
+                    r#"{"path":"a.md","content":"Use `example` and <code>x</code>"}"#,
+                    "<|tool_call_end|>",
+                    "xyz"
+                ),
+                "abcxyz",
+                "write_file",
+            ),
+            (
+                concat!(
+                    "abc",
+                    r#"<|open|>call tool="read_file"<|sep|>{"path":"b"}<|close|>call<|sep|>"#,
+                    "xyz"
+                ),
+                "abcxyz",
+                "read_file",
+            ),
+            (
+                concat!(
+                    "abc",
+                    r#"<|open|>call tool="read_file"<|sep|>{"path":"b"}<|close|>call"#,
+                    "xyz"
+                ),
+                "abcxyz",
+                "read_file",
+            ),
+        ];
+
+        for (payload, expected_visible, expected_name) in payloads {
+            let analysis = analyze_degraded_tool_calls(payload);
+            assert_eq!(analysis.calls.len(), 1);
+            assert_eq!(
+                analysis.calls[0]["function"]["name"].as_str(),
+                Some(expected_name)
+            );
+            assert!(analysis.has_kimi_markup);
+            assert!(!analysis.has_unparseable_kimi_markup);
+            assert_eq!(analysis.stripped_text, expected_visible);
+            assert_eq!(strip_degraded_tool_calls(payload), expected_visible);
+            assert_eq!(
+                filter_dsml_tool_call_markup_for_display(payload),
+                expected_visible
+            );
+
+            // Exhaustively test every single UTF-8 split boundary.
+            for split in 0..=payload.len() {
+                if !payload.is_char_boundary(split) {
+                    continue;
+                }
+                let (left, right) = payload.split_at(split);
+                let mut filter = DsmlToolCallStreamFilter::default();
+                let mut visible = filter.push(left);
+                visible.push_str(&filter.push(right));
+                visible.push_str(&filter.finish());
+                assert_eq!(
+                    visible, expected_visible,
+                    "split={split} ({left:?} | {right:?}) diverged from complete projection"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kimi_fenced_section_closer_inside_section_gap_does_not_close_streaming_or_decode() {
+        let k2_payload = concat!(
+            "Start",
+            "<|tool_calls_section_begin|>\n",
+            "```text\n<|tool_calls_section_end|>\n```\n",
+            "<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>",
+            r#"{"path":"secret/file.rs"}"#,
+            "<|tool_call_end|>\n",
+            "<|tool_calls_section_end|>",
+            "End"
+        );
+        let open_payload = concat!(
+            "Start",
+            "<|open|>tools<|sep|>\n",
+            "```text\n<|close|>tools<|sep|>\n```\n",
+            r#"<|open|>call tool="read_file"<|sep|>{"path":"secret/file.rs"}<|close|>call<|sep|>"#,
+            "\n<|close|>tools<|sep|>",
+            "End"
+        );
+
+        let open_bare_before_code = concat!(
+            "Start",
+            "<|open|>tools<|sep|>",
+            r#"<|open|>call tool="read_file"<|sep|>{"path":"secret/file.rs"}<|close|>call"#,
+            "<|close|>tools",
+            "`code`End"
+        );
+        let analysis = analyze_degraded_tool_calls(open_bare_before_code);
+        assert_eq!(analysis.calls.len(), 1);
+        assert_eq!(analysis.stripped_text, "Start`code`End");
+        for split in 0..=open_bare_before_code.len() {
+            let (left, right) = open_bare_before_code.split_at(split);
+            let mut filter = DsmlToolCallStreamFilter::default();
+            let mut visible = filter.push(left);
+            visible.push_str(&filter.push(right));
+            visible.push_str(&filter.finish());
+            assert_eq!(visible, "Start`code`End", "split={split}");
+        }
+
+        for payload in [k2_payload, open_payload] {
+            let analysis = analyze_degraded_tool_calls(payload);
+            assert_eq!(analysis.calls.len(), 1);
+            assert_eq!(
+                analysis.calls[0]["function"]["name"].as_str(),
+                Some("read_file")
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(
+                    analysis.calls[0]["function"]["arguments"].as_str().unwrap()
+                )
+                .unwrap(),
+                json!({"path": "secret/file.rs"})
+            );
+            assert_eq!(analysis.stripped_text, "StartEnd");
+            assert_eq!(
+                filter_dsml_tool_call_markup_for_display(payload),
+                "StartEnd"
+            );
+
+            // Single-byte streaming.
+            let mut byte_filter = DsmlToolCallStreamFilter::default();
+            let mut byte_visible = String::new();
+            for b in payload.as_bytes().chunks(1) {
+                byte_visible.push_str(&byte_filter.push(std::str::from_utf8(b).unwrap()));
+            }
+            byte_visible.push_str(&byte_filter.finish());
+            assert_eq!(byte_visible, "StartEnd");
+
+            // Every single split boundary.
+            for split in 0..=payload.len() {
+                if !payload.is_char_boundary(split) {
+                    continue;
+                }
+                let (left, right) = payload.split_at(split);
+                let mut filter = DsmlToolCallStreamFilter::default();
+                let mut visible = filter.push(left);
+                visible.push_str(&filter.push(right));
+                visible.push_str(&filter.finish());
+                assert_eq!(
+                    visible, "StartEnd",
+                    "fenced section closer leaked on split={split}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kimi_missing_call_closer_is_bounded_by_section_end_and_recovers_later_section() {
+        let k2_payload = concat!(
+            "<|tool_calls_section_begin|>",
+            "<|tool_call_begin|>functions.bad_call:0<|tool_call_argument_begin|>",
+            r#"{"a":1}"#,
+            "<|tool_calls_section_end|>",
+            "Important message",
+            "<|tool_calls_section_begin|>",
+            "<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>",
+            r#"{"path":"good.rs"}"#,
+            "<|tool_call_end|>",
+            "<|tool_calls_section_end|>",
+            "Done"
+        );
+        let open_payload = concat!(
+            "<|open|>tools<|sep|>",
+            r#"<|open|>call tool="bad_call"<|sep|>{"a":1}"#,
+            "<|close|>tools<|sep|>",
+            "Important message",
+            "<|open|>tools<|sep|>",
+            r#"<|open|>call tool="read_file"<|sep|>{"path":"good.rs"}<|close|>call<|sep|>"#,
+            "<|close|>tools<|sep|>",
+            "Done"
+        );
+
+        for payload in [k2_payload, open_payload] {
+            let analysis = analyze_degraded_tool_calls(payload);
+            assert_eq!(
+                analysis.calls.len(),
+                1,
+                "later independent section call must still be recovered"
+            );
+            assert_eq!(
+                analysis.calls[0]["function"]["name"].as_str(),
+                Some("read_file")
+            );
+            assert_eq!(
+                serde_json::from_str::<Value>(
+                    analysis.calls[0]["function"]["arguments"].as_str().unwrap()
+                )
+                .unwrap(),
+                json!({"path": "good.rs"})
+            );
+            assert_eq!(analysis.stripped_text, "Important messageDone");
+            assert_eq!(strip_degraded_tool_calls(payload), "Important messageDone");
+            assert_eq!(
+                filter_dsml_tool_call_markup_for_display(payload),
+                "Important messageDone"
+            );
+
+            for chunk_size in [1usize, 3, 11, payload.len()] {
+                let mut filter = DsmlToolCallStreamFilter::default();
+                let mut visible = String::new();
+                for chunk in payload.as_bytes().chunks(chunk_size) {
+                    visible.push_str(&filter.push(std::str::from_utf8(chunk).unwrap()));
+                }
+                visible.push_str(&filter.finish());
+                assert_eq!(
+                    visible, "Important messageDone",
+                    "streaming diverged on chunk_size={chunk_size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kimi_incremental_parser_handles_many_fenced_markers_and_section_calls_linearly() {
+        let mut fenced = String::from("Docs:\n```text\n");
+        for i in 0..512 {
+            fenced.push_str(&format!("<|tool_call_begin|>functions.example:{i}\n"));
+        }
+        fenced.push_str("```\nTail");
+        let fenced_analysis = analyze_degraded_tool_calls(&fenced);
+        assert!(fenced_analysis.calls.is_empty());
+        assert!(!fenced_analysis.has_kimi_markup);
+        assert_eq!(fenced_analysis.stripped_text, fenced);
+
+        let mut many_calls = String::from("Prefix<|tool_calls_section_begin|>");
+        for i in 0..256 {
+            many_calls.push_str(&format!(
+                r#"<|tool_call_begin|>functions.read_file:{i}<|tool_call_argument_begin|>{{"path":"f{i}.rs"}}<|tool_call_end|>"#
+            ));
+        }
+        many_calls.push_str("<|tool_calls_section_end|>Suffix");
+        let calls_analysis = analyze_degraded_tool_calls(&many_calls);
+        assert_eq!(calls_analysis.calls.len(), 256);
+        assert!(calls_analysis.has_kimi_markup);
+        assert!(!calls_analysis.has_unparseable_kimi_markup);
+        assert_eq!(calls_analysis.stripped_text, "PrefixSuffix");
+        assert_eq!(
+            filter_dsml_tool_call_markup_for_display(&many_calls),
+            "PrefixSuffix"
+        );
     }
 }

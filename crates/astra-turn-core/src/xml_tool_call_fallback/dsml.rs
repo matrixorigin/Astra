@@ -67,8 +67,15 @@ enum Fragment {
     Incomplete,
 }
 
+#[derive(Debug)]
+pub(super) struct LexedPiece {
+    pub text: String,
+    pub visible: bool,
+    pub literal: bool,
+}
+
 #[derive(Debug, Default)]
-struct Lexer {
+pub(super) struct Lexer {
     pending: String,
     offset: usize,
     cursor: usize,
@@ -305,6 +312,44 @@ impl Scopes {
 }
 
 impl Lexer {
+    pub(super) fn new_streaming() -> Self {
+        Self {
+            stream_published: Some(0),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn buffered_tail(&self) -> &str {
+        self.remaining()
+    }
+
+    pub(super) fn is_in_hidden_dsml(&self) -> bool {
+        !self.open.visible()
+    }
+
+    pub(super) fn push_pieces(&mut self, chunk: &str, finish: bool) -> Vec<LexedPiece> {
+        self.push(chunk, finish)
+            .into_iter()
+            .filter_map(|fragment| match fragment {
+                Fragment::Text {
+                    text,
+                    visible,
+                    literal,
+                } => Some(LexedPiece {
+                    text,
+                    visible,
+                    literal,
+                }),
+                Fragment::Tag(tag) => Some(LexedPiece {
+                    text: tag.raw,
+                    visible: tag.visible,
+                    literal: tag.literal,
+                }),
+                Fragment::Incomplete => None,
+            })
+            .collect()
+    }
+
     fn remaining(&self) -> &str {
         &self.pending[self.cursor..]
     }
@@ -959,82 +1004,23 @@ impl Lexer {
 /// Streaming projection and final projection use the exact same lexer.
 #[derive(Debug)]
 pub struct DsmlToolCallStreamFilter {
-    lexer: Lexer,
-    kimi: super::kimi::KimiStreamFilter,
+    engine: super::kimi::KimiStreamEngine,
 }
 
 impl Default for DsmlToolCallStreamFilter {
     fn default() -> Self {
         Self {
-            lexer: Lexer {
-                stream_published: Some(0),
-                ..Lexer::default()
-            },
-            kimi: super::kimi::KimiStreamFilter::default(),
+            engine: super::kimi::KimiStreamEngine::new_streaming(),
         }
     }
 }
 
 impl DsmlToolCallStreamFilter {
     pub fn push(&mut self, chunk: &str) -> String {
-        self.project(chunk, false)
+        self.engine.push(chunk, false)
     }
     pub fn finish(&mut self) -> String {
-        self.project("", true)
-    }
-
-    fn project(&mut self, chunk: &str, finish: bool) -> String {
-        let mut out = String::new();
-        let mut remaining = chunk;
-        loop {
-            if self.kimi.is_hidden() {
-                if let Some(after_kimi) = self.kimi.consume_hidden(remaining, finish) {
-                    if after_kimi.is_empty() && !finish {
-                        return out;
-                    }
-                    let tail_out = self.project(&after_kimi, finish);
-                    out.push_str(&tail_out);
-                    return out;
-                }
-                return out;
-            }
-
-            if !remaining.is_empty()
-                && let Some(split) = self.kimi.earliest_opener_split_in(remaining)
-            {
-                let (head, tail) = remaining.split_at(split);
-                self.push_to_lexer_and_kimi(head, false, &mut out);
-                remaining = tail;
-                continue;
-            }
-
-            self.push_to_lexer_and_kimi(remaining, finish, &mut out);
-            return out;
-        }
-    }
-
-    fn push_to_lexer_and_kimi(&mut self, chunk: &str, finish: bool, out: &mut String) {
-        let fragments = self.lexer.push(chunk, finish);
-        for fragment in fragments {
-            let (text, literal) = match fragment {
-                Fragment::Text {
-                    text,
-                    visible: true,
-                    literal,
-                } => (text, literal),
-                Fragment::Tag(tag) if tag.visible => (tag.raw, tag.literal),
-                _ => continue,
-            };
-            if literal && !self.kimi.is_hidden() {
-                out.push_str(&self.kimi.flush_before_literal());
-                out.push_str(&text);
-            } else {
-                out.push_str(&self.kimi.push(&text, false));
-            }
-        }
-        if finish {
-            out.push_str(&self.kimi.push("", true));
-        }
+        self.engine.push("", true)
     }
 }
 
@@ -1075,32 +1061,6 @@ fn project_fragments(fragments: Vec<Fragment>) -> Projection {
 
 pub(super) fn project_complete(text: &str) -> Projection {
     project_fragments(Lexer::default().push(text, true))
-}
-
-/// Literal byte ranges in the original `text` coordinate space (preserving
-/// offsets even when non-literal DSML tags are present).
-pub(super) fn literal_ranges(text: &str) -> Vec<Range<usize>> {
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    let mut offset = 0usize;
-    for fragment in Lexer::default().push(text, true) {
-        let (len, literal) = match fragment {
-            Fragment::Text { text, literal, .. } => (text.len(), literal),
-            Fragment::Tag(tag) => (tag.raw.len(), tag.literal),
-            Fragment::Incomplete => continue,
-        };
-        let end = offset + len;
-        if literal && offset < end {
-            if let Some(last) = ranges.last_mut()
-                && last.end == offset
-            {
-                last.end = end;
-            } else {
-                ranges.push(offset..end);
-            }
-        }
-        offset = end;
-    }
-    ranges
 }
 
 /// The same ordered token stream owns DSML, bare XML and tool_call nesting.
