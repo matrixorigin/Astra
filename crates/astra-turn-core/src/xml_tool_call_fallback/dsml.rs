@@ -323,10 +323,6 @@ impl Lexer {
         self.remaining()
     }
 
-    pub(super) fn is_in_hidden_dsml(&self) -> bool {
-        !self.open.visible()
-    }
-
     pub(super) fn push_pieces(&mut self, chunk: &str, finish: bool) -> Vec<LexedPiece> {
         self.push(chunk, finish)
             .into_iter()

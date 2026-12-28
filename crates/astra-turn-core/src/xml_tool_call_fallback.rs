@@ -2609,5 +2609,118 @@ Done."#;
             filter_dsml_tool_call_markup_for_display(&many_calls),
             "PrefixSuffix"
         );
+
+        // Many adjacent standalone K2 calls with 2 KiB payloads (exercises the
+        // iterative zero-copy cursor without quadratic suffix retention or recursion).
+        let pad = "x".repeat(2048);
+        let mut standalone_k2 = String::from("Lead");
+        for i in 0..256 {
+            standalone_k2.push_str(&format!(
+                r#"<|tool_call_begin|>functions.write_file:{i}<|tool_call_argument_begin|>{{"path":"s{i}.txt","content":"{pad}"}}<|tool_call_end|>"#
+            ));
+        }
+        standalone_k2.push_str("Trail");
+        let standalone_analysis = analyze_degraded_tool_calls(&standalone_k2);
+        assert_eq!(standalone_analysis.calls.len(), 256);
+        assert_eq!(standalone_analysis.stripped_text, "LeadTrail");
+        assert_eq!(
+            filter_dsml_tool_call_markup_for_display(&standalone_k2),
+            "LeadTrail"
+        );
+
+        // Many adjacent independent K2 sections with 2 KiB payloads.
+        let mut adjacent_sections = String::from("Head");
+        for i in 0..192 {
+            adjacent_sections.push_str(&format!(
+                r#"<|tool_calls_section_begin|><|tool_call_begin|>functions.write_file:{i}<|tool_call_argument_begin|>{{"path":"sec{i}.txt","content":"{pad}"}}<|tool_call_end|><|tool_calls_section_end|>"#
+            ));
+        }
+        adjacent_sections.push_str("Foot");
+        let sections_analysis = analyze_degraded_tool_calls(&adjacent_sections);
+        assert_eq!(sections_analysis.calls.len(), 192);
+        assert_eq!(sections_analysis.stripped_text, "HeadFoot");
+        assert_eq!(
+            filter_dsml_tool_call_markup_for_display(&adjacent_sections),
+            "HeadFoot"
+        );
+    }
+
+    #[test]
+    fn dsml_close_followed_by_kimi_call_in_same_chunk_preserves_stream_and_final_parity() {
+        let full = concat!(
+            "start <｜DSML｜ calls><｜DSML｜ invoke name=\"write_file\">",
+            "<｜DSML｜ parameter name=\"content\" string=\"true\">hello",
+            "</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            " end ",
+            "<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>",
+            r#"{"path":"sample"}"#,
+            "<|tool_call_end|>",
+            " tail"
+        );
+        let expected = "start  end  tail";
+        let analysis = analyze_degraded_tool_calls(full);
+        assert_eq!(analysis.calls.len(), 2);
+        assert_eq!(analysis.stripped_text, expected);
+        assert_eq!(strip_degraded_tool_calls(full), expected);
+
+        // Exact 3-push repro splitting before `|tool_call_end|>`.
+        let mut f1 = DsmlToolCallStreamFilter::default();
+        let mut out1 = f1.push(
+            "start <｜DSML｜ calls><｜DSML｜ invoke name=\"write_file\"><｜DSML｜ parameter name=\"content\" string=\"true\">",
+        );
+        out1.push_str(&f1.push(
+            "hello</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls> end <|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{\"path\":\"sample\"}<",
+        ));
+        out1.push_str(&f1.push("|tool_call_end|> tail"));
+        out1.push_str(&f1.finish());
+        assert_eq!(out1, expected);
+
+        // Exact 3-push repro splitting after `<` of `<|tool_call_argument_begin|>`.
+        let mut f2 = DsmlToolCallStreamFilter::default();
+        let mut out2 = f2.push(
+            "start <｜DSML｜ calls><｜DSML｜ invoke name=\"write_file\"><｜DSML｜ parameter name=\"content\" string=\"true\">",
+        );
+        out2.push_str(&f2.push(
+            "hello</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls> end <|tool_call_begin|>functions.read_file:0<",
+        ));
+        out2.push_str(
+            &f2.push("|tool_call_argument_begin|>{\"path\":\"sample\"}<|tool_call_end|> tail"),
+        );
+        out2.push_str(&f2.finish());
+        assert_eq!(out2, expected);
+
+        // Exhaustive 2-way split across every UTF-8 char boundary.
+        for split in 0..=full.len() {
+            if !full.is_char_boundary(split) {
+                continue;
+            }
+            let (left, right) = full.split_at(split);
+            let mut filter = DsmlToolCallStreamFilter::default();
+            let mut visible = filter.push(left);
+            visible.push_str(&filter.push(right));
+            visible.push_str(&filter.finish());
+            assert_eq!(visible, expected, "DSML->Kimi split={split} diverged");
+        }
+
+        // Also cover DSML -> Moonshot `<|open|>call` transition in the same chunk.
+        let moonshot_full = concat!(
+            "start <｜DSML｜ calls><｜DSML｜ invoke name=\"write_file\">",
+            "<｜DSML｜ parameter name=\"content\" string=\"true\">hello",
+            "</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            " end ",
+            r#"<|open|>call tool="read_file"<|sep|>{"path":"sample"}<|close|>call<|sep|>"#,
+            " tail"
+        );
+        assert_eq!(strip_degraded_tool_calls(moonshot_full), expected);
+        let mut f3 = DsmlToolCallStreamFilter::default();
+        let mut out3 = f3.push(
+            "start <｜DSML｜ calls><｜DSML｜ invoke name=\"write_file\"><｜DSML｜ parameter name=\"content\" string=\"true\">",
+        );
+        out3.push_str(&f3.push(
+            "hello</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls> end <|open|>call tool=\"read_file\"<|sep|>{\"path\":\"sample\"}<",
+        ));
+        out3.push_str(&f3.push("|close|>call<|sep|> tail"));
+        out3.push_str(&f3.finish());
+        assert_eq!(out3, expected);
     }
 }
