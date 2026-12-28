@@ -1080,6 +1080,7 @@ export function WorkTurnComposer({
             <div className="mt-3 space-y-3">
               {promptQuestions(pendingInteraction).map((question, index) => {
                 const key = promptQuestionKey(question, index);
+                const questionLabel = question.question ?? question.header ?? "Your answer";
                 const options = question.options ?? [];
                 const value = promptAnswers[key];
                 const freeformKey = `${key}:other`;
@@ -1089,12 +1090,15 @@ export function WorkTurnComposer({
                   ((!question.multi_select && value === PROMPT_OTHER_VALUE) ||
                     (question.multi_select && selectedValues.includes(PROMPT_OTHER_VALUE)));
                 return (
-                  <fieldset key={key} className="block rounded-control border border-border/70 bg-surface px-3 py-3">
-                    <span className="text-sm font-medium text-text">
-                      {question.question ?? question.header ?? "Your answer"}
-                    </span>
+                  <fieldset
+                    key={key}
+                    aria-label={options.length > 0 && question.multi_select ? questionLabel : undefined}
+                    className="block rounded-control border border-border/70 bg-surface px-3 py-3"
+                  >
+                    <span className="text-sm font-medium text-text">{questionLabel}</span>
                     {options.length > 0 && !question.multi_select ? (
                       <select
+                        aria-label={questionLabel}
                         value={typeof value === "string" ? value : ""}
                         onChange={(event) =>
                           setPromptAnswers((current) => ({ ...current, [key]: event.target.value }))
@@ -1165,6 +1169,7 @@ export function WorkTurnComposer({
                       </div>
                     ) : (
                       <input
+                        aria-label={questionLabel}
                         value={typeof value === "string" ? value : ""}
                         onChange={(event) =>
                           setPromptAnswers((current) => ({ ...current, [key]: event.target.value }))
@@ -1176,6 +1181,7 @@ export function WorkTurnComposer({
                     )}
                     {showOther ? (
                       <input
+                        aria-label={`${questionLabel} (Other answer)`}
                         value={typeof promptAnswers[freeformKey] === "string" ? promptAnswers[freeformKey] as string : ""}
                         onChange={(event) =>
                           setPromptAnswers((current) => ({ ...current, [freeformKey]: event.target.value }))

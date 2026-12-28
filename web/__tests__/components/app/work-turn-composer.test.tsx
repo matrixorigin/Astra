@@ -385,7 +385,9 @@ test("keeps a pending Work question actionable after the TUI is gone", async () 
       }}
     />,
   );
-  fireEvent.change(screen.getByRole("combobox"), { target: { value: "staging" } });
+  const choice = screen.getByRole("combobox");
+  expect(choice).toHaveAccessibleName("Where should this run?");
+  fireEvent.change(choice, { target: { value: "staging" } });
   fireEvent.click(screen.getByRole("button", { name: "Submit answer" }));
   await waitFor(() => expect(respondInteraction).toHaveBeenCalledTimes(1));
   expect(respondInteraction.mock.calls[0]?.[0]).toMatchObject({
@@ -433,9 +435,9 @@ test("preserves commas in a single freeform answer", async () => {
       }}
     />,
   );
-  fireEvent.change(screen.getByPlaceholderText("Type your answer"), {
-    target: { value: "hello, world" },
-  });
+  const answer = screen.getByPlaceholderText("Type your answer");
+  expect(answer).toHaveAccessibleName("Describe the change");
+  fireEvent.change(answer, { target: { value: "hello, world" } });
   fireEvent.click(screen.getByRole("button", { name: "Submit answer" }));
   await waitFor(() => expect(respondInteraction).toHaveBeenCalledTimes(1));
   expect(respondInteraction.mock.calls[0]?.[0].response.answers.answers[0].answers).toEqual([
@@ -478,15 +480,16 @@ test("does not submit the Other sentinel and requires its freeform value", async
   );
 
   const checkboxes = screen.getAllByRole("checkbox");
+  expect(screen.getByRole("group", { name: "Which environments?" })).toContainElement(checkboxes[0]);
   fireEvent.click(checkboxes[0]!);
   fireEvent.click(checkboxes[2]!);
   fireEvent.click(screen.getByRole("button", { name: "Submit answer" }));
   expect(respondInteraction).not.toHaveBeenCalled();
   expect(screen.getByRole("alert")).toHaveTextContent(/Enter an answer for Other/i);
 
-  fireEvent.change(screen.getByPlaceholderText("Type your answer"), {
-    target: { value: "preview, canary" },
-  });
+  const other = screen.getByPlaceholderText("Type your answer");
+  expect(other).toHaveAccessibleName("Which environments? (Other answer)");
+  fireEvent.change(other, { target: { value: "preview, canary" } });
   fireEvent.click(screen.getByRole("button", { name: "Submit answer" }));
   await waitFor(() => expect(respondInteraction).toHaveBeenCalledTimes(1));
   expect(respondInteraction.mock.calls[0]?.[0].response.answers.answers[0].answers).toEqual([
