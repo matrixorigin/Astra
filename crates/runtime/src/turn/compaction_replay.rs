@@ -125,6 +125,9 @@ pub struct CompactionEffectivenessTracker {
     /// Whether at least one previously unseen tool signature ran since the
     /// last `PreTurnSummary` compaction.
     pub saw_novel_tool_signature_since_last_pre_turn_summary: bool,
+    /// Whether at least one successful executed tool call produced a new or
+    /// changed result since the last `PreTurnSummary` compaction.
+    pub saw_settled_result_evidence: bool,
     /// One-shot latch so the escalation advisory is emitted once per streak.
     pub pre_turn_summary_escalation_emitted: bool,
 }
@@ -169,6 +172,7 @@ impl CompactionEffectivenessTracker {
             ),
             saw_mutation_since_last_pre_turn_summary: false,
             saw_novel_tool_signature_since_last_pre_turn_summary: false,
+            saw_settled_result_evidence: false,
             pre_turn_summary_escalation_emitted: value
                 .get("pre_turn_summary_escalation_emitted")
                 .and_then(|v| v.as_bool())
@@ -189,6 +193,7 @@ impl CompactionEffectivenessTracker {
         self.consecutive_pre_turn_summaries_without_mutation = 0;
         self.saw_mutation_since_last_pre_turn_summary = false;
         self.saw_novel_tool_signature_since_last_pre_turn_summary = false;
+        self.saw_settled_result_evidence = false;
         self.pre_turn_summary_escalation_emitted = false;
     }
 
@@ -203,6 +208,21 @@ impl CompactionEffectivenessTracker {
     /// Record a newly observed tool signature not previously seen in this run.
     pub fn record_novel_tool_signature(&mut self) {
         self.saw_novel_tool_signature_since_last_pre_turn_summary = true;
+    }
+
+    /// Record settled forward evidence from a successful executed tool call
+    /// that produced new or changed output (including polling/paging calls that
+    /// reuse a signature while returning updated results). Immediately
+    /// reconciles any pending no-progress streak armed before settlement.
+    pub fn record_settled_result_evidence(&mut self) {
+        self.saw_settled_result_evidence = true;
+        self.saw_novel_tool_signature_since_last_pre_turn_summary = true;
+        self.consecutive_pre_turn_summaries_without_progress = 0;
+        if self.consecutive_pre_turn_summaries_without_mutation
+            < PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD
+        {
+            self.pre_turn_summary_escalation_emitted = false;
+        }
     }
 
     /// Record a newly applied user guidance/intent that changes the task direction.
@@ -226,16 +246,19 @@ impl CompactionEffectivenessTracker {
             self.consecutive_pre_turn_summaries_without_mutation = self
                 .consecutive_pre_turn_summaries_without_mutation
                 .saturating_add(1);
-            if !self.saw_novel_tool_signature_since_last_pre_turn_summary || breaker_tripped {
+            let had_forward_evidence = self.saw_settled_result_evidence
+                || (self.saw_novel_tool_signature_since_last_pre_turn_summary && !breaker_tripped);
+            if had_forward_evidence {
+                self.consecutive_pre_turn_summaries_without_progress = 0;
+            } else {
                 self.consecutive_pre_turn_summaries_without_progress = self
                     .consecutive_pre_turn_summaries_without_progress
                     .saturating_add(1);
-            } else {
-                self.consecutive_pre_turn_summaries_without_progress = 0;
             }
         }
         self.saw_mutation_since_last_pre_turn_summary = false;
         self.saw_novel_tool_signature_since_last_pre_turn_summary = false;
+        self.saw_settled_result_evidence = false;
         self.convergence_action()
     }
 

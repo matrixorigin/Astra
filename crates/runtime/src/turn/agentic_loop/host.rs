@@ -2199,6 +2199,12 @@ pub struct StallTrackingState {
     /// All distinct tool-call signatures observed across this run, used to
     /// distinguish novel exploration from compaction-amnesia loops.
     pub seen_tool_signatures: BTreeSet<astra_turn_core::stall::StallSignature>,
+    /// Last observed SHA-256 output digest for each canonical successful
+    /// `(tool, args)` signature in this run so polling/paging calls with
+    /// changing results are recognized as settled forward evidence rather than
+    /// stagnation.
+    pub seen_tool_result_digests:
+        std::collections::BTreeMap<astra_turn_core::stall::StallSignature, [u8; 32]>,
     /// Stall events: `(description, turn_number)`.
     pub events: Vec<(String, u32)>,
     /// Verdict audit trail.

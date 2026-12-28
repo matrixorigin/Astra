@@ -2766,9 +2766,10 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
             if let Some(finished) = enforce_preparation_deadline(host, state).await {
                 return Ok(finished);
             }
-            if let Some(outcome) = enforce_compaction_convergence(host, state, quiet).await {
-                return Ok(PreparedTurnIteration::Finished(outcome));
-            }
+            // Terminal convergence enforcement runs in `execution_phase.rs`
+            // right after the provider input boundary drains any queued user
+            // guidance, so pending user steering can supersede the old streak
+            // without adding another per-round SQL poll.
         }
         // The prior batch has settled before preparation. Only an applicable
         // physical measurement can arm the existing graceful wind-down rail.
@@ -6901,6 +6902,11 @@ mod tests {
                 .unwrap(),
             PreparedTurnIteration::Ready(_)
         ));
+        assert!(
+            enforce_compaction_convergence(&mut host, &mut state, true)
+                .await
+                .is_none()
+        );
         assert!(state.interruption.is_none());
 
         // Cycle 2: escalates with factual advisory and loop_guard log carrying run/session IDs.
@@ -6912,6 +6918,11 @@ mod tests {
                 .unwrap(),
             PreparedTurnIteration::Ready(_)
         ));
+        assert!(
+            enforce_compaction_convergence(&mut host, &mut state, true)
+                .await
+                .is_none()
+        );
         assert!(state.interruption.is_none());
         assert!(
             state
@@ -6922,16 +6933,17 @@ mod tests {
             "second non-converging pre-turn summary must emit escalation advisory"
         );
 
-        // Cycle 3: stops the run with explicit terminal interruption reason.
+        // Cycle 3: post-input convergence check stops the run with explicit terminal reason.
         state.last_measured_prompt_tokens = Some(85_000);
         state.prompt_measurement_current = true;
-        let outcome = prepare_turn_iteration(&mut host, &mut state, 3)
-            .await
-            .unwrap();
         assert!(matches!(
-            outcome,
-            PreparedTurnIteration::Finished(AgenticLoopOutcome::Completed)
+            prepare_turn_iteration(&mut host, &mut state, 3)
+                .await
+                .unwrap(),
+            PreparedTurnIteration::Ready(_)
         ));
+        let outcome = enforce_compaction_convergence(&mut host, &mut state, true).await;
+        assert!(matches!(outcome, Some(AgenticLoopOutcome::Completed)));
         drop(_tracing_guard);
 
         let interruption = state
@@ -7057,6 +7069,11 @@ mod tests {
 
     #[tokio::test]
     async fn productive_readonly_run_stays_advisory_and_does_not_stop_after_six_summaries() {
+        use astra_services::session_journal::ToolCallDisposition;
+
+        // 1. Productive read-only polling with REPEATED signature (`task_output`,
+        //    same job_id) and CHANGING results (1/7..7/7) through real
+        //    `observe_settled_tool_round` must never stop.
         let mut host = MockHost::new(Vec::new());
         host.pre_turn_summary_tokens_freed = Some(15_000);
         let mut state = make_state();
@@ -7066,10 +7083,27 @@ mod tests {
         state.compression_threshold = Some(0.80);
 
         for cycle in 1..=7 {
-            // Simulate a productive read-only probe producing new evidence
-            // (novel tool signature, healthy breaker) before each summary.
-            state.compaction_effectiveness.record_novel_tool_signature();
-            state.messages = vec![json!({"role": "user", "content": "Review codebase"})];
+            let records_start = state.stall.tool_call_records.len();
+            state
+                .stall
+                .turn_sigs
+                .push(std::collections::BTreeSet::from([
+                    astra_turn_core::stall::StallSignature::new(
+                        "task_output",
+                        br#"{"job_id":"job-1"}"#,
+                    ),
+                ]));
+            state.stall.tool_call_records.push(ToolCallRecord {
+                name: "task_output".into(),
+                ok: true,
+                disposition: Some(ToolCallDisposition::Executed),
+                args_full: Some(r#"{"job_id":"job-1"}"#.into()),
+                result_full: Some(format!("progress {cycle}/7")),
+                ..Default::default()
+            });
+            super::super::execution_phase::observe_settled_tool_round(&mut state, records_start);
+
+            state.messages = vec![json!({"role": "user", "content": "Monitor build job"})];
             for idx in 0..18 {
                 let id = format!("ro-{cycle}-{idx}");
                 state.messages.push(json!({
@@ -7085,9 +7119,12 @@ mod tests {
             let prep = prepare_turn_iteration(&mut host, &mut state, cycle)
                 .await
                 .unwrap();
+            assert!(matches!(prep, PreparedTurnIteration::Ready(_)));
             assert!(
-                matches!(prep, PreparedTurnIteration::Ready(_)),
-                "productive read-only cycle {cycle} must not stop: interruption={:?}",
+                enforce_compaction_convergence(&mut host, &mut state, true)
+                    .await
+                    .is_none(),
+                "productive read-only cycle {cycle} with changing results must not stop: interruption={:?}",
                 state.interruption
             );
             assert!(state.interruption.is_none());
@@ -7109,6 +7146,56 @@ mod tests {
                 .compaction_effectiveness
                 .pre_turn_summary_escalation_emitted,
             "advisory escalation should still fire at the no-mutation threshold"
+        );
+
+        // 2. Truly stagnant repeated polling (same signature AND identical
+        //    unchanged output across summaries) DOES stop after 3 stagnant cycles.
+        let mut stagnant = make_state();
+        stagnant.current_run_id = Some("run-stagnant-1790".into());
+        stagnant.current_session_id = Some("sess-stagnant-1790".into());
+        stagnant.max_turn_input_tokens = 20_000;
+        stagnant.compression_threshold = Some(0.80);
+        let mut stagnant_host = MockHost::new(Vec::new());
+        stagnant_host.pre_turn_summary_tokens_freed = Some(15_000);
+
+        let mut stopped = false;
+        for cycle in 1..=4 {
+            let records_start = stagnant.stall.tool_call_records.len();
+            stagnant
+                .stall
+                .turn_sigs
+                .push(std::collections::BTreeSet::from([
+                    astra_turn_core::stall::StallSignature::new(
+                        "task_output",
+                        br#"{"job_id":"job-stuck"}"#,
+                    ),
+                ]));
+            stagnant.stall.tool_call_records.push(ToolCallRecord {
+                name: "task_output".into(),
+                ok: true,
+                disposition: Some(ToolCallDisposition::Executed),
+                args_full: Some(r#"{"job_id":"job-stuck"}"#.into()),
+                result_full: Some("unchanged status".into()),
+                ..Default::default()
+            });
+            super::super::execution_phase::observe_settled_tool_round(&mut stagnant, records_start);
+
+            stagnant.last_measured_prompt_tokens = Some(18_000);
+            stagnant.prompt_measurement_current = true;
+            let _ = prepare_turn_iteration(&mut stagnant_host, &mut stagnant, cycle)
+                .await
+                .unwrap();
+            if enforce_compaction_convergence(&mut stagnant_host, &mut stagnant, true)
+                .await
+                .is_some()
+            {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(
+            stopped,
+            "repeated calls with identical unchanged output must stop after 3 stagnant summaries"
         );
     }
 

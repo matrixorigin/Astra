@@ -5937,15 +5937,62 @@ pub(crate) fn parallel_batching_advisory_message() -> String {
 /// pass through this boundary and cannot repeat the preceding round's signal.
 pub(crate) fn observe_settled_tool_round(state: &mut AgenticLoopState, records_start: usize) {
     use astra_turn_core::loop_circuit_breaker::BreakerAction;
+    use sha2::Digest;
+
+    let confirmed_mutation = state
+        .stall
+        .tool_call_records
+        .iter()
+        .skip(records_start)
+        .any(|record| {
+            if !record.was_executed() || record.outcome_is_unknown() {
+                return false;
+            }
+            if record_has_live_workspace_mutation_receipt(record)
+                || record_has_trusted_partial_workspace_mutation_receipt(record)
+            {
+                return true;
+            }
+            record.ok && tool_record_is_workspace_mutation(record)
+        });
+    let mut observed_settled_result_evidence = false;
+    for record in state.stall.tool_call_records.iter().skip(records_start) {
+        if !record.was_executed() || record.outcome_is_unknown() || !record.ok {
+            continue;
+        }
+        let result_body = record
+            .result_full
+            .as_deref()
+            .or(record.result_preview.as_deref())
+            .unwrap_or("");
+        let canonical_args = record
+            .authoritative_args_full()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|val| serde_json::to_vec(&val).ok())
+            .unwrap_or_else(|| {
+                record
+                    .authoritative_args_full()
+                    .unwrap_or("")
+                    .as_bytes()
+                    .to_vec()
+            });
+        let sig = astra_turn_core::stall::StallSignature::new(&record.name, &canonical_args);
+        let digest: [u8; 32] = sha2::Sha256::digest(result_body.as_bytes()).into();
+        if state.stall.seen_tool_result_digests.insert(sig, digest) != Some(digest) {
+            observed_settled_result_evidence = true;
+        }
+    }
 
     let signal = build_circuit_breaker_signal(state, records_start);
-    if signal.produced_mutation {
-        state.compaction_effectiveness.record_mutation_progress();
-    }
     for sig in &signal.tool_signatures {
-        if state.stall.seen_tool_signatures.insert(sig.clone()) {
-            state.compaction_effectiveness.record_novel_tool_signature();
-        }
+        state.stall.seen_tool_signatures.insert(sig.clone());
+    }
+    if confirmed_mutation {
+        state.compaction_effectiveness.record_mutation_progress();
+    } else if observed_settled_result_evidence {
+        state
+            .compaction_effectiveness
+            .record_settled_result_evidence();
     }
     match state.stall.circuit_breaker.observe(signal) {
         BreakerAction::PatternObserved => {
@@ -16855,6 +16902,290 @@ mod tests {
                 .consecutive_pre_turn_summaries_without_progress,
             2,
             "runtime notifications must not reset compaction convergence streaks"
+        );
+    }
+
+    #[tokio::test]
+    async fn settled_novel_tool_result_reconciles_wire_assembly_summary_stop_and_failed_write_preserves_stagnation()
+     {
+        use astra_turn_core::chat_turn_sse_dispatch::{
+            ContextCompactionEffectiveness, ContextCompactionObservation,
+        };
+        use astra_turn_core::compaction_types::{CompactionKind, CompactionTier};
+
+        // 1. Wire-assembly PreTurnSummary pushes no_progress to 3, then a settled
+        //    successful novel read_file reconciles the pending stop before the next round.
+        let mut state = make_state();
+        state.current_run_id = Some("run-wire-reconcile".into());
+        state.current_session_id = Some("sess-wire-reconcile".into());
+        state.max_turn_input_tokens = 100_000;
+        state
+            .compaction_effectiveness
+            .consecutive_pre_turn_summaries_without_progress = 2;
+        state
+            .compaction_effectiveness
+            .consecutive_pre_turn_summaries_without_mutation = 2;
+        let mut host = MockHost::new(vec![]);
+        record_context_compactions(
+            &mut host,
+            &mut state,
+            &[ContextCompactionObservation {
+                id: "wire-summary-1".into(),
+                kind: CompactionKind::PreTurnSummary,
+                tier: CompactionTier::CompactHistory,
+                messages_before: 6,
+                messages_after: 2,
+                tokens_before: 90_000,
+                tokens_after: 70_000,
+                tokens_saved: 20_000,
+                post_compaction_target_tokens: None,
+                effectiveness: ContextCompactionEffectiveness::Unmeasured,
+            }],
+        );
+        assert_eq!(
+            state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            3
+        );
+
+        let records_start = state.stall.tool_call_records.len();
+        state.stall.tool_call_records.push(ToolCallRecord {
+            name: "read_file".into(),
+            ok: true,
+            disposition: Some(ToolCallDisposition::Executed),
+            args_full: Some(r#"{"path":"src/new_file.rs"}"#.into()),
+            result_full: Some("fn fresh() {}".into()),
+            ..Default::default()
+        });
+        observe_settled_tool_round(&mut state, records_start);
+        assert!(
+            super::super::lifecycle::enforce_compaction_convergence(&mut host, &mut state, true)
+                .await
+                .is_none(),
+            "settled novel read_file evidence must clear a stale wire-assembly stop"
+        );
+        assert!(state.interruption.is_none());
+
+        // 2. Executed but FAILED write_file with a brand-new signature and NO
+        //    mutation receipt must NOT clear an active stagnation streak (nor
+        //    prevent the next PreTurnSummary from incrementing it), while a
+        //    confirmed trusted partial mutation receipt DOES clear it.
+        let mut state = make_state();
+        state.current_run_id = Some("run-failed-write-stagnation".into());
+        state.current_session_id = Some("sess-failed-write-stagnation".into());
+        state.max_turn_input_tokens = 100_000;
+        state
+            .compaction_effectiveness
+            .consecutive_pre_turn_summaries_without_progress = 2;
+        state
+            .compaction_effectiveness
+            .consecutive_pre_turn_summaries_without_mutation = 2;
+        let failed_start = state.stall.tool_call_records.len();
+        state
+            .stall
+            .turn_sigs
+            .push(std::collections::BTreeSet::from([
+                astra_turn_core::stall::StallSignature::new(
+                    "write_file",
+                    br#"{"content":"bad","path":"src/lib.rs"}"#,
+                ),
+            ]));
+        state.stall.tool_call_records.push(ToolCallRecord {
+            name: "write_file".into(),
+            ok: false,
+            disposition: Some(ToolCallDisposition::Executed),
+            args_full: Some(r#"{"path":"src/lib.rs","content":"bad"}"#.into()),
+            result_full: Some("permission denied".into()),
+            workspace_mutation_receipt: None,
+            ..Default::default()
+        });
+        observe_settled_tool_round(&mut state, failed_start);
+        assert_eq!(
+            state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            2,
+            "failed write_file without mutation receipt must not clear stagnation"
+        );
+        record_context_compactions(
+            &mut host,
+            &mut state,
+            &[ContextCompactionObservation {
+                id: "wire-summary-2".into(),
+                kind: CompactionKind::PreTurnSummary,
+                tier: CompactionTier::CompactHistory,
+                messages_before: 4,
+                messages_after: 2,
+                tokens_before: 90_000,
+                tokens_after: 70_000,
+                tokens_saved: 20_000,
+                post_compaction_target_tokens: None,
+                effectiveness: ContextCompactionEffectiveness::Unmeasured,
+            }],
+        );
+        assert_eq!(
+            state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            3,
+            "failed novel write_file must not mark forward evidence for the next summary"
+        );
+
+        let partial_start = state.stall.tool_call_records.len();
+        let partial_record = ToolCallRecord {
+            name: "str_replace".into(),
+            ok: false,
+            disposition: Some(ToolCallDisposition::Executed),
+            args_full: Some(r#"{"path":"src/lib.rs","old_str":"a","new_str":"b"}"#.into()),
+            result_full: Some("partial write applied before failure".into()),
+            workspace_mutation_partial: Some(true),
+            workspace_mutation_partial_paths: Some(vec!["src/lib.rs".into()]),
+            workspace_mutation_receipt: Some(serde_json::json!({
+                "schema": "workspace_mutation_partial_receipt.v1",
+                "source": "typed_multi_path_writer",
+                "scope": astra_tools::workspace_observation::BOUND_WORKSPACE_SCOPE,
+                "ownership": astra_tools::workspace_observation::TYPED_MULTI_PATH_WRITER_OWNERSHIP,
+                "changed": true,
+                "paths": ["src/lib.rs"]
+            })),
+            ..Default::default()
+        };
+        assert!(
+            record_has_trusted_partial_workspace_mutation_receipt(&partial_record),
+            "test fixture must exercise trusted partial mutation receipt directly"
+        );
+        state.stall.tool_call_records.push(partial_record);
+        observe_settled_tool_round(&mut state, partial_start);
+        assert_eq!(
+            state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            0,
+            "confirmed trusted partial mutation receipt must reset stagnation streak"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_user_guidance_supersedes_convergence_stop_while_no_input_stops() {
+        // 1. With queued AcceptedRemote user guidance, preparation summarizes
+        //    without prematurely stopping so the provider input boundary applies
+        //    guidance, clears the streak, and reaches the provider.
+        let mut guided_state = make_state();
+        guided_state.current_run_id = Some("run-guided-convergence".into());
+        guided_state.owner_user_id = Some("user-guided-convergence".into());
+        guided_state.current_session_id = Some("sess-guided-convergence".into());
+        guided_state.max_turn_input_tokens = 100_000;
+        guided_state.compression_threshold = Some(0.8);
+        guided_state.messages = vec![
+            serde_json::json!({"role": "user", "content": "old task"}),
+            serde_json::json!({"role": "assistant", "content": "working"}),
+        ];
+        guided_state.last_measured_prompt_tokens = Some(85_000);
+        guided_state.prompt_measurement_current = true;
+        guided_state
+            .compaction_effectiveness
+            .consecutive_pre_turn_summaries_without_progress = 2;
+        guided_state
+            .compaction_effectiveness
+            .consecutive_pre_turn_summaries_without_mutation = 2;
+        let provider = Arc::new(StubRunControlProvider::new(vec![UserIntentPoll {
+            next_cursor: 4,
+            snapshot_has_more: false,
+            snapshot_page_fact_count: 1,
+            inputs: vec![crate::turn::run_control::QueuedUserIntent {
+                intent_id: "intent-pivot-prep".into(),
+                delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
+                status: astra_turn_types::UserIntentStatus::AcceptedRemote,
+                event_index: 3,
+                input: serde_json::json!({"content": "pivot to new objective"}),
+            }],
+            issues: Vec::new(),
+            error: None,
+        }]));
+        guided_state.run_control = Some(provider.clone());
+        let mut guided_host = MockHost::new(vec![text_result(
+            "followed new objective",
+            10_000,
+            50,
+            None,
+        )]);
+        guided_host.pre_turn_summary_tokens_freed = Some(15_000);
+
+        let prep =
+            super::super::lifecycle::prepare_turn_iteration(&mut guided_host, &mut guided_state, 1)
+                .await
+                .unwrap();
+        let super::super::lifecycle::PreparedTurnIteration::Ready(prep) = prep else {
+            panic!(
+                "preparation must defer terminal convergence stop until queued guidance is checked"
+            );
+        };
+        let control = execute_turn_and_ingest_phase(&mut guided_host, &mut guided_state, 1, prep)
+            .await
+            .unwrap();
+        assert!(matches!(
+            control,
+            TurnExecutionControl::Return(AgenticLoopOutcome::Completed)
+        ));
+        assert!(provider.poll_call_count().await >= 1);
+        assert_eq!(guided_host.turn_count(), 1);
+        assert_eq!(guided_state.final_text, "followed new objective");
+        assert!(guided_state.interruption.is_none());
+
+        // 2. Without queued user guidance, the same 3rd non-converging summary
+        //    stops cleanly before calling the provider.
+        let mut stopped_state = make_state();
+        stopped_state.current_run_id = Some("run-stopped-convergence".into());
+        stopped_state.current_session_id = Some("sess-stopped-convergence".into());
+        stopped_state.max_turn_input_tokens = 100_000;
+        stopped_state.compression_threshold = Some(0.8);
+        stopped_state.messages = vec![
+            serde_json::json!({"role": "user", "content": "stuck task"}),
+            serde_json::json!({"role": "assistant", "content": "repeating"}),
+        ];
+        stopped_state.last_measured_prompt_tokens = Some(85_000);
+        stopped_state.prompt_measurement_current = true;
+        stopped_state
+            .compaction_effectiveness
+            .consecutive_pre_turn_summaries_without_progress = 2;
+        stopped_state
+            .compaction_effectiveness
+            .consecutive_pre_turn_summaries_without_mutation = 2;
+        let mut stopped_host =
+            MockHost::new(vec![text_result("must not be called", 10_000, 50, None)]);
+        stopped_host.pre_turn_summary_tokens_freed = Some(15_000);
+
+        let prep = super::super::lifecycle::prepare_turn_iteration(
+            &mut stopped_host,
+            &mut stopped_state,
+            1,
+        )
+        .await
+        .unwrap();
+        let super::super::lifecycle::PreparedTurnIteration::Ready(prep) = prep else {
+            panic!("preparation defers terminal stop to post-input execution phase");
+        };
+        let control = execute_turn_and_ingest_phase(&mut stopped_host, &mut stopped_state, 1, prep)
+            .await
+            .unwrap();
+        assert!(matches!(
+            control,
+            TurnExecutionControl::Return(AgenticLoopOutcome::Completed)
+        ));
+        assert_eq!(
+            stopped_host.turn_count(),
+            0,
+            "must stop before calling provider"
+        );
+        let interruption = stopped_state
+            .interruption
+            .as_ref()
+            .expect("no-input stagnation must set ExecutionIncomplete interruption");
+        assert_eq!(interruption.kind, InterruptionKind::ExecutionIncomplete);
+        assert_eq!(
+            interruption.public_projection().to_json()["reason"],
+            serde_json::json!("compaction_convergence_stopped")
         );
     }
 
