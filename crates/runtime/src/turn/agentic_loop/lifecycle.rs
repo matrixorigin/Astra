@@ -1986,13 +1986,18 @@ pub(crate) fn estimate_context_pressure_with_measurement(state: &AgenticLoopStat
     else {
         return (pressure, local);
     };
-    let tokens = match state.last_request_message_count {
-        Some(sent_count) if sent_count <= state.messages.len() => {
-            let delta =
-                crate::prompts::estimate_message_batch_tokens(&state.messages[sent_count..]) as u64;
-            measured.saturating_add(delta)
+    let tokens = if local <= measured {
+        measured
+    } else {
+        match state.last_request_message_count {
+            Some(sent_count) if sent_count <= state.messages.len() => {
+                let delta =
+                    crate::prompts::estimate_message_batch_tokens(&state.messages[sent_count..])
+                        as u64;
+                measured.saturating_add(delta)
+            }
+            _ => local.max(measured),
         }
-        _ => local.max(measured),
     };
     (tokens as f64 / state.max_turn_input_tokens as f64, tokens)
 }

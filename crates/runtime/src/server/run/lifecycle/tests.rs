@@ -23069,7 +23069,15 @@ fn finalize_run_events_records_llm_rounds_for_cancelled_runs() {
         None,
         None,
     );
-    state.llm_rounds_completed = 7;
+    state.step_recorder.begin_turn(0);
+    for attempt in 0..7 {
+        let purpose = astra_turn_types::InferencePurpose::PrimaryAgent;
+        state
+            .step_recorder
+            .begin_llm_round("model", purpose, "request", attempt);
+        state.step_recorder.end_llm_round("model", purpose, None, 1);
+    }
+    state.step_recorder.end_turn(false);
 
     let (events, status, error) = AgenticRunLifecycleService::finalize_run_events(
         Ok(AgenticLoopOutcome::Cancelled),

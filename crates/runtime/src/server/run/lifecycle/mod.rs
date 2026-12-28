@@ -8706,10 +8706,7 @@ impl AgenticRunLifecycleService {
             "cache_creation_tokens": loop_state.total_cache_creation,
             "completion_tokens": loop_state.total_completion,
             "tool_call_count": loop_state.total_tool_calls,
-            "llm_rounds": loop_state
-                .step_recorder
-                .provider_requests()
-                .max(loop_state.llm_rounds_completed),
+            "llm_rounds": loop_state.step_recorder.provider_requests(),
             // This is the sum of every physical model request in the run,
             // not a context-window measurement.
             "usage_scope": "run_total",
