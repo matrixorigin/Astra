@@ -2632,3 +2632,116 @@ async fn cache_response_cancellation_and_lost_commit_ack_remain_replayable() {
     }
     cleanup(&pool, &id).await;
 }
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn trace_terminal_survives_archival_and_a_fresh_ingestion_worker_replay() {
+    use astra_services::event_ingestion::{EventIngestionWorker, IngestionConfig};
+    use astra_services::session_journal::{
+        LlmRoundRecord, ToolCallDisposition, ToolCallRecord, TurnEventBuffer,
+    };
+    use astra_turn_types::InferencePurpose;
+
+    let shared = common::setup_pool().await;
+    let pool = shared.get().clone();
+    let id = identity(&Uuid::new_v4().simple().to_string(), "trace-archive");
+    insert_active_run(&pool, &id).await;
+    let ledger = DatabaseToolInvocationLedger::new(shared);
+    ledger
+        .prepare(&id, &fingerprint("pwd"), &decision())
+        .await
+        .unwrap();
+    ledger
+        .claim_dispatch(&id, "worker", 90_000, dispatch_admission())
+        .await
+        .unwrap();
+    ledger
+        .compare_and_complete(
+            &id,
+            ToolInvocationState::Dispatched,
+            Some("worker"),
+            &success("fixture"),
+        )
+        .await
+        .unwrap();
+
+    let assert_exportable = async || {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT d.invocation_key,d.provider_tool_call_id,d.arguments,d.result
+             FROM agent_tool_call_details d JOIN agent_events e
+               ON e.user_id=d.user_id AND e.session_id=d.session_id AND e.event_id=d.event_id
+             WHERE e.user_id=? AND e.session_id=? AND e.run_id=?",
+        )
+        .bind(&id.user_id)
+        .bind(&id.session_id)
+        .bind(&id.run_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![(
+                id.storage_key(),
+                "original".into(),
+                r#"{"command":"pwd"}"#.into(),
+                "fixture".into()
+            )]
+        );
+    };
+    for replay in [false, true] {
+        if replay {
+            sqlx::query("UPDATE agent_runs SET status='completed', terminal_at=NOW(6) WHERE user_id=? AND run_id=?")
+                .bind(&id.user_id).bind(&id.run_id).execute(&pool).await.unwrap();
+            let archive = ledger
+                .compact_terminal_run_batch(&id.user_id, &id.session_id, &id.run_id)
+                .await
+                .unwrap();
+            assert!(archive.artifact_id.is_some());
+            assert_eq!(archive.remaining_records, 0);
+            assert_exportable().await;
+        }
+        let (sender, shutdown, _, worker) = EventIngestionWorker::spawn(
+            pool.clone(),
+            IngestionConfig {
+                trace_bodies: true,
+                ..Default::default()
+            },
+        );
+        let mut buffer = TurnEventBuffer::begin_turn(Some(&id.session_id), 1);
+        buffer
+            .bind_trace_ingestion(&id.user_id, &id.session_id, 0, sender.clone(), false)
+            .unwrap();
+        let mut round = LlmRoundRecord::new(InferencePurpose::PrimaryAgent);
+        round.run_id = Some(id.run_id.clone());
+        round.tool_calls_returned = 1;
+        round.tool_calls = Some(vec![ToolCallRecord {
+            invocation_identity: Some(id.clone()),
+            tool_call_id: Some(id.invocation_id.clone()),
+            provider_tool_call_id: Some("original".into()),
+            name: "bash".into(),
+            disposition: Some(ToolCallDisposition::Executed),
+            ok: true,
+            args_full: Some(r#"{"command":"pwd"}"#.into()),
+            result_full: Some("fixture".into()),
+            round: Some(0),
+            ..Default::default()
+        }]);
+        buffer.record_llm_round(round);
+        shutdown.signal();
+        sender.shutdown();
+        worker.await.unwrap();
+
+        assert_exportable().await;
+    }
+    for table in ["agent_tool_call_details", "agent_events"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE user_id=? AND session_id=?"
+        )))
+        .bind(&id.user_id)
+        .bind(&id.session_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    cleanup(&pool, &id).await;
+}
