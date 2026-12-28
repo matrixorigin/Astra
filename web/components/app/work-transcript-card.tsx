@@ -179,11 +179,13 @@ export function WorkTranscriptCard({
           Conversation history is temporarily unavailable. You can still inspect
           activity and Work facts.
         </p>
-      ) : page.items.length === 0 && page.sync !== "corrupt" ? (
+      ) : page.items.length === 0 && page.sync === "current" ? (
         <p className="border-t border-border/70 px-5 py-5 text-sm text-text-muted">
-          No committed turns yet.
+          {page.canonical_head
+            ? "No messages are available for these turns."
+            : "No committed turns yet."}
         </p>
-      ) : (
+      ) : page.items.length > 0 ? (
         <div className="divide-y divide-border/60 border-t border-border/70">
           {page.items.map((item) => (
             <article key={item.item_seq} className="px-5 py-4">
@@ -227,7 +229,7 @@ export function WorkTranscriptCard({
             </article>
           ))}
         </div>
-      )}
+      ) : null}
     </Card>
   );
 }
