@@ -551,7 +551,7 @@ pub(crate) struct PartialTurnData {
     pub session_id: Option<String>,
     pub run_id: Option<String>,
     /// Live notices to suppress when reattaching to the same physical run.
-    pub projected_compactions: std::collections::BTreeSet<(String, u32)>,
+    pub projected_compactions: astra_turn_core::chat_turn_sse_dispatch::ProjectedCompactions,
     /// Runtime classification retained across the CLI failure boundary.
     pub failure_kind: Option<astra_core::ErrorKind>,
     /// Stable server classification for a stream failure.  A rejected

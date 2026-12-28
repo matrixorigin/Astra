@@ -856,6 +856,30 @@ fn explain_publication(run_id: &str) -> ArtifactPublicationV1 {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn replayed_compaction_does_not_abort_recovery_when_the_tui_is_full() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    tx.try_send(StreamEvent::StatusLine("occupied".into()))
+        .unwrap();
+    let mut projection = ReconnectProjection {
+        tx: Some(&tx),
+        ..Default::default()
+    };
+    projection.accum.run_id = Some("root".into());
+    let notice = json!({
+        "type":"compaction", "index":0, "kind":"pre_turn_summary",
+        "tokens_before":8000, "tokens_freed":5000, "max_tokens":10000,
+        "pressure":0.8, "messages_removed":6, "messages_after":4
+    });
+    projection.apply_read_only(&notice, true).await.unwrap();
+    assert!(matches!(rx.try_recv(), Ok(StreamEvent::StatusLine(_))));
+    projection
+        .send(StreamEvent::StatusLine("recovered".into()))
+        .await
+        .unwrap();
+    assert!(matches!(rx.try_recv(), Ok(StreamEvent::StatusLine(s)) if s == "recovered"));
+}
+
 #[tokio::test]
 async fn server_compaction_replay_delivers_only_the_indexed_root_notice_once() {
     let server = MockServer::start().await;

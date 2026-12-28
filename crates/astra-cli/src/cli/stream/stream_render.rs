@@ -956,6 +956,18 @@ fn persist_scoped_allow_rule(
     }
 }
 
+/// Replayed advisories obey the same queue reserve as live TUI observations.
+pub(crate) fn try_send_observation(
+    tx: &chat_stream::StreamEventTx,
+    event: &chat_stream::StreamEvent,
+) {
+    if tx.capacity() <= RELIABLE_STREAM_EVENT_RESERVE {
+        tracing::debug!("bounded stream observation sampled to reserve terminal delivery capacity");
+    } else {
+        try_send_stream_event(tx, event.clone());
+    }
+}
+
 /// Synchronous callers are limited to lifecycle edges and destructor-time
 /// snapshots. They must never block a Tokio worker; bounded-queue saturation
 /// is observable and durable state remains authoritative.
@@ -2586,13 +2598,7 @@ impl CliSseShared<'_> {
 
     fn try_emit_stream_event(&self, event: chat_stream::StreamEvent) {
         if let Some(tx) = &self.stream_event_tx {
-            if tx.capacity() <= RELIABLE_STREAM_EVENT_RESERVE {
-                tracing::debug!(
-                    "bounded stream observation sampled to reserve terminal delivery capacity"
-                );
-            } else {
-                try_send_stream_event(tx, event.clone());
-            }
+            try_send_observation(tx, &event);
         }
         if let Some(sink) = &self.stream_event_sink {
             sink.send(event);
@@ -5703,7 +5709,6 @@ impl SseStreamObserver for CliSseObserver<'_> {
                     if matches!(
                         ev,
                         StreamEvent::SystemWarning(_)
-                            | StreamEvent::Compaction(_)
                             | StreamEvent::UserIntentApplied { .. }
                             | StreamEvent::UserIntentReturned { .. }
                     ) {
@@ -10333,17 +10338,17 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn server_compaction_reaches_silent_tui_while_the_turn_streams() {
-        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
-        let root = tempdir().unwrap();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let mut host = CliSseStreamHost::from_edge_ctx(
+    fn compaction_stream_host<'a>(
+        api: &'a astra_thin_client::ThinClient,
+        root: &std::path::Path,
+        tx: chat_stream::StreamEventTx,
+    ) -> CliSseStreamHost<'a> {
+        CliSseStreamHost::from_edge_ctx(
             EdgeSseContext {
-                api: &api,
+                api,
                 token: "unused",
                 executor_id: "unused",
-                executor: std::sync::Arc::new(crate::edge_tools::ToolExecutor::new(root.path())),
+                executor: std::sync::Arc::new(crate::edge_tools::ToolExecutor::new(root)),
                 render_policy: RenderPolicy::Silent,
                 perm_manager: None,
                 cancel_token: None,
@@ -10358,7 +10363,61 @@ mod tests {
             },
             80,
             false,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saturated_tui_can_receive_the_answer_after_a_compaction_notice() {
+        use astra_turn_core::compaction_types::{CompactionEvent, CompactionKind};
+
+        let api = astra_thin_client::ThinClient::new("http://localhost", None).unwrap();
+        let root = tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(chat_stream::StreamEvent::StatusLine("occupied".into()))
+            .unwrap();
+        let mut host = compaction_stream_host(&api, root.path(), tx);
+        let notice = CompactionEvent::new(
+            CompactionKind::PreTurnSummary,
+            0.8,
+            5000,
+            8000,
+            10000,
+            6,
+            4,
+            vec![],
         );
+        host.on_render_effects(vec![SseRenderEffect::Compaction(notice.clone())])
+            .await;
+        assert_eq!(host.stream_observer_error(), None);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(chat_stream::StreamEvent::StatusLine(_))
+        ));
+        host.on_render_effects(vec![SseRenderEffect::StreamText {
+            model_item_id: None,
+            text: "complete answer".into(),
+        }])
+        .await;
+        assert!(
+            matches!(rx.try_recv(), Ok(chat_stream::StreamEvent::Token { text, .. }) if text == "complete answer")
+        );
+
+        // Strict stream-json still delivers even within the terminal reserve.
+        let emitter = crate::cli::stream::stream_json::StreamJsonEmitter::stdout(1).unwrap();
+        host.observer.stream_json_exchange = Some(emitter.start_exchange(None, 1, 0).unwrap());
+        host.on_render_effects(vec![SseRenderEffect::Compaction(notice.clone())])
+            .await;
+        assert!(
+            matches!(rx.try_recv(), Ok(chat_stream::StreamEvent::Compaction(event)) if event == notice)
+        );
+    }
+
+    #[tokio::test]
+    async fn server_compaction_reaches_silent_tui_while_the_turn_streams() {
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
+        let root = tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut host = compaction_stream_host(&api, root.path(), tx);
         let mut accum = ChatTurnSseAccum::default();
         let mut pending = Vec::new();
         astra_turn_core::chat_turn_sse_dispatch::dispatch_chat_turn_sse_event_block(

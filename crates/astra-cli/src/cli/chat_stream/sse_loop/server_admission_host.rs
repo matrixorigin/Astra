@@ -338,7 +338,7 @@ pub(crate) struct CliServerAdmissionHost<'a> {
     /// Latest immutable physical SSE owner, retained through final-output
     /// delivery and durable cancellation.
     pub last_physical_run_id: Option<String>,
-    pub projected_compactions: std::collections::BTreeSet<(String, u32)>,
+    pub projected_compactions: astra_turn_core::chat_turn_sse_dispatch::ProjectedCompactions,
     pub observed_run_terminal: Option<astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminal>,
     pub turn_diagnostics: Option<astra_services::session_journal::JournalEvent>,
     /// Structured admission failure metadata retained after the accumulator is

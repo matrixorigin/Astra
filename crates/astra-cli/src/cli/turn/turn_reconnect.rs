@@ -116,7 +116,12 @@ impl ReconnectProjection<'_> {
                 }
                 // Explain publication can keep replay open after the root settles.
                 SseRenderEffect::Compaction(event) if self.pending_explain.is_none() => {
-                    self.send(StreamEvent::Compaction(event)).await?;
+                    if let Some(tx) = self.tx {
+                        crate::cli::stream::stream_render::try_send_observation(
+                            tx,
+                            &StreamEvent::Compaction(event),
+                        );
+                    }
                 }
                 _ => {}
             }

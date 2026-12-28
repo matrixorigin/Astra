@@ -274,7 +274,7 @@ pub struct ChatTurnSseAccum {
     pub root_identity: StreamRootIdentity,
     /// Notices already projected on this stream. Carry only their durable identities
     /// across reattachment so replay can still deliver unrelated earlier events.
-    pub projected_compactions: std::collections::BTreeSet<(String, u32)>,
+    pub projected_compactions: ProjectedCompactions,
     /// Terminal lifecycle fact for the durable run that owns this physical
     /// stream.  `run_finished` is independent of the provider `[DONE]`
     /// marker: cancellation can arrive while an Edge tool is still running,
@@ -2248,16 +2248,10 @@ fn apply_one_event(
             {
                 return;
             }
-            if let Some(compaction) = server_compaction_notice(event) {
-                // Unindexed notices have no stable identity. Equal counters alone
-                // do not mean that two compactions are the same event.
-                if let Some(root) = accum.root_identity.run_id()
-                    && let Some(index) = event.get("index").and_then(Value::as_u64)
-                    && let Ok(index) = u32::try_from(index)
-                    && !accum.projected_compactions.insert((root.to_owned(), index))
-                {
-                    return;
-                }
+            if let Some(compaction) = accum
+                .projected_compactions
+                .project(accum.root_identity.run_id(), event)
+            {
                 effects.push(SseRenderEffect::Compaction(compaction));
             }
         }
@@ -2624,19 +2618,44 @@ fn apply_one_event(
     }
 }
 
-/// Project a Server `compaction` progress frame into a user-facing event.
-///
-/// Live frames nest the typed fields under `data`; replayed frames carry them
-/// at the top level. The notice is rebuilt from the typed numbers so every
-/// client renders the same format. Wire observations have no user notice and
-/// stay in `context_meta` diagnostics, so they are not projected.
-fn server_compaction_notice(event: &Value) -> Option<CompactionEvent> {
-    let fields = event
-        .get("data")
-        .filter(|data| data.is_object())
-        .unwrap_or(event);
-    let compaction = CompactionEvent::from_server_fields(fields)?;
-    compaction.user_notice().is_some().then_some(compaction)
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum CompactionIdentity {
+    Notice(uuid::Uuid),
+    Index(u32),
+}
+
+/// Presentation state shared by the live stream and its read-only reattachment.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectedCompactions(std::collections::BTreeSet<(String, CompactionIdentity)>);
+
+impl ProjectedCompactions {
+    /// Live frames nest counters under `data`. Replay can also flatten them.
+    /// Rebuild the notice from valid typed fields before recording its identity.
+    fn project(&mut self, root: Option<&str>, event: &Value) -> Option<CompactionEvent> {
+        let fields = event
+            .get("data")
+            .filter(|data| data.is_object())
+            .unwrap_or(event);
+        let compaction = CompactionEvent::from_server_fields(fields)?;
+        compaction.user_notice()?;
+
+        // Replay adds an index, so prefer the identity assigned before fanout.
+        // Older indexed frames still work. Never infer identity from text or counters.
+        let identity = fields["compaction_id"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .map(CompactionIdentity::Notice)
+            .or_else(|| {
+                let index = u32::try_from(event["index"].as_u64()?).ok()?;
+                Some(CompactionIdentity::Index(index))
+            });
+        if let (Some(root), Some(identity)) = (root, identity)
+            && !self.0.insert((root.to_owned(), identity))
+        {
+            return None;
+        }
+        Some(compaction)
+    }
 }
 
 fn parse_server_loop_execution_summary(event: &Value) -> Option<ServerLoopExecutionSummary> {

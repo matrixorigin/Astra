@@ -1165,7 +1165,8 @@ async fn handle_chat_turn(
             && request_body["message"] == "recover this same run"
         {
             prefix += &sse_line(&serde_json::json!({
-                "type":"compaction", "index":0, "run_id":run, "data":{
+                "type":"compaction", "data":{
+                    "compaction_id":"00000000-0000-4000-8000-000000000001",
                     "kind":"pre_turn_summary", "tokens_before":8000, "tokens_freed":5000,
                     "max_tokens":10000, "pressure":0.8, "messages_removed":6, "messages_after":4
                 }

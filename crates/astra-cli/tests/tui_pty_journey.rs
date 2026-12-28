@@ -3458,12 +3458,15 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
                 "run_id":"mock-child", "request_id":"old-approval"
             });
             let notice = serde_json::json!({
-                "type":"compaction", "index":0, "run_id":"mock-run-1",
+                "type":"compaction", "index":0,
+                "compaction_id":"00000000-0000-4000-8000-000000000001",
                 "kind":"pre_turn_summary", "tokens_before":8000, "tokens_freed":5000,
                 "max_tokens":10000, "pressure":0.8, "messages_removed":6, "messages_after":4
             });
             let mut next_notice = notice.clone();
             next_notice["index"] = serde_json::json!(1);
+            next_notice["compaction_id"] =
+                serde_json::json!("00000000-0000-4000-8000-000000000002");
             let answer = serde_json::json!({
                 "type":"text_done","index":2,"run_id":"mock-run-1",
                 "full_text":"partial answer recovered"
@@ -3539,7 +3542,7 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
     );
 
     let screen = astra.current_screen();
-    // Index 0 was live before the disconnect. Index 1 is new despite identical text.
+    // Only replay has indices. The second notice has a new ID despite identical text.
     assert_eq!(
         screen.matches("8000→3000 of 10000").count(),
         2,
