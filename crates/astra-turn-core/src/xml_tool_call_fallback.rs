@@ -22,6 +22,7 @@ use std::sync::OnceLock;
 use uuid::Uuid;
 
 mod dsml;
+mod kimi;
 pub use dsml::DsmlToolCallStreamFilter;
 
 /// Maximum ratio of non-XML text to total text before we refuse to treat the
@@ -51,11 +52,23 @@ pub fn parse_xml_tool_calls(text: &str) -> Option<Vec<Value>> {
     (!calls.is_empty()).then_some(calls)
 }
 
-/// Remove explicit DSML envelopes from a complete or partial provider payload
-/// before it is rendered or embedded in an interruption message.
+/// Remove explicit DSML and Kimi/Moonshot native tool-call envelopes from a
+/// complete or partial provider payload before it is rendered or embedded in
+/// an interruption message.
 #[must_use]
 pub fn filter_dsml_tool_call_markup_for_display(text: &str) -> String {
-    dsml::project_complete(text).text
+    let projection = dsml::project_complete(text);
+    kimi::strip_for_display(&projection.text, &projection.literal)
+}
+
+/// Returns `true` when `text` contains unparseable or truncated native
+/// tool-call markup (e.g. leaked Kimi / Moonshot control tokens) outside
+/// Markdown/HTML literals that could not be recovered into valid tool calls.
+#[must_use]
+pub fn has_unparseable_degraded_tool_markup(text: &str) -> bool {
+    let literals = dsml::literal_ranges(text);
+    let decoded = kimi::decode(text, &literals);
+    decoded.has_unparseable_leak && decoded.calls.is_empty()
 }
 
 // ─── <tool_call> Fallback ────────────────────────────────────────────────────
@@ -188,6 +201,7 @@ fn extract_balanced_braces(s: &str) -> Option<&str> {
 enum DegradedCallFormat {
     Invoke,
     ToolCallTag,
+    KimiNative,
 }
 
 #[derive(Debug, Clone)]
@@ -284,6 +298,8 @@ fn remove_ranges(text: &str, ranges: &[Range<usize>]) -> String {
 }
 
 fn parse_degraded_response(text: &str) -> ParsedDegradedResponse {
+    let literals = dsml::literal_ranges(text);
+    let kimi_decoded = kimi::decode(text, &literals);
     let candidates = dsml::decode(text).calls;
     let bare_suffix = bare_invokes_form_terminal_suffix(text, &candidates);
     let accepted_invokes: Vec<ParsedDegradedCall> = candidates
@@ -297,6 +313,7 @@ fn parse_degraded_response(text: &str) -> ParsedDegradedResponse {
     let accepted_invoke_ranges: Vec<Range<usize>> = accepted_invokes
         .iter()
         .map(|invoke| invoke.span.clone())
+        .chain(kimi_decoded.strip_ranges.iter().cloned())
         .collect();
     let mut tool_tags = candidates
         .into_iter()
@@ -325,6 +342,7 @@ fn parse_degraded_response(text: &str) -> ParsedDegradedResponse {
     }
 
     let mut parsed = accepted_invokes;
+    parsed.extend(kimi_decoded.calls);
     parsed.extend(tool_tags);
     let parsed = select_non_overlapping(parsed);
     if parsed.is_empty() {
@@ -332,32 +350,39 @@ fn parse_degraded_response(text: &str) -> ParsedDegradedResponse {
     }
 
     let mut calls = Vec::with_capacity(parsed.len());
-    // One occurrence can cancel at most one occurrence from the other syntax
+    // One occurrence can cancel at most one occurrence from another syntax
     // family. Same-family duplicates remain intact.
     let mut seen_identities =
         std::collections::HashMap::<(DegradedCallFormat, (String, String)), usize>::new();
     for entry in &parsed {
         let mut duplicate = false;
         if let Some(identity) = degraded_call_identity(&entry.call) {
-            let other = match entry.format {
-                DegradedCallFormat::Invoke => DegradedCallFormat::ToolCallTag,
-                DegradedCallFormat::ToolCallTag => DegradedCallFormat::Invoke,
-            };
-            let other_count = seen_identities
-                .get(&(other, identity.clone()))
-                .copied()
-                .unwrap_or(0);
+            let other_max = [
+                DegradedCallFormat::Invoke,
+                DegradedCallFormat::ToolCallTag,
+                DegradedCallFormat::KimiNative,
+            ]
+            .into_iter()
+            .filter(|&fmt| fmt != entry.format)
+            .map(|other| {
+                seen_identities
+                    .get(&(other, identity.clone()))
+                    .copied()
+                    .unwrap_or(0)
+            })
+            .max()
+            .unwrap_or(0);
             let occurrence = seen_identities.entry((entry.format, identity)).or_default();
             *occurrence += 1;
-            duplicate = other_count >= *occurrence;
+            duplicate = other_max >= *occurrence;
         }
         if !duplicate {
             calls.push(entry.call.clone());
         }
     }
 
-    // Keep DSML bytes for the shared visible-text lexer. Removing only the
-    // invocation first would strand wrappers and trim surrounding answer bytes.
+    // Keep DSML bytes for the shared visible-text lexer; Kimi envelopes are
+    // stripped cleanly outside literals in `strip_degraded_tool_calls`.
     let strip_ranges = parsed
         .iter()
         .filter(|call| !call.explicit_dsml)
@@ -399,7 +424,9 @@ pub fn strip_degraded_tool_calls(text: &str) -> String {
     } else {
         &projection.text
     };
-    strip_residual_outside_literals(text, &projection.literal)
+    let after_residual = strip_residual_outside_literals(text, &projection.literal);
+    let residual_literals = dsml::literal_ranges(&after_residual);
+    kimi::strip_for_display(&after_residual, &residual_literals)
 }
 
 fn in_literal(ranges: &[Range<usize>], pos: usize) -> bool {
@@ -1931,5 +1958,122 @@ Done."#;
         assert!(!result.contains("task-3"));
         assert!(!result.contains("task-4"));
         assert!(!result.contains("task-5"));
+    }
+
+    #[test]
+    fn kimi_k2_tool_calls_section_recovers_calls_and_strips_display() {
+        let payload = concat!(
+            "Inspecting workspace first.\n",
+            "<|tool_calls_section_begin|>",
+            "<|tool_call_begin|>functions.bash:0<|tool_call_argument_begin|>",
+            r#"{"command":"ls -la"}"#,
+            "<|tool_call_end|>",
+            "<|tool_call_begin|>functions.read_file:1<|tool_call_argument_begin|>",
+            r#"{"path":"README.md"}"#,
+            "<|tool_call_end|>",
+            "<|tool_calls_section_end|>"
+        );
+        let calls = parse_degraded_tool_calls(payload).expect("should recover Kimi K2 calls");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["function"]["name"], "bash");
+        assert_eq!(
+            serde_json::from_str::<Value>(calls[0]["function"]["arguments"].as_str().unwrap())
+                .unwrap(),
+            json!({"command": "ls -la"})
+        );
+        assert_eq!(calls[1]["function"]["name"], "read_file");
+        assert_eq!(
+            serde_json::from_str::<Value>(calls[1]["function"]["arguments"].as_str().unwrap())
+                .unwrap(),
+            json!({"path": "README.md"})
+        );
+        assert_eq!(
+            strip_degraded_tool_calls(payload).trim(),
+            "Inspecting workspace first."
+        );
+        assert!(!has_unparseable_degraded_tool_markup(payload));
+    }
+
+    #[test]
+    fn kimi_open_tools_sep_recovers_calls_and_strips_display() {
+        let payload = concat!(
+            "Checking file.\n",
+            "<|open|>tools<|sep|>",
+            r#"<|open|>call tool="read_file"<|sep|>{"path":"src/lib.rs"}<|close|>call<|sep|>"#,
+            "<|close|>tools<|sep|>"
+        );
+        let calls = parse_degraded_tool_calls(payload).expect("should recover open/tools calls");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "read_file");
+        assert_eq!(
+            serde_json::from_str::<Value>(calls[0]["function"]["arguments"].as_str().unwrap())
+                .unwrap(),
+            json!({"path": "src/lib.rs"})
+        );
+        assert_eq!(strip_degraded_tool_calls(payload).trim(), "Checking file.");
+        assert!(!has_unparseable_degraded_tool_markup(payload));
+    }
+
+    #[test]
+    fn kimi_stream_filter_suppresses_leaks_across_chunks_and_preserves_markdown_literals() {
+        let leak = concat!(
+            "Before ",
+            "<|tool_calls_section_begin|><|tool_call_begin|>functions.bash:0",
+            r#"<|tool_call_argument_begin|>{"command":"pwd"}<|tool_call_end|><|tool_calls_section_end|>"#,
+            " after ",
+            r#"<|open|>tools<|sep|><|open|>call tool="bash"<|sep|>{"command":"ls"}<|close|>call<|sep|><|close|>tools<|sep|>"#,
+            " done."
+        );
+        for chunk_size in [1usize, 3, 7, 17] {
+            let mut filter = DsmlToolCallStreamFilter::default();
+            let mut visible = String::new();
+            for chunk in leak.as_bytes().chunks(chunk_size) {
+                visible.push_str(&filter.push(std::str::from_utf8(chunk).unwrap()));
+            }
+            visible.push_str(&filter.finish());
+            assert_eq!(visible, "Before  after  done.", "chunk_size={chunk_size}");
+        }
+
+        let quoted = concat!(
+            "Example Kimi token format:\n",
+            "```text\n",
+            "<|tool_calls_section_begin|><|tool_call_begin|>functions.bash:0<|tool_call_argument_begin|>{\"command\":\"pwd\"}<|tool_call_end|><|tool_calls_section_end|>\n",
+            "```\n",
+            "Inline `<|open|>tools<|sep|>` stays visible."
+        );
+        assert!(parse_degraded_tool_calls(quoted).is_none());
+        assert!(!has_unparseable_degraded_tool_markup(quoted));
+        assert_eq!(filter_dsml_tool_call_markup_for_display(quoted), quoted);
+        let mut filter = DsmlToolCallStreamFilter::default();
+        let mut visible = String::new();
+        for ch in quoted.chars() {
+            visible.push_str(&filter.push(&ch.to_string()));
+        }
+        visible.push_str(&filter.finish());
+        assert_eq!(visible, quoted);
+    }
+
+    #[test]
+    fn kimi_unparseable_or_truncated_leak_is_stripped_and_flagged() {
+        for truncated in [
+            "<|tool_calls_section_begin|><|tool_call_begin|>functions.bash:0<|tool_call_argument_begin|>{\"command\":\"unterminated",
+            "<|open|>tools<|sep|><|open|>call tool=\"bash\"<|sep|>{not-json",
+            "<|tool_call_begin|>functions.bash:0",
+        ] {
+            assert!(
+                parse_degraded_tool_calls(truncated).is_none(),
+                "truncated leak must not decode as executable tool call: {truncated}"
+            );
+            assert!(
+                has_unparseable_degraded_tool_markup(truncated),
+                "truncated leak must be flagged as unparseable: {truncated}"
+            );
+            assert_eq!(
+                strip_degraded_tool_calls(truncated),
+                "",
+                "truncated leak must be stripped from visible text: {truncated}"
+            );
+            assert_eq!(filter_dsml_tool_call_markup_for_display(truncated), "");
+        }
     }
 }

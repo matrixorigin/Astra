@@ -404,6 +404,7 @@ pub async fn run_agentic_loop_with_host<H: AgenticLoopHost>(
     host: &mut H,
     state: &mut AgenticLoopState,
 ) -> Result<AgenticLoopOutcome, astra_core::ClassifiedError> {
+    state.last_turn_wrapup_origin = None;
     host.on_turn_started(state);
     // Keep the shared loop's large suspended state out of every caller's
     // future. This remains the same task and cancellation/drop boundary.
@@ -1034,6 +1035,13 @@ fn reset_per_turn_advisory_state(state: &mut AgenticLoopState) {
     state.stall.cache_waste_advisory_emitted = false;
     state.stall.active_policy_feedback = Default::default();
     state.stall.runtime_policy_evaluation = Default::default();
+    // Capture wrap-up origin before clearing completion_settlement so callers
+    // and post-turn diagnostics can observe why the just-finished turn wrapped
+    // up without leaking live wrap-up policy flags into the next turn.
+    let finished_turn_wrapup_origin = state
+        .budget_wrapup_injected
+        .then_some(state.hooks.completion_settlement.wrapup_origin)
+        .flatten();
     // The terminal checkpoint is written after this reset. Preserve unread
     // evidence for same-run recovery, not stale success templates or tool limits.
     // New semantic guidance clears the entire settlement at input admission.
@@ -1056,6 +1064,7 @@ fn reset_per_turn_advisory_state(state: &mut AgenticLoopState) {
     // circuits on the first round of the new turn (because
     // `budget_wrapup_injected` is still true from the previous turn),
     // which was exactly the stale-state bug the code-review called out.
+    state.last_turn_wrapup_origin = finished_turn_wrapup_origin;
     state.budget_wrapup_injected = false;
     state.budget_wrapup_ignored_rounds = 0;
     state.hooks.completion_settlement.wrapup_origin = None;
@@ -3209,6 +3218,60 @@ mod tests {
             guidance_count <= 1,
             "tool-round guidance must be ephemeral (at most 1 copy in state.messages); \
              found {guidance_count} copies"
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_finalization_preserves_last_turn_wrapup_origin_and_clears_on_next_turn() {
+        let mut host = MockHost::new(vec![
+            edge_tool_result(
+                vec![make_edge_tool("read_file", "part 1")],
+                40_000,
+                500,
+                Some(10),
+            ),
+            edge_tool_result(
+                vec![make_edge_tool("read_file", "part 2")],
+                95_000,
+                500,
+                Some(10),
+            ),
+            text_result("Wrapped up summary.", 50_000, 300, Some(10)),
+            // Second user turn: well within budget, no wrap-up.
+            text_result("Normal follow-up.", 20_000, 100, Some(10)),
+        ])
+        .with_valid_tools(&["read_file"]);
+        let mut state = make_state();
+        state.max_turn_input_tokens = 80_000;
+        state
+            .messages
+            .push(serde_json::json!({"role": "user", "content": "analyze repository"}));
+
+        let first_outcome = run_agentic_loop_with_host(&mut host, &mut state).await;
+        assert!(
+            matches!(first_outcome, Ok(AgenticLoopOutcome::Completed)),
+            "clean TokenRail wrap-up must remain Completed, got {first_outcome:?}"
+        );
+        assert!(state.interruption.is_none());
+        assert!(!state.budget_wrapup_injected);
+        assert_eq!(state.hooks.completion_settlement.wrapup_origin, None);
+        assert_eq!(
+            state.last_turn_wrapup_origin,
+            Some(super::super::host::BudgetWrapupOrigin::TokenRail),
+            "post-finalization observability must retain why the finished turn wrapped up"
+        );
+
+        state
+            .messages
+            .push(serde_json::json!({"role": "user", "content": "follow up"}));
+        let second_outcome = run_agentic_loop_with_host(&mut host, &mut state).await;
+        assert!(
+            matches!(second_outcome, Ok(AgenticLoopOutcome::Completed)),
+            "second turn should complete normally, got {second_outcome:?}"
+        );
+        assert_eq!(
+            state.last_turn_wrapup_origin, None,
+            "next turn must clear previous turn wrap-up origin"
         );
     }
 }

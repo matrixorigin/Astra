@@ -960,6 +960,7 @@ impl Lexer {
 #[derive(Debug)]
 pub struct DsmlToolCallStreamFilter {
     lexer: Lexer,
+    kimi: super::kimi::KimiStreamFilter,
 }
 
 impl Default for DsmlToolCallStreamFilter {
@@ -969,6 +970,7 @@ impl Default for DsmlToolCallStreamFilter {
                 stream_published: Some(0),
                 ..Lexer::default()
             },
+            kimi: super::kimi::KimiStreamFilter::default(),
         }
     }
 }
@@ -982,7 +984,29 @@ impl DsmlToolCallStreamFilter {
     }
 
     fn project(&mut self, chunk: &str, finish: bool) -> String {
-        project_fragments(self.lexer.push(chunk, finish)).text
+        let fragments = self.lexer.push(chunk, finish);
+        let mut out = String::new();
+        for fragment in fragments {
+            let (text, literal) = match fragment {
+                Fragment::Text {
+                    text,
+                    visible: true,
+                    literal,
+                } => (text, literal),
+                Fragment::Tag(tag) if tag.visible => (tag.raw, tag.literal),
+                _ => continue,
+            };
+            if literal {
+                out.push_str(&self.kimi.flush_before_literal());
+                out.push_str(&text);
+            } else {
+                out.push_str(&self.kimi.push(&text, false));
+            }
+        }
+        if finish {
+            out.push_str(&self.kimi.push("", true));
+        }
+        out
     }
 }
 
@@ -1023,6 +1047,32 @@ fn project_fragments(fragments: Vec<Fragment>) -> Projection {
 
 pub(super) fn project_complete(text: &str) -> Projection {
     project_fragments(Lexer::default().push(text, true))
+}
+
+/// Literal byte ranges in the original `text` coordinate space (preserving
+/// offsets even when non-literal DSML tags are present).
+pub(super) fn literal_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut offset = 0usize;
+    for fragment in Lexer::default().push(text, true) {
+        let (len, literal) = match fragment {
+            Fragment::Text { text, literal, .. } => (text.len(), literal),
+            Fragment::Tag(tag) => (tag.raw.len(), tag.literal),
+            Fragment::Incomplete => continue,
+        };
+        let end = offset + len;
+        if literal && offset < end {
+            if let Some(last) = ranges.last_mut()
+                && last.end == offset
+            {
+                last.end = end;
+            } else {
+                ranges.push(offset..end);
+            }
+        }
+        offset = end;
+    }
+    ranges
 }
 
 /// The same ordered token stream owns DSML, bare XML and tool_call nesting.

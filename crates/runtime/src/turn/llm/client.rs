@@ -6048,12 +6048,140 @@ fn discrete_judgment_provenance(
     .then_some(astra_turn_types::JudgmentResponseProvenance::DiscreteDecision)
 }
 
+/// Process-local memory of `(provider, base_url, upstream_model)` routes that
+/// rejected extended prompt-cache TTL (`ttl: "1h"`) with HTTP 400 so
+/// subsequent requests strip `ttl` before dispatch instead of repeating a 400
+/// round-trip.
+static CACHE_TTL_DOWNGRADED_ROUTES: std::sync::LazyLock<std::sync::Mutex<HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
+
+fn cache_ttl_route_key(provider: &str, base_url: &str, upstream_name: &str) -> String {
+    format!(
+        "{}\0{}\0{}",
+        provider.trim().to_ascii_lowercase(),
+        base_url.trim().trim_end_matches('/'),
+        upstream_name.trim()
+    )
+}
+
+fn is_cache_ttl_downgraded_route(provider: &str, base_url: &str, upstream_name: &str) -> bool {
+    let key = cache_ttl_route_key(provider, base_url, upstream_name);
+    CACHE_TTL_DOWNGRADED_ROUTES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&key)
+}
+
+fn record_cache_ttl_downgraded_route(provider: &str, base_url: &str, upstream_name: &str) {
+    let key = cache_ttl_route_key(provider, base_url, upstream_name);
+    CACHE_TTL_DOWNGRADED_ROUTES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(key);
+}
+
+fn http_400_indicates_cache_ttl_rejection(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    let mentions_cache = lower.contains("cache_control")
+        || lower.contains("cachepoint")
+        || lower.contains("cache_point")
+        || lower.contains("prompt cache")
+        || lower.contains("cache ttl");
+    if !mentions_cache {
+        return false;
+    }
+    lower.contains("ttl") || lower.contains("1h")
+}
+
+/// Remove explicit `"ttl"` fields (`"5m"` / `"1h"`) from Anthropic
+/// `cache_control` (`type: "ephemeral"`) and Bedrock `cachePoint`
+/// (`type: "default"`) markers while preserving the markers themselves.
+fn strip_cache_ttl_from_json(value: &mut Value) -> usize {
+    let mut removed = 0usize;
+    match value {
+        Value::Object(map) => {
+            for key in ["cache_control", "cachePoint"] {
+                if let Some(Value::Object(cc)) = map.get_mut(key)
+                    && cc
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|kind| matches!(kind, "ephemeral" | "default"))
+                    && cc
+                        .get("ttl")
+                        .and_then(Value::as_str)
+                        .is_some_and(|ttl| matches!(ttl, "5m" | "1h"))
+                {
+                    cc.remove("ttl");
+                    removed += 1;
+                }
+            }
+            for child in map.values_mut() {
+                removed += strip_cache_ttl_from_json(child);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                removed += strip_cache_ttl_from_json(item);
+            }
+        }
+        _ => {}
+    }
+    removed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_downgrade_rejected_cache_ttl(
+    status: u16,
+    response_body: &str,
+    provider: &str,
+    base_url: &str,
+    upstream_name: &str,
+    cache_capability: Option<CacheCapability>,
+    ttl_downgrade_retried: &mut bool,
+    prepared_request: &mut PreparedProviderRequest,
+) -> bool {
+    if status != 400
+        || *ttl_downgrade_retried
+        || !http_400_indicates_cache_ttl_rejection(response_body)
+    {
+        return false;
+    }
+    let Ok(mut body_json) = serde_json::from_slice::<Value>(&prepared_request.body) else {
+        return false;
+    };
+    let stripped = strip_cache_ttl_from_json(&mut body_json);
+    if stripped == 0 {
+        return false;
+    }
+    let protocol = prepared_request.identity().protocol;
+    let Ok(rebuilt) = PreparedProviderRequest::from_json_with_cache_capability(
+        &body_json,
+        protocol,
+        cache_capability,
+    ) else {
+        return false;
+    };
+    *prepared_request = rebuilt;
+    *ttl_downgrade_retried = true;
+    record_cache_ttl_downgraded_route(provider, base_url, upstream_name);
+    tracing::warn!(
+        target: "astra::cache",
+        component = "llm",
+        provider = provider,
+        model = upstream_name,
+        stripped_ttl_fields = stripped,
+        "provider rejected extended cache ttl with HTTP 400; downgraded route to default 5m TTL and retrying once"
+    );
+    true
+}
+
 /// A fully projected streaming request. Observations and transport share these
 /// exact serialized bytes; preparing a request grants no execution authority.
 pub(crate) struct PreparedStreamingCall<'a> {
     purpose: astra_turn_types::InferencePurpose,
     route: LlmExecutionRoute<'a>,
     request: PreparedProviderRequest,
+    cache_capability: Option<CacheCapability>,
     wire_output_limit: Option<usize>,
     authorized_tool_names: HashSet<String>,
     url: String,
@@ -6255,6 +6383,9 @@ pub(crate) fn prepare_streaming_call_with_origin<'a>(
             .collect::<HashSet<_>>(),
         RuntimeToolChoice::None => HashSet::new(),
     };
+    if is_cache_ttl_downgraded_route(provider, base_url, upstream_name) {
+        strip_cache_ttl_from_json(&mut body);
+    }
     let prepared_request = PreparedProviderRequest::from_json_with_cache_capability(
         &body,
         llm_provider_protocol(provider),
@@ -6272,6 +6403,7 @@ pub(crate) fn prepare_streaming_call_with_origin<'a>(
         purpose: call.purpose,
         route: call.route,
         request: prepared_request,
+        cache_capability,
         wire_output_limit,
         authorized_tool_names,
         url,
@@ -6536,7 +6668,8 @@ async fn call_prepared_llm_attempts(
     let PreparedStreamingCall {
         purpose,
         route,
-        request: prepared_request,
+        request: mut prepared_request,
+        cache_capability,
         wire_output_limit,
         authorized_tool_names,
         url,
@@ -6549,7 +6682,7 @@ async fn call_prepared_llm_attempts(
         inference_protocol: _,
         model_name,
         api_key,
-        base_url: _,
+        base_url,
         provider,
         header_overrides,
         request_timeout,
@@ -6608,6 +6741,7 @@ async fn call_prepared_llm_attempts(
         .unwrap_or_else(|| global_llm_client());
     let mut rejected_version = None;
     let mut auth_retried = false;
+    let mut ttl_downgrade_retried = false;
     let mut last_error = astra_core::ClassifiedError::new(astra_core::ErrorKind::Unknown, "");
     let max_retries = LLM_MAX_RETRIES;
     let retry_error = |mut error: astra_core::ClassifiedError, attempt| {
@@ -7511,6 +7645,22 @@ async fn call_prepared_llm_attempts(
         if let Some(rejection) = structured_error {
             let error = rejection.classified;
             finish_observed_http_rejection(attempt_observer, observed_attempt, &error).await?;
+            if attempt < max_retries
+                && try_downgrade_rejected_cache_ttl(
+                    status,
+                    &text,
+                    provider,
+                    base_url,
+                    route.wire_model_name.unwrap_or(model_name),
+                    cache_capability,
+                    &mut ttl_downgrade_retried,
+                    &mut prepared_request,
+                )
+            {
+                retry_delay_override_ms = Some(0);
+                last_error = error;
+                continue;
+            }
             if rejection.retryable && (status >= 500 || subscription.is_some() && status == 401) {
                 last_error = error;
                 continue;
@@ -7604,6 +7754,22 @@ async fn call_prepared_llm_attempts(
             };
             retry_delay_override_ms = Some(delay_ms);
         } else if status < 500 {
+            if attempt < max_retries
+                && try_downgrade_rejected_cache_ttl(
+                    status,
+                    &text,
+                    provider,
+                    base_url,
+                    route.wire_model_name.unwrap_or(model_name),
+                    cache_capability,
+                    &mut ttl_downgrade_retried,
+                    &mut prepared_request,
+                )
+            {
+                retry_delay_override_ms = Some(0);
+                last_error = error;
+                continue;
+            }
             return Err(error);
         }
         last_error = retry_error(error, attempt);
@@ -8293,6 +8459,11 @@ async fn collect_llm_stream_with_usage_observer(
             tool_calls = admitted;
         }
     }
+    let had_unparseable_degraded_markup = !text_only_degraded_response
+        && tool_calls.is_empty()
+        && astra_turn_core::xml_tool_call_fallback::has_unparseable_degraded_tool_markup(
+            &full_text,
+        );
     if !text_only_degraded_response {
         full_text = astra_turn_core::xml_tool_call_fallback::strip_degraded_tool_calls(&full_text);
     }
@@ -8309,6 +8480,24 @@ async fn collect_llm_stream_with_usage_observer(
             reasoning = extracted_reasoning;
             full_text = cleaned_text;
         }
+    }
+
+    if had_unparseable_degraded_markup && tool_calls.is_empty() && full_text.trim().is_empty() {
+        return Err(StreamCollectError::Provider {
+            error: astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::ProviderFailure,
+                "Provider leaked unparseable native tool-call markup without usable text or valid tool calls",
+            ),
+            partial: partial_result(
+                &response_id,
+                &full_text,
+                &reasoning,
+                &HashMap::new(),
+                &usage,
+                &finish_reason,
+            ),
+            rejected: false,
+        });
     }
 
     Ok(LlmCallResult {
@@ -9606,6 +9795,9 @@ async fn call_llm_nonstream_attempts(
     if matches!(tool_choice, RuntimeToolChoice::None) {
         apply_no_tool_choice(&mut body, provider, tools)?;
     }
+    if is_cache_ttl_downgraded_route(provider, base_url, upstream_name) {
+        strip_cache_ttl_from_json(&mut body);
+    }
     let typesafe_contract = if let Some(prepared) = typesafe_body {
         body = prepared.body;
         Some(prepared.contract)
@@ -10360,7 +10552,27 @@ fn parse_nonstream_response_for_provider(
         LlmProviderProtocol::BedrockConverse => Ok(parse_bedrock_nonstream_response(v, model_name)),
         LlmProviderProtocol::AnthropicMessages => parse_anthropic_nonstream_response(v, model_name),
         LlmProviderProtocol::OpenAiCompatible | LlmProviderProtocol::TypeSafeSystemOne => {
-            Ok(parse_openai_compatible_nonstream_response(v, model_name))
+            let raw_content = v
+                .get("choices")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let result = parse_openai_compatible_nonstream_response(v, model_name);
+            if result.tool_calls.is_empty()
+                && result.full_text.trim().is_empty()
+                && astra_turn_core::xml_tool_call_fallback::has_unparseable_degraded_tool_markup(
+                    raw_content,
+                )
+            {
+                return Err(astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::ProviderFailure,
+                    "Provider leaked unparseable native tool-call markup without usable text or valid tool calls",
+                ));
+            }
+            Ok(result)
         }
     }
 }
@@ -30315,5 +30527,286 @@ mod tests {
             }
             other => panic!("expected borrowed overrides, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn collect_llm_stream_recovers_kimi_native_tool_calls_and_rejects_unparseable_leaks() {
+        let kimi_payload = concat!(
+            "Running check.\n",
+            "<|tool_calls_section_begin|>",
+            "<|tool_call_begin|>functions.bash:0<|tool_call_argument_begin|>",
+            r#"{"command":"echo ok"}"#,
+            "<|tool_call_end|>",
+            "<|tool_calls_section_end|>"
+        );
+        let mut frames = kimi_payload
+            .as_bytes()
+            .chunks(11)
+            .map(|chunk| {
+                let text = std::str::from_utf8(chunk).unwrap();
+                let event = json!({"choices":[{"delta":{"content":text}}]});
+                Ok(Bytes::from(format!("data: {event}\n\n")))
+            })
+            .collect::<Vec<_>>();
+        frames.push(Ok(Bytes::from("data: [DONE]\n\n")));
+        let mut published = String::new();
+        let mut callback = |update| {
+            if let LlmStreamUpdate::Text(text) = update {
+                published.push_str(&text);
+            }
+        };
+        let recovered = collect_llm_stream_for_wire(
+            stream::iter(frames),
+            "kimi-k2.5",
+            Instant::now(),
+            None,
+            LlmCancel::None,
+            stream_idle_timeout(),
+            stream_idle_timeout_after_progress(),
+            &HashSet::from(["bash".to_owned()]),
+            Some(&mut callback),
+            None,
+        )
+        .await
+        .expect("recoverable Kimi leak should succeed with tool call");
+        assert_eq!(recovered.tool_calls.len(), 1);
+        assert_eq!(recovered.tool_calls[0]["function"]["name"], "bash");
+        assert!(!published.contains("<|tool_calls_section_begin|>"));
+        assert_eq!(published.trim(), "Running check.");
+        assert_eq!(recovered.full_text.trim(), "Running check.");
+
+        // Truncated/unparseable Kimi leak with no usable text must fail closed
+        // as ProviderFailure rather than returning empty text as completion.
+        let truncated = "<|tool_calls_section_begin|><|tool_call_begin|>functions.bash:0<|tool_call_argument_begin|>{\"command\":\"broken";
+        let frames = vec![
+            Ok(Bytes::from(format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"content":truncated}}]})
+            ))),
+            Ok(Bytes::from("data: [DONE]\n\n")),
+        ];
+        let err = collect_llm_stream_for_wire(
+            stream::iter(frames),
+            "kimi-k2.5",
+            Instant::now(),
+            None,
+            LlmCancel::None,
+            stream_idle_timeout(),
+            stream_idle_timeout_after_progress(),
+            &HashSet::from(["bash".to_owned()]),
+            None,
+            None,
+        )
+        .await
+        .expect_err("unparseable-only Kimi leak must be rejected");
+        let StreamCollectError::Provider { error, .. } = err else {
+            panic!("expected StreamCollectError::Provider, got {err:?}");
+        };
+        assert_eq!(error.kind, astra_core::ErrorKind::ProviderFailure);
+
+        let nonstream_err = parse_nonstream_response_for_provider(
+            &json!({"choices":[{"message":{"content":truncated},"finish_reason":"stop"}]}),
+            "openai",
+            "kimi-k2.5",
+        )
+        .expect_err("non-stream unparseable-only Kimi leak must be rejected");
+        assert_eq!(nonstream_err.kind, astra_core::ErrorKind::ProviderFailure);
+    }
+
+    #[test]
+    fn bedrock_cache_point_preserves_1h_ttl_and_strip_helper_removes_ttl_cleanly() {
+        let messages = vec![
+            json!({
+                "role": "system",
+                "content": [{
+                    "type": "text",
+                    "text": "system prompt",
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"}
+                }]
+            }),
+            json!({"role": "user", "content": "hello"}),
+        ];
+        let mut bedrock_body = build_provider_request_body(
+            &messages,
+            &[],
+            "anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "bedrock",
+            Some(1024),
+            None,
+            true,
+            &ThinkingConfig::Off,
+        );
+        assert_eq!(
+            bedrock_body["system"][1],
+            json!({"cachePoint": {"type": "default", "ttl": "1h"}})
+        );
+        assert_eq!(strip_cache_ttl_from_json(&mut bedrock_body), 1);
+        assert_eq!(
+            bedrock_body["system"][1],
+            json!({"cachePoint": {"type": "default"}})
+        );
+        assert!(http_400_indicates_cache_ttl_rejection(
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.0.content.0.cache_control.ttl: Extra inputs are not permitted"}}"#
+        ));
+        assert!(http_400_indicates_cache_ttl_rejection(
+            r#"{"message":"ValidationException: cachePoint.ttl '1h' is not supported"}"#
+        ));
+        assert!(!http_400_indicates_cache_ttl_rejection(
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.0.content.0.cache_control: too many cache breakpoints"}}"#
+        ));
+    }
+
+    #[tokio::test]
+    async fn anthropic_http_400_cache_ttl_rejection_downgrades_retries_and_remembers_route() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use std::sync::{Arc, Mutex};
+
+        let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_handler = Arc::clone(&seen_bodies);
+        let app = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let seen = Arc::clone(&seen_for_handler);
+                async move {
+                    let has_ttl = body.to_string().contains("\"ttl\"");
+                    seen.lock().unwrap().push(body);
+                    if has_ttl {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(json!({
+                                "type": "error",
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "message": "system.0.cache_control.ttl: Extra inputs are not permitted"
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let sse = concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                        "event: content_block_stop\n",
+                        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    );
+                    (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        sse,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let messages = vec![
+            json!({
+                "role": "system",
+                "content": [{
+                    "type": "text",
+                    "text": "system prompt",
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"}
+                }]
+            }),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        let route = OwnedLlmExecutionRoute {
+            usage_attestation: None,
+            device_binding: None,
+            inference_protocol: None,
+            response_scope: None,
+            subscription: None,
+            model_name: "claude-sonnet-4-5".into(),
+            wire_model_name: Some("claude-sonnet-4-5".into()),
+            api_key: "sk-ant-fixture".into(),
+            base_url: base.clone(),
+            provider: "anthropic".into(),
+            thinking_capability: None,
+            fixed_temperature: None,
+            supported_reasoning_efforts: None,
+            thinking_protocol: None,
+            header_overrides: HashMap::new(),
+            request_body_overrides: None,
+            completions_url_override: None,
+            request_timeout: None,
+        };
+
+        // First call: sends ttl="1h" -> HTTP 400 -> strips ttl & retries once -> succeeds.
+        let first = call_llm_and_collect_with_total_budget(
+            LlmCall {
+                purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
+                messages: &messages,
+                tools: &[],
+                route: route.borrowed(),
+                max_output_tokens: Some(128),
+                temperature: None,
+                thinking: &ThinkingConfig::Off,
+                cache_capability: None,
+            },
+            LlmCancel::None,
+            None,
+            None,
+            RuntimeToolChoice::Auto,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("first call should recover from HTTP 400 ttl rejection");
+        assert_eq!(first.full_text, "ok");
+
+        // Second call on same route: route downgrade is remembered, so ttl is
+        // stripped BEFORE sending (no second 400 round-trip).
+        let second = call_llm_and_collect_with_total_budget(
+            LlmCall {
+                purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
+                messages: &messages,
+                tools: &[],
+                route: route.borrowed(),
+                max_output_tokens: Some(128),
+                temperature: None,
+                thinking: &ThinkingConfig::Off,
+                cache_capability: None,
+            },
+            LlmCancel::None,
+            None,
+            None,
+            RuntimeToolChoice::Auto,
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("second call should succeed on first attempt without ttl");
+        assert_eq!(second.full_text, "ok");
+
+        server.abort();
+
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(
+            bodies.len(),
+            3,
+            "expected exactly 3 requests: 1st with ttl (400), retry without ttl (200), 2nd call without ttl (200)"
+        );
+        assert_eq!(
+            bodies[0]["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            bodies[1]["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            bodies[2]["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
     }
 }

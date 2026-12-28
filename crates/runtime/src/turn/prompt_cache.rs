@@ -115,6 +115,9 @@ pub struct PromptCacheConfig {
     /// which reuse the same stable-prefix strategy and are translated to
     /// Bedrock-native `cachePoint` blocks at request-build time.
     pub is_anthropic: bool,
+    /// Opt-in extended cache TTL (`None` / `5m` default; `Some(CacheTtl::OneHour)`
+    /// emits `"ttl": "1h"` on Anthropic `cache_control` / Bedrock `cachePoint`).
+    pub cache_ttl: Option<astra_turn_core::cache_placement::CacheTtl>,
 }
 
 pub(crate) fn model_identity_prompt_text(model_id: &str) -> String {
@@ -150,10 +153,29 @@ impl PromptCacheConfig {
             astra_turn_core::microcompact::ProviderCacheStrategy::from_cache_capability(capability);
         let is_anthropic = provider_strategy.prompt_cache_protocol
             == astra_turn_core::microcompact::PromptCacheProtocol::AnthropicCacheControl;
+        let cache_ttl = if is_anthropic {
+            std::env::var("ASTRA_ANTHROPIC_CACHE_TTL")
+                .ok()
+                .and_then(|raw| astra_turn_core::cache_placement::CacheTtl::parse_opt_in(&raw))
+                .filter(|ttl| ttl.as_wire_str().is_some())
+        } else {
+            None
+        };
         Self {
             cache_enabled,
             is_anthropic,
+            cache_ttl,
         }
+    }
+
+    /// Override the opt-in prompt-cache TTL for this config.
+    #[must_use]
+    pub fn with_cache_ttl(
+        mut self,
+        cache_ttl: Option<astra_turn_core::cache_placement::CacheTtl>,
+    ) -> Self {
+        self.cache_ttl = cache_ttl;
+        self
     }
 
     /// Convenience: should we emit cache_control annotations?
@@ -167,6 +189,7 @@ impl Default for PromptCacheConfig {
         Self {
             cache_enabled: true,
             is_anthropic: false,
+            cache_ttl: None,
         }
     }
 }
@@ -231,7 +254,11 @@ pub(crate) fn annotate_tool_schemas_for_caching_with_always_load(
     if !cache_cfg.should_annotate() || tools.is_empty() {
         return;
     }
-    astra_turn_core::context_serializer::annotate_always_load_tool_schema(tools, always_load_names);
+    astra_turn_core::context_serializer::annotate_always_load_tool_schema_with_ttl(
+        tools,
+        always_load_names,
+        cache_cfg.cache_ttl,
+    );
 }
 
 fn clear_tool_cache_controls(tools: &mut [Value]) {
@@ -297,7 +324,14 @@ pub(crate) fn apply_anthropic_cache_metadata(
     if !cache_cfg.should_annotate() || messages.is_empty() {
         return;
     }
-    astra_turn_core::context_serializer::annotate_last_message_cache_breakpoint(messages);
+    astra_turn_core::context_serializer::apply_cache_ttl_to_message_markers(
+        messages,
+        cache_cfg.cache_ttl,
+    );
+    astra_turn_core::context_serializer::annotate_last_message_cache_breakpoint_with_ttl(
+        messages,
+        cache_cfg.cache_ttl,
+    );
 }
 
 /// Process-wide mutex guarding any test that mutates env vars read by the
@@ -435,6 +469,7 @@ mod tests {
             &PromptCacheConfig {
                 cache_enabled: true,
                 is_anthropic: true,
+                cache_ttl: None,
             },
         );
         assert!(
@@ -468,6 +503,7 @@ mod tests {
             &PromptCacheConfig {
                 cache_enabled: true,
                 is_anthropic: true,
+                cache_ttl: None,
             },
         );
         assert!(tools[0].get("cache_control").is_some());
@@ -496,6 +532,7 @@ mod tests {
             &PromptCacheConfig {
                 cache_enabled: true,
                 is_anthropic: true,
+                cache_ttl: None,
             },
         );
 
@@ -521,6 +558,7 @@ mod tests {
             &PromptCacheConfig {
                 cache_enabled: true,
                 is_anthropic: true,
+                cache_ttl: None,
             },
         );
         assert!(tools.is_empty());
@@ -627,6 +665,7 @@ mod tests {
         let cfg = PromptCacheConfig {
             cache_enabled: true,
             is_anthropic: true,
+            cache_ttl: None,
         };
         let mut messages = vec![
             json!({"role": "user", "content": "first"}),
@@ -679,6 +718,7 @@ mod tests {
         let cfg = PromptCacheConfig {
             cache_enabled: true,
             is_anthropic: false,
+            cache_ttl: None,
         };
         let mut messages = vec![
             json!({
@@ -691,6 +731,60 @@ mod tests {
         let original = messages.clone();
         apply_anthropic_cache_metadata(&mut messages, &cfg, "session-openai");
         assert_eq!(messages, original);
+    }
+
+    #[test]
+    fn prompt_cache_ttl_defaults_to_5m_and_supports_opt_in_1h() {
+        use astra_turn_core::cache_placement::CacheTtl;
+
+        let _lock = astra_core::sync_poison::recover_mutex_lock(&CACHE_ENV_MUTEX);
+        remove_test_env("ASTRA_TEST_PROMPT_CACHE_DISABLED");
+        remove_test_env("ASTRA_ANTHROPIC_CACHE_TTL");
+
+        let default_cfg = PromptCacheConfig::latch("anthropic");
+        assert_eq!(
+            default_cfg.cache_ttl, None,
+            "default Anthropic cache TTL must stay 5m (omitted) so short turns incur no 1h write surcharge"
+        );
+
+        unsafe {
+            std::env::set_var("ASTRA_ANTHROPIC_CACHE_TTL", "1h");
+        }
+        let opted_in_anthropic = PromptCacheConfig::latch("anthropic");
+        let opted_in_openai = PromptCacheConfig::latch("openai");
+        remove_test_env("ASTRA_ANTHROPIC_CACHE_TTL");
+
+        assert_eq!(opted_in_anthropic.cache_ttl, Some(CacheTtl::OneHour));
+        assert_eq!(
+            opted_in_openai.cache_ttl, None,
+            "non-Anthropic providers must not receive Anthropic cache TTL"
+        );
+
+        let mut tools = vec![json!({"type": "function", "function": {"name": "bash"}})];
+        annotate_test_tool_schemas_for_caching(&mut tools, &opted_in_anthropic);
+        assert_eq!(
+            tools[0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+
+        let mut messages = vec![
+            json!({
+                "role": "system",
+                "content": [{"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}]
+            }),
+            json!({"role": "user", "content": "q1"}),
+            json!({"role": "assistant", "content": "a1"}),
+            json!({"role": "user", "content": "q2"}),
+        ];
+        apply_anthropic_cache_metadata(&mut messages, &opted_in_anthropic, "session-1h");
+        assert_eq!(
+            messages[0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            messages[3]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
     }
 }
 
@@ -738,6 +832,7 @@ mod cache_stability_regression {
         PromptCacheConfig {
             cache_enabled: true,
             is_anthropic: true,
+            cache_ttl: None,
         }
     }
 

@@ -332,6 +332,7 @@ pub(super) fn prepare(
         purpose: call.purpose,
         route: call.route,
         request,
+        cache_capability: call.cache_capability,
         wire_output_limit: provider_request_output_limit(&body),
         authorized_tool_names,
         url,

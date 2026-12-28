@@ -1082,6 +1082,7 @@ fn terminal_completion_disposition(
             Some(
                 super::host::BudgetWrapupOrigin::RoundSlice
                     | super::host::BudgetWrapupOrigin::ExecutionDeadline
+                    | super::host::BudgetWrapupOrigin::TokenRail
             )
         )
     {
@@ -1108,12 +1109,12 @@ fn terminal_completion_disposition(
     let active_work_attempt = state.runtime_tool_executor.as_deref().is_some_and(
         crate::server::runtime_tool_executor::RuntimeToolExecutor::has_active_primary_work_attempt,
     );
-    // A successful generic task action may spend the one terminal fallback
-    // obligation, but it is still progress evidence rather than typed proof
-    // that an Unknown/MayMutate user goal completed. Keep the closing text
-    // boundary resumably incomplete in that case. Explicit ReadOnly intent
-    // and concrete mutation/verification receipts retain their existing
-    // completion authority.
+    // Under a bounded wrap-up (round slice, execution deadline, or token
+    // rail), allow closing text delivery only when no unsettled work attempt,
+    // quarantined workspace observation, unfinished parallel child, or
+    // pending completion action remains. Otherwise keep the closing text
+    // boundary resumably incomplete so the caller receives a typed
+    // interruption instead of promoting partial work to ordinary completion.
     let bounded_synthesis_authorized = !active_work_attempt
         && !workspace_observation_is_quarantined(state)
         && super::lifecycle::unfinished_parallel_agent_ids(state).is_empty()
@@ -1144,14 +1145,21 @@ fn enforce_terminal_completion_disposition_before_success(
     // Keep the provider's useful summary, but do not promote a runtime-forced
     // handoff to successful task completion. The checkpoint is immediately
     // resumable and no additional provider or tool authority is manufactured.
+    let (kind, detail) = match state.hooks.completion_settlement.wrapup_origin {
+        Some(super::host::BudgetWrapupOrigin::TokenRail) => (
+            InterruptionKind::TokenBudgetExceeded,
+            "per-turn token budget wrap-up ended without typed completion authority",
+        ),
+        _ => (
+            InterruptionKind::BudgetExhausted,
+            "bounded execution slice ended without typed completion authority",
+        ),
+    };
     state.final_text_streamed = false;
     state.interruption = Some(InterruptionRecord::new(
-        InterruptionKind::BudgetExhausted,
+        kind,
         ResumeAction::ContinueImmediately,
-        interruption_state_summary(
-            state,
-            Some("bounded execution slice ended without typed completion authority".to_string()),
-        ),
+        interruption_state_summary(state, Some(detail.to_string())),
     ));
     true
 }
@@ -12152,6 +12160,64 @@ mod tests {
             TerminalCompletionDisposition::RoundSliceTextDelivery,
             "a generic completed action does not create additional completion debt"
         );
+    }
+
+    #[test]
+    fn token_rail_wrapup_participates_in_terminal_disposition_and_enforces_token_budget_interruption()
+     {
+        let mut clean = make_state();
+        clean.budget_wrapup_injected = true;
+        clean.hooks.completion_settlement.text_only = true;
+        clean.hooks.completion_settlement.wrapup_origin =
+            Some(super::super::host::BudgetWrapupOrigin::TokenRail);
+        assert_eq!(
+            terminal_completion_disposition(&clean, false),
+            TerminalCompletionDisposition::RoundSliceTextDelivery,
+            "clean TokenRail wrap-up without unsettled obligations preserves Completed delivery"
+        );
+        assert!(
+            !enforce_terminal_completion_disposition_before_success(
+                &mut clean,
+                TerminalCompletionDisposition::RoundSliceTextDelivery,
+            ),
+            "clean TokenRail wrap-up must not be converted into an interruption"
+        );
+        assert!(clean.interruption.is_none());
+
+        let mut unsettled = make_state();
+        unsettled.budget_wrapup_injected = true;
+        unsettled.hooks.completion_settlement.text_only = true;
+        unsettled.hooks.completion_settlement.wrapup_origin =
+            Some(super::super::host::BudgetWrapupOrigin::TokenRail);
+        unsettled
+            .stall
+            .tool_call_records
+            .push(executed_record("write_file", true, None));
+        unsettled
+            .hooks
+            .completion_settlement
+            .completion_action_window = Some(super::super::host::CompletionActionWindow {
+            action: explicit_verification_action(&mut unsettled),
+            attempts_remaining: 1,
+            mismatch_corrections_remaining: 0,
+            consumed: false,
+            matched: false,
+        });
+        let disposition = terminal_completion_disposition(&unsettled, false);
+        assert_eq!(
+            disposition,
+            TerminalCompletionDisposition::RoundSliceIncomplete,
+            "TokenRail wrap-up with an unsettled completion obligation must not be treated as ordinary completion"
+        );
+        assert!(enforce_terminal_completion_disposition_before_success(
+            &mut unsettled,
+            disposition,
+        ));
+        let interruption = unsettled
+            .interruption
+            .as_ref()
+            .expect("unsettled TokenRail wrap-up must record an interruption");
+        assert_eq!(interruption.kind, InterruptionKind::TokenBudgetExceeded);
     }
 
     #[tokio::test]
