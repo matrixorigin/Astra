@@ -531,7 +531,10 @@ async fn optional_device_metadata_does_not_break_existing_browser_discovery() {
 async fn browser_login_requests_offline_scope_only_when_uc_advertises_it() {
     use super::super::super::LoginProgress;
     let _home = crate::test_utils::HomeGuard::temp();
-    let _native_directory = crate::test_utils::ProcessEnvGuard::remove("MOI_AUTH_DIR");
+    let _native_directory = crate::test_utils::ProcessEnvGuard::set(
+        "MOI_AUTH_DIR",
+        _home.path().join(".moi"),
+    );
     for offline in [false, true] {
         let server = MockServer::start().await;
         let env = environment(&server);
@@ -614,7 +617,10 @@ async fn first_workbench_login_distinguishes_refused_and_unconfirmed_exchanges()
         routing::{get, post},
     };
     let _home = crate::test_utils::HomeGuard::temp();
-    let _auth = crate::test_utils::ProcessEnvGuard::remove("MOI_AUTH_DIR");
+    let _auth = crate::test_utils::ProcessEnvGuard::set(
+        "MOI_AUTH_DIR",
+        _home.path().join(".moi"),
+    );
     for refused in [false, true] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
@@ -704,7 +710,10 @@ async fn browser_deadline_after_exchange_revokes_unpublished_offline_grant() {
     use std::sync::Arc;
     use tokio::sync::Notify;
     let _home = crate::test_utils::HomeGuard::temp();
-    let _auth = crate::test_utils::ProcessEnvGuard::remove("MOI_AUTH_DIR");
+    let _auth = crate::test_utils::ProcessEnvGuard::set(
+        "MOI_AUTH_DIR",
+        _home.path().join(".moi"),
+    );
     let server = MockServer::start().await;
     let env = environment(&server);
     Mock::given(path("/realms/test/.well-known/openid-configuration"))
@@ -797,7 +806,10 @@ async fn browser_exchange_deadline_settles_issued_grant_without_replacing_creden
     use tokio::sync::Notify;
 
     let _home = crate::test_utils::HomeGuard::temp();
-    let _auth = crate::test_utils::ProcessEnvGuard::remove("MOI_AUTH_DIR");
+    let _auth = crate::test_utils::ProcessEnvGuard::set(
+        "MOI_AUTH_DIR",
+        _home.path().join(".moi"),
+    );
     for recoverable in [true, false] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());

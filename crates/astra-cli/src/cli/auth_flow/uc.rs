@@ -1135,7 +1135,10 @@ mod tests {
     #[serial_test::serial]
     async fn unprofiled_login_discovers_uc_and_preserves_legacy_servers() {
         let _home = crate::test_utils::HomeGuard::temp();
-        let _native_directory = crate::test_utils::ProcessEnvGuard::remove("MOI_AUTH_DIR");
+        let _native_directory = crate::test_utils::ProcessEnvGuard::set(
+            "MOI_AUTH_DIR",
+            _home.path().join(".moi"),
+        );
         use serde_json::json;
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
         for (status, body, expected) in [
