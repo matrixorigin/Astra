@@ -37,7 +37,7 @@ impl Evidence {
     }
 }
 
-fn record_reports_workspace_change(record: &ToolCallRecord) -> bool {
+pub(super) fn record_reports_workspace_change(record: &ToolCallRecord) -> bool {
     record.was_executed()
         && (super::lifecycle::record_has_typed_workspace_tool_receipt(record)
             || super::execution_phase::record_has_live_workspace_mutation_receipt(record)

@@ -2196,15 +2196,18 @@ pub struct StallTrackingState {
     pub active_work_registry: Option<std::sync::Arc<astra_core::work_unit::ActiveWorkRegistry>>,
     /// Per-turn tool-call dedup signatures.
     pub turn_sigs: Vec<BTreeSet<astra_turn_core::stall::StallSignature>>,
-    /// All distinct tool-call signatures observed across this run, used to
-    /// distinguish novel exploration from compaction-amnesia loops.
-    pub seen_tool_signatures: BTreeSet<astra_turn_core::stall::StallSignature>,
-    /// Last observed SHA-256 output digest for each canonical successful
-    /// `(tool, args)` signature in this run so polling/paging calls with
-    /// changing results are recognized as settled forward evidence rather than
-    /// stagnation.
-    pub seen_tool_result_digests:
-        std::collections::BTreeMap<astra_turn_core::stall::StallSignature, [u8; 32]>,
+    /// Last observed model-delivered `(result_identity, observation_coverage)`
+    /// keyed by `observation_request_identity` from `ToolEvaluationFact` so
+    /// polling/paging calls with changing delivered observations count as
+    /// settled forward evidence while rotating storage handles and unchanged
+    /// live introspection revisions do not defeat convergence.
+    pub seen_observation_results: std::collections::BTreeMap<
+        astra_turn_core::evaluation::EvaluationIdentity,
+        (
+            astra_turn_core::evaluation::EvaluationIdentity,
+            Option<Vec<String>>,
+        ),
+    >,
     /// Stall events: `(description, turn_number)`.
     pub events: Vec<(String, u32)>,
     /// Verdict audit trail.

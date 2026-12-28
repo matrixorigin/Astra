@@ -3805,12 +3805,7 @@ pub(crate) fn record_context_compactions<H: AgenticLoopHost>(
             .compaction_effectiveness
             .record_compaction(observation.tokens_saved);
         if event.kind == astra_turn_core::compaction_types::CompactionKind::PreTurnSummary {
-            let breaker_tripped = state.stall.circuit_breaker.state()
-                != astra_turn_core::loop_circuit_breaker::BreakerState::Closed
-                || state.stall.circuit_breaker.advisory_threshold_emitted();
-            let _ = state
-                .compaction_effectiveness
-                .record_pre_turn_summary(breaker_tripped);
+            let _ = state.compaction_effectiveness.record_pre_turn_summary();
         }
         if observation.effectiveness
             == astra_turn_core::chat_turn_sse_dispatch::ContextCompactionEffectiveness::Insufficient
@@ -5936,57 +5931,62 @@ pub(crate) fn parallel_batching_advisory_message() -> String {
 /// Record one settled tool round as advisory evidence. Provider retries never
 /// pass through this boundary and cannot repeat the preceding round's signal.
 pub(crate) fn observe_settled_tool_round(state: &mut AgenticLoopState, records_start: usize) {
+    use astra_turn_core::evaluation::ToolEvaluationFact;
     use astra_turn_core::loop_circuit_breaker::BreakerAction;
-    use sha2::Digest;
 
+    // Require execution-owner applied/changed evidence (retaining trusted
+    // partial writes) so successful previews (`dry_run: true`) and no-op writes
+    // never reset compaction convergence counters.
     let confirmed_mutation = state
         .stall
         .tool_call_records
         .iter()
         .skip(records_start)
         .any(|record| {
-            if !record.was_executed() || record.outcome_is_unknown() {
-                return false;
-            }
-            if record_has_live_workspace_mutation_receipt(record)
-                || record_has_trusted_partial_workspace_mutation_receipt(record)
-            {
-                return true;
-            }
-            record.ok && tool_record_is_workspace_mutation(record)
+            !record.outcome_is_unknown()
+                && super::verification_frontier::record_reports_workspace_change(record)
         });
     let mut observed_settled_result_evidence = false;
-    for record in state.stall.tool_call_records.iter().skip(records_start) {
-        if !record.was_executed() || record.outcome_is_unknown() || !record.ok {
-            continue;
-        }
-        let result_body = record
-            .result_full
-            .as_deref()
-            .or(record.result_preview.as_deref())
-            .unwrap_or("");
-        let canonical_args = record
-            .authoritative_args_full()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .and_then(|val| serde_json::to_vec(&val).ok())
-            .unwrap_or_else(|| {
-                record
+    if confirmed_mutation {
+        // Workspace state changed, so prior read-only observations are invalidated.
+        state.stall.seen_observation_results.clear();
+    } else {
+        for record in state.stall.tool_call_records.iter().skip(records_start) {
+            if !record.was_executed() || record.outcome_is_unknown() || !record.ok {
+                continue;
+            }
+            let fact = ToolEvaluationFact::from_record(record);
+            let Some((request_id, result_id)) = fact.observation_evidence_identity() else {
+                // Unavailable evidence (e.g. spilled artifact without
+                // `runtime_model_result_full`, preview-only record, non-observation
+                // tool, or unmarked live `introspect`): fail closed instead of
+                // hashing storage handles or claiming new observation evidence.
+                continue;
+            };
+            let coverage = fact.observation_coverage().map(ToOwned::to_owned);
+            let is_live_introspect = record.name == "introspect"
+                && record
                     .authoritative_args_full()
-                    .unwrap_or("")
-                    .as_bytes()
-                    .to_vec()
-            });
-        let sig = astra_turn_core::stall::StallSignature::new(&record.name, &canonical_args);
-        let digest: [u8; 32] = sha2::Sha256::digest(result_body.as_bytes()).into();
-        if state.stall.seen_tool_result_digests.insert(sig, digest) != Some(digest) {
-            observed_settled_result_evidence = true;
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .is_some_and(|args| {
+                        args.get("artifact").is_none() && args.get("explain").is_none()
+                    });
+            if is_live_introspect && coverage.is_none() {
+                continue;
+            }
+            let observed = (result_id, coverage);
+            if state
+                .stall
+                .seen_observation_results
+                .insert(request_id, observed.clone())
+                != Some(observed)
+            {
+                observed_settled_result_evidence = true;
+            }
         }
     }
 
     let signal = build_circuit_breaker_signal(state, records_start);
-    for sig in &signal.tool_signatures {
-        state.stall.seen_tool_signatures.insert(sig.clone());
-    }
     if confirmed_mutation {
         state.compaction_effectiveness.record_mutation_progress();
     } else if observed_settled_result_evidence {
@@ -17063,6 +17063,253 @@ mod tests {
                 .consecutive_pre_turn_summaries_without_progress,
             0,
             "confirmed trusted partial mutation receipt must reset stagnation streak"
+        );
+    }
+
+    #[tokio::test]
+    async fn rotating_artifact_handles_unchanged_introspect_and_dry_run_previews_do_not_defeat_convergence()
+     {
+        use astra_turn_core::chat_turn_sse_dispatch::{
+            ContextCompactionEffectiveness, ContextCompactionObservation,
+        };
+        use astra_turn_core::compaction_types::{CompactionKind, CompactionTier};
+        use astra_turn_core::tool::result::storage::prepare_tool_result_for_compaction;
+
+        let summary_obs = |idx: usize| {
+            [ContextCompactionObservation {
+                id: format!("wire-summary-{idx}"),
+                kind: CompactionKind::PreTurnSummary,
+                tier: CompactionTier::CompactHistory,
+                messages_before: 6,
+                messages_after: 2,
+                tokens_before: 90_000,
+                tokens_after: 70_000,
+                tokens_saved: 20_000,
+                post_compaction_target_tokens: None,
+                effectiveness: ContextCompactionEffectiveness::Unmeasured,
+            }]
+        };
+
+        // 1. Five successful reads with identical args and identical delivered
+        //    `runtime_model_result_full = "snapshot"`, where each durable
+        //    `result_full` is a distinct artifact handle generated via
+        //    `prepare_tool_result_for_compaction` under a distinct call ID.
+        //    Only the first read delivers new evidence; subsequent reads must
+        //    not reset stagnation.
+        let mut state = make_state();
+        state.max_turn_input_tokens = 100_000;
+        let mut host = MockHost::new(vec![]);
+        for idx in 1..=5 {
+            let persisted = prepare_tool_result_for_compaction(
+                "run-rotating-handles",
+                &format!("call-read-{idx}"),
+                "read_file",
+                "snapshot",
+            )
+            .unwrap();
+            let start = state.stall.tool_call_records.len();
+            state.stall.tool_call_records.push(ToolCallRecord {
+                name: "read_file".into(),
+                ok: true,
+                disposition: Some(ToolCallDisposition::Executed),
+                args_full: Some(r#"{"path":"src/lib.rs"}"#.into()),
+                result_full: Some(persisted.replacement),
+                result_artifact: Some(persisted.descriptor),
+                runtime_model_result_full: Some("snapshot".into()),
+                ..Default::default()
+            });
+            observe_settled_tool_round(&mut state, start);
+            record_context_compactions(&mut host, &mut state, &summary_obs(idx));
+        }
+        assert_eq!(
+            state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            4,
+            "rotating artifact handles with identical delivered content must not reset stagnation"
+        );
+        assert!(matches!(
+            state.compaction_effectiveness.convergence_action(),
+            crate::turn::compaction_replay::CompactionConvergenceAction::Stop { .. }
+        ));
+
+        // 2. Spilled artifact-only read with unavailable model projection
+        //    (`runtime_model_result_full: None`) must fail closed and not count
+        //    as new observation evidence.
+        let mut unavail_state = make_state();
+        unavail_state.max_turn_input_tokens = 100_000;
+        for idx in 1..=3 {
+            let persisted = prepare_tool_result_for_compaction(
+                "run-unavail",
+                &format!("call-unavail-{idx}"),
+                "read_file",
+                &format!("different-stored-payload-{idx}"),
+            )
+            .unwrap();
+            let start = unavail_state.stall.tool_call_records.len();
+            unavail_state.stall.tool_call_records.push(ToolCallRecord {
+                name: "read_file".into(),
+                ok: true,
+                disposition: Some(ToolCallDisposition::Executed),
+                args_full: Some(r#"{"path":"src/large.rs"}"#.into()),
+                result_full: Some(persisted.replacement),
+                result_artifact: Some(persisted.descriptor),
+                runtime_model_result_full: None,
+                ..Default::default()
+            });
+            observe_settled_tool_round(&mut unavail_state, start);
+            record_context_compactions(&mut host, &mut unavail_state, &summary_obs(10 + idx));
+        }
+        assert_eq!(
+            unavail_state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            3,
+            "unavailable model observation evidence must fail closed"
+        );
+
+        // 3. Live introspection with changing raw counters (`elapsed_ms`) while
+        //    `evidence_revision` and `covered_facets` stay fixed must not reset
+        //    stagnation, whereas a new `evidence_revision` DOES count as progress.
+        let mut introspect_state = make_state();
+        introspect_state.max_turn_input_tokens = 100_000;
+        for idx in 1..=4 {
+            let start = introspect_state.stall.tool_call_records.len();
+            introspect_state.stall.tool_call_records.push(ToolCallRecord {
+                name: "introspect".into(),
+                ok: true,
+                disposition: Some(ToolCallDisposition::Executed),
+                args_full: Some(r#"{"facet":"overview","format":"json"}"#.into()),
+                result_full: Some(
+                    serde_json::json!({
+                        "evidence_revision": "v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "covered_facets": ["overview"],
+                        "elapsed_ms": idx * 1000,
+                        "tool_calls": idx
+                    })
+                    .to_string(),
+                ),
+                ..Default::default()
+            });
+            observe_settled_tool_round(&mut introspect_state, start);
+            record_context_compactions(&mut host, &mut introspect_state, &summary_obs(20 + idx));
+        }
+        assert_eq!(
+            introspect_state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            3,
+            "fixed evidence_revision with changing raw counters must not reset stagnation"
+        );
+        let rev2_start = introspect_state.stall.tool_call_records.len();
+        introspect_state.stall.tool_call_records.push(ToolCallRecord {
+            name: "introspect".into(),
+            ok: true,
+            disposition: Some(ToolCallDisposition::Executed),
+            args_full: Some(r#"{"facet":"overview","format":"json"}"#.into()),
+            result_full: Some(
+                serde_json::json!({
+                    "evidence_revision": "v1:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "covered_facets": ["overview"],
+                    "elapsed_ms": 5000
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        });
+        observe_settled_tool_round(&mut introspect_state, rev2_start);
+        assert_eq!(
+            introspect_state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            0,
+            "changed evidence_revision must count as new settled observation evidence"
+        );
+
+        // 4. Successful dry-run preview (`str_replace` with `dry_run: true`,
+        //    `workspace_mutation_observed: Some(false)`, no applied bound) and
+        //    no-op `write_file` must NOT count as confirmed workspace mutations;
+        //    an actual applied write (`workspace_writer_applied_bound: Some(true)`)
+        //    DOES reset both counters.
+        let mut preview_state = make_state();
+        preview_state.max_turn_input_tokens = 100_000;
+        for idx in 1..=5 {
+            let start = preview_state.stall.tool_call_records.len();
+            preview_state.stall.tool_call_records.push(ToolCallRecord {
+                name: "str_replace".into(),
+                ok: true,
+                disposition: Some(ToolCallDisposition::Executed),
+                args_full: Some(
+                    r#"{"path":"test.txt","old_str":"before","new_str":"after","dry_run":true}"#
+                        .into(),
+                ),
+                result_full: Some("dry-run preview: 1 match".into()),
+                workspace_mutation_observed: Some(false),
+                workspace_writer_applied_bound: Some(false),
+                ..Default::default()
+            });
+            observe_settled_tool_round(&mut preview_state, start);
+            record_context_compactions(&mut host, &mut preview_state, &summary_obs(30 + idx));
+        }
+        assert_eq!(
+            preview_state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_mutation,
+            5,
+            "dry-run str_replace previews must not reset no_mutation counter"
+        );
+        assert_eq!(
+            preview_state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            5,
+            "dry-run str_replace previews must not reset no_progress counter"
+        );
+
+        // No-op write_file (desired-state match without applied change) also does not reset.
+        let noop_start = preview_state.stall.tool_call_records.len();
+        preview_state.stall.tool_call_records.push(ToolCallRecord {
+            name: "write_file".into(),
+            ok: true,
+            disposition: Some(ToolCallDisposition::Executed),
+            args_full: Some(r#"{"path":"test.txt","content":"same"}"#.into()),
+            result_full: Some("file already matches content".into()),
+            workspace_mutation_observed: Some(false),
+            workspace_writer_applied_bound: Some(false),
+            ..Default::default()
+        });
+        observe_settled_tool_round(&mut preview_state, noop_start);
+        assert_eq!(
+            preview_state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_mutation,
+            5
+        );
+
+        // Actual applied write DOES reset both streaks.
+        let applied_start = preview_state.stall.tool_call_records.len();
+        preview_state.stall.tool_call_records.push(ToolCallRecord {
+            name: "write_file".into(),
+            ok: true,
+            disposition: Some(ToolCallDisposition::Executed),
+            args_full: Some(r#"{"path":"test.txt","content":"updated"}"#.into()),
+            result_full: Some("wrote 7 bytes".into()),
+            workspace_mutation_observed: Some(true),
+            workspace_writer_applied_bound: Some(true),
+            ..Default::default()
+        });
+        observe_settled_tool_round(&mut preview_state, applied_start);
+        assert_eq!(
+            preview_state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_mutation,
+            0
+        );
+        assert_eq!(
+            preview_state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            0
         );
     }
 

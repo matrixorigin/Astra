@@ -112,21 +112,18 @@ pub struct CompactionEffectivenessTracker {
     /// nothing) OR refused to run (preconditions failed). Reset on any
     /// attempt that freed tokens. Crosses turn boundaries within a session.
     pub consecutive_futile_attempts: u32,
-    /// Consecutive `PreTurnSummary` compactions where no workspace mutation
-    /// occurred and either no novel tool signatures were seen or the loop
-    /// circuit breaker had already tripped.
+    /// Consecutive `PreTurnSummary` compactions where neither a confirmed
+    /// workspace mutation nor new settled observation evidence occurred.
     pub consecutive_pre_turn_summaries_without_progress: u32,
-    /// Consecutive `PreTurnSummary` compactions without a workspace mutation
-    /// or new user intent in the current turn.
+    /// Consecutive `PreTurnSummary` compactions without a confirmed workspace
+    /// mutation or new user intent in the current turn.
     pub consecutive_pre_turn_summaries_without_mutation: u32,
     /// Whether a confirmed workspace mutation occurred since the last
     /// `PreTurnSummary` compaction.
     pub saw_mutation_since_last_pre_turn_summary: bool,
-    /// Whether at least one previously unseen tool signature ran since the
-    /// last `PreTurnSummary` compaction.
-    pub saw_novel_tool_signature_since_last_pre_turn_summary: bool,
-    /// Whether at least one successful executed tool call produced a new or
-    /// changed result since the last `PreTurnSummary` compaction.
+    /// Whether at least one successful executed read-only/consultative tool
+    /// call delivered new or changed observation evidence since the last
+    /// `PreTurnSummary` compaction.
     pub saw_settled_result_evidence: bool,
     /// One-shot latch so the escalation advisory is emitted once per streak.
     pub pre_turn_summary_escalation_emitted: bool,
@@ -171,7 +168,6 @@ impl CompactionEffectivenessTracker {
                 "consecutive_pre_turn_summaries_without_mutation",
             ),
             saw_mutation_since_last_pre_turn_summary: false,
-            saw_novel_tool_signature_since_last_pre_turn_summary: false,
             saw_settled_result_evidence: false,
             pre_turn_summary_escalation_emitted: value
                 .get("pre_turn_summary_escalation_emitted")
@@ -192,7 +188,6 @@ impl CompactionEffectivenessTracker {
         self.consecutive_pre_turn_summaries_without_progress = 0;
         self.consecutive_pre_turn_summaries_without_mutation = 0;
         self.saw_mutation_since_last_pre_turn_summary = false;
-        self.saw_novel_tool_signature_since_last_pre_turn_summary = false;
         self.saw_settled_result_evidence = false;
         self.pre_turn_summary_escalation_emitted = false;
     }
@@ -205,18 +200,13 @@ impl CompactionEffectivenessTracker {
         self.pre_turn_summary_escalation_emitted = false;
     }
 
-    /// Record a newly observed tool signature not previously seen in this run.
-    pub fn record_novel_tool_signature(&mut self) {
-        self.saw_novel_tool_signature_since_last_pre_turn_summary = true;
-    }
-
-    /// Record settled forward evidence from a successful executed tool call
-    /// that produced new or changed output (including polling/paging calls that
-    /// reuse a signature while returning updated results). Immediately
-    /// reconciles any pending no-progress streak armed before settlement.
+    /// Record settled forward evidence from a successful executed observation
+    /// call that delivered new or changed model-visible evidence (including
+    /// polling/paging calls that reuse a request while returning updated
+    /// results). Immediately reconciles any pending no-progress streak armed
+    /// before settlement.
     pub fn record_settled_result_evidence(&mut self) {
         self.saw_settled_result_evidence = true;
-        self.saw_novel_tool_signature_since_last_pre_turn_summary = true;
         self.consecutive_pre_turn_summaries_without_progress = 0;
         if self.consecutive_pre_turn_summaries_without_mutation
             < PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD
@@ -234,10 +224,7 @@ impl CompactionEffectivenessTracker {
 
     /// Record an accepted `PreTurnSummary` compaction cycle and evaluate
     /// whether the run is converging or stuck in a compaction loop.
-    pub fn record_pre_turn_summary(
-        &mut self,
-        breaker_tripped: bool,
-    ) -> CompactionConvergenceAction {
+    pub fn record_pre_turn_summary(&mut self) -> CompactionConvergenceAction {
         if self.saw_mutation_since_last_pre_turn_summary {
             self.consecutive_pre_turn_summaries_without_progress = 0;
             self.consecutive_pre_turn_summaries_without_mutation = 0;
@@ -246,9 +233,7 @@ impl CompactionEffectivenessTracker {
             self.consecutive_pre_turn_summaries_without_mutation = self
                 .consecutive_pre_turn_summaries_without_mutation
                 .saturating_add(1);
-            let had_forward_evidence = self.saw_settled_result_evidence
-                || (self.saw_novel_tool_signature_since_last_pre_turn_summary && !breaker_tripped);
-            if had_forward_evidence {
+            if self.saw_settled_result_evidence {
                 self.consecutive_pre_turn_summaries_without_progress = 0;
             } else {
                 self.consecutive_pre_turn_summaries_without_progress = self
@@ -257,7 +242,6 @@ impl CompactionEffectivenessTracker {
             }
         }
         self.saw_mutation_since_last_pre_turn_summary = false;
-        self.saw_novel_tool_signature_since_last_pre_turn_summary = false;
         self.saw_settled_result_evidence = false;
         self.convergence_action()
     }
@@ -693,18 +677,18 @@ mod tests {
     fn pre_turn_summary_convergence_escalates_and_stops_without_progress() {
         let mut tracker = CompactionEffectivenessTracker::default();
         assert_eq!(
-            tracker.record_pre_turn_summary(false),
+            tracker.record_pre_turn_summary(),
             CompactionConvergenceAction::Continue
         );
         assert_eq!(
-            tracker.record_pre_turn_summary(false),
+            tracker.record_pre_turn_summary(),
             CompactionConvergenceAction::Escalate {
                 no_progress_cycles: 2,
                 no_mutation_cycles: 2,
             }
         );
         assert_eq!(
-            tracker.record_pre_turn_summary(false),
+            tracker.record_pre_turn_summary(),
             CompactionConvergenceAction::Stop {
                 no_progress_cycles: 3,
                 no_mutation_cycles: 3,
@@ -718,18 +702,18 @@ mod tests {
             CompactionConvergenceAction::Continue
         );
         assert_eq!(
-            tracker.record_pre_turn_summary(false),
+            tracker.record_pre_turn_summary(),
             CompactionConvergenceAction::Continue
         );
 
-        // Novel tool signatures with a healthy closed breaker keep no_progress
-        // at 0. Even past the no-mutation advisory threshold (6+ cycles), a
-        // productive read-only task stays advisory (`Escalate`) and never stops.
-        let mut novel_tracker = CompactionEffectivenessTracker::default();
+        // Settled observation evidence keeps no_progress at 0. Even past the
+        // no-mutation advisory threshold (6+ cycles), a productive read-only
+        // task stays advisory (`Escalate`) and never stops.
+        let mut settled_tracker = CompactionEffectivenessTracker::default();
         for cycle in 1..PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD {
-            novel_tracker.record_novel_tool_signature();
+            settled_tracker.record_settled_result_evidence();
             assert_eq!(
-                novel_tracker.record_pre_turn_summary(false),
+                settled_tracker.record_pre_turn_summary(),
                 CompactionConvergenceAction::Continue,
                 "cycle {cycle}"
             );
@@ -737,9 +721,9 @@ mod tests {
         for cycle in PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD
             ..=PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD + 3
         {
-            novel_tracker.record_novel_tool_signature();
+            settled_tracker.record_settled_result_evidence();
             assert_eq!(
-                novel_tracker.record_pre_turn_summary(false),
+                settled_tracker.record_pre_turn_summary(),
                 CompactionConvergenceAction::Escalate {
                     no_progress_cycles: 0,
                     no_mutation_cycles: cycle,
@@ -748,43 +732,48 @@ mod tests {
             );
         }
 
-        // Once the breaker trips, novel signatures no longer excuse repeated summaries.
-        let mut tripped = CompactionEffectivenessTracker::default();
-        tripped.record_compaction(15_000);
-        tripped.record_novel_tool_signature();
+        // Without new settled observation evidence, repeated summaries escalate
+        // and stop at the no-progress threshold; settling fresh evidence before
+        // enforcement immediately reconciles a pending stop.
+        let mut stagnant = CompactionEffectivenessTracker::default();
+        stagnant.record_compaction(15_000);
         assert_eq!(
-            tripped.record_pre_turn_summary(true),
+            stagnant.record_pre_turn_summary(),
             CompactionConvergenceAction::Continue
         );
-        tripped.record_novel_tool_signature();
         assert_eq!(
-            tripped.record_pre_turn_summary(true),
+            stagnant.record_pre_turn_summary(),
             CompactionConvergenceAction::Escalate {
                 no_progress_cycles: 2,
                 no_mutation_cycles: 2,
             }
         );
-        tripped.pre_turn_summary_escalation_emitted = true;
-        tripped.record_novel_tool_signature();
+        stagnant.pre_turn_summary_escalation_emitted = true;
         assert_eq!(
-            tripped.record_pre_turn_summary(true),
+            stagnant.record_pre_turn_summary(),
             CompactionConvergenceAction::Stop {
                 no_progress_cycles: 3,
                 no_mutation_cycles: 3,
             }
         );
+        let mut reconciled = CompactionEffectivenessTracker::from_json_lossy(&stagnant.to_json());
+        reconciled.record_settled_result_evidence();
+        assert_eq!(
+            reconciled.convergence_action(),
+            CompactionConvergenceAction::Continue
+        );
 
         // Checkpoint JSON roundtrip preserves convergence counters for same-run
         // inspection, while `reset_execution_convergence_state` clears execution
         // streaks/latch for warm-start without losing cumulative diagnostics.
-        let mut restored = CompactionEffectivenessTracker::from_json_lossy(&tripped.to_json());
+        let mut restored = CompactionEffectivenessTracker::from_json_lossy(&stagnant.to_json());
         assert_eq!(
             restored.consecutive_pre_turn_summaries_without_progress,
-            tripped.consecutive_pre_turn_summaries_without_progress
+            stagnant.consecutive_pre_turn_summaries_without_progress
         );
         assert_eq!(
             restored.consecutive_pre_turn_summaries_without_mutation,
-            tripped.consecutive_pre_turn_summaries_without_mutation
+            stagnant.consecutive_pre_turn_summaries_without_mutation
         );
         restored.reset_execution_convergence_state();
         assert_eq!(restored.consecutive_pre_turn_summaries_without_progress, 0);

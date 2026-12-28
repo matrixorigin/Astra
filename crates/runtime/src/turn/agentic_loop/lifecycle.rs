@@ -1986,22 +1986,25 @@ pub(crate) fn estimate_context_pressure_with_system_prompt_tokens(
 /// After any canonical history rewrite (`prompt_measurement_current == false`),
 /// uses the fresh local estimate.
 pub(crate) fn estimate_context_pressure_with_measurement(state: &AgenticLoopState) -> (f64, u64) {
-    let (pressure, local) = estimate_context_pressure_for_state(state);
-    let Some(measured) = state
-        .current_prompt_measurement()
-        .filter(|_| state.max_turn_input_tokens > 0)
-    else {
-        return (pressure, local);
-    };
-    let tokens = match state.last_request_message_count {
-        Some(sent_count) if sent_count <= state.messages.len() => {
-            let delta =
-                crate::prompts::estimate_message_batch_tokens(&state.messages[sent_count..]) as u64;
-            measured.saturating_add(delta)
-        }
-        _ => local.max(measured),
-    };
-    (tokens as f64 / state.max_turn_input_tokens as f64, tokens)
+    if state.max_turn_input_tokens == 0 {
+        return (0.0, 0);
+    }
+    if let Some(measured) = state.current_prompt_measurement() {
+        let tokens = match state.last_request_message_count {
+            Some(sent_count) if sent_count <= state.messages.len() => {
+                let delta =
+                    crate::prompts::estimate_message_batch_tokens(&state.messages[sent_count..])
+                        as u64;
+                measured.saturating_add(delta)
+            }
+            _ => {
+                let (_, local) = estimate_context_pressure_for_state(state);
+                local.max(measured)
+            }
+        };
+        return (tokens as f64 / state.max_turn_input_tokens as f64, tokens);
+    }
+    estimate_context_pressure_for_state(state)
 }
 
 fn record_context_compaction<H: AgenticLoopHost>(
@@ -2123,12 +2126,7 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
                 state.prompt_measurement_current = false;
                 summary_freed = event.tokens_freed;
                 if summary_kind == CompactionKind::PreTurnSummary {
-                    let breaker_tripped = state.stall.circuit_breaker.state()
-                        != astra_turn_core::loop_circuit_breaker::BreakerState::Closed
-                        || state.stall.circuit_breaker.advisory_threshold_emitted();
-                    let _ = state
-                        .compaction_effectiveness
-                        .record_pre_turn_summary(breaker_tripped);
+                    let _ = state.compaction_effectiveness.record_pre_turn_summary();
                 }
                 record_context_compaction(host, state, event, 1);
             }
