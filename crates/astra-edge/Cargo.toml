@@ -58,5 +58,5 @@ astra-services.workspace = true
 # advancement used by the token-renewal retry-schedule test.
 tokio = { workspace = true, features = ["test-util"] }
 wiremock = "0.6"
-rsa = "0.9"
+rsa = "0.10"
 rand = "0.8"
