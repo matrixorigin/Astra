@@ -51,12 +51,15 @@ it('retains the first page and retries the same filtered cursor after a failure'
   expect(button).toBeDisabled();
   expect(list).toHaveBeenCalledTimes(3);
   await act(async () => more.reject(new Error('page unavailable')));
-  expect(screen.getByText('page unavailable')).toBeVisible();
+  const alert = screen.getByRole('alert');
+  expect(alert).toBeVisible();
+  expect(alert).toHaveTextContent('page unavailable');
   expect(screen.getByText(first.name)).toBeVisible();
   fireEvent.click(button);
   expect(await screen.findByText(second.name)).toBeVisible();
   expect(screen.getByText(first.name)).toBeVisible();
   expect(screen.queryByText('page unavailable')).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
   expect(list).toHaveBeenLastCalledWith({ q: 'Lake', sort: 'name', cursor: 'next' });
 });
 
@@ -80,14 +83,20 @@ it('does not append results from a previous sort after a reload', async () => {
 it('does not present stale cards or a false empty state when a new search fails', async () => {
   const old = createProject(owner, { name: 'Old' });
   list.mockResolvedValueOnce({ items: [old], nextCursor: 'next' })
-    .mockRejectedValueOnce(new Error('search failed'));
+    .mockRejectedValueOnce(new Error('search failed'))
+    .mockResolvedValueOnce({ items: [], nextCursor: null });
   render(<ProjectsList />);
   await screen.findByText(old.name);
   fireEvent.change(screen.getByPlaceholderText('Search projects...'), { target: { value: 'Lake' } });
-  await screen.findByText('search failed');
+  expect(await screen.findByRole('alert')).toHaveTextContent(/^search failed$/);
   expect(screen.queryByText(old.name)).toBeNull();
   expect(screen.queryByText('Load more')).toBeNull();
   expect(screen.queryByText('No projects yet')).toBeNull();
+  expect(screen.queryByText('No results for "Lake"')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(await screen.findByText('No results for "Lake"')).toBeVisible();
+  expect(screen.queryByText('search failed')).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
 });
 
 it('applies the whole newer row when an overlapping page updates a project', async () => {
