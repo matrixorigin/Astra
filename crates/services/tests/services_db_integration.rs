@@ -2932,12 +2932,17 @@ async fn cross_session_stats_and_audit_list_sessions_match_seeded_events() {
             "output_tokens": tout,
             "total_tokens": ttot,
         });
+        let duration = match typ {
+            "tool_call_completed" => Some(10_i32),
+            "tool_call_failed" => Some(11_i32),
+            _ => None,
+        };
         let insert_sql = astra_core::matrixone_statement_with_null_shape(
             "INSERT INTO agent_events (event_id, session_id, user_id, event_type, content, \
              causal_chain_id, token_usage, token_input, token_output, token_total, meta_tool_name, \
-             llm_model_used, payload_hash, ingestion_write_id, created_at) \
-             VALUES (?, ?, ?, ?, '{}', '', CAST(? AS JSON), ?, ?, ?, ?, ?, ?, ?, ?)",
-            [tool.is_some(), model.is_some()],
+             meta_duration_ms, llm_model_used, payload_hash, ingestion_write_id, created_at) \
+             VALUES (?, ?, ?, ?, '{}', '', CAST(? AS JSON), ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [tool.is_some(), duration.is_some(), model.is_some()],
         );
         sqlx::query(insert_sql)
             .bind(eid)
@@ -2949,6 +2954,7 @@ async fn cross_session_stats_and_audit_list_sessions_match_seeded_events() {
             .bind(tout)
             .bind(ttot)
             .bind(tool)
+            .bind(duration)
             .bind(model)
             .bind(agent_event_fixture_payload_hash(serde_json::json!({
                 "event_id": eid,
@@ -2962,6 +2968,7 @@ async fn cross_session_stats_and_audit_list_sessions_match_seeded_events() {
                 "token_output": tout,
                 "token_total": ttot,
                 "meta_tool_name": tool,
+                "meta_duration_ms": duration,
                 "llm_model_used": model,
                 "created_at": ts,
             })))
@@ -3070,6 +3077,14 @@ async fn cross_session_stats_and_audit_list_sessions_match_seeded_events() {
     assert_eq!(stats.top_tools.len(), 1);
     assert_eq!(stats.top_tools[0].name, "bash");
     assert_eq!(stats.top_tools[0].call_count, 3);
+    let tool_report = audit.get_tool_analytics(&user_id, &s1).await.unwrap();
+    let bash = tool_report
+        .observations
+        .iter()
+        .find(|t| t.name == "bash")
+        .unwrap();
+    assert_eq!(bash.total_duration_ms, 31);
+    assert!((bash.avg_duration_ms - 31.0 / 3.0).abs() < 1e-9);
 
     assert_eq!(stats.top_models.len(), 1);
     assert_eq!(stats.top_models[0].model, "m1");

@@ -1278,6 +1278,18 @@ impl ToolCallDisposition {
         }
     }
 
+    pub(crate) fn is_terminal_event_type(event_type: &str) -> bool {
+        matches!(
+            event_type,
+            "tool_call_completed"
+                | "tool_call_failed"
+                | "tool_call_rejected"
+                | "tool_call_reused"
+                | "tool_call_suppressed"
+                | "tool_call_deferred"
+        )
+    }
+
     pub fn terminal_event_type(self, ok: bool) -> &'static str {
         match self {
             Self::Executed if ok => "tool_call_completed",

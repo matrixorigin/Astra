@@ -375,6 +375,46 @@ async fn a_replayed_invocation_adds_nothing_and_a_new_logical_attempt_is_separat
         .await;
     assert_eq!(owner.count(&pool, "agent_model_call_details").await, 2);
     assert_eq!(owner.count(&pool, "agent_model_attempts").await, 4);
+
+    // Deleting one logical invocation must remove only its own physical requests.
+    use astra_services::events::{DatabaseEventService, EventService};
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT event_id FROM agent_model_call_details WHERE user_id = ? ORDER BY logical_attempt",
+    )
+    .bind(&owner.user_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let [first_id, second_id] = ids.as_slice() else {
+        panic!("expected the original invocation and its continuation");
+    };
+    DatabaseEventService::new(astra_core::MatrixOneSettings::from_env())
+        .with_pool(shared.clone())
+        .delete_event(first_id.clone(), owner.user_id.clone())
+        .await
+        .expect("delete the original invocation");
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT event_id FROM agent_model_call_details WHERE user_id = ?")
+            .bind(&owner.user_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(remaining.as_slice(), std::slice::from_ref(second_id));
+    let attempts: Vec<(String, String)> = sqlx::query_as(
+        "SELECT invocation_event_id, request_id FROM agent_model_attempts
+         WHERE user_id = ? ORDER BY attempt_index",
+    )
+    .bind(&owner.user_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        attempts,
+        [
+            (second_id.clone(), "request-0".into()),
+            (second_id.clone(), "request-1".into()),
+        ]
+    );
     delete_session(&shared, &owner).await;
 }
 

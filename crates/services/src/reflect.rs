@@ -1184,15 +1184,7 @@ fn execution_string(value: &serde_json::Value, key: &str) -> Option<String> {
 
 impl EvidenceEvent {
     fn is_tool_terminal(&self) -> bool {
-        matches!(
-            self.event_type.as_str(),
-            "tool_call_completed"
-                | "tool_call_failed"
-                | "tool_call_rejected"
-                | "tool_call_reused"
-                | "tool_call_suppressed"
-                | "tool_call_deferred"
-        )
+        crate::session_journal::ToolCallDisposition::is_terminal_event_type(&self.event_type)
     }
 
     fn is_execution_fact(&self) -> bool {
