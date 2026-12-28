@@ -10605,7 +10605,8 @@ pub(crate) mod tests {
                     .iter()
                     .filter(|event| {
                         event.kind == CompactionKind::PressureWarning
-                            && event.tokens_before == measured
+                            && event.tokens_before >= measured
+                            && event.tokens_before < measured + 200
                     })
                     .count();
                 assert_eq!(

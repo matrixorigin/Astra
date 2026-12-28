@@ -1068,6 +1068,9 @@ fn reset_per_turn_advisory_state(state: &mut AgenticLoopState) {
     state.budget_wrapup_injected = false;
     state.budget_wrapup_ignored_rounds = 0;
     state.hooks.completion_settlement.wrapup_origin = None;
+    state
+        .compaction_effectiveness
+        .reset_execution_convergence_state();
     // Defensive reset: last_finish_reason is rewritten before every LLM call
     // in execution_phase.rs, but resetting here prevents stale leakage if a
     // future early-exit path reads it before the next LLM invocation.

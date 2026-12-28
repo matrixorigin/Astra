@@ -274,6 +274,19 @@ const MAX_FINGERPRINT_ARG_DEPTH: usize = 6;
 const MAX_FINGERPRINT_ARG_ENTRIES: usize = 64;
 const MAX_FINGERPRINT_ARG_STRING_CHARS: usize = 512;
 const MAX_FINGERPRINT_ARG_BYTES: usize = 4_096;
+const MAX_FALLBACK_KEY_BYTES: usize = 64;
+const MAX_FALLBACK_KEYS_JSON_BYTES: usize = 1_536;
+
+fn truncate_str_to_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
 
 fn bound_redacted_argument_value(value: Value, depth: usize) -> Value {
     if depth >= MAX_FINGERPRINT_ARG_DEPTH {
@@ -323,6 +336,10 @@ fn bound_redacted_argument_value(value: Value, depth: usize) -> Value {
 
 /// Produce a credential-redacted, size-bounded public argument projection for
 /// durable ledger inspection.
+///
+/// The returned JSON value is guaranteed to serialize within
+/// `MAX_FINGERPRINT_ARG_BYTES` (4 KiB), accounting for keys, multibyte UTF-8,
+/// and JSON string escaping.
 pub fn redact_and_bound_tool_arguments(arguments: &Value) -> Value {
     let mut redacted = canonical_public_tool_arguments(arguments);
     let _ = astra_text_utils::credential_redaction::redact_credentials_in_json_with_embedded_json(
@@ -333,21 +350,70 @@ pub fn redact_and_bound_tool_arguments(arguments: &Value) -> Value {
     if serialized.len() <= MAX_FINGERPRINT_ARG_BYTES {
         return bounded;
     }
-    let keys: Vec<Value> = bounded
-        .as_object()
-        .map(|obj| {
-            obj.keys()
-                .take(MAX_FINGERPRINT_ARG_ENTRIES)
-                .map(|k| Value::String(k.clone()))
-                .collect()
+
+    let mut keys: Vec<Value> = Vec::new();
+    let mut keys_json_bytes = 2usize; // "[]"
+    if let Some(obj) = bounded.as_object() {
+        for raw_key in obj.keys().take(MAX_FINGERPRINT_ARG_ENTRIES) {
+            let key_text = if raw_key.len() > MAX_FALLBACK_KEY_BYTES {
+                format!(
+                    "{}...",
+                    truncate_str_to_utf8_bytes(raw_key, MAX_FALLBACK_KEY_BYTES.saturating_sub(3))
+                )
+            } else {
+                raw_key.clone()
+            };
+            let entry = Value::String(key_text);
+            let entry_len = serde_json::to_string(&entry).map_or(usize::MAX, |s| s.len());
+            let sep_len = usize::from(!keys.is_empty());
+            if keys_json_bytes
+                .saturating_add(sep_len)
+                .saturating_add(entry_len)
+                > MAX_FALLBACK_KEYS_JSON_BYTES
+            {
+                break;
+            }
+            keys_json_bytes += sep_len + entry_len;
+            keys.push(entry);
+        }
+    }
+
+    let preview_window = truncate_str_to_utf8_bytes(&serialized, MAX_FINGERPRINT_ARG_BYTES);
+    let boundaries: Vec<usize> = preview_window
+        .char_indices()
+        .map(|(idx, _)| idx)
+        .chain(std::iter::once(preview_window.len()))
+        .collect();
+
+    let build_fallback = |cut: usize| {
+        serde_json::json!({
+            "_truncated": true,
+            "keys": keys,
+            "preview": format!("{}...[truncated]", &preview_window[..cut]),
         })
-        .unwrap_or_default();
-    let preview: String = serialized.chars().take(1_024).collect();
-    serde_json::json!({
-        "_truncated": true,
-        "keys": keys,
-        "preview": format!("{preview}...[truncated]"),
-    })
+    };
+
+    let fits = |val: &Value| {
+        serde_json::to_string(val).is_ok_and(|encoded| encoded.len() <= MAX_FINGERPRINT_ARG_BYTES)
+    };
+
+    let mut lo = 0usize;
+    let mut hi = boundaries.len().saturating_sub(1);
+    let mut best = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = build_fallback(boundaries[mid]);
+        if fits(&candidate) {
+            best = Some(candidate);
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    best.unwrap_or_else(|| serde_json::json!({ "_truncated": true }))
 }
 
 impl ToolInvocationFingerprint {
@@ -2329,5 +2395,55 @@ mod tests {
         let legacy_fp: ToolInvocationFingerprint = serde_json::from_value(legacy).unwrap();
         assert!(legacy_fp.redacted_arguments.is_none());
         assert!(legacy_fp.same_tool_and_arguments(&fp));
+    }
+
+    #[test]
+    fn redacted_arguments_fallback_enforces_4kib_serialized_bound_for_long_keys_utf8_and_escapes() {
+        // 64 long 80-char keys with integer values (previously overflowed 4 KiB).
+        let mut long_keys = serde_json::Map::new();
+        for i in 0..64 {
+            long_keys.insert(format!("{i}_{}", "k".repeat(80)), json!(i));
+        }
+        let long_keys_val = Value::Object(long_keys);
+
+        // Multibyte UTF-8 keys and values (CJK + 4-byte emoji).
+        let mut multibyte = serde_json::Map::new();
+        for i in 0..48 {
+            multibyte.insert(
+                format!("键_{i}_{}", "中".repeat(25)),
+                json!("🚀中文".repeat(60)),
+            );
+        }
+        let multibyte_val = Value::Object(multibyte);
+
+        // Heavily escaped characters that expand 2x-6x during JSON serialization.
+        let mut escaped = serde_json::Map::new();
+        for i in 0..32 {
+            escaped.insert(
+                format!("esc\"\\_{i}_{}", "\n\t\"".repeat(12)),
+                json!("\u{0000}\u{0001}\"\\\n".repeat(80)),
+            );
+        }
+        let escaped_val = Value::Object(escaped);
+
+        for (label, input) in [
+            ("long_keys", long_keys_val),
+            ("multibyte", multibyte_val),
+            ("escaped", escaped_val),
+        ] {
+            let projected = redact_and_bound_tool_arguments(&input);
+            let encoded = serde_json::to_string(&projected).unwrap();
+            assert!(
+                encoded.len() <= MAX_FINGERPRINT_ARG_BYTES,
+                "{label}: serialized projection exceeded {} bytes (got {})",
+                MAX_FINGERPRINT_ARG_BYTES,
+                encoded.len()
+            );
+            assert_eq!(
+                projected.get("_truncated"),
+                Some(&json!(true)),
+                "{label}: oversized projection must be marked _truncated"
+            );
+        }
     }
 }

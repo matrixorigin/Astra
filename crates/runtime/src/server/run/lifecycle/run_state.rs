@@ -677,7 +677,6 @@ pub fn live_delta_event_for_persistence(event: &Value) -> bool {
             | "work_task_board_update"
             | "explain_analyze"
             | "compaction"
-            | "llm_round_completed"
             | "agent_delegated"
             | "agent_spawned"
             | "agent_completed"
@@ -1324,7 +1323,7 @@ mod tests {
     }
 
     #[test]
-    fn llm_round_completed_persists_durably_and_is_excluded_from_client_sse() {
+    fn llm_round_completed_is_excluded_from_client_sse_and_hot_run_event_sql() {
         let round_event = json!({
             "type": "llm_round_completed",
             "round": 3,
@@ -1338,8 +1337,8 @@ mod tests {
             "tool_names": ["read_file", "grep"],
         });
         assert!(
-            live_delta_event_for_persistence(&round_event),
-            "per-round record must persist durably so cancelled-run round counts can be reconstructed"
+            !live_delta_event_for_persistence(&round_event),
+            "per-round telemetry must not add a per-round agent_run_events SQL transaction (run-level llm_rounds lives in durable terminal accounting and per-round records live in the step journal)"
         );
         let projected = astra_services::runs::transform_run_event_for_client(round_event);
         assert!(

@@ -71,13 +71,9 @@ pub(crate) const PRE_TURN_SUMMARY_NO_PROGRESS_ESCALATE_THRESHOLD: u32 = 2;
 pub(crate) const PRE_TURN_SUMMARY_NO_PROGRESS_STOP_THRESHOLD: u32 = 3;
 
 /// Consecutive `PreTurnSummary` cycles without any workspace mutation or
-/// user intent before escalating (backstop for compaction-amnesia loops
-/// whose read-only queries vary slightly after each summary).
+/// user intent before emitting an advisory escalation (never stops on its own
+/// so productive read-only investigations/reviews can continue).
 pub(crate) const PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD: u32 = 5;
-
-/// Consecutive `PreTurnSummary` cycles without any workspace mutation or
-/// user intent before stopping the run.
-pub(crate) const PRE_TURN_SUMMARY_NO_MUTATION_STOP_THRESHOLD: u32 = 6;
 
 /// Convergence decision after observing a `PreTurnSummary` compaction cycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +176,22 @@ impl CompactionEffectivenessTracker {
         }
     }
 
+    /// Reset execution-scoped convergence counters and the advisory latch
+    /// while preserving cumulative session compaction diagnostics
+    /// (`last_tokens_freed`, `last_was_insufficient`, `cumulative_tokens_freed`,
+    /// `attempt_count`, `consecutive_futile_attempts`).
+    ///
+    /// Called at session warm-start and turn boundaries so a previous run's
+    /// convergence stop cannot interrupt a fresh request before its first
+    /// provider call.
+    pub fn reset_execution_convergence_state(&mut self) {
+        self.consecutive_pre_turn_summaries_without_progress = 0;
+        self.consecutive_pre_turn_summaries_without_mutation = 0;
+        self.saw_mutation_since_last_pre_turn_summary = false;
+        self.saw_novel_tool_signature_since_last_pre_turn_summary = false;
+        self.pre_turn_summary_escalation_emitted = false;
+    }
+
     /// Record a confirmed workspace mutation. Resets non-convergence streaks.
     pub fn record_mutation_progress(&mut self) {
         self.saw_mutation_since_last_pre_turn_summary = true;
@@ -228,13 +240,17 @@ impl CompactionEffectivenessTracker {
     }
 
     /// Current convergence state based on accumulated `PreTurnSummary` streaks.
+    ///
+    /// Only sustained stagnation (`no_progress_cycles` — repeated summaries with
+    /// no novel tool signatures/mutations or a tripped breaker) can stop a run.
+    /// Reaching `PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD` without
+    /// stagnation stays advisory (`Escalate`) so productive read-only tasks are
+    /// not terminated merely because they do not write workspace files.
     #[must_use]
     pub fn convergence_action(&self) -> CompactionConvergenceAction {
         let no_progress_cycles = self.consecutive_pre_turn_summaries_without_progress;
         let no_mutation_cycles = self.consecutive_pre_turn_summaries_without_mutation;
-        if no_progress_cycles >= PRE_TURN_SUMMARY_NO_PROGRESS_STOP_THRESHOLD
-            || no_mutation_cycles >= PRE_TURN_SUMMARY_NO_MUTATION_STOP_THRESHOLD
-        {
+        if no_progress_cycles >= PRE_TURN_SUMMARY_NO_PROGRESS_STOP_THRESHOLD {
             CompactionConvergenceAction::Stop {
                 no_progress_cycles,
                 no_mutation_cycles,
@@ -684,7 +700,8 @@ mod tests {
         );
 
         // Novel tool signatures with a healthy closed breaker keep no_progress
-        // at 0 until the no-mutation backstop is reached.
+        // at 0. Even past the no-mutation advisory threshold (6+ cycles), a
+        // productive read-only task stays advisory (`Escalate`) and never stops.
         let mut novel_tracker = CompactionEffectivenessTracker::default();
         for cycle in 1..PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD {
             novel_tracker.record_novel_tool_signature();
@@ -694,25 +711,23 @@ mod tests {
                 "cycle {cycle}"
             );
         }
-        novel_tracker.record_novel_tool_signature();
-        assert_eq!(
-            novel_tracker.record_pre_turn_summary(false),
-            CompactionConvergenceAction::Escalate {
-                no_progress_cycles: 0,
-                no_mutation_cycles: PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD,
-            }
-        );
-        novel_tracker.record_novel_tool_signature();
-        assert_eq!(
-            novel_tracker.record_pre_turn_summary(false),
-            CompactionConvergenceAction::Stop {
-                no_progress_cycles: 0,
-                no_mutation_cycles: PRE_TURN_SUMMARY_NO_MUTATION_STOP_THRESHOLD,
-            }
-        );
+        for cycle in PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD
+            ..=PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD + 3
+        {
+            novel_tracker.record_novel_tool_signature();
+            assert_eq!(
+                novel_tracker.record_pre_turn_summary(false),
+                CompactionConvergenceAction::Escalate {
+                    no_progress_cycles: 0,
+                    no_mutation_cycles: cycle,
+                },
+                "productive read-only cycle {cycle} must stay advisory and never stop"
+            );
+        }
 
         // Once the breaker trips, novel signatures no longer excuse repeated summaries.
         let mut tripped = CompactionEffectivenessTracker::default();
+        tripped.record_compaction(15_000);
         tripped.record_novel_tool_signature();
         assert_eq!(
             tripped.record_pre_turn_summary(true),
@@ -726,6 +741,7 @@ mod tests {
                 no_mutation_cycles: 2,
             }
         );
+        tripped.pre_turn_summary_escalation_emitted = true;
         tripped.record_novel_tool_signature();
         assert_eq!(
             tripped.record_pre_turn_summary(true),
@@ -735,8 +751,10 @@ mod tests {
             }
         );
 
-        // Checkpoint JSON roundtrip preserves convergence counters.
-        let restored = CompactionEffectivenessTracker::from_json_lossy(&tripped.to_json());
+        // Checkpoint JSON roundtrip preserves convergence counters for same-run
+        // inspection, while `reset_execution_convergence_state` clears execution
+        // streaks/latch for warm-start without losing cumulative diagnostics.
+        let mut restored = CompactionEffectivenessTracker::from_json_lossy(&tripped.to_json());
         assert_eq!(
             restored.consecutive_pre_turn_summaries_without_progress,
             tripped.consecutive_pre_turn_summaries_without_progress
@@ -745,5 +763,15 @@ mod tests {
             restored.consecutive_pre_turn_summaries_without_mutation,
             tripped.consecutive_pre_turn_summaries_without_mutation
         );
+        restored.reset_execution_convergence_state();
+        assert_eq!(restored.consecutive_pre_turn_summaries_without_progress, 0);
+        assert_eq!(restored.consecutive_pre_turn_summaries_without_mutation, 0);
+        assert!(!restored.pre_turn_summary_escalation_emitted);
+        assert_eq!(
+            restored.convergence_action(),
+            CompactionConvergenceAction::Continue
+        );
+        assert_eq!(restored.cumulative_tokens_freed, 15_000);
+        assert_eq!(restored.attempt_count, 1);
     }
 }

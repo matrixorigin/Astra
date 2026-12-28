@@ -1611,6 +1611,15 @@ pub(super) async fn enforce_compaction_convergence<H: AgenticLoopHost>(
                     no_mutation_cycles,
                     "repeated pre-turn summaries observed without forward progress"
                 );
+                let fact = if no_progress_cycles > 0 {
+                    format!(
+                        "Conversation history has been summarized {no_progress_cycles} consecutive time(s) without forward progress ({no_mutation_cycles} without workspace mutation). Another non-converging summary cycle will stop the run."
+                    )
+                } else {
+                    format!(
+                        "Conversation history has been summarized {no_mutation_cycles} consecutive time(s) without workspace mutation. Consolidate findings before repeating similar read-only probes."
+                    )
+                };
                 state.push_volatile_payload(
                     super::host::VolatileKind::BudgetAdvisory,
                     serde_json::json!({
@@ -1618,9 +1627,7 @@ pub(super) async fn enforce_compaction_convergence<H: AgenticLoopHost>(
                         "round": state.llm_rounds_completed,
                         "no_progress_summaries": no_progress_cycles,
                         "no_mutation_summaries": no_mutation_cycles,
-                        "fact": format!(
-                            "Conversation history has been summarized {no_progress_cycles} consecutive time(s) without forward progress ({no_mutation_cycles} without workspace mutation). Another non-converging summary cycle will stop the run."
-                        ),
+                        "fact": fact,
                     }),
                 );
             }
@@ -1986,18 +1993,13 @@ pub(crate) fn estimate_context_pressure_with_measurement(state: &AgenticLoopStat
     else {
         return (pressure, local);
     };
-    let tokens = if local <= measured {
-        measured
-    } else {
-        match state.last_request_message_count {
-            Some(sent_count) if sent_count <= state.messages.len() => {
-                let delta =
-                    crate::prompts::estimate_message_batch_tokens(&state.messages[sent_count..])
-                        as u64;
-                measured.saturating_add(delta)
-            }
-            _ => local.max(measured),
+    let tokens = match state.last_request_message_count {
+        Some(sent_count) if sent_count <= state.messages.len() => {
+            let delta =
+                crate::prompts::estimate_message_batch_tokens(&state.messages[sent_count..]) as u64;
+            measured.saturating_add(delta)
         }
+        _ => local.max(measured),
     };
     (tokens as f64 / state.max_turn_input_tokens as f64, tokens)
 }
@@ -7050,6 +7052,106 @@ mod tests {
         assert!(
             host.history_artifacts.is_empty(),
             "must not double-spill to artifact in the same turn when summary already ran and remaining pressure < 1.0"
+        );
+    }
+
+    #[tokio::test]
+    async fn productive_readonly_run_stays_advisory_and_does_not_stop_after_six_summaries() {
+        let mut host = MockHost::new(Vec::new());
+        host.pre_turn_summary_tokens_freed = Some(15_000);
+        let mut state = make_state();
+        state.current_run_id = Some("run-readonly-1790".into());
+        state.current_session_id = Some("sess-readonly-1790".into());
+        state.max_turn_input_tokens = 20_000;
+        state.compression_threshold = Some(0.80);
+
+        for cycle in 1..=7 {
+            // Simulate a productive read-only probe producing new evidence
+            // (novel tool signature, healthy breaker) before each summary.
+            state.compaction_effectiveness.record_novel_tool_signature();
+            state.messages = vec![json!({"role": "user", "content": "Review codebase"})];
+            for idx in 0..18 {
+                let id = format!("ro-{cycle}-{idx}");
+                state.messages.push(json!({
+                    "role": "assistant",
+                    "tool_calls": [{"id": id, "type": "function", "function": {"name": "read_file", "arguments": format!("{{\"path\":\"file_{cycle}_{idx}.rs\"}}")}}]
+                }));
+                state.messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": format!("file-{cycle}-{idx}: {}", "evidence ".repeat(110)),
+                }));
+            }
+            let prep = prepare_turn_iteration(&mut host, &mut state, cycle)
+                .await
+                .unwrap();
+            assert!(
+                matches!(prep, PreparedTurnIteration::Ready(_)),
+                "productive read-only cycle {cycle} must not stop: interruption={:?}",
+                state.interruption
+            );
+            assert!(state.interruption.is_none());
+            assert_eq!(
+                state
+                    .compaction_effectiveness
+                    .consecutive_pre_turn_summaries_without_progress,
+                0
+            );
+            assert_eq!(
+                state
+                    .compaction_effectiveness
+                    .consecutive_pre_turn_summaries_without_mutation,
+                cycle as u32
+            );
+        }
+        assert!(
+            state
+                .compaction_effectiveness
+                .pre_turn_summary_escalation_emitted,
+            "advisory escalation should still fire at the no-mutation threshold"
+        );
+    }
+
+    #[test]
+    fn pressure_measurement_adds_unsent_delta_when_local_underestimates_measured_prefix() {
+        let mut state = make_state();
+        state.max_turn_input_tokens = 100_000;
+        // Short history whose local token estimate is far below the provider's
+        // physical measurement (e.g. due to large system prompt / tool schemas /
+        // tokenizer mismatch).
+        state.messages = vec![
+            json!({"role": "user", "content": "inspect logs"}),
+            json!({"role": "assistant", "content": "checking"}),
+        ];
+        state.last_request_message_count = Some(state.messages.len());
+        state.record_prompt_measurement(Some(79_900));
+
+        // Append an unsent tool output whose local estimate is ~1,267 tokens.
+        state.messages.push(json!({
+            "role": "tool",
+            "tool_call_id": "call-underest",
+            "content": "token ".repeat(840),
+        }));
+        let delta = crate::prompts::estimate_message_batch_tokens(&state.messages[2..]) as u64;
+        assert!(
+            delta > 1_000,
+            "fixture delta should exceed 1,000 tokens, got {delta}"
+        );
+        let (_, local_full) = estimate_context_pressure_for_state(&state);
+        assert!(
+            local_full < 79_900,
+            "fixture must exercise local < measured underestimation: local={local_full}"
+        );
+
+        let (pressure, tokens) = estimate_context_pressure_with_measurement(&state);
+        assert_eq!(
+            tokens,
+            79_900 + delta,
+            "unsent tool delta must be added onto measured prefix even when local < measured"
+        );
+        assert!(
+            pressure >= 0.80,
+            "combined pressure must cross the 80% trigger: {pressure}"
         );
     }
 }

@@ -2942,13 +2942,11 @@ async fn inject_polled_user_intents_before_provider<H: AgenticLoopHost>(
     host: &mut H,
     state: &mut AgenticLoopState,
 ) -> Result<bool, astra_core::ClassifiedError> {
-    let changed = runtime_input_boundary(host, state, RuntimeInputBoundary::Provider)
-        .await?
-        .model_context_changed;
-    if changed {
-        state.compaction_effectiveness.record_user_progress();
-    }
-    Ok(changed)
+    Ok(
+        runtime_input_boundary(host, state, RuntimeInputBoundary::Provider)
+            .await?
+            .model_context_changed,
+    )
 }
 
 /// Every agent execution uses this boundary regardless of root/child role.
@@ -3295,6 +3293,7 @@ pub(crate) fn apply_acknowledged_user_intents<H: AgenticLoopHost>(
         state.task_profile.mutates_workspace = false;
         state.task_profile.verification_required = false;
         state.hooks.completion_settlement = Default::default();
+        state.compaction_effectiveness.record_user_progress();
         state.turn_guard.set_task_profile(state.task_profile);
         if let Some(executor) = state.runtime_tool_executor.as_deref() {
             executor.set_workspace_mutation_intent(
@@ -16748,6 +16747,115 @@ mod tests {
         assert_eq!(provider.poll_call_count().await, 1);
         assert_eq!(*provider.released.lock().await, vec![3]);
         assert_eq!(state.message, "change direction before acting");
+    }
+
+    #[tokio::test]
+    async fn acknowledged_user_guidance_resets_compaction_convergence_at_action_and_settlement() {
+        for (boundary, text) in [
+            (
+                RuntimeInputBoundary::Action,
+                "change direction before acting",
+            ),
+            (RuntimeInputBoundary::Settlement, "pivot at settlement"),
+        ] {
+            let mut state = make_state();
+            state.current_run_id = Some("run-guidance-reset".into());
+            state.owner_user_id = Some("user-guidance-reset".into());
+            state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress = 2;
+            state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_mutation = 2;
+            state
+                .compaction_effectiveness
+                .pre_turn_summary_escalation_emitted = true;
+            let provider = Arc::new(StubRunControlProvider::new(vec![UserIntentPoll {
+                next_cursor: 4,
+                snapshot_has_more: false,
+                snapshot_page_fact_count: 0,
+                inputs: vec![crate::turn::run_control::QueuedUserIntent {
+                    intent_id: format!("intent-{text}"),
+                    delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
+                    status: astra_turn_types::UserIntentStatus::AcceptedRemote,
+                    event_index: 3,
+                    input: serde_json::json!({"content": text}),
+                }],
+                issues: Vec::new(),
+                error: None,
+            }]));
+            state.run_control = Some(provider);
+            let mut host = MockHost::new(vec![]);
+
+            let outcome = runtime_input_boundary(&mut host, &mut state, boundary)
+                .await
+                .unwrap();
+            assert!(outcome.durable_guidance_applied);
+            assert_eq!(state.message, text);
+            assert_eq!(
+                state
+                    .compaction_effectiveness
+                    .consecutive_pre_turn_summaries_without_progress,
+                0,
+                "acknowledged user guidance must clear no-progress streak"
+            );
+            assert_eq!(
+                state
+                    .compaction_effectiveness
+                    .consecutive_pre_turn_summaries_without_mutation,
+                0,
+                "acknowledged user guidance must clear no-mutation streak"
+            );
+            assert!(
+                !state
+                    .compaction_effectiveness
+                    .pre_turn_summary_escalation_emitted,
+                "acknowledged user guidance must clear escalation latch"
+            );
+        }
+
+        // Non-guidance runtime notifications must NOT clear an active streak.
+        let mut state = make_state();
+        state.current_run_id = Some("run-notif-no-reset".into());
+        state.owner_user_id = Some("user-notif-no-reset".into());
+        state
+            .compaction_effectiveness
+            .consecutive_pre_turn_summaries_without_progress = 2;
+        state
+            .compaction_effectiveness
+            .consecutive_pre_turn_summaries_without_mutation = 2;
+        state
+            .compaction_effectiveness
+            .pre_turn_summary_escalation_emitted = true;
+        let provider = Arc::new(StubRunControlProvider::new(vec![UserIntentPoll {
+            next_cursor: 4,
+            snapshot_has_more: false,
+            snapshot_page_fact_count: 0,
+            inputs: vec![crate::turn::run_control::QueuedUserIntent {
+                intent_id: "notif-1".into(),
+                delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
+                status: astra_turn_types::UserIntentStatus::AcceptedRemote,
+                event_index: 3,
+                input: crate::turn::run_control::runtime_notification_input(
+                    "background child finished",
+                ),
+            }],
+            issues: Vec::new(),
+            error: None,
+        }]));
+        state.run_control = Some(provider);
+        let mut host = MockHost::new(vec![]);
+
+        let _ = runtime_input_boundary(&mut host, &mut state, RuntimeInputBoundary::Provider)
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            2,
+            "runtime notifications must not reset compaction convergence streaks"
+        );
     }
 
     #[tokio::test]

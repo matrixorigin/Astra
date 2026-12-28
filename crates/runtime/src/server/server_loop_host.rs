@@ -22360,35 +22360,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     "duration_ms": llm_round_latency_ms,
                 }));
             }
-            {
-                let tool_names: Vec<&str> = r
-                    .as_ref()
-                    .ok()
-                    .map(|resp| {
-                        resp.tool_calls
-                            .iter()
-                            .take(32)
-                            .filter_map(|tc| {
-                                tc.pointer("/function/name")
-                                    .or_else(|| tc.get("name"))
-                                    .and_then(Value::as_str)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                self.emit_progress_event(json!({
-                    "type": "llm_round_completed",
-                    "round": state.llm_rounds_completed,
-                    "attempt": attempt_in_round,
-                    "model": &llm_cfg.model_name,
-                    "purpose": state.inference_purpose.as_str(),
-                    "status": if r.is_ok() { "succeeded" } else { "failed" },
-                    "duration_ms": llm_round_latency_ms,
-                    "input_tokens": qualified_invocation_usage.and_then(|u| u.input_tokens()),
-                    "output_tokens": qualified_invocation_usage.and_then(|u| u.output_tokens()),
-                    "tool_names": tool_names,
-                }));
-            }
             self.publish_explain_analyze_provider_attempt_spans(
                 explain_provider_attempt_observer.drain_spans(),
             );
