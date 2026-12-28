@@ -71,6 +71,16 @@ pub fn has_unparseable_degraded_tool_markup(text: &str) -> bool {
     decoded.has_unparseable_leak && decoded.calls.is_empty()
 }
 
+/// Returns `true` when `text` contains any Kimi / Moonshot native tool-call
+/// markup outside Markdown/HTML literals (either syntactically valid calls or
+/// truncated/unparseable envelopes).
+#[must_use]
+pub fn has_kimi_degraded_tool_markup(text: &str) -> bool {
+    let literals = dsml::literal_ranges(text);
+    let decoded = kimi::decode(text, &literals);
+    decoded.has_unparseable_leak || !decoded.strip_ranges.is_empty()
+}
+
 // ─── <tool_call> Fallback ────────────────────────────────────────────────────
 
 /// Parse the inner content of a `<tool_call>…</tool_call>` block.
@@ -2074,6 +2084,65 @@ Done."#;
                 "truncated leak must be stripped from visible text: {truncated}"
             );
             assert_eq!(filter_dsml_tool_call_markup_for_display(truncated), "");
+        }
+    }
+
+    #[test]
+    fn kimi_fenced_example_inside_section_produces_no_tool_calls() {
+        let k2_section_with_fenced_example = concat!(
+            "<|tool_calls_section_begin|>\n",
+            "```text\n",
+            "<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{\"path\":\"demo\"}<|tool_call_end|>\n",
+            "```\n",
+            "<|tool_calls_section_end|>"
+        );
+        assert!(
+            parse_degraded_tool_calls(k2_section_with_fenced_example).is_none(),
+            "fenced K2 example inside section markers must not produce an executable tool call"
+        );
+
+        let open_tools_with_fenced_example = concat!(
+            "<|open|>tools<|sep|>\n",
+            "```text\n",
+            r#"<|open|>call tool="read_file"<|sep|>{"path":"demo"}<|close|>call<|sep|>"#,
+            "\n```\n",
+            "<|close|>tools<|sep|>"
+        );
+        assert!(
+            parse_degraded_tool_calls(open_tools_with_fenced_example).is_none(),
+            "fenced open/tools example inside section markers must not produce an executable tool call"
+        );
+    }
+
+    #[test]
+    fn kimi_stream_filter_keeps_backticks_in_tool_arguments_hidden_across_split_chunks() {
+        let payload = concat!(
+            "Writing file.\n",
+            "<|tool_calls_section_begin|>",
+            "<|tool_call_begin|>functions.write_file:0<|tool_call_argument_begin|>",
+            r#"{"path":"doc.md","content":"Use `example` here"}"#,
+            "<|tool_call_end|><|tool_calls_section_end|>",
+            "\nDone."
+        );
+        let calls = parse_degraded_tool_calls(payload).expect("valid K2 write_file call");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "write_file");
+        assert_eq!(
+            serde_json::from_str::<Value>(calls[0]["function"]["arguments"].as_str().unwrap())
+                .unwrap(),
+            json!({"path": "doc.md", "content": "Use `example` here"})
+        );
+        for chunk_size in [1usize, 2, 5, 11, payload.len()] {
+            let mut filter = DsmlToolCallStreamFilter::default();
+            let mut visible = String::new();
+            for chunk in payload.as_bytes().chunks(chunk_size) {
+                visible.push_str(&filter.push(std::str::from_utf8(chunk).unwrap()));
+            }
+            visible.push_str(&filter.finish());
+            assert_eq!(
+                visible, "Writing file.\n\nDone.",
+                "backtick-delimited argument JSON must never leak to display (chunk_size={chunk_size})"
+            );
         }
     }
 }

@@ -996,7 +996,7 @@ impl DsmlToolCallStreamFilter {
                 Fragment::Tag(tag) if tag.visible => (tag.raw, tag.literal),
                 _ => continue,
             };
-            if literal {
+            if literal && !self.kimi.is_hidden() {
                 out.push_str(&self.kimi.flush_before_literal());
                 out.push_str(&text);
             } else {

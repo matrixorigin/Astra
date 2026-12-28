@@ -6093,39 +6093,82 @@ fn http_400_indicates_cache_ttl_rejection(body: &str) -> bool {
     lower.contains("ttl") || lower.contains("1h")
 }
 
-/// Remove explicit `"ttl"` fields (`"5m"` / `"1h"`) from Anthropic
-/// `cache_control` (`type: "ephemeral"`) and Bedrock `cachePoint`
-/// (`type: "default"`) markers while preserving the markers themselves.
+fn strip_ttl_from_cache_marker_field(obj: &mut Map<String, Value>, field: &str) -> usize {
+    if let Some(Value::Object(cc)) = obj.get_mut(field)
+        && cc
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| matches!(kind, "ephemeral" | "default"))
+        && cc
+            .get("ttl")
+            .and_then(Value::as_str)
+            .is_some_and(|ttl| matches!(ttl, "5m" | "1h"))
+    {
+        cc.remove("ttl");
+        return 1;
+    }
+    0
+}
+
+/// Remove explicit `"ttl"` fields (`"5m"` / `"1h"`) strictly from
+/// protocol-owned Anthropic `cache_control` (`type: "ephemeral"`) and Bedrock
+/// `cachePoint` (`type: "default"`) wire marker locations while leaving tool
+/// inputs, tool schemas, and application payloads untouched.
 fn strip_cache_ttl_from_json(value: &mut Value) -> usize {
+    let Some(root) = value.as_object_mut() else {
+        return 0;
+    };
     let mut removed = 0usize;
-    match value {
-        Value::Object(map) => {
-            for key in ["cache_control", "cachePoint"] {
-                if let Some(Value::Object(cc)) = map.get_mut(key)
-                    && cc
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|kind| matches!(kind, "ephemeral" | "default"))
-                    && cc
-                        .get("ttl")
-                        .and_then(Value::as_str)
-                        .is_some_and(|ttl| matches!(ttl, "5m" | "1h"))
-                {
-                    cc.remove("ttl");
-                    removed += 1;
+
+    // 1. Top-level `system` blocks (Anthropic `cache_control` / Bedrock `cachePoint`).
+    if let Some(Value::Array(system_blocks)) = root.get_mut("system") {
+        for block in system_blocks {
+            if let Some(obj) = block.as_object_mut() {
+                removed += strip_ttl_from_cache_marker_field(obj, "cache_control");
+                removed += strip_ttl_from_cache_marker_field(obj, "cachePoint");
+            }
+        }
+    }
+
+    // 2. Top-level Anthropic `tools` entries (`tool.cache_control` only, never `input_schema`).
+    if let Some(Value::Array(tools)) = root.get_mut("tools") {
+        for tool in tools {
+            if let Some(obj) = tool.as_object_mut() {
+                removed += strip_ttl_from_cache_marker_field(obj, "cache_control");
+            }
+        }
+    }
+
+    // 3. Top-level Bedrock `toolConfig.tools` entries (`entry.cachePoint` only, never `toolSpec.inputSchema`).
+    if let Some(Value::Object(tool_config)) = root.get_mut("toolConfig")
+        && let Some(Value::Array(tools)) = tool_config.get_mut("tools")
+    {
+        for tool in tools {
+            if let Some(obj) = tool.as_object_mut() {
+                removed += strip_ttl_from_cache_marker_field(obj, "cachePoint");
+            }
+        }
+    }
+
+    // 4. Top-level `messages` entries and their direct `content` blocks only
+    //    (never descend into `tool_use.input`, `toolUse.input`, or nested tool payloads).
+    if let Some(Value::Array(messages)) = root.get_mut("messages") {
+        for msg in messages {
+            if let Some(msg_obj) = msg.as_object_mut() {
+                removed += strip_ttl_from_cache_marker_field(msg_obj, "cache_control");
+                if let Some(Value::Array(blocks)) = msg_obj.get_mut("content") {
+                    for block in blocks {
+                        if let Some(block_obj) = block.as_object_mut() {
+                            removed +=
+                                strip_ttl_from_cache_marker_field(block_obj, "cache_control");
+                            removed += strip_ttl_from_cache_marker_field(block_obj, "cachePoint");
+                        }
+                    }
                 }
             }
-            for child in map.values_mut() {
-                removed += strip_cache_ttl_from_json(child);
-            }
         }
-        Value::Array(items) => {
-            for item in items {
-                removed += strip_cache_ttl_from_json(item);
-            }
-        }
-        _ => {}
     }
+
     removed
 }
 
@@ -8459,11 +8502,9 @@ async fn collect_llm_stream_with_usage_observer(
             tool_calls = admitted;
         }
     }
-    let had_unparseable_degraded_markup = !text_only_degraded_response
+    let had_kimi_degraded_markup = !text_only_degraded_response
         && tool_calls.is_empty()
-        && astra_turn_core::xml_tool_call_fallback::has_unparseable_degraded_tool_markup(
-            &full_text,
-        );
+        && astra_turn_core::xml_tool_call_fallback::has_kimi_degraded_tool_markup(&full_text);
     if !text_only_degraded_response {
         full_text = astra_turn_core::xml_tool_call_fallback::strip_degraded_tool_calls(&full_text);
     }
@@ -8482,11 +8523,11 @@ async fn collect_llm_stream_with_usage_observer(
         }
     }
 
-    if had_unparseable_degraded_markup && tool_calls.is_empty() && full_text.trim().is_empty() {
+    if had_kimi_degraded_markup && tool_calls.is_empty() && full_text.trim().is_empty() {
         return Err(StreamCollectError::Provider {
             error: astra_core::ClassifiedError::new(
                 astra_core::ErrorKind::ProviderFailure,
-                "Provider leaked unparseable native tool-call markup without usable text or valid tool calls",
+                "Provider emitted native tool-call markup without usable text or admitted tool calls",
             ),
             partial: partial_result(
                 &response_id,
@@ -9805,7 +9846,7 @@ async fn call_llm_nonstream_attempts(
         None
     };
     let wire_output_limit = provider_request_output_limit(&body);
-    let prepared_request = PreparedProviderRequest::from_json_with_cache_capability(
+    let mut prepared_request = PreparedProviderRequest::from_json_with_cache_capability(
         &body,
         llm_provider_protocol(provider),
         cache_capability,
@@ -9870,203 +9911,240 @@ async fn call_llm_nonstream_attempts(
     } else {
         compatible_client.as_deref().unwrap_or(client)
     };
-    llm_attempt.begin_admission();
-    let observed_attempt =
-        begin_observed_provider_attempt(attempt_observer, prepared_request.identity()).await?;
-    llm_attempt.phase = "preparation";
-    let mut req = client.post(&url).header("content-type", "application/json");
-    req = apply_provider_auth(req, provider, api_key, header_overrides);
-    req = apply_llm_header_overrides(req, header_overrides);
-    req = match apply_admitted_usage_attestation(
-        req,
-        usage_attestation,
-        &url,
-        upstream_name,
-        api_key,
-        &prepared_request.identity().provider_wire_hash,
-    ) {
-        Ok(request) => request,
-        Err(error) => {
+    let mut first_span = Some(llm_attempt);
+    let mut ttl_downgrade_retried = false;
+    let mut retry_attempt = 0u32;
+    let (resp, status, request_id, request_limit, observed_attempt, mut llm_attempt) = loop {
+        let mut llm_attempt = first_span
+            .take()
+            .unwrap_or_else(|| LlmAttemptSpan::start(retry_attempt));
+        llm_attempt.begin_admission();
+        let observed_attempt =
+            begin_observed_provider_attempt(attempt_observer, prepared_request.identity()).await?;
+        llm_attempt.phase = "preparation";
+        let mut req = client.post(&url).header("content-type", "application/json");
+        req = apply_provider_auth(req, provider, api_key, header_overrides);
+        req = apply_llm_header_overrides(req, header_overrides);
+        req = match apply_admitted_usage_attestation(
+            req,
+            usage_attestation,
+            &url,
+            upstream_name,
+            api_key,
+            &prepared_request.identity().provider_wire_hash,
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                finish_observed_provider_error(attempt_observer, observed_attempt, &error).await?;
+                return Err(error);
+            }
+        };
+
+        // Apply per-request timeout (overrides the client-level default).
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            let error = astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::ProviderDeadline,
+                "LLM non-stream total budget exhausted before provider request",
+            );
             finish_observed_provider_error(attempt_observer, observed_attempt, &error).await?;
             return Err(error);
         }
-    };
-
-    // Apply per-request timeout (overrides the client-level default).
-    let remaining = timeout.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        let error = astra_core::ClassifiedError::new(
-            astra_core::ErrorKind::ProviderDeadline,
-            "LLM non-stream total budget exhausted before provider request",
+        let effective_timeout = request_timeout
+            .map(|value| value.min(remaining))
+            .unwrap_or(remaining);
+        // Compare request and total timers against the same invocation clock.
+        let request_limit =
+            request_timeout.map(|limit| (timeout - remaining).saturating_add(limit));
+        tracing::debug!(
+            target: "astra_runtime::llm_client",
+            purpose = purpose.as_str(),
+            provider,
+            model_name,
+            "LLM non-stream request sending"
         );
-        finish_observed_provider_error(attempt_observer, observed_attempt, &error).await?;
-        return Err(error);
-    }
-    let effective_timeout = request_timeout
-        .map(|value| value.min(remaining))
-        .unwrap_or(remaining);
-    // Compare request and total timers against the same invocation clock.
-    let request_limit = request_timeout.map(|limit| (timeout - remaining).saturating_add(limit));
-    tracing::debug!(
-        target: "astra_runtime::llm_client",
-        purpose = purpose.as_str(),
-        provider,
-        model_name,
-        "LLM non-stream request sending"
-    );
-    let send_span = llm_attempt.span.clone();
-    let send_request = async {
-        llm_attempt.begin_request();
-        if let Some(attempt_index) = observed_attempt {
-            attempt_observer
-                .expect("observed attempt requires observer")
-                .note_dispatch_started(attempt_index);
-        }
-        let mut request = req
-            .timeout(effective_timeout)
-            .body(prepared_request.body())
-            .build()?;
-        crate::server::outbound_trace::rewrite(&mut request);
-        client.execute(request).await
-    };
-    let send_request = send_request.instrument(send_span);
-    let resp = match send_request.await {
-        Ok(response) => response,
-        Err(e) => {
-            llm_attempt.transport_error(&e);
-            let elapsed = started.elapsed();
-            tracing::warn!(
-                target: "astra_runtime::llm_client",
-                elapsed_ms = elapsed.as_millis() as u64,
-                budget_ms = timeout.as_millis() as u64,
-                request_timeout_ms = effective_timeout.as_millis() as u64,
-                error = llm_transport_error_reason(&e),
-                "LLM non-stream request send failed"
-            );
-            let retry_safe = e.is_connect();
-            let error = provider_transport_failure(
-                &e,
-                "sending the non-stream provider request",
-                elapsed,
-                timeout,
-                request_limit,
-            );
-            if retry_safe {
-                finish_observed_provider_error(attempt_observer, observed_attempt, &error).await?;
-            } else {
-                finish_observed_provider_delivery_unknown(
-                    attempt_observer,
-                    observed_attempt,
-                    &error,
-                )
-                .await?;
+        let send_span = llm_attempt.span.clone();
+        let send_request = async {
+            llm_attempt.begin_request();
+            if let Some(attempt_index) = observed_attempt {
+                attempt_observer
+                    .expect("observed attempt requires observer")
+                    .note_dispatch_started(attempt_index);
             }
-            return Err(error);
-        }
-    };
-    let status = resp.status();
-    let request_id = llm_attempt.received_response(&resp, provider, &route, None);
-    if !status.is_success() {
-        let status = status.as_u16();
-        let html_response = provider_error_response_is_html(resp.headers());
-        let response_contract_version = resp
-            .headers()
-            .get(astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-        let text = match resp.text().await {
-            Ok(text) => text,
-            Err(body_error) => {
-                llm_attempt.transport_error(&body_error);
+            let mut request = req
+                .timeout(effective_timeout)
+                .body(prepared_request.body())
+                .build()?;
+            crate::server::outbound_trace::rewrite(&mut request);
+            client.execute(request).await
+        };
+        let send_request = send_request.instrument(send_span);
+        let resp = match send_request.await {
+            Ok(response) => response,
+            Err(e) => {
+                llm_attempt.transport_error(&e);
+                let elapsed = started.elapsed();
+                tracing::warn!(
+                    target: "astra_runtime::llm_client",
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    budget_ms = timeout.as_millis() as u64,
+                    request_timeout_ms = effective_timeout.as_millis() as u64,
+                    error = llm_transport_error_reason(&e),
+                    "LLM non-stream request send failed"
+                );
+                let retry_safe = e.is_connect();
                 let error = provider_transport_failure(
-                    &body_error,
-                    "reading the non-stream provider error response body",
-                    started.elapsed(),
+                    &e,
+                    "sending the non-stream provider request",
+                    elapsed,
                     timeout,
                     request_limit,
                 );
-                let error =
+                if retry_safe {
                     finish_observed_provider_error(attempt_observer, observed_attempt, &error)
-                        .await
-                        .err()
-                        .unwrap_or(error);
-                return Err(attach_provider_response_details(
-                    error,
-                    status,
-                    request_id.as_deref(),
-                ));
+                        .await?;
+                } else {
+                    finish_observed_provider_delivery_unknown(
+                        attempt_observer,
+                        observed_attempt,
+                        &error,
+                    )
+                    .await?;
+                }
+                return Err(error);
             }
         };
-        log_provider_http_error(
-            &llm_attempt.span,
-            &route,
-            None,
-            status,
-            &text,
-            html_response,
-        );
-        llm_attempt.phase = "response_status";
-        llm_attempt.reason = Some("http_status");
-        // Negotiated MOI model-gateway boundary, same owner as the streaming
-        // path: only the bounded envelope (whitelisted code, validated
-        // request id) crosses — provider text and credentials never do.
-        let error = if let Some(rejection) = moi_model_gateway_error(
-            status,
-            &text,
-            &route,
-            None,
-            response_contract_version.as_deref(),
-            request_id.as_deref(),
-        ) {
-            rejection.classified
-        } else {
-            let ordinary_provider = !uses_moi_model_gateway_error_contract(header_overrides)
-                && response_contract_version.is_none();
-            let structured_body = ordinary_provider
-                .then(|| astra_core::StructuredLlmError::parse(&text))
-                .flatten();
-            let body_request_id = structured_body
-                .as_ref()
-                .and_then(|error| error.request_id())
-                .and_then(|id| safe_provider_request_id(&id, &route, None));
-            let response_request_id = body_request_id.as_deref().or(request_id.as_deref());
-            let error = if let Some(error) = provider_access_error(status, structured_body.as_ref())
-            {
-                error
-            } else if status == 402 && ordinary_provider {
-                payment_required_error(structured_body.as_ref())
-            } else {
-                let kind = if ordinary_provider {
-                    provider_http_error_kind_with_projection(status, structured_body.as_ref(), None)
-                } else {
-                    provider_http_error_kind(status, "")
-                };
-                let message = if !ordinary_provider {
-                    format!("LLM request rejected: {status}")
-                } else if kind == astra_core::ErrorKind::Auth {
-                    "LLM provider authentication failed".to_owned()
-                } else if structured_body.is_some() {
-                    format!("LLM request rejected: {status}")
-                } else if let Some(detail) = provider_diagnostic_projector(&route, None)(&text, 500)
-                {
-                    format!("LLM non-stream request error {status}: {detail}")
-                } else {
-                    format!("LLM request rejected: {status}")
-                };
-                let message =
-                    provider_http_rejection_message(status, structured_body.as_ref(), message);
-                let message = if let Some(structured) = structured_body.as_ref() {
-                    append_envelope_cause(message, structured.code(), response_request_id)
-                } else {
-                    message
-                };
-                astra_core::ClassifiedError::new(kind, message)
+        let status = resp.status();
+        let request_id = llm_attempt.received_response(&resp, provider, &route, None);
+        if !status.is_success() {
+            let status = status.as_u16();
+            let html_response = provider_error_response_is_html(resp.headers());
+            let response_contract_version = resp
+                .headers()
+                .get(astra_services::models::MOI_MODEL_GATEWAY_ERROR_CONTRACT_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let text = match resp.text().await {
+                Ok(text) => text,
+                Err(body_error) => {
+                    llm_attempt.transport_error(&body_error);
+                    let error = provider_transport_failure(
+                        &body_error,
+                        "reading the non-stream provider error response body",
+                        started.elapsed(),
+                        timeout,
+                        request_limit,
+                    );
+                    let error =
+                        finish_observed_provider_error(attempt_observer, observed_attempt, &error)
+                            .await
+                            .err()
+                            .unwrap_or(error);
+                    return Err(attach_provider_response_details(
+                        error,
+                        status,
+                        request_id.as_deref(),
+                    ));
+                }
             };
-            attach_provider_request_id(error, status, response_request_id)
-        };
-        finish_observed_http_rejection(attempt_observer, observed_attempt, &error).await?;
-        return Err(error);
-    }
+            log_provider_http_error(
+                &llm_attempt.span,
+                &route,
+                None,
+                status,
+                &text,
+                html_response,
+            );
+            llm_attempt.phase = "response_status";
+            llm_attempt.reason = Some("http_status");
+            // Negotiated MOI model-gateway boundary, same owner as the streaming
+            // path: only the bounded envelope (whitelisted code, validated
+            // request id) crosses — provider text and credentials never do.
+            let error = if let Some(rejection) = moi_model_gateway_error(
+                status,
+                &text,
+                &route,
+                None,
+                response_contract_version.as_deref(),
+                request_id.as_deref(),
+            ) {
+                rejection.classified
+            } else {
+                let ordinary_provider = !uses_moi_model_gateway_error_contract(header_overrides)
+                    && response_contract_version.is_none();
+                let structured_body = ordinary_provider
+                    .then(|| astra_core::StructuredLlmError::parse(&text))
+                    .flatten();
+                let body_request_id = structured_body
+                    .as_ref()
+                    .and_then(|error| error.request_id())
+                    .and_then(|id| safe_provider_request_id(&id, &route, None));
+                let response_request_id = body_request_id.as_deref().or(request_id.as_deref());
+                let error = if let Some(error) =
+                    provider_access_error(status, structured_body.as_ref())
+                {
+                    error
+                } else if status == 402 && ordinary_provider {
+                    payment_required_error(structured_body.as_ref())
+                } else {
+                    let kind = if ordinary_provider {
+                        provider_http_error_kind_with_projection(
+                            status,
+                            structured_body.as_ref(),
+                            None,
+                        )
+                    } else {
+                        provider_http_error_kind(status, "")
+                    };
+                    let message = if !ordinary_provider {
+                        format!("LLM request rejected: {status}")
+                    } else if kind == astra_core::ErrorKind::Auth {
+                        "LLM provider authentication failed".to_owned()
+                    } else if structured_body.is_some() {
+                        format!("LLM request rejected: {status}")
+                    } else if let Some(detail) =
+                        provider_diagnostic_projector(&route, None)(&text, 500)
+                    {
+                        format!("LLM non-stream request error {status}: {detail}")
+                    } else {
+                        format!("LLM request rejected: {status}")
+                    };
+                    let message =
+                        provider_http_rejection_message(status, structured_body.as_ref(), message);
+                    let message = if let Some(structured) = structured_body.as_ref() {
+                        append_envelope_cause(message, structured.code(), response_request_id)
+                    } else {
+                        message
+                    };
+                    astra_core::ClassifiedError::new(kind, message)
+                };
+                attach_provider_request_id(error, status, response_request_id)
+            };
+            finish_observed_http_rejection(attempt_observer, observed_attempt, &error).await?;
+            if try_downgrade_rejected_cache_ttl(
+                status,
+                &text,
+                provider,
+                base_url,
+                upstream_name,
+                cache_capability,
+                &mut ttl_downgrade_retried,
+                &mut prepared_request,
+            ) {
+                retry_attempt = retry_attempt.saturating_add(1);
+                continue;
+            }
+            return Err(error);
+        }
+        break (
+            resp,
+            status,
+            request_id,
+            request_limit,
+            observed_attempt,
+            llm_attempt,
+        );
+    };
     let with_response_evidence =
         |error| attach_provider_response_details(error, status.as_u16(), request_id.as_deref());
     let transport_response_id = provider_uses_bedrock_converse(provider)
@@ -10563,13 +10641,13 @@ fn parse_nonstream_response_for_provider(
             let result = parse_openai_compatible_nonstream_response(v, model_name);
             if result.tool_calls.is_empty()
                 && result.full_text.trim().is_empty()
-                && astra_turn_core::xml_tool_call_fallback::has_unparseable_degraded_tool_markup(
+                && astra_turn_core::xml_tool_call_fallback::has_kimi_degraded_tool_markup(
                     raw_content,
                 )
             {
                 return Err(astra_core::ClassifiedError::new(
                     astra_core::ErrorKind::ProviderFailure,
-                    "Provider leaked unparseable native tool-call markup without usable text or valid tool calls",
+                    "Provider emitted native tool-call markup without usable text or admitted tool calls",
                 ));
             }
             Ok(result)
@@ -30795,6 +30873,318 @@ mod tests {
             bodies.len(),
             3,
             "expected exactly 3 requests: 1st with ttl (400), retry without ttl (200), 2nd call without ttl (200)"
+        );
+        assert_eq!(
+            bodies[0]["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            bodies[1]["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            bodies[2]["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_llm_stream_hides_kimi_backtick_arguments_and_rejects_unadmitted_only_calls() {
+        // 1. Valid K2 write_file call whose JSON argument contains backticks must
+        //    recover the call while never publishing `example` through the text callback.
+        let write_payload = concat!(
+            "<|tool_calls_section_begin|>",
+            "<|tool_call_begin|>functions.write_file:0<|tool_call_argument_begin|>",
+            r#"{"path":"notes.md","content":"Use `example` here"}"#,
+            "<|tool_call_end|><|tool_calls_section_end|>"
+        );
+        for chunk_size in [1usize, 3, 9, write_payload.len()] {
+            let mut frames = write_payload
+                .as_bytes()
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let text = std::str::from_utf8(chunk).unwrap();
+                    let event = json!({"choices":[{"delta":{"content":text}}]});
+                    Ok(Bytes::from(format!("data: {event}\n\n")))
+                })
+                .collect::<Vec<_>>();
+            frames.push(Ok(Bytes::from("data: [DONE]\n\n")));
+            let mut published = String::new();
+            let mut callback = |update| {
+                if let LlmStreamUpdate::Text(text) = update {
+                    published.push_str(&text);
+                }
+            };
+            let result = collect_llm_stream_for_wire(
+                stream::iter(frames),
+                "kimi-k2.5",
+                Instant::now(),
+                None,
+                LlmCancel::None,
+                stream_idle_timeout(),
+                stream_idle_timeout_after_progress(),
+                &HashSet::from(["write_file".to_owned()]),
+                Some(&mut callback),
+                None,
+            )
+            .await
+            .expect("valid K2 write_file call must succeed");
+            assert_eq!(result.tool_calls.len(), 1);
+            assert_eq!(result.tool_calls[0]["function"]["name"], "write_file");
+            assert_eq!(
+                published, "",
+                "backtick text inside tool arguments must never stream to callback (chunk_size={chunk_size})"
+            );
+            assert_eq!(result.full_text, "");
+        }
+
+        // 2. Syntactically valid K2 call for an unadmitted tool (`missing`) when
+        //    only `read_file` is offered must fail as ProviderFailure instead of
+        //    silently returning Ok(("", [])).
+        let unadmitted = concat!(
+            "<|tool_calls_section_begin|>",
+            "<|tool_call_begin|>functions.missing:0<|tool_call_argument_begin|>",
+            r#"{"path":"demo"}"#,
+            "<|tool_call_end|><|tool_calls_section_end|>"
+        );
+        let frames = vec![
+            Ok(Bytes::from(format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"content":unadmitted}}]})
+            ))),
+            Ok(Bytes::from("data: [DONE]\n\n")),
+        ];
+        let err = collect_llm_stream_for_wire(
+            stream::iter(frames),
+            "kimi-k2.5",
+            Instant::now(),
+            None,
+            LlmCancel::None,
+            stream_idle_timeout(),
+            stream_idle_timeout_after_progress(),
+            &HashSet::from(["read_file".to_owned()]),
+            None,
+            None,
+        )
+        .await
+        .expect_err("unadmitted-only Kimi call with no text must fail closed");
+        let StreamCollectError::Provider { error, .. } = err else {
+            panic!("expected StreamCollectError::Provider, got {err:?}");
+        };
+        assert_eq!(error.kind, astra_core::ErrorKind::ProviderFailure);
+
+        // 3. Text-only requests (empty authorized set) keep their existing separate behavior.
+        let frames = vec![
+            Ok(Bytes::from(format!(
+                "data: {}\n\n",
+                json!({"choices":[{"delta":{"content":unadmitted}}]})
+            ))),
+            Ok(Bytes::from("data: [DONE]\n\n")),
+        ];
+        let text_only = collect_llm_stream_for_wire(
+            stream::iter(frames),
+            "kimi-k2.5",
+            Instant::now(),
+            None,
+            LlmCancel::None,
+            stream_idle_timeout(),
+            stream_idle_timeout_after_progress(),
+            &HashSet::new(),
+            None,
+            None,
+        )
+        .await
+        .expect("text-only request keeps its separate raw-text contract");
+        assert!(text_only.tool_calls.is_empty());
+        assert_eq!(text_only.full_text, unadmitted);
+    }
+
+    #[test]
+    fn strip_cache_ttl_only_rewrites_protocol_markers_and_preserves_tool_inputs_and_schemas() {
+        let mut anthropic_body = json!({
+            "system": [{
+                "type": "text",
+                "text": "system prompt",
+                "cache_control": {"type": "ephemeral", "ttl": "1h"}
+            }],
+            "tools": [{
+                "name": "write_config",
+                "description": "Write config",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"}
+                    }
+                },
+                "cache_control": {"type": "ephemeral", "ttl": "1h"}
+            }],
+            "messages": [{
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "write_config",
+                    "input": {
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"}
+                    },
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"}
+                }]
+            }]
+        });
+
+        assert_eq!(strip_cache_ttl_from_json(&mut anthropic_body), 3);
+        assert_eq!(
+            anthropic_body["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            anthropic_body["tools"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            anthropic_body["messages"][0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+        // Historical tool_use.input and tool input_schema must survive untouched.
+        assert_eq!(
+            anthropic_body["messages"][0]["content"][0]["input"]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            anthropic_body["tools"][0]["input_schema"]["properties"]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_nonstream_http_400_cache_ttl_rejection_downgrades_retries_and_remembers_route()
+     {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use std::sync::{Arc, Mutex};
+
+        let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_handler = Arc::clone(&seen_bodies);
+        let app = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let seen = Arc::clone(&seen_for_handler);
+                async move {
+                    let has_system_ttl = body
+                        .pointer("/system/0/cache_control/ttl")
+                        .and_then(Value::as_str)
+                        .is_some();
+                    seen.lock().unwrap().push(body);
+                    if has_system_ttl {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(json!({
+                                "type": "error",
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "message": "system.0.cache_control.ttl: Extra inputs are not permitted"
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "id": "msg_nonstream_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": "claude-sonnet-4-5",
+                            "content": [{"type": "text", "text": "nonstream ok"}],
+                            "stop_reason": "end_turn",
+                            "usage": {"input_tokens": 12, "output_tokens": 3}
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let messages = vec![
+            json!({
+                "role": "system",
+                "content": [{
+                    "type": "text",
+                    "text": "system prompt",
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"}
+                }]
+            }),
+            json!({"role": "user", "content": "hi"}),
+        ];
+        let route = OwnedLlmExecutionRoute {
+            usage_attestation: None,
+            device_binding: None,
+            inference_protocol: None,
+            response_scope: None,
+            subscription: None,
+            model_name: "claude-sonnet-4-5".into(),
+            wire_model_name: Some("claude-sonnet-4-5".into()),
+            api_key: "sk-ant-fixture".into(),
+            base_url: base.clone(),
+            provider: "anthropic".into(),
+            thinking_capability: None,
+            fixed_temperature: None,
+            supported_reasoning_efforts: None,
+            thinking_protocol: None,
+            header_overrides: HashMap::new(),
+            request_body_overrides: None,
+            completions_url_override: None,
+            request_timeout: None,
+        };
+
+        // First non-stream call on fresh route: HTTP 400 -> strips ttl & retries once -> succeeds.
+        let first = call_llm_nonstream(
+            global_llm_client(),
+            LlmCall {
+                purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
+                messages: &messages,
+                tools: &[],
+                route: route.borrowed(),
+                max_output_tokens: Some(128),
+                temperature: None,
+                thinking: &ThinkingConfig::Off,
+                cache_capability: None,
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("fresh-route non-stream call must recover from HTTP 400 ttl rejection");
+        assert_eq!(first.full_text, "nonstream ok");
+
+        // Second non-stream call on same route: route downgrade remembered -> no second 400.
+        let second = call_llm_nonstream(
+            global_llm_client(),
+            LlmCall {
+                purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
+                messages: &messages,
+                tools: &[],
+                route: route.borrowed(),
+                max_output_tokens: Some(128),
+                temperature: None,
+                thinking: &ThinkingConfig::Off,
+                cache_capability: None,
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("second non-stream call must omit ttl before dispatch");
+        assert_eq!(second.full_text, "nonstream ok");
+
+        server.abort();
+
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(
+            bodies.len(),
+            3,
+            "expected 3 requests: 1st with ttl (400), retry without ttl (200), 2nd call without ttl (200)"
         );
         assert_eq!(
             bodies[0]["system"][0]["cache_control"],

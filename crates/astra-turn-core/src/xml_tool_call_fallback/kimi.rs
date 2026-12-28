@@ -43,25 +43,36 @@ pub(super) struct KimiDecoded {
     pub has_unparseable_leak: bool,
 }
 
+fn find_outside_literals_in(
+    text: &str,
+    needle: &str,
+    from: usize,
+    limit: usize,
+    literals: &[Range<usize>],
+) -> Option<usize> {
+    let limit = limit.min(text.len());
+    let mut cursor = from;
+    while cursor < limit {
+        let rel = text[cursor..limit].find(needle)?;
+        let pos = cursor + rel;
+        if !in_literal(literals, pos) {
+            return Some(pos);
+        }
+        cursor = pos + 1;
+        while cursor < limit && !text.is_char_boundary(cursor) {
+            cursor += 1;
+        }
+    }
+    None
+}
+
 fn find_outside_literals(
     text: &str,
     needle: &str,
     from: usize,
     literals: &[Range<usize>],
 ) -> Option<usize> {
-    let mut cursor = from;
-    while cursor < text.len() {
-        let rel = text[cursor..].find(needle)?;
-        let pos = cursor + rel;
-        if !in_literal(literals, pos) {
-            return Some(pos);
-        }
-        cursor = pos + 1;
-        while cursor < text.len() && !text.is_char_boundary(cursor) {
-            cursor += 1;
-        }
-    }
-    None
+    find_outside_literals_in(text, needle, from, text.len(), literals)
 }
 
 fn normalize_kimi_tool_name(raw: &str) -> Option<String> {
@@ -145,36 +156,38 @@ fn make_tool_call(name: String, arguments: String) -> Value {
 }
 
 fn parse_k2_calls_in_slice(
-    slice: &str,
-    base: usize,
+    text: &str,
+    start_offset: usize,
+    end_offset: usize,
+    literals: &[Range<usize>],
     out: &mut Vec<ParsedDegradedCall>,
 ) -> (usize, bool) {
-    let mut cursor = 0;
+    let mut cursor = start_offset;
     let mut count = 0;
     let mut unparseable = false;
-    while let Some(rel) = slice[cursor..].find(CALL_BEGIN) {
-        let start = cursor + rel;
+    while let Some(start) = find_outside_literals_in(text, CALL_BEGIN, cursor, end_offset, literals)
+    {
         let after_begin = start + CALL_BEGIN.len();
-        let Some(arg_rel) = slice[after_begin..].find(ARG_BEGIN) else {
+        let Some(arg_rel) = text[after_begin..end_offset].find(ARG_BEGIN) else {
             unparseable = true;
             break;
         };
         let arg_pos = after_begin + arg_rel;
-        let raw_name = &slice[after_begin..arg_pos];
+        let raw_name = &text[after_begin..arg_pos];
         let after_arg = arg_pos + ARG_BEGIN.len();
-        let Some(end_rel) = slice[after_arg..].find(CALL_END) else {
+        let Some(end_rel) = text[after_arg..end_offset].find(CALL_END) else {
             unparseable = true;
             break;
         };
         let end_pos = after_arg + end_rel;
-        let raw_args = &slice[after_arg..end_pos];
+        let raw_args = &text[after_arg..end_pos];
         let call_end = end_pos + CALL_END.len();
         if let (Some(name), Some(args)) = (
             normalize_kimi_tool_name(raw_name),
             parse_json_object_args(raw_args),
         ) {
             out.push(ParsedDegradedCall {
-                span: (base + start)..(base + call_end),
+                span: start..call_end,
                 call: make_tool_call(name, args),
                 explicit_dsml: true,
                 format: DegradedCallFormat::KimiNative,
@@ -189,19 +202,22 @@ fn parse_k2_calls_in_slice(
 }
 
 fn parse_open_calls_in_slice(
-    slice: &str,
-    base: usize,
+    text: &str,
+    start_offset: usize,
+    end_offset: usize,
+    literals: &[Range<usize>],
     out: &mut Vec<ParsedDegradedCall>,
 ) -> (usize, bool) {
-    let mut cursor = 0;
+    let mut cursor = start_offset;
     let mut count = 0;
     let mut unparseable = false;
-    while let Some(rel) = slice[cursor..].find(OPEN_CALL_PREFIX) {
-        let start = cursor + rel;
+    while let Some(start) =
+        find_outside_literals_in(text, OPEN_CALL_PREFIX, cursor, end_offset, literals)
+    {
         let after_prefix = start + OPEN_CALL_PREFIX.len();
         // `<|open|>call` must be followed by whitespace or `<|sep|>`.
-        let next_ok = slice[after_prefix..].starts_with(SEP)
-            || slice[after_prefix..]
+        let next_ok = text[after_prefix..end_offset].starts_with(SEP)
+            || text[after_prefix..end_offset]
                 .chars()
                 .next()
                 .is_some_and(char::is_whitespace);
@@ -209,18 +225,18 @@ fn parse_open_calls_in_slice(
             cursor = after_prefix;
             continue;
         }
-        let Some(sep_rel) = slice[after_prefix..].find(SEP) else {
+        let Some(sep_rel) = text[after_prefix..end_offset].find(SEP) else {
             unparseable = true;
             break;
         };
         let sep_pos = after_prefix + sep_rel;
-        let attrs = &slice[after_prefix..sep_pos];
+        let attrs = &text[after_prefix..sep_pos];
         let body_start = sep_pos + SEP.len();
-        let close = slice[body_start..]
+        let close = text[body_start..end_offset]
             .find(CLOSE_CALL_SEP)
             .map(|r| (r, CLOSE_CALL_SEP.len()))
             .or_else(|| {
-                slice[body_start..]
+                text[body_start..end_offset]
                     .find(CLOSE_CALL_BARE)
                     .map(|r| (r, CLOSE_CALL_BARE.len()))
             });
@@ -230,13 +246,13 @@ fn parse_open_calls_in_slice(
         };
         let body_end = body_start + close_rel;
         let call_end = body_end + close_len;
-        let raw_args = &slice[body_start..body_end];
+        let raw_args = &text[body_start..body_end];
         if let (Some(name), Some(args)) = (
             parse_kimi_call_attributes(attrs),
             parse_json_object_args(raw_args),
         ) {
             out.push(ParsedDegradedCall {
-                span: (base + start)..(base + call_end),
+                span: start..call_end,
                 call: make_tool_call(name, args),
                 explicit_dsml: true,
                 format: DegradedCallFormat::KimiNative,
@@ -295,8 +311,10 @@ pub(super) fn decode(text: &str, literals: &[Range<usize>]) -> KimiDecoded {
                     (text.len(), text.len(), true)
                 };
                 let (count, unparseable) = parse_k2_calls_in_slice(
-                    &text[inner_start..inner_end],
+                    text,
                     inner_start,
+                    inner_end,
+                    literals,
                     &mut decoded.calls,
                 );
                 decoded.strip_ranges.push(start..span_end);
@@ -314,7 +332,7 @@ pub(super) fn decode(text: &str, literals: &[Range<usize>]) -> KimiDecoded {
                     (text.len(), true)
                 };
                 let (count, unparseable) =
-                    parse_k2_calls_in_slice(&text[start..span_end], start, &mut decoded.calls);
+                    parse_k2_calls_in_slice(text, start, span_end, literals, &mut decoded.calls);
                 decoded.strip_ranges.push(start..span_end);
                 if count == 0 || unparseable || truncated {
                     decoded.has_unparseable_leak = true;
@@ -334,8 +352,10 @@ pub(super) fn decode(text: &str, literals: &[Range<usize>]) -> KimiDecoded {
                     None => (text.len(), text.len(), true),
                 };
                 let (count, unparseable) = parse_open_calls_in_slice(
-                    &text[inner_start..inner_end],
+                    text,
                     inner_start,
+                    inner_end,
+                    literals,
                     &mut decoded.calls,
                 );
                 decoded.strip_ranges.push(start..span_end);
@@ -357,7 +377,7 @@ pub(super) fn decode(text: &str, literals: &[Range<usize>]) -> KimiDecoded {
                     None => (text.len(), true),
                 };
                 let (count, unparseable) =
-                    parse_open_calls_in_slice(&text[start..span_end], start, &mut decoded.calls);
+                    parse_open_calls_in_slice(text, start, span_end, literals, &mut decoded.calls);
                 decoded.strip_ranges.push(start..span_end);
                 if count == 0 || unparseable || truncated {
                     decoded.has_unparseable_leak = true;
@@ -488,6 +508,10 @@ impl KimiStreamFilter {
             }
             return visible;
         }
+    }
+
+    pub(super) fn is_hidden(&self) -> bool {
+        self.hidden.is_some()
     }
 
     pub(super) fn flush_before_literal(&mut self) -> String {
