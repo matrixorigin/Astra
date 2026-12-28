@@ -24,6 +24,7 @@ import signal
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -99,12 +100,16 @@ def escape_label(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
+def new_completion_id() -> str:
+    return f"chatcmpl-mock-{uuid.uuid4().int}"
+
+
 def build_completion_payload(config: MockConfig, request: dict[str, Any]) -> dict[str, Any]:
     model = str(request.get("model") or config.model_name)
     prompt_tokens = max(0, config.prompt_tokens)
     completion_tokens = max(0, config.completion_tokens)
     return {
-        "id": f"chatcmpl-mock-{int(time.time() * 1000)}",
+        "id": new_completion_id(),
         "object": "chat.completion",
         "created": int(time.time()),
         "model": model,
@@ -128,12 +133,13 @@ def build_completion_payload(config: MockConfig, request: dict[str, Any]) -> dic
 
 def build_stream_payloads(config: MockConfig, request: dict[str, Any]) -> list[dict[str, Any]]:
     model = str(request.get("model") or config.model_name)
+    completion_id = new_completion_id()
     created = int(time.time())
     prompt_tokens = max(0, config.prompt_tokens)
     completion_tokens = max(0, config.completion_tokens)
     return [
         {
-            "id": f"chatcmpl-mock-{created}",
+            "id": completion_id,
             "object": "chat.completion.chunk",
             "created": created,
             "model": model,
@@ -146,7 +152,7 @@ def build_stream_payloads(config: MockConfig, request: dict[str, Any]) -> list[d
             ],
         },
         {
-            "id": f"chatcmpl-mock-{created}",
+            "id": completion_id,
             "object": "chat.completion.chunk",
             "created": created,
             "model": model,
@@ -159,7 +165,7 @@ def build_stream_payloads(config: MockConfig, request: dict[str, Any]) -> list[d
             ],
         },
         {
-            "id": f"chatcmpl-mock-{created}",
+            "id": completion_id,
             "object": "chat.completion.chunk",
             "created": created,
             "model": model,
