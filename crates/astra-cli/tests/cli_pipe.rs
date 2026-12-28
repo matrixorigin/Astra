@@ -4227,6 +4227,10 @@ async fn no_color_chat_preserves_plain_progress_and_answer() {
             );
             let events = [
                 json!({"type": "session_info", "session_id": "color-session", "run_id": "color-run"}),
+                json!({"type":"compaction", "run_id":"color-run", "index":0, "data":{
+                    "kind":"pre_turn_summary", "tokens_before":8000, "tokens_freed":5000,
+                    "max_tokens":10000, "pressure":0.8, "messages_removed":6, "messages_after":4
+                }}),
                 json!({"type": "tool_call_start", "call_id": "color-tool", "tool": "web_fetch", "arguments": {"url": "https://example.invalid/color-probe"}, "transport": "server_local", "executor": {"kind": "server_local"}}),
                 json!({"type": "tool_call_end", "call_id": "color-tool", "tool": "web_fetch", "status": "completed", "output": "# Offline fixture\n\ncolor-probe", "duration_ms": 125, "transport": "server_local", "executor": {"kind": "server_local"}}),
                 json!({"type": "text_delta", "content": "offline color answer"}),
@@ -4339,6 +4343,10 @@ async fn no_color_chat_preserves_plain_progress_and_answer() {
             "{case}: status={} stdout={:?} stderr={stderr:?}",
             output.status,
             String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            stderr.contains("8000→3000 of 10000"),
+            "{case}: compaction notice missing: {stderr}"
         );
         assert!(
             stderr.contains("color-probe"),
