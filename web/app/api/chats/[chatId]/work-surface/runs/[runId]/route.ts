@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { requireRuntimeUser } from "@/lib/api/auth-guard";
+import { beginChatRead } from "@/lib/api/chat-read";
 import { getChat } from "@/lib/api/web-store";
 import {
   RuntimeClientError,
@@ -44,16 +45,17 @@ function bindingProjectionEvent(
 }
 
 export async function GET(
-  _request: Request,
+  request: Request,
   context: { params: Promise<{ chatId: string; runId: string }> },
 ) {
-  const auth = await requireRuntimeUser();
+  const { chatId, runId } = await context.params;
+  const { signal, failure } = beginChatRead(request.signal, chatId, { runId });
+  const auth = await requireRuntimeUser({ signal, onError: error => failure("authentication", error) });
   if (auth.response) {
     return auth.response;
   }
 
   const ownerUserId = auth.user.user_id;
-  const { chatId, runId } = await context.params;
   const chat = getChat(ownerUserId, chatId);
   if (!chat) {
     return NextResponse.json({ error: "chat not found" }, { status: 404 });
@@ -68,8 +70,10 @@ export async function GET(
       {
         auth: "required",
         operation: "load agent run projection",
+        signal,
       },
     );
+    signal.throwIfAborted();
     let transcript: Awaited<
       ReturnType<typeof runtime.sdk.getSessionTranscript>
     > | null = null;
@@ -79,6 +83,7 @@ export async function GET(
         transcript = await runtime.sdk.getSessionTranscript(
           projection.session_id,
           { limit: 500 },
+          { signal },
         );
       } catch (error) {
         transcriptWarning = `Canonical transcript unavailable: ${runtimeErrorDetail(error)}`;
@@ -88,6 +93,7 @@ export async function GET(
         "Canonical transcript unavailable because the child run did not report a session identity.";
     }
 
+    signal.throwIfAborted();
     const bindingProjection = bindingProjectionEvent(projection);
     const recentEvents = (projection.recent_events ?? [])
       .map(parseWorkSurfaceEvent)
@@ -117,6 +123,7 @@ export async function GET(
       generatedAt: new Date().toISOString(),
     });
   } catch (error) {
+    if (signal.aborted) return failure("conversation", error);
     if (error instanceof RuntimeClientError) {
       return NextResponse.json(
         { error: runtimeErrorDetail(error) },

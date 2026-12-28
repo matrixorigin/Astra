@@ -1,4 +1,5 @@
 import { describe, expect, test } from "vitest";
+import { normalizeRunWaitingFor } from "../index";
 import {
   extractBlockedReason,
   projectRunWaitingState,
@@ -8,6 +9,19 @@ import {
 } from "../lifecycle-utils";
 
 describe("lifecycle utils", () => {
+  test.each([undefined, null, "", " \t ", " WaItInG:  "])(
+    "defaults an empty reason (%j) to user_resume only for paused runs",
+    (value) => {
+      expect(normalizeRunWaitingFor("paused", value)).toBe("user_resume");
+      expect(normalizeRunWaitingFor("waiting", value)).toBeUndefined();
+    },
+  );
+
+  test.each(["paused", "waiting"])("preserves the explicit reason for %s runs", (status) => {
+    expect(normalizeRunWaitingFor(status, " WaItInG:  Check Queue ")).toBe("Check Queue");
+    expect(normalizeRunWaitingFor(status, " Check Queue ")).toBe("Check Queue");
+  });
+
   test.each([
     [{ waiting_for: "  ", reason: "  Waiting: executor_offline " }, "executor_offline", true],
     [{ waiting_for: "waiting:", reason: "", error_kind: "transport_disconnected" }, "transport_disconnected", true],

@@ -9,7 +9,7 @@ import type {
   WorkTranscriptPageV1,
 } from "@astra/sdk";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { startTransition, Suspense, use, useEffect, useState, type ComponentProps } from "react";
+import { Activity, startTransition, Suspense, use, useEffect, useState, type ComponentProps } from "react";
 import type { WorkOverviewSnapshot } from "@/lib/work-overview";
 
 const refresh = vi.fn();
@@ -23,14 +23,12 @@ vi.mock("@/app/(workspace)/works/[workId]/actions", () => ({
   forceTakeoverWorkBranchAction: vi.fn(),
   getWorkReauthenticationOptionsAction: vi.fn().mockResolvedValue({ method: "password" }),
   createWorkBranchAction: vi.fn(),
-  observeWorkBranchCreationAction: vi.fn(),
   abortWorkBranchCreationAction: vi.fn(),
   compareWorkBranchesAction: vi.fn(),
   selectWorkDeliveryAction: vi.fn(),
   changeWorkBranchRetentionAction: vi.fn(),
   loadArchivedWorkBranchesAction: vi.fn(),
   deleteWorkBranchAction: vi.fn(),
-  observeWorkBranchDeletionAction: vi.fn(),
   refreshWorkBranchActivityAction: vi.fn(),
   refreshWorkTaskGraphAction: vi.fn(),
   loadWorkTaskGraphPageAction: vi.fn(),
@@ -46,14 +44,13 @@ import {
   createWorkBranchAction,
   deleteWorkBranchAction,
   loadArchivedWorkBranchesAction,
-  observeWorkBranchCreationAction,
-  observeWorkBranchDeletionAction,
   refreshWorkBranchActivityAction,
   refreshWorkTaskGraphAction,
   refreshWorkBranchInteractionsAction,
   selectWorkDeliveryAction,
 } from "@/app/(workspace)/works/[workId]/actions";
 import { WorkOverviewPage } from "@/components/app/work-overview-page";
+import { ToastProvider } from "@/components/ui/toast";
 
 function TestWorkOverviewPage(
   props: Omit<ComponentProps<typeof WorkOverviewPage>, "branchCatalog" | "selectedBranch">,
@@ -127,14 +124,13 @@ function alternativeBranchProps(initial: WorkOverviewSnapshot) {
 }
 
 const createBranch = vi.mocked(createWorkBranchAction);
-const observeBranch = vi.mocked(observeWorkBranchCreationAction);
 const abortBranch = vi.mocked(abortWorkBranchCreationAction);
 const compareBranches = vi.mocked(compareWorkBranchesAction);
 const selectDelivery = vi.mocked(selectWorkDeliveryAction);
 const changeRetention = vi.mocked(changeWorkBranchRetentionAction);
 const loadArchivedBranches = vi.mocked(loadArchivedWorkBranchesAction);
 const deleteBranch = vi.mocked(deleteWorkBranchAction);
-const observeDeletion = vi.mocked(observeWorkBranchDeletionAction);
+const observeProgress = vi.fn<typeof fetch>();
 const refreshActivity = vi.mocked(refreshWorkBranchActivityAction);
 const refreshTaskGraph = vi.mocked(refreshWorkTaskGraphAction);
 const refreshInteractions = vi.mocked(refreshWorkBranchInteractionsAction);
@@ -362,13 +358,19 @@ function comparison(
   };
 }
 
+afterEach(() => vi.unstubAllGlobals());
+
 beforeEach(() => {
   vi.clearAllMocks();
+  createBranch.mockReset();
+  abortBranch.mockReset();
+  vi.stubGlobal("fetch", observeProgress.mockReset());
   refreshActivity.mockResolvedValue({ ok: true, activity: idleActivity });
   refreshTaskGraph.mockResolvedValue({ ok: true, page: snapshot().taskGraph });
+  let sequence = 0;
   Object.defineProperty(globalThis.crypto, "randomUUID", {
     configurable: true,
-    value: vi.fn(() => "00000000-0000-4000-8000-000000000001"),
+    value: vi.fn(() => `00000000-0000-4000-8000-${String(++sequence).padStart(12, "0")}`),
   });
 });
 
@@ -988,17 +990,37 @@ test("forks from a newly committed turn without reconnecting", async () => {
   expect(push).toHaveBeenCalledWith("/works/work-1?branch=branch-2");
 });
 
-test("retries the same fork request after the committed turn advances", async () => {
+test("a late fork offers a link without navigating away from another page", async () => {
+  const request = Promise.withResolvers<Awaited<ReturnType<typeof createBranch>>>();
+  createBranch.mockReturnValueOnce(request.promise);
+  const page = render(
+    <ToastProvider><TestWorkOverviewPage initial={snapshot()} transcript={transcriptWithHead()} /></ToastProvider>,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" }));
+  expect(createBranch).toHaveBeenCalledOnce();
+  page.rerender(<ToastProvider>Another page</ToastProvider>);
+  await act(async () => request.resolve({ ok: true, operation: forkOperation() }));
+  expect(screen.getByRole("link", { name: "Open the new approach" }))
+    .toHaveAttribute("href", "/works/work-1?branch=branch-2");
+  expect(push).not.toHaveBeenCalled();
+  expect(refresh).not.toHaveBeenCalled();
+});
+
+test.each([
+  [403, null], [404, null], [429, null], [503, null],
+  [409, "work_fork_conflict"], [409, "work_fork_cursor_conflict"],
+  [400, "invalid_work_fork_request"], [409, "idempotency_mismatch"],
+] as const)("retries the same fork after HTTP %i (%s) and a newer committed turn", async (status, code) => {
   const transcript = transcriptWithHead();
   const { rerender } = render(
     <TestWorkOverviewPage initial={snapshot()} transcript={transcript} />,
   );
   createBranch
-    .mockResolvedValueOnce({ ok: false, status: 503, code: "unavailable", retryable: true })
+    .mockResolvedValueOnce({ ok: false, status, code, retryable: status >= 500 })
     .mockResolvedValueOnce({ ok: true, operation: forkOperation() });
 
   fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" }));
-  await screen.findByText("Alternative creation did not finish. It is safe to try again.");
+  await screen.findByText(/Retrying uses the same request and saved turn/);
 
   const next = snapshot();
   next.report.overview.delivery_branch.branch_revision = 2;
@@ -1237,6 +1259,77 @@ function archiveWindow(revision: number, day: number, more = true) {
   };
 }
 
+test.each([
+  ["Restore", 404, null],
+  ["Delete", 404, null],
+  ["Delete", 409, "work_branch_deletion_conflict"],
+] as const)("retries the original %s request after HTTP %i and archive refresh", async (action, status, code) => {
+  const initial = snapshot();
+  const view = (revision: number) => <TestWorkOverviewPage
+    initial={initial} archivedBranches={archiveWindow(revision, 2, false)}
+  />;
+  const page = render(view(3));
+  const failure = { ok: false, status, code, retryable: false } as const;
+  const mutation = action === "Restore" ? changeRetention : deleteBranch;
+  mutation.mockResolvedValueOnce(failure).mockResolvedValueOnce(failure);
+  const submit = async () => {
+    if (action === "Delete" && !screen.queryByRole("button", { name: "Delete permanently" })) {
+      await clickApproachAction("Delete");
+    }
+    await clickApproachAction(action === "Delete" ? "Delete permanently" : "Restore");
+  };
+  await submit();
+  page.rerender(view(5));
+  await submit();
+  expect(mutation).toHaveBeenCalledTimes(2);
+  expect(mutation.mock.calls[0][0].expectedWorkRevision).toBe(3);
+  expect(mutation.mock.calls[1]).toEqual(mutation.mock.calls[0]);
+});
+
+test.each(["lost", "delayed"])("a %s restore reply cannot apply to a rearchived approach", async timing => {
+  const initial = snapshot();
+  const view = (revision: number) => {
+    const page = archiveWindow(revision + 1, 2, false);
+    page.branches[0].branch_revision = revision;
+    return <TestWorkOverviewPage initial={initial} archivedBranches={page} />;
+  };
+  const page = render(view(2));
+  const first = Promise.withResolvers<Awaited<ReturnType<typeof changeRetention>>>();
+  changeRetention.mockReturnValueOnce(first.promise);
+  await clickApproachAction("Restore");
+  const original = changeRetention.mock.calls[0][0];
+  if (timing === "lost") await act(async () => first.reject(new Error("Response lost after commit")));
+
+  // A restore and a subsequent archive each advanced the branch revision.
+  page.rerender(view(4));
+  if (timing === "delayed") {
+    await act(async () => first.resolve({ ok: true, receipt: {
+      schema_version: 1, work_id: original.workId, branch_id: original.branchId,
+      kind: "restore", request_id: original.requestId,
+      work_revision: 4, branch_revision: 3, outcome: "applied",
+    } }));
+  }
+  expect(push).not.toHaveBeenCalled();
+  expect(refresh).not.toHaveBeenCalled();
+  changeRetention.mockRejectedValueOnce(new Error("Offline"));
+  await clickApproachAction("Restore");
+  const retry = changeRetention.mock.calls[1][0];
+  expect(retry.requestId).not.toBe(original.requestId);
+  expect(retry).toMatchObject({ expectedWorkRevision: 5, expectedBranchRevision: 4 });
+});
+
+test("requires confirmation again when the archived branch changes before deletion", async () => {
+  const initial = snapshot();
+  const page = render(<TestWorkOverviewPage initial={initial} archivedBranches={archiveWindow(3, 2)} />);
+  await clickApproachAction("Delete");
+  expect(screen.getByRole("button", { name: "Delete permanently" })).toBeVisible();
+  const next = archiveWindow(5, 2);
+  next.branches[0].branch_revision = 4;
+  page.rerender(<TestWorkOverviewPage initial={initial} archivedBranches={next} />);
+  expect(screen.queryByRole("button", { name: "Delete permanently" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled();
+});
+
 test("an archive page requested during deletion cannot restore the deleted row at the same revision", async () => {
   const operation = {
     schema_version: 1 as const,
@@ -1253,8 +1346,8 @@ test("an archive page requested during deletion cannot restore the deleted row a
       ...operation, state: "pending", phase: "session_cleanup", outcome: "pending", completed_at: null,
     },
   });
-  const progress = Promise.withResolvers<Awaited<ReturnType<typeof observeDeletion>>>();
-  observeDeletion.mockReturnValueOnce(progress.promise);
+  const progress = Promise.withResolvers<Response>();
+  observeProgress.mockReturnValueOnce(progress.promise);
   const completed = {
     ok: true,
     operation: {
@@ -1271,7 +1364,7 @@ test("an archive page requested during deletion cannot restore the deleted row a
   fireEvent.click(screen.getByRole("button", { name: "Check progress" }));
   fireEvent.click(screen.getByRole("button", { name: "Show more archived" }));
   expect(loadArchivedBranches).toHaveBeenCalledTimes(1);
-  await act(async () => progress.resolve(completed));
+  await act(async () => progress.resolve(Response.json(completed)));
   await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
   expect(screen.queryByText("Archived Aug 2, 2026")).not.toBeInTheDocument();
 
@@ -1310,6 +1403,150 @@ test.each(["success", "conflict", "reject"])(
   },
 );
 
+async function startArchivedDeletion() {
+  const operation = {
+    schema_version: 1 as const,
+    operation_id: "deletion-1",
+    work_id: "work-1",
+    branch_id: "archived-2",
+    work_revision: 4,
+    branch_revision: 3,
+    created_at: "2026-08-02T00:01:00Z",
+  };
+  deleteBranch.mockResolvedValueOnce({
+    ok: true,
+    operation: {
+      ...operation, state: "pending", phase: "session_cleanup", outcome: "pending", completed_at: null,
+    },
+  });
+  const initial = snapshot();
+  const { rerender, unmount } = render(
+    <TestWorkOverviewPage initial={initial} archivedBranches={archiveWindow(3, 2, false)} />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+  });
+  expect(screen.getByRole("button", { name: "Check progress" })).toBeVisible();
+  return { operation, rerender, unmount, initial };
+}
+
+test("leaving during a manual check cancels only the read and ignores a late receipt", async () => {
+  const { operation, unmount } = await startArchivedDeletion();
+  const pending = Promise.withResolvers<Response>();
+  observeProgress.mockReturnValueOnce(pending.promise);
+  fireEvent.click(screen.getByRole("button", { name: "Check progress" }));
+  const signal = observeProgress.mock.calls[0][1]?.signal;
+  expect(signal?.aborted).toBe(false);
+  unmount();
+  expect(signal?.aborted).toBe(true);
+  await act(async () => pending.resolve(Response.json({
+    ok: true, operation: {
+      ...operation, state: "succeeded", phase: "complete", outcome: "deleted",
+      completed_at: "2026-08-02T00:01:01Z",
+    },
+  })));
+  expect(refresh).not.toHaveBeenCalled();
+  expect(deleteBranch).toHaveBeenCalledOnce();
+});
+
+test("a stalled progress read aborts and allows retry without repeating deletion", async () => {
+  vi.useFakeTimers();
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+  try {
+    const { operation } = await startArchivedDeletion();
+    observeProgress.mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => {
+      const signal = init!.signal!;
+      signal.addEventListener("abort", () => reject(signal.reason));
+    })).mockResolvedValueOnce(Response.json({
+      ok: true,
+      operation: {
+        ...operation, state: "succeeded", phase: "complete", outcome: "deleted",
+        completed_at: "2026-08-02T00:01:01Z",
+      },
+    }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(screen.getByRole("button", { name: "Checking…" })).toBeDisabled();
+    expect(timeout).toHaveBeenCalledWith(20_000);
+    await act(async () => deadline.abort(new DOMException("Deadline exceeded", "TimeoutError")));
+    expect(screen.getByText(/safe to check again/)).toBeVisible();
+    expect(observeProgress).toHaveBeenCalledOnce();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Check progress" })); });
+    expect(observeProgress).toHaveBeenCalledTimes(2);
+    expect(observeProgress.mock.calls[1][0]).toEqual(observeProgress.mock.calls[0][0]);
+    expect(deleteBranch).toHaveBeenCalledOnce();
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(screen.queryByText("Removing session history…")).toBeNull();
+  } finally {
+    timeout.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+test("releases archived actions when deletion can no longer be observed", async () => {
+  vi.useFakeTimers();
+  try {
+    const { rerender } = await startArchivedDeletion();
+    observeProgress.mockResolvedValueOnce(Response.json({
+      ok: false, status: 404, code: "work_branch_deletion_not_found", retryable: false,
+    }, { status: 404 }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(refresh).toHaveBeenCalledOnce();
+    rerender(<TestWorkOverviewPage initial={snapshot()} archivedBranches={archiveWindow(5, 3, false)} />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(19_000); });
+    expect(screen.getByText(/deletion could not be confirmed/i)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Check progress" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled();
+    expect(observeProgress).toHaveBeenCalledOnce();
+    expect(deleteBranch).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each([
+  { name: "another row", page: archiveWindow(4, 3, false), status: 403 },
+  { name: "an empty archive", page: { ...archiveWindow(4, 3, false), branches: [] }, status: 404 },
+  { name: "an unavailable archive", page: null, status: 503 },
+])("keeps deletion progress reachable when a refresh returns $name", async ({ page, status }) => {
+  vi.useFakeTimers();
+  try {
+    const { operation, initial, rerender } = await startArchivedDeletion();
+    observeProgress.mockResolvedValueOnce(Response.json({
+      ok: false, status, code: null, retryable: status >= 500,
+    }, { status })).mockResolvedValueOnce(Response.json({
+      ok: true,
+      operation: {
+        ...operation, state: "succeeded", phase: "complete", outcome: "deleted",
+        completed_at: "2026-08-02T00:01:01Z",
+      },
+    }));
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+    expect(screen.getByText(/safe to check again/)).toBeVisible();
+
+    rerender(<TestWorkOverviewPage initial={initial} archivedBranches={page} />);
+    if (page?.branches.length) expect(screen.getByRole("button", { name: "Restore" })).toBeDisabled();
+    expect(screen.getByText("Removing session history…")).toBeVisible();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Check progress" }));
+    });
+    expect(observeProgress).toHaveBeenLastCalledWith(
+      "/api/works/work-1/branches/archived-2/operations/deletion/deletion-1",
+      expect.objectContaining({ cache: "no-store" }),
+    );
+    expect(deleteBranch).toHaveBeenCalledTimes(1);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Check progress" })).toBeNull();
+    expect(screen.queryByText(/safe to check again/)).toBeNull();
+    if (page?.branches.length) expect(screen.getByRole("button", { name: "Restore" })).toBeEnabled();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("keeps a converging deletion visible as typed operation progress", async () => {
   const value = snapshot();
   const branchProps = mainBranchProps(value);
@@ -1328,12 +1565,6 @@ test("keeps a converging deletion visible as typed operation progress", async ()
       created_at: "2026-08-02T00:01:00Z",
       completed_at: null,
     },
-  });
-  observeDeletion.mockResolvedValue({
-    ok: false,
-    status: 503,
-    code: "work_branch_deletion_unavailable",
-    retryable: true,
   });
   render(
     <WorkOverviewPage
@@ -1568,26 +1799,101 @@ test("discards a comparison response after the selected branch changes", async (
   ).not.toBeInTheDocument();
 });
 
-test("keeps pending creation observable and stops the same durable operation", async () => {
-  const pending = forkOperation({
-    state: "pending",
-    outcome: "pending",
-    completed_at: null,
-  });
-  createBranch.mockResolvedValue({ ok: true, operation: pending });
-  observeBranch.mockResolvedValue({ ok: true, operation: pending });
-  abortBranch.mockResolvedValue({ ok: true });
-  render(
-    <TestWorkOverviewPage
-      initial={snapshot()}
-      transcript={transcriptWithHead()}
-    />,
-  );
+const pendingFork = forkOperation({ state: "pending", outcome: "pending", completed_at: null });
 
+async function clickApproachAction(name: string) {
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name })); });
+}
+
+async function exhaustForkChecks() {
+  for (const delay of [500, 1_000, 2_000, 4_000, 4_000, 4_000, 61_000]) {
+    await act(() => vi.advanceTimersByTimeAsync(delay));
+  }
+}
+
+test("resumes a stalled fork only on request, using the original saved turn and request ID", async () => {
+  vi.useFakeTimers();
+  try {
+    createBranch.mockRejectedValueOnce(new Error("Lost reply"))
+      .mockResolvedValueOnce({ ok: true, operation: pendingFork })
+      .mockRejectedValueOnce(new Error("Lost resume reply"))
+      .mockResolvedValueOnce({ ok: true, operation: forkOperation() });
+    observeProgress.mockImplementation(async () => Response.json({ ok: true, operation: pendingFork }));
+    const page = render(<TestWorkOverviewPage initial={snapshot()} transcript={transcriptWithHead()} />);
+    await clickApproachAction("Start a separate approach");
+    await clickApproachAction("Start a separate approach");
+    expect(screen.queryByRole("button", { name: "Resume creation" })).toBeNull();
+    // Even after the executor lease expires, observation alone cannot restart the writer.
+    await exhaustForkChecks();
+    expect(observeProgress).toHaveBeenCalledTimes(6);
+    expect(createBranch).toHaveBeenCalledTimes(2);
+    const advanced = snapshot();
+    advanced.report.overview.delivery_branch.branch_revision++;
+    page.rerender(<TestWorkOverviewPage initial={advanced} transcript={null} />);
+    await clickApproachAction("Resume creation");
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(observeProgress).toHaveBeenCalledTimes(6);
+    await clickApproachAction("Check progress");
+    expect(observeProgress.mock.calls.at(-1)?.[0]).toBe("/api/works/work-1/branches/branch-1/operations/fork/fork-1");
+    expect(createBranch).toHaveBeenCalledTimes(3);
+    await clickApproachAction("Resume creation");
+    expect(createBranch).toHaveBeenCalledTimes(4);
+    for (const call of createBranch.mock.calls.slice(1)) expect(call).toEqual(createBranch.mock.calls[0]);
+    expect(push).toHaveBeenCalledExactlyOnceWith("/works/work-1?branch=branch-2");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each([
+  { action: "check", reads: 1, writes: 1 },
+  { action: "stop", reads: 0, writes: 1 },
+  { action: "resume", reads: 6, writes: 2 },
+])("releases the fork after a permanent $action failure", async ({ action, reads, writes }) => {
+  vi.useFakeTimers();
+  try {
+    const gone = { ok: false, status: 404, code: "work_fork_not_found", retryable: false } as const;
+    createBranch.mockResolvedValueOnce({ ok: true, operation: pendingFork });
+    render(<TestWorkOverviewPage initial={snapshot()} transcript={transcriptWithHead()} />);
+    await clickApproachAction("Start a separate approach");
+    if (action === "check") {
+      observeProgress.mockResolvedValueOnce(Response.json(gone, { status: gone.status }));
+    } else if (action === "stop") {
+      abortBranch.mockResolvedValueOnce(gone);
+      await clickApproachAction("Stop creating");
+    } else {
+      observeProgress.mockImplementation(async () => Response.json({ ok: true, operation: pendingFork }));
+      await exhaustForkChecks();
+      createBranch.mockResolvedValueOnce({ ok: false, status: 409, code: "work_archived", retryable: false });
+      await clickApproachAction("Resume creation");
+    }
+    await act(() => vi.advanceTimersByTimeAsync(500));
+    expect(screen.getByText(/creation could not be confirmed/i)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Start a separate approach" })).toBeEnabled();
+    expect(screen.queryByRole("button", { name: "Stop creating" })).toBeNull();
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(push).not.toHaveBeenCalled();
+    expect(createBranch).toHaveBeenCalledTimes(writes);
+    expect(observeProgress).toHaveBeenCalledTimes(reads);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test("keeps the pending creation and stops the same operation after returning", async () => {
+  createBranch.mockResolvedValue({ ok: true, operation: pendingFork });
+  abortBranch.mockResolvedValue({ ok: true });
+  const view = <TestWorkOverviewPage initial={snapshot()} transcript={transcriptWithHead()} />;
+  const page = render(<Activity mode="visible">{view}</Activity>);
   fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" }));
-  fireEvent.click(await screen.findByRole("button", { name: "Stop creating" }));
+  await screen.findByRole("button", { name: "Stop creating" });
+  page.rerender(<Activity mode="hidden">{view}</Activity>);
+  page.rerender(<Activity mode="visible">{view}</Activity>);
+  expect(screen.queryByRole("button", { name: "Start a separate approach" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Stop creating" }));
 
   await waitFor(() => expect(abortBranch).toHaveBeenCalledTimes(1));
+  expect(createBranch).toHaveBeenCalledOnce();
   expect(abortBranch).toHaveBeenCalledWith({
     workId: "work-1",
     originBranchId: "branch-1",
@@ -1596,35 +1902,62 @@ test("keeps pending creation observable and stops the same durable operation", a
   expect(screen.queryByRole("button", { name: "Stop creating" })).not.toBeInTheDocument();
 });
 
-test("bounds background observation when durable creation remains pending", async () => {
+test.each(["failure", "success"])("a late stop %s cannot replace a confirmed abort or affect a new fork", async (reply) => {
   vi.useFakeTimers();
   try {
-    const pending = forkOperation({
-      state: "pending",
-      outcome: "pending",
-      completed_at: null,
-    });
-    createBranch.mockResolvedValue({ ok: true, operation: pending });
-    observeBranch.mockResolvedValue({ ok: true, operation: pending });
-    render(
-      <TestWorkOverviewPage
-        initial={snapshot()}
-        transcript={transcriptWithHead()}
-      />,
-    );
-
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Start a separate approach" }));
-    });
-    for (const delay of [500, 1_000, 2_000, 4_000, 4_000, 4_000]) {
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(delay);
-      });
+    const stop = Promise.withResolvers<Awaited<ReturnType<typeof abortBranch>>>();
+    abortBranch.mockReturnValueOnce(stop.promise);
+    createBranch.mockResolvedValueOnce({ ok: true, operation: pendingFork });
+    observeProgress.mockResolvedValueOnce(Response.json({
+      ok: true, operation: forkOperation({ state: "aborted", outcome: "aborted" }),
+    }));
+    render(<TestWorkOverviewPage initial={snapshot()} transcript={transcriptWithHead()} />);
+    await clickApproachAction("Start a separate approach");
+    fireEvent.click(screen.getByRole("button", { name: "Stop creating" }));
+    expect(abortBranch).toHaveBeenCalledOnce();
+    await act(() => vi.advanceTimersByTimeAsync(500));
+    expect(screen.getByText(/Alternative creation stopped/)).toBeVisible();
+    if (reply === "failure") {
+      await act(async () => stop.reject(new Error("Lost response")));
+      expect(screen.getByText(/Alternative creation stopped/)).toBeVisible();
+    } else {
+      createBranch.mockResolvedValueOnce({ ok: true, operation: { ...pendingFork, operation_id: "fork-2" } });
+      await clickApproachAction("Start a separate approach");
+      await act(async () => stop.resolve({ ok: true }));
+      expect(screen.getByRole("button", { name: "Stop creating" })).toBeEnabled();
+      expect(screen.queryByText(/Alternative creation stopped/)).toBeNull();
     }
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
-    expect(observeBranch).toHaveBeenCalledTimes(6);
-    expect(screen.getByText(/taking longer than expected/i)).toBeVisible();
-    expect(screen.getByRole("button", { name: "Start a separate approach" })).toBeEnabled();
+test.each(["timeout", "exhaustion", 401, 403, 404, 408, 429, 503])(
+  "rechecks the same fork after %s without resubmitting", async (reason) => {
+  vi.useFakeTimers();
+  try {
+    createBranch.mockResolvedValue({ ok: true, operation: pendingFork });
+    observeProgress.mockImplementation(async () => Response.json({ ok: true, operation: pendingFork }));
+    if (reason === "timeout") observeProgress.mockRejectedValueOnce(new DOMException("Timed out", "TimeoutError"));
+    if (typeof reason === "number") {
+      observeProgress.mockResolvedValueOnce(Response.json({
+        ok: false, status: reason, code: null, retryable: reason >= 500,
+      }, { status: reason }));
+    }
+    render(<TestWorkOverviewPage initial={snapshot()} transcript={transcriptWithHead()} />);
+    await clickApproachAction("Start a separate approach");
+    await exhaustForkChecks();
+    const checks = reason === "exhaustion" ? 6 : 1;
+    expect(observeProgress).toHaveBeenCalledTimes(checks);
+    expect(screen.getByText(reason === "exhaustion" ? /taking longer than expected/i : /could not load creation progress/i)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Start a separate approach" })).toBeNull();
+
+    observeProgress.mockResolvedValueOnce(Response.json({ ok: true, operation: forkOperation() }));
+    await clickApproachAction("Check progress");
+    expect(observeProgress).toHaveBeenCalledTimes(checks + 1);
+    expect(observeProgress.mock.calls.at(-1)?.[0]).toBe("/api/works/work-1/branches/branch-1/operations/fork/fork-1");
+    expect(createBranch).toHaveBeenCalledOnce();
+    expect(push).toHaveBeenCalledExactlyOnceWith("/works/work-1?branch=branch-2");
   } finally {
     vi.useRealTimers();
   }

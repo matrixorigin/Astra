@@ -4,8 +4,7 @@ import type { WebRuntimeClient } from "@/lib/runtime-client/server";
 
 type JsonRecord = Record<string, unknown>;
 
-const BASE64_PATTERN =
-  /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}(?:==)?|[A-Za-z0-9+/]{3}=?)?$/;
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/;
 
 function record(value: unknown): JsonRecord | null {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -68,12 +67,18 @@ function inlineTextContent(artifact: JsonRecord) {
     : null;
 }
 
-function inlineArtifactContent(data: JsonRecord) {
+function inlineArtifactContent(data: JsonRecord, sizeBytes: number | null) {
   if (data.encoding !== "base64") {
     return data;
   }
+  if (sizeBytes === 0 && data.data === "") return data;
   const encoded = stringField(data.data);
-  return encoded && BASE64_PATTERN.test(encoded) ? data : null;
+  if (!encoded) return null;
+  // Repeating four-character groups in the regex exhausts V8's stack on large files.
+  // Padded input needs complete groups. Unpadded input may end in two or three digits.
+  const remainder = encoded.length % 4;
+  if (remainder === 1 || (remainder !== 0 && encoded.endsWith("="))) return null;
+  return BASE64_PATTERN.test(encoded) ? data : null;
 }
 
 function artifactFromToolResult(value: unknown): ChatArtifactRef | null {
@@ -84,6 +89,7 @@ function artifactFromToolResult(value: unknown): ChatArtifactRef | null {
   const data = record(artifact.data);
   const metadata = record(artifact.metadata);
   const file = firstFilePart(artifact);
+  const sizeBytes = numberField(data?.byte_size, metadata?.byte_size);
   const id = stringField(artifact.artifact_id, artifact.id);
   const kind = stringField(artifact.type, artifact.kind);
   if (!id || !kind) {
@@ -108,7 +114,7 @@ function artifactFromToolResult(value: unknown): ChatArtifactRef | null {
     source: stringField(metadata?.source),
     title: stringField(artifact.name, artifact.description, filename),
     filename,
-    sizeBytes: numberField(data?.byte_size, metadata?.byte_size),
+    sizeBytes,
     contentType,
     renderer: stringField(data?.renderer, metadata?.renderer),
     downloadFilename: stringField(
@@ -118,7 +124,7 @@ function artifactFromToolResult(value: unknown): ChatArtifactRef | null {
     ),
     downloadUrl: safeArtifactDownloadUrl(data?.download_url, file?.uri),
     content: data
-      ? inlineArtifactContent(data)
+      ? inlineArtifactContent(data, sizeBytes)
       : inlineTextContent(artifact),
     createdAt: stringField(artifact.created_at),
   };
@@ -204,6 +210,7 @@ export function artifactFromRuntime(
 ): ChatArtifactRef | null {
   const content = record(artifact.content);
   const metadata = record(artifact.metadata);
+  const sizeBytes = numberField(content?.byte_size, metadata?.byte_size);
   const id = stringField(artifact.artifact_id);
   const kind = stringField(artifact.artifact_kind, content?.kind);
   const source = stringField(artifact.source);
@@ -219,11 +226,11 @@ export function artifactFromRuntime(
     source,
     title: stringField(content.title, metadata?.title, content.filename),
     filename: stringField(content.filename, metadata?.download_filename),
-    sizeBytes: numberField(content.byte_size, metadata?.byte_size),
+    sizeBytes,
     contentType: stringField(content.content_type, metadata?.content_type),
     renderer: stringField(content.renderer, metadata?.renderer),
     downloadFilename: stringField(metadata?.download_filename),
-    content,
+    content: inlineArtifactContent(content, sizeBytes),
     createdAt: artifact.created_at ?? null,
   };
 }

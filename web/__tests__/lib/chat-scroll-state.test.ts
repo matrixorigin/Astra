@@ -17,6 +17,21 @@ describe('chat scroll state', () => {
     })).toBe(false);
   });
 
+  it.each([
+    { gap: 23, chatPinned: true, reasoningPinned: true },
+    { gap: 24, chatPinned: true, reasoningPinned: false },
+    { gap: 25, chatPinned: true, reasoningPinned: false },
+    { gap: 79, chatPinned: true, reasoningPinned: false },
+    { gap: 80, chatPinned: false, reasoningPinned: false },
+    { gap: 81, chatPinned: false, reasoningPinned: false },
+  ])('applies strict chat and reasoning thresholds at $gap px from the bottom', ({
+    gap, chatPinned, reasoningPinned,
+  }) => {
+    const metrics = { scrollHeight: 1000, scrollTop: 500 - gap, clientHeight: 500 };
+    expect(isChatScrolledToBottom(metrics)).toBe(chatPinned);
+    expect(isChatScrolledToBottom(metrics, 24)).toBe(reasoningPinned);
+  });
+
   it('only auto-scrolls when the user is pinned to the bottom', () => {
     expect(shouldAutoScrollChat({ pinnedToBottom: true })).toBe(true);
     expect(shouldAutoScrollChat({ pinnedToBottom: false })).toBe(false);

@@ -1,5 +1,7 @@
 'use client';
 
+import { readPreference, savePreference } from '@/lib/utils/local-preferences';
+import { graphemePrefix } from '@/lib/utils/graphemes';
 import { isImeConfirmation } from '@/lib/utils/keyboard';
 import { SendHorizontal, Square } from 'lucide-react';
 import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState, type Ref } from 'react';
@@ -261,8 +263,8 @@ export function Composer({
   const lastRangeRef = useRef<Range | null>(null);
   const slashRangeRef = useRef<Range | null>(null);
   const wasDisabledRef = useRef(Boolean(disabled));
-  const canSubmit =
-    text.trim().length > 0 && !submitting && !disabled && Boolean(model) && modelAvailable;
+  const readOnly = disabled || submitting;
+  const canSubmit = !readOnly && Boolean(model) && modelAvailable && text.trim().length > 0;
   const visualPlaceholder = compactComposerPlaceholder(placeholder);
   const slashCommands = useMemo(() => {
     if (slashQuery === null) {
@@ -274,7 +276,7 @@ export function Composer({
       .map(skillToSlashCommand);
     return filterSlashCommands(commands, slashQuery);
   }, [activeSkills, skillCatalogItems, slashQuery]);
-  const showSlashPanel = slashQuery !== null && !disabled && !submitting;
+  const showSlashPanel = slashQuery !== null && !readOnly;
   const edgeCapabilityRevision = (edgeWorkspaces ?? [])
     .map(
       (edge) =>
@@ -305,15 +307,13 @@ export function Composer({
     if (!webAccess.available) setWebSearch(false);
   }, [webAccess.available]);
 
-
-
   useEffect(() => {
-    const storedThinking = window.localStorage.getItem('astra.composer.thinking');
-    const storedModel = persistModelPreference ? window.localStorage.getItem('astra.composer.model') : null;
+    const storedThinking = readPreference('astra.composer.thinking');
+    const storedModel = persistModelPreference ? readPreference('astra.composer.model') : null;
     if (storedThinking !== null) {
       setThinking(storedThinking === 'true');
     }
-    window.localStorage.removeItem('astra.composer.activeSkills');
+    savePreference('astra.composer.activeSkills', null);
     if (initialModel) {
       hadChatModel.current = true;
       setModel(initialModel);
@@ -329,20 +329,10 @@ export function Composer({
     }
   }, [initialModel, persistModelPreference]);
 
-  useEffect(() => {
-    window.localStorage.setItem('astra.composer.thinking', String(thinking));
-  }, [thinking]);
-
-  useEffect(() => {
-    if (!persistModelPreference) {
-      return;
-    }
-    window.localStorage.setItem('astra.composer.model', model);
-  }, [model, persistModelPreference]);
-
   function handleModelChange(nextModel: string) {
     setModelAvailable(true);
     setModel(nextModel);
+    if (persistModelPreference) savePreference('astra.composer.model', nextModel);
     onModelChange?.(nextModel);
   }
 
@@ -437,6 +427,19 @@ export function Composer({
     syncEditorState();
   }, [syncEditorState]);
 
+  function retrySlashCommands() {
+    // The retry button disappears on loading. Restore the query caret now,
+    // before focus can move elsewhere during the request.
+    const editor = editorRef.current;
+    const range = slashRangeRef.current;
+    if (editor && range && isRangeInside(range, editor)) {
+      editor.focus({ preventScroll: true });
+      window.getSelection()?.collapse(range.endContainer, range.endOffset);
+      saveSelection();
+    }
+    void loadAllSkills();
+  }
+
   function selectSlashCommand(command: SlashCommandItem) {
     if (command.kind === 'skill') {
       insertSkillAtRange(command.value, slashRangeRef.current);
@@ -487,7 +490,7 @@ export function Composer({
   useImperativeHandle(ref, () => ({
     applyStartingPoint(prompt) {
       const editor = editorRef.current;
-      if (!editor || disabled || submitting) return;
+      if (!editor || readOnly) return;
 
       const draft = readEditor(editor);
       const edited = draft.activeSkills.length > 0 ||
@@ -500,11 +503,10 @@ export function Composer({
       resetEditor(prompt);
       if (editor.lastChild) placeCaretAfter(editor.lastChild);
     },
-  }), [disabled, submitting]);
+  }), [readOnly]);
 
-  function restoreEditor(snapshot: EditorSnapshot) {
-    const editor = editorRef.current;
-    if (editor) {
+  function restoreEditor(editor: HTMLDivElement | null, snapshot: EditorSnapshot) {
+    if (editor?.isConnected) {
       editor.innerHTML = snapshot.html;
     }
     setText(snapshot.text);
@@ -529,10 +531,7 @@ export function Composer({
   }
 
   async function submit() {
-    const trimmed = text.trim();
-    if (!trimmed || submitting || disabled || !model || !modelAvailable) {
-      return;
-    }
+    if (!canSubmit) return;
     const editor = editorRef.current;
     const snapshot: EditorSnapshot = {
       html: editor?.innerHTML ?? '',
@@ -550,7 +549,7 @@ export function Composer({
     resetEditor();
     try {
       await onSubmit({
-        text: trimmed,
+        text: text.trim(),
         attachments: [],
         options: {
           webSearch,
@@ -561,7 +560,8 @@ export function Composer({
         },
       });
     } catch {
-      restoreEditor(snapshot);
+      // Activity detaches the ref while hidden but keeps the submitted editor mounted.
+      restoreEditor(editor, snapshot);
     } finally {
       setSubmitting(false);
       requestAnimationFrame(() => editorRef.current?.focus());
@@ -583,10 +583,11 @@ export function Composer({
         <div
           ref={editorRef}
           data-composer-input="true"
-          contentEditable={!disabled && !submitting}
+          contentEditable={!readOnly}
           suppressHydrationWarning
           suppressContentEditableWarning
           role="textbox"
+          aria-readonly={readOnly}
           aria-label={placeholder}
           aria-multiline="true"
           title={placeholder}
@@ -599,9 +600,11 @@ export function Composer({
           onFocus={saveSelection}
           onPaste={(event) => {
             event.preventDefault();
-            insertPlainTextAtSelection(event.clipboardData.getData('text/plain').slice(0, maxLength));
+            if (readOnly) return;
+            insertPlainTextAtSelection(graphemePrefix(event.clipboardData.getData('text/plain'), maxLength));
           }}
           onMouseDown={(event) => {
+            if (readOnly) return;
             const token = (event.target as HTMLElement).closest<HTMLElement>(SKILL_TOKEN_SELECTOR);
             if (!token) {
               return;
@@ -654,6 +657,7 @@ export function Composer({
           items={slashCommands}
           loading={skillsLoading}
           error={skillsError}
+          onRetry={retrySlashCommands}
           activeIndex={activeSlashIndex}
           onSelect={selectSlashCommand}
         />
@@ -665,7 +669,7 @@ export function Composer({
           webAccess={webAccess}
           onWebSearchChange={setWebSearch}
           activeSkills={activeSkills}
-          onActiveSkillsChange={handleActiveSkillsChange}
+          onActiveSkillsChange={readOnly ? undefined : handleActiveSkillsChange}
           workspaceSelection={workspaceSelection}
           edgeWorkspaces={edgeWorkspaces}
           edgeWorkspacesLoading={edgeWorkspacesLoading}
@@ -688,7 +692,10 @@ export function Composer({
             onDefaultChange={handleDefaultModelChange}
             onModelAvailabilityChange={setModelAvailable}
             thinking={thinking}
-            onThinkingChange={setThinking}
+            onThinkingChange={(enabled) => {
+              setThinking(enabled);
+              savePreference('astra.composer.thinking', String(enabled));
+            }}
           />
         </div>
         {showStop ? (

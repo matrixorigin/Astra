@@ -30,6 +30,8 @@ import type {
   ChatListResponse,
   CreateChatRequest,
   CreateChatResponse,
+  RunTarget,
+  QueueRunInputRequest,
   QueueRunInputResponse,
   SendMessageRequest,
   SendMessageResponse,
@@ -64,10 +66,14 @@ export function createChat(payload: CreateChatRequest) {
   });
 }
 
-export function getChat(chatId: string, signal?: AbortSignal) {
+function chatRequestSignal(signal?: AbortSignal) {
   const deadline = AbortSignal.timeout(20_000);
+  return signal ? AbortSignal.any([signal, deadline]) : deadline;
+}
+
+export function getChat(chatId: string, signal?: AbortSignal) {
   return requestJson<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`, {
-    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+    signal: chatRequestSignal(signal),
   });
 }
 
@@ -77,11 +83,12 @@ export function getChatWorkSurface(chatId: string) {
   );
 }
 
-export function getChatWorkSurfaceRun(chatId: string, runId: string) {
+export function getChatWorkSurfaceRun(chatId: string, runId: string, signal: AbortSignal) {
   return requestJson<WorkSurfaceRunResponse>(
     `/api/chats/${encodeURIComponent(
       chatId,
     )}/work-surface/runs/${encodeURIComponent(runId)}`,
+    { signal: chatRequestSignal(signal) },
   );
 }
 
@@ -110,6 +117,7 @@ export function updateChatModel(chatId: string, model: string) {
   return requestJson<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`, {
     method: "PATCH",
     body: JSON.stringify({ model }),
+    signal: chatRequestSignal(),
   });
 }
 
@@ -120,6 +128,7 @@ export function updateChatWorkspaceSelection(
   return requestJson<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`, {
     method: "PATCH",
     body: JSON.stringify({ workspaceSelection }),
+    signal: chatRequestSignal(),
   });
 }
 
@@ -148,7 +157,7 @@ export function sendChatMessage(chatId: string, payload: SendMessageRequest) {
   );
 }
 
-export function queueChatRunInput(chatId: string, payload: SendMessageRequest) {
+export function queueChatRunInput(chatId: string, payload: QueueRunInputRequest) {
   return requestJson<QueueRunInputResponse>(
     `/api/chats/${encodeURIComponent(chatId)}/input`,
     {
@@ -168,11 +177,12 @@ export function stopChatRun(chatId: string, binding: StopRunRequest) {
   );
 }
 
-export function resumeChatRun(chatId: string) {
+export function resumeChatRun(chatId: string, target: RunTarget) {
   return requestJson<ActiveRunMutationResponse>(
     `/api/chats/${encodeURIComponent(chatId)}/resume`,
     {
       method: "POST",
+      body: JSON.stringify(target),
     },
   );
 }
@@ -951,13 +961,35 @@ async function fetchChatStream(
   }
 }
 
+function chatStreamPath(chatId: string) {
+  return `/api/chats/${encodeURIComponent(chatId)}/stream`;
+}
+
+// A bodyless POST consumes only this chat's stored first turn. Detach the
+// browser reader once a root run is bound. A session ID alone is insufficient.
+export async function startPendingChat(chatId: string): Promise<boolean> {
+  const observer = new AbortController();
+  try {
+    await fetchChatStream(chatStreamPath(chatId), { method: "POST" }, {
+      signal: observer.signal,
+      onRunStarted: (runId) => {
+        if (runId.trim()) observer.abort();
+      },
+    });
+  } catch {
+    // Detaching aborts the reader. Any earlier interruption leaves the
+    // submission unconfirmed and must not trigger an automatic retry.
+  }
+  return observer.signal.aborted;
+}
+
 export async function streamChatMessage(
   chatId: string,
   payload: SendMessageRequest,
   handlers: ChatStreamHandlers,
 ) {
   return fetchChatStream(
-    `/api/chats/${encodeURIComponent(chatId)}/stream`,
+    chatStreamPath(chatId),
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -991,7 +1023,7 @@ export async function streamExistingChatRun(
     params.set("replay_only", "true");
   }
   return fetchChatStream(
-    `/api/chats/${encodeURIComponent(chatId)}/stream?${params.toString()}`,
+    `${chatStreamPath(chatId)}?${params.toString()}`,
     { method: "GET" },
     handlers,
     nextEventIndex ?? 0,

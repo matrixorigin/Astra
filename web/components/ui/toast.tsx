@@ -14,7 +14,7 @@ export type ToastType = "error" | "warning" | "info";
 
 export interface Toast {
   id: string;
-  message: string;
+  message: ReactNode;
   type: ToastType;
   duration?: number;
 }
@@ -25,7 +25,7 @@ interface ToastContainerProps {
 }
 
 type ToastContextValue = {
-  addToast: (message: string, type?: ToastType, duration?: number) => void;
+  addToast: (message: ReactNode, type?: ToastType, duration?: number) => void;
   dismissToast: (id: string) => void;
 };
 
@@ -104,7 +104,7 @@ function useLocalToast() {
   const [toasts, setToasts] = useState<Toast[]>([]);
 
   const addToast = useCallback(
-    (message: string, type: ToastType = "error", duration?: number) => {
+    (message: ReactNode, type: ToastType = "error", duration?: number) => {
       const id = `toast-${Date.now().toString(36)}-${(toastIdCounter += 1).toString(36)}`;
       setToasts((prev) => [...prev, { id, message, type, duration }]);
     },

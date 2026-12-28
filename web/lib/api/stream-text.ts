@@ -5,11 +5,6 @@ export type ThinkingSplit = {
   reasoningOpen: boolean;
 };
 
-const THINKING_TAGS = [
-  ["<thinking>", "</thinking>"],
-  ["<think>", "</think>"],
-] as const;
-
 const DSML_PREFIX = "[|\\uFF5C]{2}DSML[|\\uFF5C]{2}";
 const DSML_TOOL_CALL_OPEN_RE = new RegExp(
   `<\\s*${DSML_PREFIX}tool_calls\\s*>`,
@@ -57,60 +52,31 @@ export function stripDsmlToolCallBlocks(text: string) {
 }
 
 export function splitThinkingTags(text: string): ThinkingSplit {
-  const lower = text.toLowerCase();
-  let cursor = 0;
   let visibleText = "";
   let reasoning = "";
+  let cursor = 0;
+  let open: string | null = null;
   let hasThinking = false;
-  let reasoningOpen = false;
 
-  for (;;) {
-    let match: { openIndex: number; openTag: string; closeTag: string } | null =
-      null;
-    for (const [openTag, closeTag] of THINKING_TAGS) {
-      const openIndex = lower.indexOf(openTag, cursor);
-      if (openIndex !== -1 && (!match || openIndex < match.openIndex)) {
-        match = { openIndex, openTag, closeTag };
-      }
+  // Match on the original text. Folding the whole string can change UTF-16
+  // offsets. Process markers in wire order, including an initial orphan close.
+  for (const match of text.matchAll(/<(\/?)(think(?:ing)?)>/giu)) {
+    const closing = match[1] === "/";
+    const tag = match[2].toLowerCase();
+    if (open && (!closing || tag !== open)) continue;
+    const chunk = text.slice(cursor, match.index);
+    if (closing) {
+      reasoning += chunk;
+      open = null;
+    } else {
+      visibleText += chunk;
+      open = tag;
     }
-
-    if (!match) {
-      let orphanClose: { closeIndex: number; closeTag: string } | null = null;
-      for (const [, closeTag] of THINKING_TAGS) {
-        const closeIndex = lower.indexOf(closeTag, cursor);
-        if (
-          closeIndex !== -1 &&
-          (!orphanClose || closeIndex < orphanClose.closeIndex)
-        ) {
-          orphanClose = { closeIndex, closeTag };
-        }
-      }
-
-      if (orphanClose) {
-        hasThinking = true;
-        reasoning += text.slice(cursor, orphanClose.closeIndex);
-        cursor = orphanClose.closeIndex + orphanClose.closeTag.length;
-        continue;
-      }
-
-      visibleText += text.slice(cursor);
-      break;
-    }
-
     hasThinking = true;
-    visibleText += text.slice(cursor, match.openIndex);
-    const reasoningStart = match.openIndex + match.openTag.length;
-    const closeIndex = lower.indexOf(match.closeTag, reasoningStart);
-
-    if (closeIndex === -1) {
-      reasoning += text.slice(reasoningStart);
-      reasoningOpen = true;
-      break;
-    }
-
-    reasoning += text.slice(reasoningStart, closeIndex);
-    cursor = closeIndex + match.closeTag.length;
+    cursor = match.index + match[0].length;
   }
+  if (open) reasoning += text.slice(cursor);
+  else visibleText += text.slice(cursor);
 
   // Keep the stream's trimmed tail, but preserve Markdown indentation,
   // hard breaks and blank code lines when no protocol blocks were removed.
@@ -119,6 +85,6 @@ export function splitThinkingTags(text: string): ThinkingSplit {
     visibleText: plainMarkdown ? text.trimEnd() : stripDsmlToolCallBlocks(visibleText),
     reasoning: stripDsmlToolCallBlocks(reasoning),
     hasThinking,
-    reasoningOpen,
+    reasoningOpen: open !== null,
   };
 }

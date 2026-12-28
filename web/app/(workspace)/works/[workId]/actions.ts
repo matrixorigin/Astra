@@ -27,10 +27,11 @@ import {
 } from "@astra/sdk";
 import { cookies, headers } from "next/headers";
 import { WEB_CLIENT_ID_COOKIE, WEB_CLIENT_ID_HEADER } from "@/lib/runtime-config";
+import { canonicalWorkIdentity } from "@/lib/work-overview";
+import { observeWork } from "@/lib/work-observation";
 import { requireRuntimeClient } from "@/lib/runtime-client";
 import {
   classifyWorkActionError,
-  WORK_OBSERVATION_TIMEOUT_MS,
   type WorkActionError,
 } from "@/lib/work-action-error";
 
@@ -56,7 +57,6 @@ export type CreateWorkBranchResult =
   | { ok: true; operation: WorkBranchCreationOperationV1 }
   | WorkActionError;
 
-export type ObserveWorkBranchCreationResult = CreateWorkBranchResult;
 export type AbortWorkBranchCreationResult = { ok: true } | WorkActionError;
 
 export type CompareWorkBranchesResult =
@@ -78,8 +78,6 @@ export type LoadArchivedWorkBranchesResult =
 export type DeleteWorkBranchResult =
   | { ok: true; operation: WorkBranchDeletionOperationV1 }
   | WorkActionError;
-
-export type ObserveWorkBranchDeletionResult = DeleteWorkBranchResult;
 
 export type LoadWorkTaskGraphPageResult =
   | { ok: true; page: WorkTaskGraphPageV2 }
@@ -217,22 +215,9 @@ export async function refreshWorkBranchInteractionsAction(
       retryable: false,
     };
   }
-  try {
-    const runtime = await requireRuntimeClient({
-      auth: "required",
-      operation: "refresh Work interactions",
-    });
-    return {
-      ok: true,
-      page: await runtime.sdk.getWorkBranchInteractions(input.workId, input.branchId, {
-        signal: AbortSignal.timeout(WORK_OBSERVATION_TIMEOUT_MS),
-      }),
-    };
-  } catch (error) {
-    const known = classifyWorkActionError(error);
-    if (known) return known;
-    throw error;
-  }
+  return observeWork("refresh Work interactions", async (sdk, signal) => ({
+    page: await sdk.getWorkBranchInteractions(input.workId, input.branchId, { signal }),
+  }));
 }
 
 /** Attach only when the operator chooses to interact with the branch. */
@@ -283,22 +268,9 @@ export async function refreshWorkBranchActivityAction(
       retryable: false,
     };
   }
-  try {
-    const runtime = await requireRuntimeClient({
-      auth: "required",
-      operation: "refresh Work activity",
-    });
-    return {
-      ok: true,
-      activity: await runtime.sdk.getWorkBranchActivity(input.workId, input.branchId, {
-        signal: AbortSignal.timeout(WORK_OBSERVATION_TIMEOUT_MS),
-      }),
-    };
-  } catch (error) {
-    const known = classifyWorkActionError(error);
-    if (known) return known;
-    throw error;
-  }
+  return observeWork("refresh Work activity", async (sdk, signal) => ({
+    activity: await sdk.getWorkBranchActivity(input.workId, input.branchId, { signal }),
+  }));
 }
 
 /** Read the authoritative provider/generation without acquiring control. */
@@ -503,24 +475,11 @@ export async function refreshWorkTaskGraphAction(
       retryable: false,
     };
   }
-  try {
-    const runtime = await requireRuntimeClient({
-      auth: "required",
-      operation: "refresh active Work plan",
-    });
-    return {
-      ok: true,
-      page: await runtime.sdk.getWorkTaskGraph(input.workId, input.branchId, {
-        itemLimit: 8,
-        dependencyLimit: 128,
-        signal: AbortSignal.timeout(WORK_OBSERVATION_TIMEOUT_MS),
-      }),
-    };
-  } catch (error) {
-    const known = classifyWorkActionError(error);
-    if (known) return known;
-    throw error;
-  }
+  return observeWork("refresh active Work plan", async (sdk, signal) => ({
+    page: await sdk.getWorkTaskGraph(input.workId, input.branchId, {
+      itemLimit: 8, dependencyLimit: 128, signal,
+    }),
+  }));
 }
 
 type LoadWorkTaskGraphPageInput = {
@@ -570,25 +529,11 @@ export async function loadWorkTaskGraphPageAction(
       retryable: false,
     };
   }
-  try {
-    const runtime = await requireRuntimeClient({
-      auth: "required",
-      operation: "load more Work plan items",
-    });
-    return {
-      ok: true,
-      page: await runtime.sdk.getWorkTaskGraph(input.workId, input.branchId, {
-        cursor: input.cursor,
-        itemLimit: 8,
-        dependencyLimit: 128,
-        signal: AbortSignal.timeout(WORK_OBSERVATION_TIMEOUT_MS),
-      }),
-    };
-  } catch (error) {
-    const known = classifyWorkActionError(error);
-    if (known) return known;
-    throw error;
-  }
+  return observeWork("load more Work plan items", async (sdk, signal) => ({
+    page: await sdk.getWorkTaskGraph(input.workId, input.branchId, {
+      cursor: input.cursor, itemLimit: 8, dependencyLimit: 128, signal,
+    }),
+  }));
 }
 
 type ChangeWorkBranchRetentionInput = {
@@ -611,12 +556,6 @@ type DeleteWorkBranchInput = {
   requestId: string;
   expectedWorkRevision: number;
   expectedBranchRevision: number;
-};
-
-type WorkBranchDeletionOperationInput = {
-  workId: string;
-  branchId: string;
-  operationId: string;
 };
 
 type LoadWorkTranscriptInput = {
@@ -791,17 +730,6 @@ function validControlInput(
     Number.isSafeInteger(value.expectedBranchRevision) &&
     Number(value.expectedBranchRevision) >= 1 &&
     validControlBasis(value.expectedControlBasis)
-  );
-}
-
-function canonicalWorkIdentity(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    value.length >= 1 &&
-    value.length <= 64 &&
-    value !== "." &&
-    value !== ".." &&
-    /^[A-Za-z0-9._-]+$/.test(value)
   );
 }
 
@@ -1024,37 +952,6 @@ export async function createWorkBranchAction(
         expectedBranchRevision: input.expectedBranchRevision,
         committedCursor: input.committedCursor,
       }),
-    };
-  } catch (error) {
-    const known = classifyWorkActionError(error);
-    if (known) return known;
-    throw error;
-  }
-}
-
-export async function observeWorkBranchCreationAction(
-  input: WorkBranchCreationOperationInput,
-): Promise<ObserveWorkBranchCreationResult> {
-  if (!validBranchCreationOperationInput(input)) {
-    return {
-      ok: false,
-      status: 400,
-      code: "invalid_work_branch_creation_request",
-      retryable: false,
-    };
-  }
-  try {
-    const runtime = await requireRuntimeClient({
-      auth: "required",
-      operation: "observe Work alternative creation",
-    });
-    return {
-      ok: true,
-      operation: await runtime.sdk.getWorkBranchForkOperation(
-        input.workId,
-        input.originBranchId,
-        input.operationId,
-      ),
     };
   } catch (error) {
     const known = classifyWorkActionError(error);
@@ -1316,48 +1213,6 @@ export async function deleteWorkBranchAction(
         expectedWorkRevision: input.expectedWorkRevision,
         expectedBranchRevision: input.expectedBranchRevision,
       }),
-    };
-  } catch (error) {
-    const known = classifyWorkActionError(error);
-    if (known) return known;
-    throw error;
-  }
-}
-
-export async function observeWorkBranchDeletionAction(
-  input: WorkBranchDeletionOperationInput,
-): Promise<ObserveWorkBranchDeletionResult> {
-  const value = input as unknown;
-  const object =
-    value && typeof value === "object" && !Array.isArray(value)
-      ? (value as Record<string, unknown>)
-      : null;
-  if (
-    !object ||
-    Object.keys(object).sort().join(",") !== "branchId,operationId,workId" ||
-    !canonicalWorkIdentity(object.workId) ||
-    !canonicalWorkIdentity(object.branchId) ||
-    !canonicalWorkIdentity(object.operationId)
-  ) {
-    return {
-      ok: false,
-      status: 400,
-      code: "invalid_work_branch_deletion_request",
-      retryable: false,
-    };
-  }
-  try {
-    const runtime = await requireRuntimeClient({
-      auth: "required",
-      operation: "observe Work approach deletion",
-    });
-    return {
-      ok: true,
-      operation: await runtime.sdk.getWorkBranchDeletionOperation(
-        input.workId,
-        input.branchId,
-        input.operationId,
-      ),
     };
   } catch (error) {
     const known = classifyWorkActionError(error);

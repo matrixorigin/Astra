@@ -1,7 +1,8 @@
 "use client";
 
+import { editChatMetadata } from "@/lib/chat-metadata";
 import {
-  Activity,
+  Activity as ActivityIcon,
   Bot,
   ClipboardList,
   MoreVertical,
@@ -10,8 +11,7 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import type { WorkTaskGraphPageV2 } from "@astra/sdk";
-import { useRouter } from "next/navigation";
-import { useEffect, useRef, useState } from "react";
+import { Activity, useEffect, useRef, useState } from "react";
 import { ChatActionsMenu } from "@/components/app/chat-actions-menu";
 import { ChatDotNavigator } from "@/components/app/chat-dot-navigator";
 import { Composer } from "@/components/app/composer";
@@ -26,9 +26,9 @@ import { useChatLifecycleActions } from "@/hooks/use-chat-lifecycle-actions";
 import {
   useStreamLifecycle,
 } from "@/hooks/use-stream-lifecycle";
-import { useWorkspaceSelection } from "@/hooks/use-workspace-selection";
-import { subscribeChatLifecycleChange } from "@/lib/chat-lifecycle-events";
-import { getChat, getChatInsights } from "@/lib/api/chats";
+import { useChatPreferences } from "@/hooks/use-chat-preferences";
+import { useChatArchive } from "@/hooks/use-chat-archive";
+import { getChatInsights } from "@/lib/api/chats";
 import type { ChatDetail } from "@/lib/api/types";
 import {
   deriveChatRunUiState,
@@ -46,7 +46,6 @@ import {
   type ToolSurfaceItem,
 } from "@/lib/work-surface";
 import { cn } from "@/lib/utils/cn";
-import { useToast } from "@/components/ui/toast";
 import {
   isWorkTaskOpen,
   workTaskCounts,
@@ -56,8 +55,7 @@ import {
 
 // ── ChatView ─────────────────────────────────────────────────────────────────
 
-export function ChatView({ initial }: { initial: ChatDetail }) {
-  const router = useRouter();
+export function ChatView({ initial, ownerId = "" }: { initial: ChatDetail; ownerId?: string }) {
   const [detail, setDetail] = useState(initial);
   const [moveOpen, setMoveOpen] = useState(false);
 
@@ -86,8 +84,7 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
   const pendingStartedRef = useRef<string | null>(null);
 
   // ── misc ───────────────────────────────────────────────────────────────────
-  const lifecycle = useChatLifecycleActions({ onChatUpdated: setDetail });
-  const { addToast } = useToast();
+  const lifecycle = useChatLifecycleActions({ pageKey: detail.chat.id });
 
   // ── derived ────────────────────────────────────────────────────────────────
   const latestMessage = detail.messages[detail.messages.length - 1];
@@ -95,6 +92,9 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
   const chatListHref = detail.chat.projectId
     ? `/projects/${detail.chat.projectId}`
     : "/chats";
+
+  const archive = useChatArchive(detail.chat, chatListHref, setDetail);
+  const archiveUnconfirmed = archive.checking || Boolean(archive.error);
 
   // UI state derivation (must run before hooks that depend on it)
   const {
@@ -119,15 +119,14 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
   });
 
   // ── hooks ──────────────────────────────────────────────────────────────────
-  const ws = useWorkspaceSelection({ detail, setDetail });
+  const preferences = useChatPreferences(ownerId, detail, setDetail);
 
   const stream = useStreamLifecycle({
     detail,
     setDetail,
     isArchived,
     chatListHref,
-    workspaceSelection: ws.workspaceSelection,
-    workspaceSelectionExplicit: ws.workspaceSelectionExplicit,
+    workspaceSelection: preferences.workspaceSelection,
     canStopRun,
     canResumeRun,
     runControlBusy,
@@ -138,7 +137,7 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
     setWorkSurface,
     runAttachRetrySignal,
     setRunAttachRetrySignal,
-    refreshEdgeWorkspaces: ws.refreshEdgeWorkspaces,
+    refreshEdgeWorkspaces: preferences.refreshEdgeWorkspaces,
   });
   const hydrateWorkSurfaceForChat = stream.hydrateWorkSurfaceForChat;
   const startStream = stream.startStream;
@@ -235,7 +234,7 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
   // Process pending turn
   useEffect(() => {
     if (
-      isArchived ||
+      isArchived || archiveUnconfirmed ||
       !detail.pendingTurn ||
       pendingStartedRef.current === detail.pendingTurn.messageId
     ) {
@@ -255,52 +254,14 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
       });
     }, 0);
     return () => window.clearTimeout(timer);
-  }, [detail.pendingTurn, isArchived, startStream]);
-
-  // Chat lifecycle subscription
-  useEffect(
-    () =>
-      subscribeChatLifecycleChange((event) => {
-        if (event.action === "create" || event.action === "move") return;
-        if (event.action === "clearArchived") {
-          if (isArchived) {
-            router.replace(chatListHref);
-          }
-          return;
-        }
-        if (event.chatId !== detail.chat.id) {
-          return;
-        }
-        if (event.action === "delete") {
-          router.replace(chatListHref);
-          return;
-        }
-        if (event.chat) {
-          setDetail(event.chat);
-          return;
-        }
-        void getChat(detail.chat.id)
-          .then(setDetail)
-          .catch((error: unknown) => {
-            addToast(
-              error instanceof Error
-                ? error.message
-                : "Failed to refresh chat state.",
-              "error",
-            );
-          });
-      }),
-    [addToast, chatListHref, detail.chat.id, isArchived, router],
-  );
+  }, [archiveUnconfirmed, detail.pendingTurn, isArchived, startStream]);
 
   // ── handlers kept at component level ───────────────────────────────────────
   function handleMoved({ chat, project }: ChatDetail) {
     // Keep the live transcript and unsent draft mounted across a move.
-    setDetail(current => ({
-      ...current,
-      chat: { ...current.chat, projectId: chat.projectId },
-      project,
-    }));
+    setDetail(current => current.chat.id === chat.id
+      ? editChatMetadata(current, { projectId: chat.projectId, project })
+      : current);
     const url = new URL(window.location.href);
     const prefix = chat.projectId ? `/projects/${encodeURIComponent(chat.projectId)}` : "";
     url.pathname = `${prefix}/chats/${encodeURIComponent(chat.id)}`;
@@ -337,7 +298,7 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
               <span>{headerRunState.label}</span>
               <span aria-hidden="true">·</span>
               <span className="truncate">
-                {detail.chat.model ?? "Default model"}
+                {preferences.model ?? "Default model"}
               </span>
             </div>
           </div>
@@ -353,7 +314,6 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
             active
             afterMutationHref={chatListHref}
             onMove={() => setMoveOpen(true)}
-            onChatUpdated={setDetail}
             trigger={
               <IconButton
                 icon={MoreVertical}
@@ -421,6 +381,17 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
 
         <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-bg via-bg/95 to-bg/0 px-7 pb-6 pt-12">
           <div className="pointer-events-auto mx-auto w-full max-w-[860px]">
+            {archive.checking && (
+              <p role="status" className="mb-3 text-sm text-text-muted">Checking archive status…</p>
+            )}
+            {archive.error ? (
+              <div className="mb-3 flex items-center justify-between gap-3 rounded-card border border-danger/20 bg-surface px-4 py-3 text-sm">
+                <span role="alert">Could not verify the archive status. {archive.error}</span>
+                <button type="button" className="shrink-0 underline" onClick={archive.retry}>
+                  Retry archive check
+                </button>
+              </div>
+            ) : null}
             {isArchived ? (
               <div className="rounded-[20px] border border-border bg-surface px-5 py-4 shadow-[0_0.25rem_1.25rem_rgba(28,25,23,0.06),0_0_0_0.5px_rgba(120,113,108,0.18)]">
                 <div className="flex items-center justify-between gap-4">
@@ -434,7 +405,7 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
                   </div>
                   <button
                     type="button"
-                    disabled={lifecycle.busyChatId === detail.chat.id}
+                    disabled={archiveUnconfirmed || lifecycle.busyChatId === detail.chat.id}
                     onClick={() => {
                       void lifecycle.unarchive(detail.chat.id);
                     }}
@@ -444,142 +415,141 @@ export function ChatView({ initial }: { initial: ChatDetail }) {
                   </button>
                 </div>
               </div>
-            ) : (
-              <>
-                {stream.pendingApproval ? (
-                  <RunApprovalCard
-                    approval={stream.pendingApproval}
-                    busy={stream.approvalResponsePending}
-                    onDecision={stream.respondToApproval}
-                  />
-                ) : null}
-                <Composer
-                  disabled={composerDisabled}
-                  placeholder={composerPlaceholder}
-                  initialModel={
-                    detail.pendingTurn?.options.model ??
-                    detail.chat.model ??
-                    undefined
-                  }
-                  persistModelPreference={false}
-                  onModelChange={stream.handleModelChange}
-                  showStop={Boolean(canStopRun && canQueueDeferredInput)}
-                  stopping={stoppingRun}
-                  stopDisabled={runControlBusy}
-                  onStop={() => {
-                    void stream.stopActiveRun();
-                  }}
-                  workspaceSelection={ws.workspaceSelection}
-                  edgeWorkspaces={ws.edgeWorkspaces}
-                  edgeWorkspacesLoading={ws.edgeWorkspacesLoading}
-                  edgeWorkspacesError={ws.edgeWorkspacesError}
-                  onWorkspaceSelectionChange={ws.setWorkspaceSelection}
-                  onRefreshEdgeWorkspaces={() => {
-                    void ws.refreshEdgeWorkspaces();
-                  }}
-                  projectContext={
-                    detail.chat.projectId
-                      ? { projectId: detail.chat.projectId }
-                      : undefined
-                  }
-                  onSubmit={async ({ text, options }) => {
-                    if (canQueueDeferredInput) {
-                      await stream.queueDeferredInput({ text, options });
-                      setLastQueuedText(text);
-                      return;
-                    }
-                    void stream.startStream({
-                      text,
-                      options,
-                      appendUser: true,
-                    });
-                  }}
+            ) : null}
+            <Activity mode={isArchived ? "hidden" : "visible"}>
+              {stream.pendingApproval ? (
+                <RunApprovalCard
+                  approval={stream.pendingApproval}
+                  busy={stream.approvalResponsePending}
+                  onDecision={stream.respondToApproval}
                 />
-                {showRunStatusPanel ? (
-                  <div className="mt-3 rounded-card border border-border/70 bg-surface px-4 py-3 text-sm text-text-muted">
-                    <div className="flex items-start justify-between gap-3">
-                      <div className="min-w-0">
-                        <p className="font-medium text-text">
-                          {taskBoardIntervention
-                            ? "Task needs direction"
-                            : activeRunStatus === "blocked" ||
-                                activeRunStatus === "waiting"
-                              ? activeRunLabel
-                            : activeRunStatus === "paused"
-                              ? "Run paused"
-                              : activeRunBlocksNewInput
-                                ? "Run in progress"
-                                : "Stopping"}
-                        </p>
-                        <p className="mt-1 leading-5">
-                          {taskBoardIntervention
-                            ? "Open the task board or continue the run when you are ready."
-                            : activeRunStatus === "blocked"
-                              ? "Resolve the required environment or stop this run before changing direction."
-                              : activeRunStatus === "waiting"
-                                ? "Astra is waiting for an external action before continuing."
-                            : activeRunStatus === "paused"
-                              ? "Continue this run or close it before changing direction."
-                              : activeRunBlocksNewInput
-                                ? "Wait for the current run or stop it before sending a new message."
-                                : "The stop request is being applied."}
-                        </p>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-2">
-                        {taskBoardIntervention ? (
-                          <button
-                            type="button"
-                            onClick={() => openWorkSurface("tasks")}
-                            className="inline-flex items-center gap-1.5 rounded-control border border-border bg-bg px-3 py-2 text-sm font-medium text-text transition-colors hover:bg-surface-muted"
-                          >
-                            <ClipboardList className="size-4" />
-                            Tasks
-                          </button>
-                        ) : null}
-                        {agentSignalCount > 0 ? (
-                          <button
-                            type="button"
-                            onClick={() => openWorkSurface("agents")}
-                            className="inline-flex items-center gap-1.5 rounded-control border border-border bg-bg px-3 py-2 text-sm font-medium text-text transition-colors hover:bg-surface-muted"
-                          >
-                            <Bot className="size-4" />
-                            Agents
-                          </button>
-                        ) : null}
-                        {canResumeRun ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void stream.resumeActiveRun();
-                            }}
-                            disabled={runControlBusy}
-                            className="rounded-control bg-text px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-text/90 disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            {resumingRun
-                              ? "Continuing..."
-                              : taskBoardIntervention
-                                ? "Continue"
-                                : "Resume"}
-                          </button>
-                        ) : null}
-                        {canStopRun ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void stream.stopActiveRun();
-                            }}
-                            disabled={runControlBusy}
-                            className="rounded-control border border-border bg-bg px-3 py-2 text-sm font-medium text-text transition-colors hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-50"
-                          >
-                            {stoppingRun ? "Stopping..." : "Stop"}
-                          </button>
-                        ) : null}
-                      </div>
+              ) : null}
+              <Composer
+                disabled={composerDisabled || archiveUnconfirmed}
+                placeholder={composerPlaceholder}
+                initialModel={
+                  detail.pendingTurn?.options.model ??
+                  preferences.model ??
+                  undefined
+                }
+                persistModelPreference={false}
+                onModelChange={preferences.setModel}
+                showStop={Boolean(canStopRun && canQueueDeferredInput)}
+                stopping={stoppingRun}
+                stopDisabled={runControlBusy}
+                onStop={() => {
+                  void stream.stopActiveRun();
+                }}
+                workspaceSelection={preferences.workspaceSelection}
+                edgeWorkspaces={preferences.edgeWorkspaces}
+                edgeWorkspacesLoading={preferences.edgeWorkspacesLoading}
+                edgeWorkspacesError={preferences.edgeWorkspacesError}
+                onWorkspaceSelectionChange={preferences.setWorkspaceSelection}
+                onRefreshEdgeWorkspaces={() => {
+                  void preferences.refreshEdgeWorkspaces();
+                }}
+                projectContext={
+                  detail.chat.projectId
+                    ? { projectId: detail.chat.projectId }
+                    : undefined
+                }
+                onSubmit={async ({ text, options }) => {
+                  if (canQueueDeferredInput) {
+                    await stream.queueDeferredInput({ text, options });
+                    setLastQueuedText(text);
+                    return;
+                  }
+                  void stream.startStream({
+                    text,
+                    options,
+                    appendUser: true,
+                  });
+                }}
+              />
+              {showRunStatusPanel ? (
+                <div className="mt-3 rounded-card border border-border/70 bg-surface px-4 py-3 text-sm text-text-muted">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="font-medium text-text">
+                        {taskBoardIntervention
+                          ? "Task needs direction"
+                          : activeRunStatus === "blocked" ||
+                              activeRunStatus === "waiting"
+                            ? activeRunLabel
+                          : activeRunStatus === "paused"
+                            ? "Run paused"
+                            : activeRunBlocksNewInput
+                              ? "Run in progress"
+                              : "Stopping"}
+                      </p>
+                      <p className="mt-1 leading-5">
+                        {taskBoardIntervention
+                          ? "Open the task board or continue the run when you are ready."
+                          : activeRunStatus === "blocked"
+                            ? "Resolve the required environment or stop this run before changing direction."
+                            : activeRunStatus === "waiting"
+                              ? "Astra is waiting for an external action before continuing."
+                          : activeRunStatus === "paused"
+                            ? "Continue this run or close it before changing direction."
+                            : activeRunBlocksNewInput
+                              ? "Wait for the current run or stop it before sending a new message."
+                              : "The stop request is being applied."}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      {taskBoardIntervention ? (
+                        <button
+                          type="button"
+                          onClick={() => openWorkSurface("tasks")}
+                          className="inline-flex items-center gap-1.5 rounded-control border border-border bg-bg px-3 py-2 text-sm font-medium text-text transition-colors hover:bg-surface-muted"
+                        >
+                          <ClipboardList className="size-4" />
+                          Tasks
+                        </button>
+                      ) : null}
+                      {agentSignalCount > 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => openWorkSurface("agents")}
+                          className="inline-flex items-center gap-1.5 rounded-control border border-border bg-bg px-3 py-2 text-sm font-medium text-text transition-colors hover:bg-surface-muted"
+                        >
+                          <Bot className="size-4" />
+                          Agents
+                        </button>
+                      ) : null}
+                      {canResumeRun ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void stream.resumeActiveRun();
+                          }}
+                          disabled={runControlBusy}
+                          className="rounded-control bg-text px-3 py-2 text-sm font-medium text-white transition-colors hover:bg-text/90 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {resumingRun
+                            ? "Continuing..."
+                            : taskBoardIntervention
+                              ? "Continue"
+                              : "Resume"}
+                        </button>
+                      ) : null}
+                      {canStopRun ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void stream.stopActiveRun();
+                          }}
+                          disabled={runControlBusy}
+                          className="rounded-control border border-border bg-bg px-3 py-2 text-sm font-medium text-text transition-colors hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {stoppingRun ? "Stopping..." : "Stop"}
+                        </button>
+                      ) : null}
                     </div>
                   </div>
-                ) : null}
-              </>
-            )}
+                </div>
+              ) : null}
+            </Activity>
           </div>
         </div>
 
@@ -888,7 +858,7 @@ function ConversationWorkCard({
           <div
             className={`inline-flex min-w-0 items-center gap-1.5 text-sm font-medium ${conversationHeadingToneClass(cardTone)}`}
           >
-            <Activity
+            <ActivityIcon
               className={
                 active && cardTone === "running"
                   ? "size-4 shrink-0 animate-pulse"

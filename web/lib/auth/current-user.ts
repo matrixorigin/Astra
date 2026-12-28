@@ -1,5 +1,4 @@
-import { getRuntimeConfig } from "@/lib/runtime-config";
-import { WebRuntimeClient, RuntimeClientError } from "@/lib/runtime-client";
+import { getRuntimeClient, RuntimeClientError, type WebRuntimeClient } from "@/lib/runtime-client";
 import { isAuthUser, type AuthUser } from "@/lib/auth/runtime-auth-client";
 
 export async function currentUserContext(signal?: AbortSignal): Promise<{
@@ -7,10 +6,8 @@ export async function currentUserContext(signal?: AbortSignal): Promise<{
   client: WebRuntimeClient;
 } | null> {
   try {
-    const config = await (signal ? getRuntimeConfig(signal) : getRuntimeConfig());
-    if (config.mode !== "live" || !config.accessToken) return null;
-    // A bounded Web read already exchanged its browser credential with this signal.
-    const client = new WebRuntimeClient(signal ? { ...config, refreshToken: undefined } : config);
+    const client = await getRuntimeClient({ auth: "required", signal });
+    if (!client) return null;
     const user = await client.get<unknown>("/auth/me", { auth: "required", signal });
     if (!isAuthUser(user)) {
       throw new RuntimeClientError({

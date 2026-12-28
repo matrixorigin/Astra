@@ -18,5 +18,5 @@ export default async function ProjectChatPage({
   if (!detail || detail.chat.projectId !== projectId) {
     notFound();
   }
-  return <ChatView initial={detail} />;
+  return <ChatView initial={detail} ownerId={auth.user.user_id} />;
 }

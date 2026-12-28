@@ -1276,6 +1276,22 @@ async fn native_interaction_keeps_dispatch_authority_without_consuming_unacknowl
     fixture.cleanup().await;
 }
 
+fn scan_input_rows(plan: &str, target: &str) -> u64 {
+    let lines: Vec<_> = plan.lines().collect();
+    lines
+        .windows(2)
+        .filter(|pair| pair[0].contains(target))
+        .map(|pair| {
+            pair[1]
+                .split_ascii_whitespace()
+                .find_map(|part| part.strip_prefix("inputRows="))
+                .and_then(|rows| rows.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("missing input rows for {target}: {plan}"))
+        })
+        .reduce(|total, rows| total + rows)
+        .unwrap_or_else(|| panic!("missing scan for {target}: {plan}"))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires ASTRA_TEST_DB_IT=1 and real MatrixOne"]
 async fn native_interaction_lookup_work_does_not_grow_with_guidance_history() {
@@ -1417,31 +1433,23 @@ async fn native_interaction_lookup_work_does_not_grow_with_guidance_history() {
                     .collect::<Vec<_>>()
                     .join("\n");
                 eprintln!("native intent lookup plan:\n{plan}");
-                assert!(
-                    plan.contains("Index Table Scan on agent_run_events.idx_agent_run_events_invocation_control"),
-                    "must use purpose index: {plan}"
+                // The grant is the only indexed candidate. MatrixOne may
+                // prune the base block before reading its non-intent row.
+                let index =
+                    "Index Table Scan on agent_run_events.idx_agent_run_events_invocation_control";
+                let table = format!(
+                    "Table Scan on {}.agent_run_events",
+                    fixture.pool.settings().database
                 );
-                let lines: Vec<_> = plan.lines().collect();
-                for marker in ["Index Table Scan on", "Table Scan on"] {
-                    let scan = lines
-                        .iter()
-                        .position(|line| {
-                            line.contains(marker)
-                                && (marker.starts_with("Index")
-                                    || !line.contains("Index Table Scan"))
-                        })
-                        .unwrap();
-                    let input_rows = lines[scan + 1]
-                        .split_whitespace()
-                        .find_map(|part| part.strip_prefix("inputRows="))
-                        .unwrap()
-                        .parse::<u64>()
-                        .unwrap();
-                    assert_eq!(
-                        input_rows, 1,
-                        "only the grant, never guidance history: {plan}"
-                    );
-                }
+                assert_eq!(
+                    scan_input_rows(&plan, index),
+                    1,
+                    "expected only the grant: {plan}"
+                );
+                assert!(
+                    scan_input_rows(&plan, &table) <= 1,
+                    "scanned guidance history: {plan}"
+                );
             }
             // A malformed guide is a superseding fact; a claimed projection
             // inside the payload cannot grant exclusion from this check.

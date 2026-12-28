@@ -1,13 +1,14 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { Sidebar } from "@/components/app/sidebar";
+import { ToastProvider } from "@/components/ui/toast";
 import { clearArchivedChats, getChat } from "@/lib/api/chats";
 import { getSidebarData } from "@/lib/api/sidebar";
 import type { ChatDetail, SidebarData } from "@/lib/api/types";
 import { emitChatLifecycleChange } from "@/lib/chat-lifecycle-events";
 
 vi.mock("next/link", () => ({
-  default: ({ href, children, ...props }: { href: string; children: ReactNode }) => (
+  default: ({ href, children, prefetch: _prefetch, ...props }: { href: string; children: ReactNode; prefetch?: boolean }) => (
     <a href={href} {...props}>
       {children}
     </a>
@@ -74,6 +75,80 @@ test("keeps desktop actions and navigation accessible when the sidebar collapses
   } finally {
     window.localStorage.removeItem("astra.sidebar.collapsed");
   }
+});
+
+test("keeps the sidebar usable when the browser blocks preference storage", async () => {
+  const storage = vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
+    throw new DOMException("Storage blocked", "SecurityError");
+  });
+  try {
+    render(<Sidebar onSearch={vi.fn()} />);
+    await screen.findByText("No recent chats");
+    fireEvent.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+    expect(screen.getByRole("button", { name: "Expand sidebar" })).toBeEnabled();
+    expect(screen.getByRole("link", { name: "Chats" })).toHaveAttribute("href", "/chats");
+  } finally {
+    storage.mockRestore();
+  }
+});
+
+test("keeps toggling the sidebar when preference storage is full", async () => {
+  const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+    throw new DOMException("Storage full", "QuotaExceededError");
+  });
+  try {
+    render(<Sidebar onSearch={vi.fn()} />);
+    await screen.findByText("No recent chats");
+    fireEvent.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+    expect(write).toHaveBeenCalledWith("astra.sidebar.collapsed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
+    expect(screen.getByRole("button", { name: "Collapse sidebar" })).toBeEnabled();
+    expect(screen.getByText("No recent chats")).toBeVisible();
+  } finally {
+    write.mockRestore();
+  }
+});
+
+test("restores and updates the sidebar preference when storage is available", async () => {
+  const key = "astra.sidebar.collapsed";
+  window.localStorage.setItem(key, "true");
+  try {
+    render(<Sidebar onSearch={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Expand sidebar" }));
+    expect(window.localStorage.getItem(key)).toBe("false");
+    fireEvent.click(screen.getByRole("button", { name: "Collapse sidebar" }));
+    expect(window.localStorage.getItem(key)).toBe("true");
+  } finally {
+    window.localStorage.removeItem(key);
+  }
+});
+
+test("applies both sidebar clicks when React batches the updates", async () => {
+  const key = "astra.sidebar.collapsed";
+  window.localStorage.setItem(key, "true");
+  try {
+    render(<Sidebar onSearch={vi.fn()} />);
+    const expand = await screen.findByRole("button", { name: "Expand sidebar" });
+    act(() => {
+      fireEvent.click(expand);
+      fireEvent.click(expand);
+    });
+    expect(screen.getByRole("button", { name: "Expand sidebar" })).toBeEnabled();
+    expect(window.localStorage.getItem(key)).toBe("true");
+  } finally {
+    window.localStorage.removeItem(key);
+  }
+});
+
+test.each([true, false])("offers a direct link after leaving a new chat (run confirmed %s)", async (started) => {
+  render(<ToastProvider><Sidebar onSearch={vi.fn()} /></ToastProvider>);
+  await screen.findByText("No recent chats");
+  const href = "/projects/p1/chats/c1";
+  await act(async () => {
+    emitChatLifecycleChange({ action: "create", chatId: "c1", background: { href, started } });
+  });
+  expect(screen.getByText(started ? /request started in another chat/i : /could not confirm/i)).toBeVisible();
+  expect(screen.getByRole("link", { name: "Open chat" })).toHaveAttribute("href", href);
 });
 
 test("idle sidebars do not poll and visible invalidations share one refresh", async () => {

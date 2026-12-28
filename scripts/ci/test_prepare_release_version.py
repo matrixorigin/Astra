@@ -56,9 +56,22 @@ class PrepareReleaseVersionTests(unittest.TestCase):
             updates[Path(".env.production.example")],
         )
 
-    def test_semver_validation_rejects_ambiguous_versions(self) -> None:
+    def test_normalize_version_preserves_valid_identifiers(self) -> None:
         self.assertEqual("0.2.0-rc.1", PREPARE.normalize_version("v0.2.0-rc.1"))
-        for value in ("01.0.0", "0.1.0-01", "0.1.0-rc..1", "0.1"):
+        for value in ("0.0.0", "0.1.0-rc.0", "0.1.0-rc.01a"):
+            with self.subTest(value=value):
+                self.assertEqual(value, PREPARE.normalize_version(value))
+
+    def test_semver_validation_rejects_ambiguous_versions(self) -> None:
+        for value in (
+            "01.0.0",
+            "0.01.0",
+            "0.1.00",
+            "0.1.0-01",
+            "0.1.0-rc.01",
+            "0.1.0-rc..1",
+            "0.1",
+        ):
             with self.subTest(value=value), self.assertRaises(SystemExit):
                 PREPARE.normalize_version(value)
 

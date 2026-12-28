@@ -40,6 +40,12 @@ The repository validator covers local documentation links, JSON and shell
 syntax, pinned GitHub Actions, mirrored agent instructions, accidental tracked
 artifacts, executable script modes, and monitoring metric references.
 
+The live Harness workflow retries model setup once after three seconds for
+structured network, timeout, rate limit or upstream probe errors. A second
+failure stops setup. Credentials, quota, rejected requests and malformed
+responses require investigation before another attempt. No case runs until
+setup succeeds.
+
 Rust CI uses the pinned toolchain's default linker. On x86-64 Linux, Rust uses
 its bundled LLD; no separate linker installation or Ubuntu package-index refresh
 is needed.
@@ -355,6 +361,23 @@ maintainer.
 
 ### `scripts/ops/*.sh`
 Operational helpers for health checks, backup/restore, and deployment.
+
+Backup, restore and health checks use the configured MatrixOne TCP host
+and port. Explicit connection settings override defaults from `.env`.
+An empty host, port, user or password stops the command before connection.
+Unset host, port and user default to `localhost`, `6001` and `root` when
+absent from `.env`. A password is required.
+Backup and restore match the runtime database name by prepending
+`ASTRA_DATABASE_PREFIX` to `ASTRA_DATABASE`. Only an unset base defaults to
+`astra_runtime`. Explicit empty values override `.env`, so an empty base
+selects the prefix alone. The combined name must be 1 to 64 bytes.
+Check the resulting name in the restore confirmation before proceeding.
+The scripts prefer the host `mysql` or `mysqldump` client. If that client is
+missing, `localhost` and `127.0.0.1` can use a local Docker daemon over a Unix
+socket. Exactly one Compose MatrixOne container must publish its SQL port
+`6001` on the requested IPv4 loopback port or on all IPv4 interfaces. An
+ambiguous or missing mapping stops the operation. A failed command is never
+reissued against a different target.
 
 `backup.sh` reserves the timestamp in the destination directory and publishes
 a private compressed archive only after the dump and compression succeed.

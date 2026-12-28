@@ -5,7 +5,6 @@ import type { ReactNode } from 'react';
 import { useRef, useState } from 'react';
 import { Menu, MenuConfirmPanel, MenuItem } from '@/components/ui/menu';
 import { useChatLifecycleActions } from '@/hooks/use-chat-lifecycle-actions';
-import type { ChatDetail } from '@/lib/api/types';
 
 type ChatActionsMenuProps = {
   chatId: string;
@@ -15,7 +14,6 @@ type ChatActionsMenuProps = {
   trigger: ReactNode;
   variant?: 'full' | 'compact';
   onMove?: () => void;
-  onChatUpdated?: (chat: ChatDetail) => void;
 };
 
 export function ChatActionsMenu({
@@ -26,40 +24,21 @@ export function ChatActionsMenu({
   trigger,
   variant = 'full',
   onMove,
-  onChatUpdated,
 }: ChatActionsMenuProps) {
   const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const [localBusy, setLocalBusy] = useState(false);
   const pendingRef = useRef(false);
-  const lifecycle = useChatLifecycleActions({ onChatUpdated });
-  const busy = localBusy || lifecycle.busyChatId === chatId;
+  const lifecycle = useChatLifecycleActions({ pageKey: active ? chatId : undefined });
+  const busy = lifecycle.busyChatId === chatId;
   const activeRedirect = active ? { redirectHref: afterMutationHref ?? '/chats', replace: true } : undefined;
 
-  async function runArchive(nextArchived: boolean) {
-    if (pendingRef.current) {
-      return;
-    }
+  async function run(action: 'archive' | 'unarchive' | 'permanentlyDelete') {
+    if (pendingRef.current) return;
     pendingRef.current = true;
-    setLocalBusy(true);
-    const result = nextArchived
-      ? await lifecycle.archive(chatId, activeRedirect)
-      : await lifecycle.unarchive(chatId);
-    if (!result || (!nextArchived && active)) {
+    try {
+      const changed = await lifecycle[action](chatId, action === 'unarchive' ? undefined : activeRedirect);
+      if (changed) setConfirmingDelete(false);
+    } finally {
       pendingRef.current = false;
-      setLocalBusy(false);
-    }
-  }
-
-  async function runDelete() {
-    if (pendingRef.current) {
-      return;
-    }
-    pendingRef.current = true;
-    setLocalBusy(true);
-    const deleted = await lifecycle.permanentlyDelete(chatId, activeRedirect);
-    if (!deleted) {
-      pendingRef.current = false;
-      setLocalBusy(false);
     }
   }
 
@@ -79,9 +58,7 @@ export function ChatActionsMenu({
           message="Delete this chat permanently? The remote session will also be deleted."
           confirmLabel="Delete"
           onCancel={() => setConfirmingDelete(false)}
-          onConfirm={() => {
-            void runDelete();
-          }}
+          onConfirm={() => void run('permanentlyDelete')}
         />
       ) : (
         <>
@@ -98,9 +75,7 @@ export function ChatActionsMenu({
             <MenuItem
               icon={ArchiveRestore}
               disabled={busy}
-              onSelect={() => {
-                void runArchive(false);
-              }}
+              onSelect={() => void run('unarchive')}
             >
               Unarchive
             </MenuItem>
@@ -108,9 +83,7 @@ export function ChatActionsMenu({
             <MenuItem
               icon={Archive}
               disabled={busy}
-              onSelect={() => {
-                void runArchive(true);
-              }}
+              onSelect={() => void run('archive')}
             >
               Archive
             </MenuItem>

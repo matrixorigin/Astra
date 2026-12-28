@@ -17,7 +17,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   ACTIVE_AGENT_SURFACE_STATUSES,
   agentInterruptionPresentation,
@@ -36,6 +36,7 @@ import type {
 } from "@/lib/api/types";
 import { WORKSPACE_EXECUTION_BLOCKED_MESSAGE } from "@/lib/run-status-messages";
 import { cn } from "@/lib/utils/cn";
+import { useVisiblePoll } from "@/lib/use-visible-poll";
 import { workTaskCounts } from "@/lib/work-task-presentation";
 
 export type WorkSurfaceTab = "tasks" | "agents" | "tools" | "insights";
@@ -49,18 +50,25 @@ type WorkSurfacePanelProps = {
   defaultCollapsed?: boolean;
   openSignal?: number;
   onRefresh: () => void;
-  onLoadAgentRun: (runId: string) => Promise<WorkSurfaceRunResponse>;
+  onLoadAgentRun: (runId: string, signal: AbortSignal) => Promise<WorkSurfaceRunResponse>;
   onLoadInsights?: () => Promise<ChatInsightsResponse>;
 };
 
 type AgentRunProjectionState = {
-  loading: boolean;
   error: string | null;
   projection: WorkSurfaceRunResponse | null;
 };
 
 type WorkspaceBindingLike = Partial<WorkspaceBinding> | null | undefined;
 type ExecutorBindingLike = Partial<ExecutorBinding> | null | undefined;
+
+// Match Tailwind's lg breakpoint. Only a change of layout rerenders the panel.
+function subscribeViewport(notify: () => void) {
+  window.addEventListener("resize", notify);
+  return () => window.removeEventListener("resize", notify);
+}
+
+const isDesktop = () => window.innerWidth >= 1024;
 
 export function WorkSurfacePanel({
   state,
@@ -77,10 +85,15 @@ export function WorkSurfacePanel({
 }: WorkSurfacePanelProps) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
-  const [transcriptAgentId, setTranscriptAgentId] = useState<string | null>(
-    null,
-  );
+  const desktop = useSyncExternalStore(subscribeViewport, isDesktop, () => false);
+  const panelOpen = desktop ? !collapsed : mobileOpen;
+  // No selection yet defaults to the first active agent. A null ID is an
+  // explicit collapse, which survives list refreshes for this run.
+  const [selection, setSelection] = useState<{
+    runId: string | null;
+    agentId: string | null;
+    transcriptOpen: boolean;
+  }>();
   const [viewModes, setViewModes] = useState<
     Record<WorkSurfaceTab, WorkSurfaceViewMode>
   >({
@@ -140,126 +153,82 @@ export function WorkSurfacePanel({
   const insightCount = insightRecommendationCount(insightsState.payload);
   const visibleRunStatus = activeRun?.status ?? state.runStatus;
   const workbenchActivity = workbenchActivitySummary(state);
+  const currentSelection = selection?.runId === state.runId ? selection : undefined;
+  const selectedAgentId = currentSelection?.agentId;
   const selectedAgent = selectedAgentId
     ? visibleAgents.find((agent) => agent.agentId === selectedAgentId)
     : undefined;
-  const transcriptAgent = transcriptAgentId
-    ? state.agents.find((agent) => agent.agentId === transcriptAgentId)
+  const transcriptAgent = currentSelection?.transcriptOpen
+    ? state.agents.find((agent) => agent.agentId === selectedAgentId)
     : undefined;
-  const projectedAgent = transcriptAgent ?? selectedAgent;
+  const showAgents = panelOpen && tab === "agents";
+  const projectedAgent = transcriptAgent ?? (showAgents ? selectedAgent : undefined);
+
+  const selectAgent = useCallback(
+    (agentId: string | null, transcriptOpen = false) =>
+      setSelection({ runId: state.runId, agentId, transcriptOpen }),
+    [state.runId],
+  );
+  const openTranscript = (agentId: string) => selectAgent(agentId, true);
 
   const toggleWorkSurface = useCallback(() => {
-    if (window.innerWidth < 1024) {
+    if (!desktop) {
       setMobileOpen((value) => !value);
       return;
     }
     setCollapsed((value) => !value);
-  }, []);
+  }, [desktop]);
 
   const openWorkSurfaceTab = useCallback(
     (nextTab: WorkSurfaceTab) => {
       onTabChange(nextTab);
-      if (window.innerWidth < 1024) {
+      if (!desktop) {
         setMobileOpen(true);
         return;
       }
       setCollapsed(false);
     },
-    [onTabChange],
+    [desktop, onTabChange],
   );
 
   useEffect(() => {
-    if (tab !== "agents") {
+    if (!showAgents || selectedAgentId === null || selectedAgent || transcriptAgent) {
       return;
     }
-    if (!visibleAgents.length) {
-      if (selectedAgentId) {
-        setSelectedAgentId(null);
-      }
-      return;
-    }
-    if (
-      selectedAgentId &&
-      visibleAgents.some((agent) => agent.agentId === selectedAgentId)
-    ) {
-      return;
-    }
-    const firstActive =
-      visibleAgents.find((agent) => isAgentActive(agent.status)) ??
-      visibleAgents[0];
-    setSelectedAgentId(firstActive?.agentId ?? null);
-  }, [selectedAgentId, visibleAgents, tab]);
+    const first =
+      visibleAgents.find((agent) => isAgentActive(agent.status)) ?? visibleAgents[0];
+    if (first) selectAgent(first.agentId);
+  }, [showAgents, selectedAgentId, selectedAgent, transcriptAgent, visibleAgents, selectAgent]);
 
-  useEffect(() => {
-    if (!projectedAgent?.runId) {
-      return;
-    }
-    let cancelled = false;
-    let timeout: number | undefined;
-    let intervalMs = 2_500;
-    const runId = projectedAgent.runId;
-    const load = async (quiet = false) => {
-      if (!quiet) {
-        setAgentRunDetails((current) => ({
-          ...current,
-          [runId]: {
-            loading: true,
-            error: null,
-            projection: current[runId]?.projection ?? null,
-          },
-        }));
-      }
+  const childRunId = projectedAgent?.runId;
+  useVisiblePoll({
+    resourceKey: childRunId,
+    enabled: Boolean(childRunId),
+    immediate: true,
+    intervalMs: projectedAgent && isAgentActive(projectedAgent.status) ? 2_500 : null,
+    maximumIntervalMs: 30_000,
+    async refresh(signal) {
+      if (!childRunId) return false;
       try {
-        const projection = await onLoadAgentRun(runId);
-        if (cancelled) return;
-        intervalMs = 2_500;
-        setAgentRunDetails((current) => ({
-          ...current,
-          [runId]: {
-            loading: false,
-            error: null,
-            projection,
-          },
+        const projection = await onLoadAgentRun(childRunId, signal);
+        if (signal.aborted) return false;
+        setAgentRunDetails(current => ({
+          ...current, [childRunId]: { error: null, projection },
         }));
+        return true;
       } catch (error) {
-        if (cancelled) return;
-        intervalMs = Math.min(intervalMs * 2, 30_000);
-        setAgentRunDetails((current) => ({
+        if (signal.aborted) return false;
+        setAgentRunDetails(current => ({
           ...current,
-          [runId]: {
-            loading: false,
-            error:
-              error instanceof Error
-                ? error.message
-                : "Failed to load subagent run.",
-            projection: current[runId]?.projection ?? null,
+          [childRunId]: {
+            error: error instanceof Error ? error.message : "Failed to load subagent run.",
+            projection: current[childRunId]?.projection ?? null,
           },
         }));
+        return false;
       }
-    };
-
-    const scheduleNext = () => {
-      if (cancelled) return;
-      if (document.hidden) {
-        timeout = window.setTimeout(scheduleNext, intervalMs);
-        return;
-      }
-      void load(true);
-      timeout = window.setTimeout(scheduleNext, intervalMs);
-    };
-
-    void load();
-    if (isAgentActive(projectedAgent.status)) {
-      timeout = window.setTimeout(scheduleNext, intervalMs);
-    }
-
-    return () => {
-      cancelled = true;
-      if (timeout) {
-        window.clearTimeout(timeout);
-      }
-    };
-  }, [onLoadAgentRun, projectedAgent?.runId, projectedAgent?.status]);
+    },
+  });
 
   const loadInsights = useCallback(async () => {
     setInsightsState((current) => ({
@@ -284,7 +253,7 @@ export function WorkSurfacePanel({
 
   useEffect(() => {
     if (
-      tab !== "insights" ||
+      !panelOpen || tab !== "insights" ||
       insightsState.loading ||
       insightsState.payload ||
       insightsState.error
@@ -292,14 +261,14 @@ export function WorkSurfacePanel({
       return;
     }
     void loadInsights();
-  }, [insightsState, loadInsights, tab]);
+  }, [insightsState, loadInsights, panelOpen, tab]);
 
   useEffect(() => {
     if (openSignal === undefined || openSignalRef.current === openSignal) {
       return;
     }
     openSignalRef.current = openSignal;
-    if (window.innerWidth < 1024) {
+    if (!desktop) {
       setMobileOpen(true);
     } else {
       setCollapsed(false);
@@ -308,7 +277,7 @@ export function WorkSurfacePanel({
       ...current,
       [tab]: attentionCounts[tab] > 0 ? "attention" : "all",
     }));
-  }, [attentionCounts, openSignal, tab]);
+  }, [attentionCounts, desktop, openSignal, tab]);
 
   useEffect(() => {
     if (viewModes[tab] !== "attention" || attentionCounts[tab] > 0) {
@@ -449,18 +418,13 @@ export function WorkSurfacePanel({
           <AgentBoard
             agents={visibleAgents}
             loading={state.loading}
-            selectedAgentId={selectedAgentId}
+            selectedAgentId={selectedAgentId ?? null}
             rootRunId={state.runId}
             agentRunDetails={agentRunDetails}
             onSelectAgent={(agentId) =>
-              setSelectedAgentId((current) =>
-                current === agentId ? null : agentId,
-              )
+              selectAgent(selectedAgentId === agentId ? null : agentId)
             }
-            onOpenTranscript={(agentId) => {
-              setSelectedAgentId(agentId);
-              setTranscriptAgentId(agentId);
-            }}
+            onOpenTranscript={openTranscript}
           />
         ) : null}
         {tab === "tools" ? (
@@ -561,11 +525,8 @@ export function WorkSurfacePanel({
               ? agentRunDetails[transcriptAgent.runId]
               : undefined
           }
-          onSelectAgent={(agentId) => {
-            setSelectedAgentId(agentId);
-            setTranscriptAgentId(agentId);
-          }}
-          onClose={() => setTranscriptAgentId(null)}
+          onSelectAgent={openTranscript}
+          onClose={() => selectAgent(transcriptAgent.agentId)}
         />
       ) : null}
     </>
@@ -1598,7 +1559,7 @@ function AgentRunProjection({
           <Terminal className="size-3.5 text-accent" />
           <span>Child run events</span>
         </div>
-        {details?.loading || active ? (
+        {!details || active ? (
           <MiniLiveDots className="shrink-0" />
         ) : null}
       </div>
@@ -1607,7 +1568,7 @@ function AgentRunProjection({
         <div className="rounded-[6px] bg-danger/5 px-2 py-2 text-xs text-danger">
           {details.error}
         </div>
-      ) : details?.loading && !projection ? (
+      ) : !details ? (
         <div className="flex items-center gap-2 rounded-[6px] bg-surface-muted px-2 py-2 text-xs text-text-muted">
           <Loader2 className="size-3.5 animate-spin" />
           <span>Loading child run</span>
@@ -1739,7 +1700,7 @@ function AgentTranscriptWorkspace({
           />
           <div className="grid min-h-0 min-w-0 flex-1 lg:grid-cols-[minmax(0,1fr)_300px]">
             <main className="min-h-0 overflow-y-auto px-5 py-6 sm:px-8">
-              {(awaitingProjection || details?.loading) && !projection ? (
+              {awaitingProjection ? (
                 <div className="flex h-full min-h-56 items-center justify-center gap-2 text-sm text-text-muted">
                   <Loader2 className="size-4 animate-spin" />
                   Loading canonical run view

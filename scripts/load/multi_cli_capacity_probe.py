@@ -608,7 +608,8 @@ class SseParser:
 
 def parse_sse_frame(frame: str) -> dict[str, Any] | None:
     data_lines = []
-    for line in frame.splitlines():
+    # SseParser normalizes SSE line endings to LF. Other Unicode separators are data.
+    for line in frame.split("\n"):
         if line.startswith(":") or not line:
             continue
         if line.startswith("data:"):

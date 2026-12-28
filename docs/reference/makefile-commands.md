@@ -20,7 +20,7 @@
 | Command | Description |
 | --- | --- |
 | `make test` | `test-offline` + `test-online` (see rows below; SDK **remote** E2E only if `ASTRA_SDK_ONLINE_E2E=1`) |
-| `make test-offline` | Rust: workspace + `e2e-hooks`. JS SDK (`packages/sdk`): `typecheck`, `ASTRA_SDK_E2E=1` Vitest with coverage (unit + in-process Mode A), `build` |
+| `make test-offline` | Check the capability matrix and runtime profiles. Run Rust workspace tests and doctests, `test-history-work`, and runtime `e2e-hooks` tests. The JS SDK (`packages/sdk`) and Web each run `typecheck`, Vitest, and `build`. SDK Vitest runs unit and in-process Mode A tests with coverage (`ASTRA_SDK_E2E=1`). |
 | `make test-online` | Rust: astra-runtime `#[ignore]` + Matrix / services ignored suites (needs **live DB** e.g. `dev-deps` in CI). **JS SDK** remote Vitest/smoke runs **only** when `ASTRA_SDK_ONLINE_E2E=1` (and a live API, e.g. `make dev-start`); otherwise skipped so CI does not need HTTP on :17001 |
 | `make test-sdk-offline` | `@astra/sdk` only — same SDK steps as the SDK portion of `test-offline` |
 | `make test-sdk-online` | `@astra/sdk` only — Vitest remote integration + `test:online` smoke; **requires a running API**; also invoked from `test-online` when `ASTRA_SDK_ONLINE_E2E=1` |

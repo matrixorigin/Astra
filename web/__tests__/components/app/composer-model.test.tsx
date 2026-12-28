@@ -89,6 +89,24 @@ describe("Composer submission and model selection", () => {
     fireEvent.input(editor);
   }
 
+  it("submits with the catalog default when browser preferences are blocked", async () => {
+    const storage = vi.spyOn(window, "localStorage", "get").mockImplementation(() => {
+      throw new DOMException("Blocked", "SecurityError");
+    });
+    try {
+      const { editor, onSubmit } = renderEnabledComposer();
+      input(editor, "hello");
+      const send = screen.getByRole("button", { name: "Send message" });
+      await waitFor(() => expect(send).toBeEnabled());
+      fireEvent.click(send);
+      await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+        text: "hello", options: expect.objectContaining({ model: deepseekModels[0].id }),
+      })));
+    } finally {
+      storage.mockRestore();
+    }
+  });
+
   const imeEnterEvents = [
     ["active composition", { isComposing: true, keyCode: 13 }],
     ["IME key code 229", { isComposing: false, keyCode: 229 }],
@@ -225,20 +243,37 @@ describe("Composer submission and model selection", () => {
     await waitFor(() => expect(editor.textContent).toBe(""));
   });
 
-  async function selectDraftWithSkill() {
+  async function selectDraftWithSkill(maxLength?: number) {
     mockListModels.mockResolvedValue({ items: deepseekModels, accesses: [],
       defaultOfferingId: deepseekModels[0].id, catalogRevision: "sha256:catalog",
       observedAt: "2026-07-20T00:00:00Z", source: "astra" });
     const onSubmit = vi.fn().mockResolvedValue(undefined);
-    render(<Composer onSubmit={onSubmit} />);
+    const { rerender } = render(<Composer onSubmit={onSubmit} maxLength={maxLength} />);
     const editor = screen.getByRole("textbox");
     editor.innerHTML = '<span data-composer-skill-token="true" data-skill-name="review" contenteditable="false">/review</span> Keep this draft';
     fireEvent.input(editor);
     const send = screen.getByRole("button", { name: "Send message" });
     await waitFor(() => expect(send).toBeEnabled());
     window.getSelection()!.selectAllChildren(editor);
-    return { editor, send, onSubmit };
+    return { editor, send, onSubmit, rerender };
   }
+
+  it("protects both the text and skill tokens while the draft is read-only", async () => {
+    const { editor, send, onSubmit, rerender } = await selectDraftWithSkill();
+    rerender(<Composer onSubmit={onSubmit} disabled />);
+    expect(editor).toHaveAttribute("aria-readonly", "true");
+    fireEvent.mouseDown(screen.getByText("/review"));
+    fireEvent.paste(editor, { clipboardData: { getData: () => "replacement" } });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    rerender(<Composer onSubmit={onSubmit} />);
+    fireEvent.click(send);
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({
+      text: "/review Keep this draft", options: { activeSkills: ["review"] },
+    });
+  });
 
   it("preserves the selected draft and skills when pasting a clipboard image", async () => {
     const { editor, send, onSubmit } = await selectDraftWithSkill();
@@ -264,5 +299,27 @@ describe("Composer submission and model selection", () => {
       clipboardData: { getData: (type: string) => type === "text/plain" ? text : "" },
     });
     expect(editor.textContent).toBe(text);
+  });
+
+  it.each([
+    ["surrogate pair", "a😀b", 2, "a"],
+    ["combining mark", "ae\u0301b", 2, "a"],
+    ["joined emoji", "a👩‍💻b", 3, "a"],
+    ["emoji ending at the limit", "a😀b", 3, "a😀"],
+  ] as const)("pastes and submits only whole characters at the limit for a %s", async (_, text, limit, expected) => {
+    const { editor, send, onSubmit } = await selectDraftWithSkill(limit);
+    fireEvent.paste(editor, { clipboardData: { getData: () => text } });
+    expect(editor.textContent).toBe(expected);
+    fireEvent.click(send);
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({ text: expected, options: { activeSkills: [] } });
+  });
+
+  it("keeps the selected draft and skill when the first pasted character cannot fit", async () => {
+    const { editor } = await selectDraftWithSkill(1);
+    const html = editor.innerHTML;
+    fireEvent.paste(editor, { clipboardData: { getData: () => "😀" } });
+    expect(editor.innerHTML).toBe(html);
+    expect(window.getSelection()!.toString()).toBe("/review Keep this draft");
   });
 });
