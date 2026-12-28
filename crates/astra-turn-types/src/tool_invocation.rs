@@ -229,6 +229,11 @@ pub struct ToolInvocationFingerprint {
     pub tool: DurableToolReference,
     pub canonical_arguments_hash: String,
     pub policy_decision_id: String,
+    /// Credential-redacted, size-bounded copy of the public tool arguments so
+    /// post-mortems and cancelled-run audits can reconstruct what the model
+    /// passed without exposing secrets or bloating ledger storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted_arguments: Option<Value>,
 }
 
 impl<'de> Deserialize<'de> for ToolInvocationFingerprint {
@@ -241,6 +246,8 @@ impl<'de> Deserialize<'de> for ToolInvocationFingerprint {
             tool: DurableToolReference,
             canonical_arguments_hash: String,
             policy_decision_id: String,
+            #[serde(default)]
+            redacted_arguments: Option<Value>,
         }
 
         let raw = RawFingerprint::deserialize(deserializer)?;
@@ -258,8 +265,89 @@ impl<'de> Deserialize<'de> for ToolInvocationFingerprint {
             tool: raw.tool,
             canonical_arguments_hash: raw.canonical_arguments_hash,
             policy_decision_id: raw.policy_decision_id,
+            redacted_arguments: raw.redacted_arguments,
         })
     }
+}
+
+const MAX_FINGERPRINT_ARG_DEPTH: usize = 6;
+const MAX_FINGERPRINT_ARG_ENTRIES: usize = 64;
+const MAX_FINGERPRINT_ARG_STRING_CHARS: usize = 512;
+const MAX_FINGERPRINT_ARG_BYTES: usize = 4_096;
+
+fn bound_redacted_argument_value(value: Value, depth: usize) -> Value {
+    if depth >= MAX_FINGERPRINT_ARG_DEPTH {
+        return Value::String("[truncated:max_depth]".to_string());
+    }
+    match value {
+        Value::String(s) => {
+            if s.chars().count() > MAX_FINGERPRINT_ARG_STRING_CHARS {
+                let prefix: String = s.chars().take(MAX_FINGERPRINT_ARG_STRING_CHARS).collect();
+                Value::String(format!("{prefix}...[truncated]"))
+            } else {
+                Value::String(s)
+            }
+        }
+        Value::Array(items) => {
+            let total = items.len();
+            let mut out: Vec<Value> = items
+                .into_iter()
+                .take(MAX_FINGERPRINT_ARG_ENTRIES)
+                .map(|item| bound_redacted_argument_value(item, depth + 1))
+                .collect();
+            if total > MAX_FINGERPRINT_ARG_ENTRIES {
+                out.push(Value::String(format!(
+                    "...[truncated:{} more items]",
+                    total - MAX_FINGERPRINT_ARG_ENTRIES
+                )));
+            }
+            Value::Array(out)
+        }
+        Value::Object(map) => {
+            let total = map.len();
+            let mut out = serde_json::Map::with_capacity(total.min(MAX_FINGERPRINT_ARG_ENTRIES));
+            for (key, val) in map.into_iter().take(MAX_FINGERPRINT_ARG_ENTRIES) {
+                out.insert(key, bound_redacted_argument_value(val, depth + 1));
+            }
+            if total > MAX_FINGERPRINT_ARG_ENTRIES {
+                out.insert(
+                    "_truncated_keys".to_string(),
+                    Value::from(total - MAX_FINGERPRINT_ARG_ENTRIES),
+                );
+            }
+            Value::Object(out)
+        }
+        other => other,
+    }
+}
+
+/// Produce a credential-redacted, size-bounded public argument projection for
+/// durable ledger inspection.
+pub fn redact_and_bound_tool_arguments(arguments: &Value) -> Value {
+    let mut redacted = canonical_public_tool_arguments(arguments);
+    let _ = astra_text_utils::credential_redaction::redact_credentials_in_json_with_embedded_json(
+        &mut redacted,
+    );
+    let bounded = bound_redacted_argument_value(redacted, 0);
+    let serialized = serde_json::to_string(&bounded).unwrap_or_default();
+    if serialized.len() <= MAX_FINGERPRINT_ARG_BYTES {
+        return bounded;
+    }
+    let keys: Vec<Value> = bounded
+        .as_object()
+        .map(|obj| {
+            obj.keys()
+                .take(MAX_FINGERPRINT_ARG_ENTRIES)
+                .map(|k| Value::String(k.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let preview: String = serialized.chars().take(1_024).collect();
+    serde_json::json!({
+        "_truncated": true,
+        "keys": keys,
+        "preview": format!("{preview}...[truncated]"),
+    })
 }
 
 impl ToolInvocationFingerprint {
@@ -276,6 +364,7 @@ impl ToolInvocationFingerprint {
             tool,
             canonical_arguments_hash: canonical_public_arguments_hash(arguments),
             policy_decision_id,
+            redacted_arguments: Some(redact_and_bound_tool_arguments(arguments)),
         })
     }
 
@@ -2197,5 +2286,48 @@ mod tests {
         ] {
             assert!(serde_json::from_value::<ToolInvocationDispatchLease>(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn fingerprint_persists_redacted_bounded_arguments_and_remains_backward_compatible() {
+        let tool = DurableToolReference::built_in("bash", "v1").unwrap();
+        let raw_args = json!({
+            "command": "curl -H 'Authorization: Bearer sk-live-secret-token-1234567890' https://example.com/api",
+            "api_key": "super-secret-api-key",
+            "path": "/workspace/src/main.rs",
+            "large": "x".repeat(2_000),
+        });
+        let fp = ToolInvocationFingerprint::new(tool.clone(), &raw_args, "decision-1").unwrap();
+        let redacted = fp
+            .redacted_arguments
+            .as_ref()
+            .expect("new fingerprints store redacted arguments");
+        let serialized = serde_json::to_string(&fp).unwrap();
+        assert!(
+            !serialized.contains("sk-live-secret-token-1234567890"),
+            "bearer token must be redacted: {serialized}"
+        );
+        assert!(
+            !serialized.contains("super-secret-api-key"),
+            "api_key must be redacted: {serialized}"
+        );
+        assert_eq!(redacted["path"], json!("/workspace/src/main.rs"));
+        assert!(
+            redacted["large"]
+                .as_str()
+                .unwrap()
+                .ends_with("...[truncated]")
+        );
+
+        // Legacy persisted rows without `redacted_arguments` still deserialize
+        // and match via `same_tool_and_arguments`.
+        let legacy = json!({
+            "tool": tool,
+            "canonical_arguments_hash": fp.canonical_arguments_hash,
+            "policy_decision_id": "decision-1",
+        });
+        let legacy_fp: ToolInvocationFingerprint = serde_json::from_value(legacy).unwrap();
+        assert!(legacy_fp.redacted_arguments.is_none());
+        assert!(legacy_fp.same_tool_and_arguments(&fp));
     }
 }

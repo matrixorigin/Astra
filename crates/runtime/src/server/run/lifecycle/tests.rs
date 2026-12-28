@@ -23057,6 +23057,37 @@ fn finalize_run_events_appends_run_finished_for_failures() {
 }
 
 #[test]
+fn finalize_run_events_records_llm_rounds_for_cancelled_runs() {
+    let svc = test_service();
+    let request = test_request("cancelled work");
+    let mut state = svc.build_initial_state(
+        "test-user",
+        &request,
+        "session-cancel",
+        "run-cancel",
+        None,
+        None,
+        None,
+    );
+    state.llm_rounds_completed = 7;
+
+    let (events, status, error) = AgenticRunLifecycleService::finalize_run_events(
+        Ok(AgenticLoopOutcome::Cancelled),
+        vec![],
+        &state,
+    );
+
+    assert_eq!(status, RunStatus::Cancelled);
+    assert!(error.is_none());
+    let finished = events
+        .iter()
+        .find(|e| e["event_type"] == "run_finished")
+        .expect("cancelled run emits run_finished");
+    assert_eq!(finished["data"]["cancelled"], json!(true));
+    assert_eq!(finished["data"]["llm_rounds"], json!(7));
+}
+
+#[test]
 fn finalize_run_events_preserves_terminal_handoff_and_marks_source_delegated() {
     let svc = test_service();
     let request = test_request("handoff");

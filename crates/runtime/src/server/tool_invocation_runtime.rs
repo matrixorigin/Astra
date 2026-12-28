@@ -86,6 +86,7 @@ pub(crate) struct InMemoryMissingInvocationPreparation {
     identity: ToolInvocationIdentity,
     tool: astra_turn_types::DurableToolReference,
     canonical_arguments_hash: String,
+    redacted_arguments: Option<Value>,
 }
 
 impl MissingInvocationPreparation {
@@ -557,6 +558,7 @@ impl RuntimeToolInvocationLedger {
                         identity: identity.clone(),
                         tool: fingerprint.tool.clone(),
                         canonical_arguments_hash: fingerprint.canonical_arguments_hash.clone(),
+                        redacted_arguments: fingerprint.redacted_arguments.clone(),
                     })),
                 )),
             },
@@ -577,6 +579,7 @@ impl RuntimeToolInvocationLedger {
                     tool: missing.tool.clone(),
                     canonical_arguments_hash: missing.canonical_arguments_hash.clone(),
                     policy_decision_id: decision.decision_id.clone(),
+                    redacted_arguments: missing.redacted_arguments.clone(),
                 };
                 self.prepare(&missing.identity, &fingerprint, decision)
                     .await

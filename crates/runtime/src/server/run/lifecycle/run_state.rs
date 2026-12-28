@@ -677,6 +677,7 @@ pub fn live_delta_event_for_persistence(event: &Value) -> bool {
             | "work_task_board_update"
             | "explain_analyze"
             | "compaction"
+            | "llm_round_completed"
             | "agent_delegated"
             | "agent_spawned"
             | "agent_completed"
@@ -1319,6 +1320,31 @@ mod tests {
         assert_eq!(
             durable_event_type(&budgeted[budgeted.len() - 1]),
             Some("run_finished")
+        );
+    }
+
+    #[test]
+    fn llm_round_completed_persists_durably_and_is_excluded_from_client_sse() {
+        let round_event = json!({
+            "type": "llm_round_completed",
+            "round": 3,
+            "attempt": 0,
+            "model": "gpt-4o",
+            "purpose": "primary_agent",
+            "status": "succeeded",
+            "duration_ms": 420,
+            "input_tokens": 12000,
+            "output_tokens": 350,
+            "tool_names": ["read_file", "grep"],
+        });
+        assert!(
+            live_delta_event_for_persistence(&round_event),
+            "per-round record must persist durably so cancelled-run round counts can be reconstructed"
+        );
+        let projected = astra_services::runs::transform_run_event_for_client(round_event);
+        assert!(
+            projected.is_null(),
+            "internal per-round telemetry must not alter public client SSE streams: {projected}"
         );
     }
 }

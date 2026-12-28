@@ -1578,6 +1578,99 @@ fn begin_budget_settlement_for_work_state(
     true
 }
 
+pub(super) async fn enforce_compaction_convergence<H: AgenticLoopHost>(
+    host: &mut H,
+    state: &mut AgenticLoopState,
+    quiet: bool,
+) -> Option<AgenticLoopOutcome> {
+    use super::super::compaction_replay::CompactionConvergenceAction;
+    use astra_turn_core::interruption::{
+        InterruptionKind, InterruptionReason, InterruptionRecord, ResumeAction,
+    };
+
+    match state.compaction_effectiveness.convergence_action() {
+        CompactionConvergenceAction::Continue => None,
+        CompactionConvergenceAction::Escalate {
+            no_progress_cycles,
+            no_mutation_cycles,
+        } => {
+            if !state
+                .compaction_effectiveness
+                .pre_turn_summary_escalation_emitted
+            {
+                state
+                    .compaction_effectiveness
+                    .pre_turn_summary_escalation_emitted = true;
+                tracing::warn!(
+                    target: "astra::loop_guard",
+                    tier = "compaction_convergence_escalation",
+                    run_id = state.current_run_id.as_deref().unwrap_or(""),
+                    session_id = state.current_session_id.as_deref().unwrap_or(""),
+                    round = state.llm_rounds_completed,
+                    no_progress_cycles,
+                    no_mutation_cycles,
+                    "repeated pre-turn summaries observed without forward progress"
+                );
+                state.push_volatile_payload(
+                    super::host::VolatileKind::BudgetAdvisory,
+                    serde_json::json!({
+                        "signal": "compaction_convergence_escalation",
+                        "round": state.llm_rounds_completed,
+                        "no_progress_summaries": no_progress_cycles,
+                        "no_mutation_summaries": no_mutation_cycles,
+                        "fact": format!(
+                            "Conversation history has been summarized {no_progress_cycles} consecutive time(s) without forward progress ({no_mutation_cycles} without workspace mutation). Another non-converging summary cycle will stop the run."
+                        ),
+                    }),
+                );
+            }
+            None
+        }
+        CompactionConvergenceAction::Stop {
+            no_progress_cycles,
+            no_mutation_cycles,
+        } => {
+            let detail = format!(
+                "Stopped after {no_progress_cycles} consecutive pre-turn summaries without forward progress ({no_mutation_cycles} without workspace mutation)"
+            );
+            tracing::warn!(
+                target: "astra::loop_guard",
+                tier = "compaction_convergence_stop",
+                run_id = state.current_run_id.as_deref().unwrap_or(""),
+                session_id = state.current_session_id.as_deref().unwrap_or(""),
+                round = state.llm_rounds_completed,
+                no_progress_cycles,
+                no_mutation_cycles,
+                "stopping non-converging pre-turn summary loop"
+            );
+            let _cancelled = cancel_unfinished_child_agents(
+                host,
+                state,
+                &detail,
+                astra_turn_core::orchestration_types::CancellationOrigin::Runtime,
+            )
+            .await;
+            state.interruption = Some(
+                InterruptionRecord::new(
+                    InterruptionKind::ExecutionIncomplete,
+                    ResumeAction::ContinueImmediately,
+                    interruption_state_summary(state, Some(detail.clone())),
+                )
+                .with_reason(InterruptionReason::CompactionConvergenceStopped),
+            );
+            if !quiet {
+                host.emit_headless_line(
+                    HeadlessStderrStyle::Yellow,
+                    format!("⚠ {detail}; preserving completed work."),
+                );
+            }
+            try_write_heavy_checkpoint(state);
+            state.step_recorder.end_turn(false);
+            Some(AgenticLoopOutcome::Completed)
+        }
+    }
+}
+
 fn reserve_budget_settlement_boundary(state: &mut AgenticLoopState) {
     let needs_work_settlement = state.runtime_tool_executor.as_deref().is_some_and(
         crate::server::runtime_tool_executor::RuntimeToolExecutor::has_active_primary_work_attempt,
@@ -1878,8 +1971,13 @@ pub(crate) fn estimate_context_pressure_with_system_prompt_tokens(
     (tokens as f64 / max_turn_input_tokens as f64, tokens)
 }
 
-/// A physical sample floors pressure only until canonical history is replaced.
-/// Paid usage remains untouched; a replacement uses the fresh local estimate.
+/// Estimate current prompt pressure using the provider's physical token
+/// measurement for the already-sent prefix plus a local delta estimate for
+/// newly appended messages (when `last_request_message_count` is known).
+///
+/// When no sent prefix boundary is available, falls back to `local.max(measured)`.
+/// After any canonical history rewrite (`prompt_measurement_current == false`),
+/// uses the fresh local estimate.
 pub(crate) fn estimate_context_pressure_with_measurement(state: &AgenticLoopState) -> (f64, u64) {
     let (pressure, local) = estimate_context_pressure_for_state(state);
     let Some(measured) = state
@@ -1888,7 +1986,14 @@ pub(crate) fn estimate_context_pressure_with_measurement(state: &AgenticLoopStat
     else {
         return (pressure, local);
     };
-    let tokens = local.max(measured);
+    let tokens = match state.last_request_message_count {
+        Some(sent_count) if sent_count <= state.messages.len() => {
+            let delta =
+                crate::prompts::estimate_message_batch_tokens(&state.messages[sent_count..]) as u64;
+            measured.saturating_add(delta)
+        }
+        _ => local.max(measured),
+    };
     (tokens as f64 / state.max_turn_input_tokens as f64, tokens)
 }
 
@@ -2010,6 +2115,14 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
             Ok(Some(event)) => {
                 state.prompt_measurement_current = false;
                 summary_freed = event.tokens_freed;
+                if summary_kind == CompactionKind::PreTurnSummary {
+                    let breaker_tripped = state.stall.circuit_breaker.state()
+                        != astra_turn_core::loop_circuit_breaker::BreakerState::Closed
+                        || state.stall.circuit_breaker.advisory_threshold_emitted();
+                    let _ = state
+                        .compaction_effectiveness
+                        .record_pre_turn_summary(breaker_tripped);
+                }
                 record_context_compaction(host, state, event, 1);
             }
             Ok(None) => {}
@@ -2019,6 +2132,11 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
     let (remaining_pressure, _) = estimate_context_pressure_with_measurement(state);
     let needs_artifact = if manual {
         summary_freed == 0
+    } else if summary_freed > 0 {
+        // Avoid same-turn post-summary double-spill when the summary already
+        // brought history below the hard turn input ceiling; only spill
+        // immediately if the local estimate still exceeds 100% of budget.
+        remaining_pressure >= 1.0
     } else {
         remaining_pressure >= pre_turn_trigger
     };
@@ -2640,6 +2758,9 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
             }
             if let Some(finished) = enforce_preparation_deadline(host, state).await {
                 return Ok(finished);
+            }
+            if let Some(outcome) = enforce_compaction_convergence(host, state, quiet).await {
+                return Ok(PreparedTurnIteration::Finished(outcome));
             }
         }
         // The prior batch has settled before preparation. Only an applicable
@@ -6653,5 +6774,277 @@ mod tests {
             }));
             assert_eq!(state.messages, original);
         }
+    }
+
+    #[tokio::test]
+    async fn prepare_turn_honors_admitted_compression_threshold() {
+        let mut host = MockHost::new(Vec::new());
+        host.pre_turn_summary_tokens_freed = Some(10_000);
+        let mut state = make_state();
+        state.max_turn_input_tokens = 100_000;
+        state.compression_threshold = Some(0.85);
+        state.messages = vec![
+            json!({"role": "user", "content": "long task"}),
+            json!({"role": "assistant", "content": "working"}),
+        ];
+
+        // 78% is above legacy 0.75 but below the admitted 0.85 threshold -> no compaction.
+        state.last_measured_prompt_tokens = Some(78_000);
+        state.prompt_measurement_current = true;
+        prepare_turn_iteration(&mut host, &mut state, 1)
+            .await
+            .unwrap();
+        assert!(
+            host.compaction_events
+                .iter()
+                .all(|e| e.kind != CompactionKind::PreTurnSummary),
+            "pressure 0.78 must not trigger pre-turn summary when compression_threshold is 0.85"
+        );
+
+        // 86% exceeds 0.85 -> triggers pre-turn summary.
+        state.last_measured_prompt_tokens = Some(86_000);
+        state.prompt_measurement_current = true;
+        prepare_turn_iteration(&mut host, &mut state, 2)
+            .await
+            .unwrap();
+        assert!(
+            host.compaction_events
+                .iter()
+                .any(|e| e.kind == CompactionKind::PreTurnSummary),
+            "pressure 0.86 must trigger pre-turn summary when compression_threshold is 0.85"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_pre_turn_summaries_without_progress_escalate_stop_and_log_ids() {
+        use std::collections::BTreeMap;
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct FieldCollector(BTreeMap<String, String>);
+
+        impl tracing::field::Visit for FieldCollector {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().to_string(), value.to_string());
+            }
+
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0
+                    .insert(field.name().to_string(), format!("{value:?}"));
+            }
+        }
+
+        #[derive(Default)]
+        struct LoopGuardCapture {
+            records: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+        }
+
+        impl tracing::Subscriber for LoopGuardCapture {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.target() == "astra::loop_guard"
+            }
+
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {
+            }
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() == "astra::loop_guard" {
+                    let mut collector = FieldCollector::default();
+                    event.record(&mut collector);
+                    self.records.lock().unwrap().push(collector.0);
+                }
+            }
+
+            fn enter(&self, _span: &tracing::span::Id) {}
+            fn exit(&self, _span: &tracing::span::Id) {}
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = LoopGuardCapture {
+            records: captured.clone(),
+        };
+        let dispatch = tracing::Dispatch::new(subscriber);
+
+        let mut host = MockHost::new(Vec::new());
+        host.pre_turn_summary_tokens_freed = Some(15_000);
+        let mut state = make_state();
+        state.current_run_id = Some("run-loop-1790".into());
+        state.current_session_id = Some("sess-loop-1790".into());
+        state.max_turn_input_tokens = 100_000;
+        state.compression_threshold = Some(0.8);
+        state.messages = vec![
+            json!({"role": "user", "content": "analyze codebase"}),
+            json!({"role": "assistant", "content": "reading"}),
+        ];
+
+        let _tracing_guard = tracing::dispatcher::set_default(&dispatch);
+
+        // Cycle 1: below escalation threshold -> continues.
+        state.last_measured_prompt_tokens = Some(85_000);
+        state.prompt_measurement_current = true;
+        assert!(matches!(
+            prepare_turn_iteration(&mut host, &mut state, 1)
+                .await
+                .unwrap(),
+            PreparedTurnIteration::Ready(_)
+        ));
+        assert!(state.interruption.is_none());
+
+        // Cycle 2: escalates with factual advisory and loop_guard log carrying run/session IDs.
+        state.last_measured_prompt_tokens = Some(85_000);
+        state.prompt_measurement_current = true;
+        assert!(matches!(
+            prepare_turn_iteration(&mut host, &mut state, 2)
+                .await
+                .unwrap(),
+            PreparedTurnIteration::Ready(_)
+        ));
+        assert!(state.interruption.is_none());
+        assert!(
+            state
+                .volatile_pending
+                .iter()
+                .any(|v| v.kind == VolatileKind::BudgetAdvisory
+                    && v.payload["signal"] == "compaction_convergence_escalation"),
+            "second non-converging pre-turn summary must emit escalation advisory"
+        );
+
+        // Cycle 3: stops the run with explicit terminal interruption reason.
+        state.last_measured_prompt_tokens = Some(85_000);
+        state.prompt_measurement_current = true;
+        let outcome = prepare_turn_iteration(&mut host, &mut state, 3)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            PreparedTurnIteration::Finished(AgenticLoopOutcome::Completed)
+        ));
+        drop(_tracing_guard);
+
+        let interruption = state
+            .interruption
+            .as_ref()
+            .expect("non-converging pre-turn summary loop must set an explicit interruption");
+        assert_eq!(
+            interruption.kind,
+            astra_turn_core::interruption::InterruptionKind::ExecutionIncomplete
+        );
+        assert_eq!(
+            interruption.public_projection().to_json()["reason"],
+            json!("compaction_convergence_stopped")
+        );
+
+        let logs = captured.lock().unwrap();
+        assert!(
+            logs.iter().any(|fields| {
+                fields.get("tier").map(String::as_str) == Some("compaction_convergence_escalation")
+                    && fields.get("run_id").map(String::as_str) == Some("run-loop-1790")
+                    && fields.get("session_id").map(String::as_str) == Some("sess-loop-1790")
+            }),
+            "escalation log must include run_id and session_id: {logs:?}"
+        );
+        assert!(
+            logs.iter().any(|fields| {
+                fields.get("tier").map(String::as_str) == Some("compaction_convergence_stop")
+                    && fields.get("run_id").map(String::as_str) == Some("run-loop-1790")
+                    && fields.get("session_id").map(String::as_str) == Some("sess-loop-1790")
+            }),
+            "stop log must include run_id and session_id: {logs:?}"
+        );
+    }
+
+    #[test]
+    fn pressure_measurement_uses_provider_base_plus_unsent_delta_without_local_overtrigger() {
+        let mut state = make_state();
+        state.max_turn_input_tokens = 10_000;
+        // CJK text where the character heuristic overestimates above 85% of
+        // budget while the provider's physical tokenization measured 5,500.
+        state.messages = vec![
+            json!({"role": "user", "content": "中文测试内容".repeat(1_600)}),
+            json!({"role": "assistant", "content": "收到"}),
+        ];
+        let (_, local_only) = estimate_context_pressure_for_state(&state);
+        assert!(
+            local_only > 8_500,
+            "fixture must overestimate locally: {local_only}"
+        );
+
+        state.last_request_message_count = Some(state.messages.len());
+        state.record_prompt_measurement(Some(5_500));
+        let (pressure, tokens) = estimate_context_pressure_with_measurement(&state);
+        assert_eq!(tokens, 5_500);
+        assert!(pressure < 0.60, "must trust measured prefix: {pressure}");
+
+        // Appending a new tool result adds only the unsent delta.
+        state
+            .messages
+            .push(json!({"role": "tool", "tool_call_id": "c1", "content": "short result"}));
+        let (after_small_pressure, after_small_tokens) =
+            estimate_context_pressure_with_measurement(&state);
+        assert!(after_small_tokens > 5_500);
+        assert!(
+            after_small_pressure < 0.70,
+            "small delta must not over-trigger: {after_small_pressure}"
+        );
+
+        // Appending a large new tool output immediately lifts pressure over trigger.
+        state.messages.push(json!({
+            "role": "tool",
+            "tool_call_id": "c2",
+            "content": "word ".repeat(3_500),
+        }));
+        let (after_large_pressure, _) = estimate_context_pressure_with_measurement(&state);
+        assert!(
+            after_large_pressure >= 0.80,
+            "large unsent tool output must raise pressure: {after_large_pressure}"
+        );
+    }
+
+    #[tokio::test]
+    async fn proactive_compaction_does_not_double_spill_in_same_turn_after_summary() {
+        let mut host = MockHost::new(Vec::new());
+        host.pre_turn_summary_tokens_freed = Some(4_000);
+        let mut state = make_state();
+        state.max_turn_input_tokens = 20_000;
+        state.compression_threshold = Some(0.80);
+        state.messages = vec![json!({"role": "user", "content": "Inspect logs"})];
+        for idx in 0..18 {
+            let id = format!("c-{idx}");
+            state.messages.push(json!({
+                "role": "assistant",
+                "tool_calls": [{"id": id, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]
+            }));
+            state.messages.push(json!({
+                "role": "tool",
+                "tool_call_id": id,
+                "content": format!("unique-line-{idx}: {}", "detail ".repeat(110)),
+            }));
+        }
+        let (pressure, _) = estimate_context_pressure_for_state(&state);
+        assert!(
+            (0.80..1.0).contains(&pressure),
+            "fixture should sit between trigger (0.80) and hard cap (1.0), got {pressure}"
+        );
+        super::super::host::tests::admit_history_recovery(&mut host, &mut state);
+
+        prepare_turn_iteration(&mut host, &mut state, 1)
+            .await
+            .unwrap();
+        assert!(
+            host.compaction_events
+                .iter()
+                .any(|e| e.kind == CompactionKind::PreTurnSummary),
+            "pre-turn summary must run"
+        );
+        assert!(
+            host.history_artifacts.is_empty(),
+            "must not double-spill to artifact in the same turn when summary already ran and remaining pressure < 1.0"
+        );
     }
 }

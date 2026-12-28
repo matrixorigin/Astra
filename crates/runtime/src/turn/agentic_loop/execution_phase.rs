@@ -2942,11 +2942,13 @@ async fn inject_polled_user_intents_before_provider<H: AgenticLoopHost>(
     host: &mut H,
     state: &mut AgenticLoopState,
 ) -> Result<bool, astra_core::ClassifiedError> {
-    Ok(
-        runtime_input_boundary(host, state, RuntimeInputBoundary::Provider)
-            .await?
-            .model_context_changed,
-    )
+    let changed = runtime_input_boundary(host, state, RuntimeInputBoundary::Provider)
+        .await?
+        .model_context_changed;
+    if changed {
+        state.compaction_effectiveness.record_user_progress();
+    }
+    Ok(changed)
 }
 
 /// Every agent execution uses this boundary regardless of root/child role.
@@ -3803,6 +3805,14 @@ pub(crate) fn record_context_compactions<H: AgenticLoopHost>(
         state
             .compaction_effectiveness
             .record_compaction(observation.tokens_saved);
+        if event.kind == astra_turn_core::compaction_types::CompactionKind::PreTurnSummary {
+            let breaker_tripped = state.stall.circuit_breaker.state()
+                != astra_turn_core::loop_circuit_breaker::BreakerState::Closed
+                || state.stall.circuit_breaker.advisory_threshold_emitted();
+            let _ = state
+                .compaction_effectiveness
+                .record_pre_turn_summary(breaker_tripped);
+        }
         if observation.effectiveness
             == astra_turn_core::chat_turn_sse_dispatch::ContextCompactionEffectiveness::Insufficient
         {
@@ -3900,6 +3910,12 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
     }
 
     refresh_context_pressure_advisory(state);
+
+    if let Some(outcome) =
+        super::lifecycle::enforce_compaction_convergence(host, state, prep.quiet).await
+    {
+        return Ok(TurnExecutionControl::Return(outcome));
+    }
 
     // Loop-level model rounds, including failed rounds, own the hard ceiling.
     // Behavioral observations are recorded separately at the tool boundary.
@@ -5924,6 +5940,14 @@ pub(crate) fn observe_settled_tool_round(state: &mut AgenticLoopState, records_s
     use astra_turn_core::loop_circuit_breaker::BreakerAction;
 
     let signal = build_circuit_breaker_signal(state, records_start);
+    if signal.produced_mutation {
+        state.compaction_effectiveness.record_mutation_progress();
+    }
+    for sig in &signal.tool_signatures {
+        if state.stall.seen_tool_signatures.insert(sig.clone()) {
+            state.compaction_effectiveness.record_novel_tool_signature();
+        }
+    }
     match state.stall.circuit_breaker.observe(signal) {
         BreakerAction::PatternObserved => {
             state.push_volatile_payload(
@@ -5941,6 +5965,8 @@ pub(crate) fn observe_settled_tool_round(state: &mut AgenticLoopState, records_s
             tracing::info!(
                 target: "astra::loop_guard",
                 tier = "circuit_breaker_advisory",
+                run_id = state.current_run_id.as_deref().unwrap_or(""),
+                session_id = state.current_session_id.as_deref().unwrap_or(""),
                 round = state.llm_rounds_completed,
                 "circuit breaker observation recorded as advisory evidence"
             );
@@ -5959,6 +5985,8 @@ pub(crate) fn observe_settled_tool_round(state: &mut AgenticLoopState, records_s
             tracing::warn!(
                 target: "astra::loop_guard",
                 tier = "circuit_breaker_threshold_advisory",
+                run_id = state.current_run_id.as_deref().unwrap_or(""),
+                session_id = state.current_session_id.as_deref().unwrap_or(""),
                 round = state.llm_rounds_completed,
                 "circuit breaker threshold recorded as advisory evidence"
             );
@@ -5980,6 +6008,8 @@ pub(crate) fn observe_settled_tool_round(state: &mut AgenticLoopState, records_s
             tracing::info!(
                 target: "astra::loop_guard",
                 tier = "circuit_breaker_introspect_advisory",
+                run_id = state.current_run_id.as_deref().unwrap_or(""),
+                session_id = state.current_session_id.as_deref().unwrap_or(""),
                 round = state.llm_rounds_completed,
                 consecutive_read_only,
                 emission = emission_index,

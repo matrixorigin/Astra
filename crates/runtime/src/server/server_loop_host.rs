@@ -17909,16 +17909,20 @@ impl ServerAgenticLoopHost {
         .unwrap_or_default()
     }
 
+    fn history_archive_store_available(&self, state: &AgenticLoopState) -> bool {
+        state
+            .runtime_tool_executor
+            .as_deref()
+            .is_some_and(|executor| executor.context_history_artifact_store().is_some())
+    }
+
     fn history_reader_available(
         &self,
         state: &AgenticLoopState,
         tools: &[Value],
         config: &ResolvedTurnLlmConfig,
     ) -> bool {
-        let Some(executor) = state.runtime_tool_executor.as_deref() else {
-            return false;
-        };
-        executor.context_history_artifact_store().is_some()
+        self.history_archive_store_available(state)
             && self.artifact_reader_admitted(self.artifact_recovery_route(tools, state, config))
     }
 
@@ -17972,12 +17976,17 @@ impl ServerAgenticLoopHost {
     }
 
     // Check the exact replacement (including its link) before any write.
-    // On archive failure retain the previous references and the original budget.
+    // Persist replaced history whenever a session artifact store is configured,
+    // even if the model cannot call `introspect` directly; only embed the
+    // `Recoverable history` link in the model-visible summary when the reader
+    // surface is admitted. On archive failure retain the previous references
+    // and the original budget.
     async fn prepare_summary<T>(
         &self,
         state: &AgenticLoopState,
         permit: &crate::turn::canonical_commit::CanonicalRewritePermit,
         archive_count: Option<usize>,
+        link_in_summary: bool,
         summary: &str,
         prepare: impl Fn(&str) -> Option<T>,
     ) -> Option<T> {
@@ -18001,6 +18010,22 @@ impl ServerAgenticLoopHost {
                 count,
             )
         {
+            if !link_in_summary {
+                if let Some((id, history)) = source.snapshot {
+                    let written = tokio::select! {
+                        biased;
+                        _ = crate::turn::llm::client::wait_llm_cancel(request_llm_cancel(&state.cancellation)) => return None,
+                        result = tokio::time::timeout(Duration::from_secs(2), self.write_context_history(state, &id, history)) => result,
+                    };
+                    if cancelled() {
+                        return None;
+                    }
+                    if !matches!(written, Ok(Ok(()))) {
+                        tracing::warn!("summary history archive unavailable");
+                    }
+                }
+                return prepare(summary);
+            }
             use astra_turn_core::cloud_summary::{
                 EARLIEST_LINK, earliest_summary_source, link_summary_source,
             };
@@ -18016,6 +18041,19 @@ impl ServerAgenticLoopHost {
                 .and_then(|handle| fit(&format!("{linked}{EARLIEST_LINK}{handle}")))
                 .or_else(|| fit(&linked));
             let Some(candidate) = candidate else {
+                if let Some((id, history)) = source.snapshot {
+                    let written = tokio::select! {
+                        biased;
+                        _ = crate::turn::llm::client::wait_llm_cancel(request_llm_cancel(&state.cancellation)) => return None,
+                        result = tokio::time::timeout(Duration::from_secs(2), self.write_context_history(state, &id, history)) => result,
+                    };
+                    if cancelled() {
+                        return None;
+                    }
+                    if !matches!(written, Ok(Ok(()))) {
+                        tracing::warn!("summary history archive unavailable");
+                    }
+                }
                 return prepare(summary);
             };
             let Some((id, history)) = source.snapshot else {
@@ -18050,11 +18088,14 @@ impl ServerAgenticLoopHost {
         let rewrite_permit = state
             .begin_canonical_rewrite()
             .filter(|permit| permit.is_valid())?;
+        let archive_count =
+            (can_recover || self.history_archive_store_available(state)).then_some(spill_count);
         let (candidate, sent_prefix) = self
             .prepare_summary(
                 state,
                 &rewrite_permit,
-                can_recover.then_some(spill_count),
+                archive_count,
+                can_recover,
                 summary_text,
                 |text| {
                     crate::turn::cloud::compaction::prepare_conversation_summary(
@@ -18543,9 +18584,9 @@ impl ServerAgenticLoopHost {
         {
             // Only the replaced prefix needs an archive. A pending suffix
             // retained verbatim can still use the committed manifest.
-            let count = self
-                .history_reader_available(state, tools, llm_cfg)
-                .then(|| {
+            let link_in_summary = self.history_reader_available(state, tools, llm_cfg);
+            let count =
+                (link_in_summary || self.history_archive_store_available(state)).then(|| {
                     let retained = state
                         .messages
                         .iter()
@@ -18556,14 +18597,21 @@ impl ServerAgenticLoopHost {
                     state.messages.len() - retained
                 });
             let Some(candidate) = self
-                .prepare_summary(state, &rewrite_permit, count, summary, |text| {
-                    crate::turn::cloud::compaction::prepare_request_summary(
-                        &state.messages,
-                        messages,
-                        &result,
-                        text,
-                    )
-                })
+                .prepare_summary(
+                    state,
+                    &rewrite_permit,
+                    count,
+                    link_in_summary,
+                    summary,
+                    |text| {
+                        crate::turn::cloud::compaction::prepare_request_summary(
+                            &state.messages,
+                            messages,
+                            &result,
+                            text,
+                        )
+                    },
+                )
                 .await
             else {
                 return (result, CompactionKind::WireAssembly);
@@ -22310,6 +22358,35 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     "turn": state.llm_rounds_completed,
                     "ttft_ms": attempt_first_stream_update_ms,
                     "duration_ms": llm_round_latency_ms,
+                }));
+            }
+            {
+                let tool_names: Vec<&str> = r
+                    .as_ref()
+                    .ok()
+                    .map(|resp| {
+                        resp.tool_calls
+                            .iter()
+                            .take(32)
+                            .filter_map(|tc| {
+                                tc.pointer("/function/name")
+                                    .or_else(|| tc.get("name"))
+                                    .and_then(Value::as_str)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.emit_progress_event(json!({
+                    "type": "llm_round_completed",
+                    "round": state.llm_rounds_completed,
+                    "attempt": attempt_in_round,
+                    "model": &llm_cfg.model_name,
+                    "purpose": state.inference_purpose.as_str(),
+                    "status": if r.is_ok() { "succeeded" } else { "failed" },
+                    "duration_ms": llm_round_latency_ms,
+                    "input_tokens": qualified_invocation_usage.and_then(|u| u.input_tokens()),
+                    "output_tokens": qualified_invocation_usage.and_then(|u| u.output_tokens()),
+                    "tool_names": tool_names,
                 }));
             }
             self.publish_explain_analyze_provider_attempt_spans(
@@ -42753,8 +42830,18 @@ mod tests {
             assert_eq!(links[0] == prior, blocked || denied);
             assert_eq!(
                 store.artifacts.lock().unwrap().len(),
-                usize::from(!blocked && !denied)
+                usize::from(!blocked),
+                "replaced history is durably archived whenever the store is available, even when introspect is denied"
             );
+            if !blocked && denied {
+                let artifacts = store.artifacts.lock().unwrap();
+                let record = artifacts.values().next().expect("archived history record");
+                let payload_text = serde_json::to_string(&record.content).unwrap();
+                assert!(
+                    payload_text.contains(CONTINUITY_FACT),
+                    "archived history must retain summarized tool outputs so they remain re-readable"
+                );
+            }
         }
     }
 
@@ -43417,6 +43504,100 @@ mod tests {
         assert_eq!(state.messages, before);
         assert_eq!(state.compact_tier_applied, CompactionTier::Normal);
         assert!(!state.context_compression_triggered);
+    }
+
+    #[tokio::test]
+    async fn pre_turn_summary_archives_rereadable_tool_outputs_without_introspect() {
+        use crate::server::explain_analyze_artifact::tests::MemoryStore;
+        use astra_turn_core::cloud::history_summary::{
+            context_history_artifact_handles, history_summary_text,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(MemoryStore::default());
+        let mut state = create_test_state();
+        state.current_session_id = Some("session".into());
+        state.current_run_id = Some("run-archive".into());
+        state.max_turn_input_tokens = 20_000;
+        state.runtime_tool_executor = Some(Arc::new(
+            crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
+                directory.path().to_path_buf(),
+                "owner".into(),
+                "session".into(),
+                None,
+                None,
+            )
+            .with_test_session_artifact_store(store.clone()),
+        ));
+        state.messages = vec![json!({"role": "user", "content": "Inspect build logs"})];
+        for index in 0..10 {
+            let call_id = format!("call-{index}");
+            state.messages.push(json!({
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"/app/log.txt\"}"}
+                }]
+            }));
+            state.messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": format!("UNIQUE_TOOL_OUTPUT_{index}: {}", "payload ".repeat(120)),
+            }));
+        }
+        let admitted = state.messages.clone();
+        state.initialize_canonical_rewrite_proof(
+            &admitted,
+            &astra_turn_types::canonical_conversation_root(&admitted),
+            0,
+        );
+        let spill_count = pre_turn_summary_spill_count(&state);
+        assert!(spill_count > 0);
+
+        // `can_recover = false` mirrors web_agent runs where `introspect` is not
+        // in the admitted tool surface while a session artifact store IS configured.
+        let event = test_host_builder("owner", "session")
+            .build()
+            .apply_pre_turn_summary(
+                &mut state,
+                0.86,
+                CompactionKind::PreTurnSummary,
+                "Summary of build log inspection.",
+                false,
+                spill_count,
+            )
+            .await
+            .expect("pre-turn summary should succeed");
+        assert!(event.tokens_freed > 0);
+
+        // No unreadable link is injected into the model-visible summary text.
+        let summary = state
+            .messages
+            .iter()
+            .find_map(history_summary_text)
+            .expect("summary message installed");
+        assert!(
+            context_history_artifact_handles(summary).next().is_none(),
+            "must not emit an unreadable introspect link when can_recover is false: {summary}"
+        );
+
+        // The replaced prefix and its tool outputs ARE durably archived and re-readable.
+        let artifacts = store.artifacts.lock().unwrap();
+        assert_eq!(
+            artifacts.len(),
+            1,
+            "replaced prefix must be archived to the configured store"
+        );
+        let (artifact_id, record) = artifacts.iter().next().unwrap();
+        let archived: astra_turn_types::ContextHistoryArtifactV1 =
+            serde_json::from_value(record.content.clone()).unwrap();
+        assert_eq!(archived.session_id, "session");
+        assert_eq!(archived.source_run_id, "run-archive");
+        assert!(
+            archived.transcript_json.contains("UNIQUE_TOOL_OUTPUT_0"),
+            "archived artifact {artifact_id:?} must preserve summarized tool output"
+        );
     }
 
     #[tokio::test]

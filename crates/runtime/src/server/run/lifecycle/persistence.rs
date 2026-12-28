@@ -549,7 +549,12 @@ async fn prepare_canonical_terminal(
                 .map(|item| item.source_event_id.clone()),
         },
         usage: state.qualified_usage,
-        llm_rounds: Some(state.step_recorder.provider_requests()),
+        llm_rounds: Some(
+            state
+                .step_recorder
+                .provider_requests()
+                .max(state.llm_rounds_completed),
+        ),
         last_request_context: state.terminal_request_context(),
         tool_failure_samples: astra_services::runs::ToolFailureSample::recent(
             append.run_id,

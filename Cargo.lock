@@ -913,6 +913,7 @@ name = "astra-turn-types"
 version = "0.2.20"
 dependencies = [
  "astra-core",
+ "astra-text-utils",
  "regex",
  "serde",
  "serde_json",

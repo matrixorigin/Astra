@@ -2196,6 +2196,9 @@ pub struct StallTrackingState {
     pub active_work_registry: Option<std::sync::Arc<astra_core::work_unit::ActiveWorkRegistry>>,
     /// Per-turn tool-call dedup signatures.
     pub turn_sigs: Vec<BTreeSet<astra_turn_core::stall::StallSignature>>,
+    /// All distinct tool-call signatures observed across this run, used to
+    /// distinguish novel exploration from compaction-amnesia loops.
+    pub seen_tool_signatures: BTreeSet<astra_turn_core::stall::StallSignature>,
     /// Stall events: `(description, turn_number)`.
     pub events: Vec<(String, u32)>,
     /// Verdict audit trail.
@@ -6764,6 +6767,7 @@ pub(crate) mod tests {
         pub(crate) emitted_lines: Vec<String>,
         pub(crate) compaction_events: Vec<CompactionEvent>,
         summary_error: Option<&'static str>,
+        pub(crate) pre_turn_summary_tokens_freed: Option<u64>,
         pub(crate) cancel_after_compaction: Option<Arc<CancellationToken>>,
         pub(crate) history_artifacts: Vec<astra_turn_types::ContextHistoryArtifactV1>,
         pub(crate) history_artifact_error: bool,
@@ -6839,6 +6843,7 @@ pub(crate) mod tests {
                 emitted_lines: Vec::new(),
                 compaction_events: Vec::new(),
                 summary_error: None,
+                pre_turn_summary_tokens_freed: None,
                 cancel_after_compaction: None,
                 history_artifacts: Vec::new(),
                 history_artifact_error: false,
@@ -7287,11 +7292,26 @@ pub(crate) mod tests {
 
         async fn maybe_pre_turn_compact(
             &mut self,
-            _state: &mut AgenticLoopState,
-            _pressure: f64,
-            _kind: CompactionKind,
+            state: &mut AgenticLoopState,
+            pressure: f64,
+            kind: CompactionKind,
         ) -> Result<Option<CompactionEvent>, &'static str> {
-            self.summary_error.map_or(Ok(None), Err)
+            if let Some(error) = self.summary_error {
+                return Err(error);
+            }
+            if let Some(freed) = self.pre_turn_summary_tokens_freed {
+                return Ok(Some(CompactionEvent::new(
+                    kind,
+                    pressure,
+                    freed,
+                    state.last_measured_prompt_tokens.unwrap_or(freed),
+                    state.max_turn_input_tokens,
+                    1,
+                    state.messages.len(),
+                    vec!["llm_summary".to_string()],
+                )));
+            }
+            Ok(None)
         }
 
         fn on_compaction(&mut self, event: CompactionEvent) {

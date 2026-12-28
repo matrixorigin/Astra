@@ -235,6 +235,11 @@ impl LoopCircuitBreaker {
         self.state
     }
 
+    /// Whether the stronger HalfOpen advisory threshold has been emitted.
+    pub fn advisory_threshold_emitted(&self) -> bool {
+        self.advisory_threshold_emitted
+    }
+
     /// Total behavioral rounds observed.
     pub fn rounds_completed(&self) -> usize {
         self.total_observed
