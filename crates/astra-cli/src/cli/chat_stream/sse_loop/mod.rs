@@ -666,6 +666,7 @@ async fn stream_chat_sse_inner(
         callback_failure: None,
         remote_cancel_run_id: None,
         last_physical_run_id: None,
+        projected_compactions: Default::default(),
         observed_run_terminal: None,
         turn_diagnostics: None,
         last_error_code: None,
@@ -1005,6 +1006,7 @@ async fn stream_chat_sse_inner(
                 session_id: state.current_session_id.clone(),
                 // Only the verified physical Server owner crosses settlement.
                 run_id: host.last_physical_run_id.clone(),
+                projected_compactions: std::mem::take(&mut host.projected_compactions),
                 failure_kind,
                 error_code: host.last_error_code.clone(),
                 error_metadata: host.last_error_metadata.clone(),

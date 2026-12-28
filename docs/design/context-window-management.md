@@ -50,8 +50,11 @@ history. Its observations remain available in structured diagnostics. The CLI
 keeps those observations out of the transcript. The server reports a summary
 as such only when it installs the canonical rewrite. A CLI or TUI attached to a
 Server run shows that report, and pressure warnings, as they stream, including
-when the turn later fails or is cancelled; reconnect replay shows the same
-notices. Summary preparation and
+when the turn later fails or is cancelled. On reconnect, the CLI skips notices
+already shown for the same run and event index. Notices without an index cannot
+be reliably deduplicated. Plain CLI diagnostics use a bounded stderr queue and
+may be dropped if the consumer stalls, preserving answer delivery on stdout.
+Summary preparation and
 installation use the same mechanically reduced history, keeping references to
 duplicate observations and their evidence together. A summary must preserve
 the protected suffix and distinguish previous results, their scope and

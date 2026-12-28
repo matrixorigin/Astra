@@ -1189,6 +1189,10 @@ pub(super) async fn recover_interactive_attempt(
     let stream_events = state.tui_stream_event_tx.clone();
     let mut projection = ReconnectProjection {
         tx: stream_events.as_ref(),
+        accum: ChatTurnSseAccum {
+            projected_compactions: std::mem::take(&mut failure.partial.projected_compactions),
+            ..Default::default()
+        },
         observer: dispatch.ctx.run_observer.map(|(observer, _)| observer),
         explain_requested: state.explain != crate::ExplainMode::Off,
         stop_hint: stop_interaction_hint(api, dispatch.ctx.profile, dispatch.session_id),

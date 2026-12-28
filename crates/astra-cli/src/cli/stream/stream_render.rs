@@ -5729,13 +5729,9 @@ impl SseStreamObserver for CliSseObserver<'_> {
                 }
             }
         }
-        if !policy.suppress_headless() {
-            for effect in &effects {
-                if let SseRenderEffect::Compaction(event) = effect
-                    && let Some(notice) = event.user_notice()
-                {
-                    eprintln!("{}", notice.dim());
-                }
+        for effect in &effects {
+            if let SseRenderEffect::Compaction(event) = effect {
+                render_compaction_notice(policy, event);
             }
         }
         match policy {
@@ -9461,6 +9457,17 @@ fn render_runtime_wait_observation(waiting: bool) {
     let _ = crate::cli::stream::output_sink::try_write_stderr_line(message);
 }
 
+fn render_compaction_notice(
+    policy: RenderPolicy,
+    event: &astra_turn_core::compaction_types::CompactionEvent,
+) {
+    if !policy.suppress_headless()
+        && let Some(notice) = event.user_notice()
+    {
+        crate::cli::stream::output_sink::queue_stderr_diagnostic(format!("{}", notice.dim()));
+    }
+}
+
 fn apply_sse_render_effects(
     effects: Vec<SseRenderEffect>,
     render: &mut StreamRenderState,
@@ -9488,13 +9495,7 @@ fn apply_sse_render_effects(
             SseRenderEffect::ThinkingPreviewChunk { text: s, .. } => {
                 render.push_thinking_preview_chunk(&s)
             }
-            SseRenderEffect::Compaction(event) => {
-                if !policy.suppress_headless()
-                    && let Some(notice) = event.user_notice()
-                {
-                    eprintln!("{}", notice.dim());
-                }
-            }
+            SseRenderEffect::Compaction(event) => render_compaction_notice(policy, &event),
         }
     }
 }

@@ -1160,7 +1160,18 @@ async fn handle_chat_turn(
         let run = "mock-run-1";
         let body = interrupted_action
             .map_or_else(|| text_delta("partial"), |end| completed_action(run, end));
-        let prefix = session_info(run) + &body;
+        let mut prefix = session_info(run);
+        if state.scenario == MockScenario::InterruptedStream
+            && request_body["message"] == "recover this same run"
+        {
+            prefix += &sse_line(&serde_json::json!({
+                "type":"compaction", "index":0, "run_id":run, "data":{
+                    "kind":"pre_turn_summary", "tokens_before":8000, "tokens_freed":5000,
+                    "max_tokens":10000, "pressure":0.8, "messages_removed":6, "messages_after":4
+                }
+            }));
+        }
+        prefix += &body;
         let stream = futures_util::stream::once(async move { Ok::<_, std::io::Error>(prefix) })
             .chain(futures_util::stream::once(async {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;

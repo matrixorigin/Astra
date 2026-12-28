@@ -272,6 +272,9 @@ pub struct ChatTurnSseAccum {
     pub transcript_evidence: Vec<astra_turn_types::AgentTranscriptEvidence>,
     #[doc(hidden)]
     pub root_identity: StreamRootIdentity,
+    /// Notices already projected on this stream. Carry only their durable identities
+    /// across reattachment so replay can still deliver unrelated earlier events.
+    pub projected_compactions: std::collections::BTreeSet<(String, u32)>,
     /// Terminal lifecycle fact for the durable run that owns this physical
     /// stream.  `run_finished` is independent of the provider `[DONE]`
     /// marker: cancellation can arrive while an Edge tool is still running,
@@ -2246,6 +2249,15 @@ fn apply_one_event(
                 return;
             }
             if let Some(compaction) = server_compaction_notice(event) {
+                // Unindexed notices have no stable identity. Equal counters alone
+                // do not mean that two compactions are the same event.
+                if let Some(root) = accum.root_identity.run_id()
+                    && let Some(index) = event.get("index").and_then(Value::as_u64)
+                    && let Ok(index) = u32::try_from(index)
+                    && !accum.projected_compactions.insert((root.to_owned(), index))
+                {
+                    return;
+                }
                 effects.push(SseRenderEffect::Compaction(compaction));
             }
         }
