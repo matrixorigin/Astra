@@ -12162,62 +12162,143 @@ mod tests {
         );
     }
 
-    #[test]
-    fn token_rail_wrapup_participates_in_terminal_disposition_and_enforces_token_budget_interruption()
+    #[tokio::test]
+    async fn token_rail_wrapup_participates_in_terminal_disposition_and_enforces_token_budget_interruption()
      {
+        // 1. Clean TokenRail wrap-up without unsettled obligations completes normally.
         let mut clean = make_state();
         clean.budget_wrapup_injected = true;
         clean.hooks.completion_settlement.text_only = true;
         clean.hooks.completion_settlement.wrapup_origin =
             Some(super::super::host::BudgetWrapupOrigin::TokenRail);
-        assert_eq!(
-            terminal_completion_disposition(&clean, false),
-            TerminalCompletionDisposition::RoundSliceTextDelivery,
-            "clean TokenRail wrap-up without unsettled obligations preserves Completed delivery"
-        );
-        assert!(
-            !enforce_terminal_completion_disposition_before_success(
-                &mut clean,
-                TerminalCompletionDisposition::RoundSliceTextDelivery,
-            ),
-            "clean TokenRail wrap-up must not be converted into an interruption"
-        );
+        let mut clean_host = MockHost::new(vec![text_result(
+            "Clean summary after hitting token budget.",
+            10,
+            5,
+            Some(1),
+        )]);
+        let clean_control = execute_turn_and_ingest_phase(
+            &mut clean_host,
+            &mut clean,
+            1,
+            TurnIterationPrep {
+                quiet: true,
+                turn_start_time: std::time::Instant::now(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            clean_control,
+            TurnExecutionControl::Return(AgenticLoopOutcome::Completed)
+        ));
         assert!(clean.interruption.is_none());
 
+        // 2. Reachable unsettled TokenRail state (an unfinished spawned child agent)
+        //    running through the real text-completion path must record
+        //    InterruptionKind::TokenBudgetExceeded rather than ordinary completion.
         let mut unsettled = make_state();
         unsettled.budget_wrapup_injected = true;
         unsettled.hooks.completion_settlement.text_only = true;
         unsettled.hooks.completion_settlement.wrapup_origin =
             Some(super::super::host::BudgetWrapupOrigin::TokenRail);
-        unsettled
-            .stall
-            .tool_call_records
-            .push(executed_record("write_file", true, None));
-        unsettled
-            .hooks
-            .completion_settlement
-            .completion_action_window = Some(super::super::host::CompletionActionWindow {
-            action: explicit_verification_action(&mut unsettled),
-            attempts_remaining: 1,
-            mismatch_corrections_remaining: 0,
-            consumed: false,
-            matched: false,
+        unsettled.stall.tool_call_records.push(ToolCallRecord {
+            name: "agent".into(),
+            ok: true,
+            disposition: Some(ToolCallDisposition::Executed),
+            args_full: Some(
+                serde_json::json!({
+                    "action": "spawn",
+                    "description": "Background check",
+                    "prompt": "Background check"
+                })
+                .to_string(),
+            ),
+            result_full: Some(
+                serde_json::json!({
+                    "status": "launched",
+                    "result_family": "control_receipt",
+                    "action": "spawn",
+                    "success": true,
+                    "parent_run_id": "parent",
+                    "run_id": "child-run",
+                    "agent_id": "worker-live"
+                })
+                .to_string(),
+            ),
+            ..Default::default()
         });
-        let disposition = terminal_completion_disposition(&unsettled, false);
-        assert_eq!(
-            disposition,
-            TerminalCompletionDisposition::RoundSliceIncomplete,
-            "TokenRail wrap-up with an unsettled completion obligation must not be treated as ordinary completion"
-        );
-        assert!(enforce_terminal_completion_disposition_before_success(
+        let mut unsettled_host = MockHost::new(vec![text_result(
+            "Partial summary while child worker is still running.",
+            10,
+            5,
+            Some(1),
+        )]);
+        let unsettled_control = execute_turn_and_ingest_phase(
+            &mut unsettled_host,
             &mut unsettled,
-            disposition,
+            1,
+            TurnIterationPrep {
+                quiet: true,
+                turn_start_time: std::time::Instant::now(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            unsettled_control,
+            TurnExecutionControl::Return(AgenticLoopOutcome::Completed)
         ));
         let interruption = unsettled
             .interruption
             .as_ref()
-            .expect("unsettled TokenRail wrap-up must record an interruption");
+            .expect("unsettled TokenRail wrap-up must record a typed interruption");
         assert_eq!(interruption.kind, InterruptionKind::TokenBudgetExceeded);
+
+        // 3. Explicit priority check: an unconsumed typed completion_action_window
+        //    keeps its higher-priority TerminalIncomplete (ExecutionIncomplete)
+        //    boundary before terminal_completion_disposition runs.
+        let mut typed_window = make_state();
+        typed_window.budget_wrapup_injected = true;
+        typed_window.hooks.completion_settlement.text_only = true;
+        typed_window.hooks.completion_settlement.wrapup_origin =
+            Some(super::super::host::BudgetWrapupOrigin::TokenRail);
+        typed_window
+            .stall
+            .tool_call_records
+            .push(executed_record("write_file", true, None));
+        typed_window
+            .hooks
+            .completion_settlement
+            .completion_action_window = Some(super::super::host::CompletionActionWindow {
+            action: explicit_verification_action(&mut typed_window),
+            attempts_remaining: 0,
+            mismatch_corrections_remaining: 0,
+            consumed: true,
+            matched: false,
+        });
+        let mut typed_host = MockHost::new(vec![text_result(
+            "Finished without matching verification.",
+            10,
+            5,
+            Some(1),
+        )]);
+        let _ = execute_turn_and_ingest_phase(
+            &mut typed_host,
+            &mut typed_window,
+            1,
+            TurnIterationPrep {
+                quiet: true,
+                turn_start_time: std::time::Instant::now(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            typed_window.interruption.as_ref().map(|r| r.kind),
+            Some(InterruptionKind::ExecutionIncomplete),
+            "typed completion_action_window retains precedence over TokenRail disposition"
+        );
     }
 
     #[tokio::test]

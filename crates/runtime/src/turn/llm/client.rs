@@ -6082,6 +6082,15 @@ fn record_cache_ttl_downgraded_route(provider: &str, base_url: &str, upstream_na
 
 fn http_400_indicates_cache_ttl_rejection(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
+    if lower.contains("tool_use.input")
+        || lower.contains("tooluse.input")
+        || lower.contains("input_schema")
+        || lower.contains("inputschema")
+        || lower.contains(".input.cache_control")
+        || lower.contains(".input.cachepoint")
+    {
+        return false;
+    }
     let mentions_cache = lower.contains("cache_control")
         || lower.contains("cachepoint")
         || lower.contains("cache_point")
@@ -6177,7 +6186,6 @@ fn try_downgrade_rejected_cache_ttl(
     status: u16,
     response_body: &str,
     provider: &str,
-    base_url: &str,
     upstream_name: &str,
     cache_capability: Option<CacheCapability>,
     ttl_downgrade_retried: &mut bool,
@@ -6206,14 +6214,13 @@ fn try_downgrade_rejected_cache_ttl(
     };
     *prepared_request = rebuilt;
     *ttl_downgrade_retried = true;
-    record_cache_ttl_downgraded_route(provider, base_url, upstream_name);
     tracing::warn!(
         target: "astra::cache",
         component = "llm",
         provider = provider,
         model = upstream_name,
         stripped_ttl_fields = stripped,
-        "provider rejected extended cache ttl with HTTP 400; downgraded route to default 5m TTL and retrying once"
+        "provider rejected extended cache ttl with HTTP 400; stripping ttl and retrying once before remembering route downgrade"
     );
     true
 }
@@ -7096,6 +7103,13 @@ async fn call_prepared_llm_attempts(
         let with_response_evidence =
             |error| attach_provider_response_details(error, status, request_id);
         if response.status().is_success() {
+            if ttl_downgrade_retried {
+                record_cache_ttl_downgraded_route(
+                    provider,
+                    base_url,
+                    route.wire_model_name.unwrap_or(model_name),
+                );
+            }
             if subscription.is_none() && !is_responses {
                 cooldown.with(model_key, |c| c.record_success());
             }
@@ -7693,7 +7707,6 @@ async fn call_prepared_llm_attempts(
                     status,
                     &text,
                     provider,
-                    base_url,
                     route.wire_model_name.unwrap_or(model_name),
                     cache_capability,
                     &mut ttl_downgrade_retried,
@@ -7802,7 +7815,6 @@ async fn call_prepared_llm_attempts(
                     status,
                     &text,
                     provider,
-                    base_url,
                     route.wire_model_name.unwrap_or(model_name),
                     cache_capability,
                     &mut ttl_downgrade_retried,
@@ -10125,7 +10137,6 @@ async fn call_llm_nonstream_attempts(
                 status,
                 &text,
                 provider,
-                base_url,
                 upstream_name,
                 cache_capability,
                 &mut ttl_downgrade_retried,
@@ -10135,6 +10146,9 @@ async fn call_llm_nonstream_attempts(
                 continue;
             }
             return Err(error);
+        }
+        if ttl_downgrade_retried {
+            record_cache_ttl_downgraded_route(provider, base_url, upstream_name);
         }
         break (
             resp,
@@ -10241,6 +10255,34 @@ async fn call_llm_nonstream_attempts(
                 .and_then(canonical_valid_tool_name)
                 .is_some_and(|name| authorized_tool_names.contains(name))
         });
+        if !authorized_tool_names.is_empty()
+            && matches!(
+                llm_provider_protocol(provider),
+                LlmProviderProtocol::OpenAiCompatible | LlmProviderProtocol::TypeSafeSystemOne
+            )
+            && result.tool_calls.is_empty()
+            && result.full_text.trim().is_empty()
+        {
+            let raw_content = value
+                .as_ref()
+                .and_then(|v| v.get("choices"))
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("message"))
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if astra_turn_core::xml_tool_call_fallback::has_kimi_degraded_tool_markup(raw_content) {
+                let error = astra_core::ClassifiedError::new(
+                    astra_core::ErrorKind::ProviderFailure,
+                    "Provider emitted native tool-call markup without usable text or admitted tool calls",
+                );
+                finish_observed_provider_error(attempt_observer, observed_attempt, &error)
+                    .await
+                    .map_err(with_response_evidence)?;
+                return Err(with_response_evidence(error));
+            }
+        }
     }
     reconcile_missing_output_cap_finish_reason(&mut result, wire_output_limit);
     if result.response_id.is_none() {
@@ -31198,5 +31240,272 @@ mod tests {
             bodies[2]["system"][0]["cache_control"],
             json!({"type": "ephemeral"})
         );
+    }
+
+    #[tokio::test]
+    async fn failed_400_retry_does_not_permanently_downgrade_route_for_subsequent_valid_requests() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use std::sync::{Arc, Mutex};
+
+        let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_handler = Arc::clone(&seen_bodies);
+        let app = axum::Router::new().route(
+            "/v1/messages",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let seen = Arc::clone(&seen_for_handler);
+                async move {
+                    let is_bad_request = body
+                        .pointer("/messages/0/content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.contains("trigger-400"));
+                    let is_tool_input_400 = body
+                        .pointer("/messages/0/content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.contains("tool-input-400"));
+                    seen.lock().unwrap().push(body);
+                    if is_tool_input_400 {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(json!({
+                                "type": "error",
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "message": "messages.1.content.0.tool_use.input.cache_control.ttl: expected an integer"
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    if is_bad_request {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(json!({
+                                "type": "error",
+                                "error": {
+                                    "type": "invalid_request_error",
+                                    "message": "cache_control.ttl: temporary rejection on both attempts"
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "id": "msg_valid_1",
+                            "type": "message",
+                            "role": "assistant",
+                            "model": "claude-sonnet-4-5",
+                            "content": [{"type": "text", "text": "valid ok"}],
+                            "stop_reason": "end_turn",
+                            "usage": {"input_tokens": 10, "output_tokens": 2}
+                        })),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let route = OwnedLlmExecutionRoute {
+            usage_attestation: None,
+            device_binding: None,
+            inference_protocol: None,
+            response_scope: None,
+            subscription: None,
+            model_name: "claude-sonnet-4-5".into(),
+            wire_model_name: Some("claude-sonnet-4-5".into()),
+            api_key: "sk-ant-fixture".into(),
+            base_url: base.clone(),
+            provider: "anthropic".into(),
+            thinking_capability: None,
+            fixed_temperature: None,
+            supported_reasoning_efforts: None,
+            thinking_protocol: None,
+            header_overrides: HashMap::new(),
+            request_body_overrides: None,
+            completions_url_override: None,
+            request_timeout: None,
+        };
+
+        let make_messages = |prompt: &str| {
+            vec![
+                json!({
+                    "role": "system",
+                    "content": [{
+                        "type": "text",
+                        "text": "system prompt",
+                        "cache_control": {"type": "ephemeral", "ttl": "1h"}
+                    }]
+                }),
+                json!({"role": "user", "content": prompt}),
+            ]
+        };
+
+        // 1. Rejection referencing tool_use.input.cache_control.ttl must not even retry or downgrade.
+        let tool_input_msgs = make_messages("tool-input-400");
+        let _ = call_llm_nonstream(
+            global_llm_client(),
+            LlmCall {
+                purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
+                messages: &tool_input_msgs,
+                tools: &[],
+                route: route.borrowed(),
+                max_output_tokens: Some(128),
+                temperature: None,
+                thinking: &ThinkingConfig::Off,
+                cache_capability: None,
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect_err("tool_use.input 400 should fail without downgrading route");
+        assert!(!is_cache_ttl_downgraded_route(
+            "anthropic",
+            &base,
+            "claude-sonnet-4-5"
+        ));
+
+        // 2. Both initial request and stripped retry fail with 400 -> route must NOT be downgraded.
+        let double_400_msgs = make_messages("trigger-400");
+        let _ = call_llm_nonstream(
+            global_llm_client(),
+            LlmCall {
+                purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
+                messages: &double_400_msgs,
+                tools: &[],
+                route: route.borrowed(),
+                max_output_tokens: Some(128),
+                temperature: None,
+                thinking: &ThinkingConfig::Off,
+                cache_capability: None,
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect_err("double 400 must fail");
+        assert!(
+            !is_cache_ttl_downgraded_route("anthropic", &base, "claude-sonnet-4-5"),
+            "failed retry must not permanently downgrade the route"
+        );
+
+        // 3. Subsequent valid request on the same route must still preserve ttl="1h".
+        let valid_msgs = make_messages("valid request");
+        let ok = call_llm_nonstream(
+            global_llm_client(),
+            LlmCall {
+                purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
+                messages: &valid_msgs,
+                tools: &[],
+                route: route.borrowed(),
+                max_output_tokens: Some(128),
+                temperature: None,
+                thinking: &ThinkingConfig::Off,
+                cache_capability: None,
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect("subsequent valid request should succeed");
+        assert_eq!(ok.full_text, "valid ok");
+
+        server.abort();
+
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 4);
+        assert_eq!(
+            bodies[3]["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"}),
+            "subsequent valid request must retain 1h ttl when prior retries failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn call_llm_nonstream_rejects_unadmitted_only_kimi_call_after_allowlist_filter() {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+
+        let unadmitted = concat!(
+            "<|tool_calls_section_begin|>",
+            "<|tool_call_begin|>functions.missing:0<|tool_call_argument_begin|>",
+            r#"{"path":"demo"}"#,
+            "<|tool_call_end|><|tool_calls_section_end|>"
+        );
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || async move {
+                (
+                    StatusCode::OK,
+                    axum::Json(json!({
+                        "id": "chatcmpl-kimi-1",
+                        "choices": [{
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": unadmitted
+                            },
+                            "finish_reason": "stop"
+                        }]
+                    })),
+                )
+                    .into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let route = OwnedLlmExecutionRoute {
+            usage_attestation: None,
+            device_binding: None,
+            inference_protocol: None,
+            response_scope: None,
+            subscription: None,
+            model_name: "kimi-k2.5".into(),
+            wire_model_name: Some("kimi-k2.5".into()),
+            api_key: "fixture".into(),
+            base_url: base,
+            provider: "openai".into(),
+            thinking_capability: None,
+            fixed_temperature: None,
+            supported_reasoning_efforts: None,
+            thinking_protocol: None,
+            header_overrides: HashMap::new(),
+            request_body_overrides: None,
+            completions_url_override: None,
+            request_timeout: None,
+        };
+        let messages = vec![json!({"role": "user", "content": "read demo"})];
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }
+        })];
+
+        let err = call_llm_nonstream(
+            global_llm_client(),
+            LlmCall {
+                purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
+                messages: &messages,
+                tools: &tools,
+                route: route.borrowed(),
+                max_output_tokens: Some(128),
+                temperature: None,
+                thinking: &ThinkingConfig::Off,
+                cache_capability: None,
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+        .expect_err("non-stream unadmitted-only Kimi call must fail closed as ProviderFailure");
+        assert_eq!(err.kind, astra_core::ErrorKind::ProviderFailure);
+
+        server.abort();
     }
 }

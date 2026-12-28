@@ -984,8 +984,37 @@ impl DsmlToolCallStreamFilter {
     }
 
     fn project(&mut self, chunk: &str, finish: bool) -> String {
-        let fragments = self.lexer.push(chunk, finish);
         let mut out = String::new();
+        let mut remaining = chunk;
+        loop {
+            if self.kimi.is_hidden() {
+                if let Some(after_kimi) = self.kimi.consume_hidden(remaining, finish) {
+                    if after_kimi.is_empty() && !finish {
+                        return out;
+                    }
+                    let tail_out = self.project(&after_kimi, finish);
+                    out.push_str(&tail_out);
+                    return out;
+                }
+                return out;
+            }
+
+            if !remaining.is_empty()
+                && let Some(split) = self.kimi.earliest_opener_split_in(remaining)
+            {
+                let (head, tail) = remaining.split_at(split);
+                self.push_to_lexer_and_kimi(head, false, &mut out);
+                remaining = tail;
+                continue;
+            }
+
+            self.push_to_lexer_and_kimi(remaining, finish, &mut out);
+            return out;
+        }
+    }
+
+    fn push_to_lexer_and_kimi(&mut self, chunk: &str, finish: bool, out: &mut String) {
+        let fragments = self.lexer.push(chunk, finish);
         for fragment in fragments {
             let (text, literal) = match fragment {
                 Fragment::Text {
@@ -1006,7 +1035,6 @@ impl DsmlToolCallStreamFilter {
         if finish {
             out.push_str(&self.kimi.push("", true));
         }
-        out
     }
 }
 
