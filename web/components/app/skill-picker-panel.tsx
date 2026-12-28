@@ -120,6 +120,7 @@ export function SkillPickerPanel({ selected, onChange, onBack }: SkillPickerPane
             <button
               key={skill.name}
               type="button"
+              aria-pressed={checked}
               onClick={() => toggle(skill.name)}
               className={cn(
                 'flex w-full items-start gap-3 rounded-control px-3 py-2 text-left hover:bg-surface-muted',
