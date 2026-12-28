@@ -400,6 +400,11 @@ HTTP 202) or an invalid success receipt raises `AstraApiError` with code
 `memory_store_unconfirmed` and `retryable: false`. Check the stored state
 before retrying, since the write may already have taken effect.
 
+If a hosted memory request raises `AstraApiError` with `status === 403` and
+`code === 'memory_access_disabled'`, confirm you're signed in to the intended account.
+Ask the server operator to check the account connection and the deployment's
+built-in memory configuration. See [memory access troubleshooting](https://github.com/matrixorigin/Astra/blob/main/docs/reference/cli-commands.md#memory-commands).
+
 ### `AstraWebSocket`
 
 | Method | Description |
