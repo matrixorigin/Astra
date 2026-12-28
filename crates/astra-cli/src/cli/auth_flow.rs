@@ -1613,10 +1613,8 @@ mod tests {
     async fn uc_browser_login_rejects_environment_bearer_before_publication_and_restart() {
         let _home = crate::test_utils::HomeGuard::temp();
         let _creds = crate::tests::isolate_credentials();
-        let _directory = crate::test_utils::ProcessEnvGuard::set(
-            "MOI_AUTH_DIR",
-            _home.path().join(".moi"),
-        );
+        let _directory =
+            crate::test_utils::ProcessEnvGuard::set("MOI_AUTH_DIR", _home.path().join(".moi"));
         let _env = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
         unsafe { crate::test_utils::set_var_serial("ASTRA_ACCESS_TOKEN", "synthetic-owner-a") };
         let _identity = crate::cli::cli_config::cli_utils::install_cli_profile_identity_for_test(
@@ -2347,10 +2345,8 @@ mod tests {
     #[serial_test::serial]
     async fn login_discovery_preserves_local_servers_and_rejects_bad_cloud_urls() {
         let _home = crate::test_utils::HomeGuard::temp();
-        let _native_directory = crate::test_utils::ProcessEnvGuard::set(
-            "MOI_AUTH_DIR",
-            _home.path().join(".moi"),
-        );
+        let _native_directory =
+            crate::test_utils::ProcessEnvGuard::set("MOI_AUTH_DIR", _home.path().join(".moi"));
         use wiremock::{
             Mock, MockServer, ResponseTemplate,
             matchers::{method, path},
