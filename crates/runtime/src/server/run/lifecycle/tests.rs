@@ -16739,7 +16739,13 @@ async fn server_subrun_initializes_descendant_admission_identity_from_owned_run(
     admitted.base_url = format!("{}/v1", gateway.base_url);
     let owner = crate::server::model_execution_admission::inheritance_test_support::USER_ID;
     let pool = setup_lifecycle_run_db_it().await;
+    let (sender, shutdown, _, worker) =
+        astra_services::event_ingestion::EventIngestionWorker::spawn(
+            pool.get().clone(),
+            Default::default(),
+        );
     let svc = db_backed_test_service(&pool, "nested-admission-owner")
+        .with_trace_ingestion(Some(sender.clone()))
         .with_fixture_workspace_provider(
             Arc::new(tempfile::tempdir().unwrap()),
             "nested-admission-executor",
@@ -16864,6 +16870,26 @@ async fn server_subrun_initializes_descendant_admission_identity_from_owned_run(
         admission["child_requirements"][0]["source"]["user_id"],
         owner
     );
+    shutdown.signal();
+    sender.shutdown();
+    worker.await.unwrap();
+    let trace: Option<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT c.delivery_status,c.expected_models,c.expected_tools,COUNT(e.event_id)
+         FROM agent_run_trace_coverage c JOIN agent_events e
+         ON e.user_id=c.user_id AND e.session_id=c.session_id AND e.run_id=c.run_id
+         WHERE c.user_id=? AND c.session_id=? AND c.run_id=? AND e.event_type='model_invocation'
+         GROUP BY c.delivery_status,c.expected_models,c.expected_tools",
+    )
+    .bind(owner)
+    .bind(&session)
+    .bind(&run)
+    .fetch_optional(pool.get())
+    .await
+    .unwrap();
+    let (status, models, tools, observed) = trace.expect("durable child delivery receipt");
+    assert_eq!(status, "complete");
+    assert_eq!(models, observed);
+    assert_eq!(tools, 1, "child issued one nested call");
     cleanup_lifecycle_run_fixture(&pool, owner, descendant).await;
     cleanup_lifecycle_run_fixture(&pool, owner, &run).await;
     cleanup_lifecycle_run_fixture(&pool, owner, &parent).await;

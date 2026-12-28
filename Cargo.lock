@@ -652,6 +652,7 @@ dependencies = [
  "astra-logging",
  "astra-runtime-env",
  "astra-sync-protocol",
+ "astra-text-utils",
  "astra-turn-types",
  "async-trait",
  "axum",

@@ -307,6 +307,11 @@ pub(crate) fn spawn_runtime_sweepers(
             std::sync::Arc::clone(&lease),
             cancel.clone(),
         ),
+        crate::server::tool_call_detail_retention_sweeper::spawn_tool_call_detail_retention_sweeper(
+            shared_pool.clone(),
+            std::sync::Arc::clone(&lease),
+            cancel.clone(),
+        ),
         crate::server::run::engine::spawn_active_run_recovery_sweeper(
             shared_pool.clone(),
             std::sync::Arc::clone(&lease),

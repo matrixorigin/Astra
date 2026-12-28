@@ -68,12 +68,16 @@ pub(crate) fn record_pre_execution_rejections(
             astra_turn_core::tool_result_semantics::ToolResultStatus::Failed,
         ));
         let structured_result = serde_json::from_str::<Value>(&rejected.result).ok();
-        let error_kind = structured_result
+        let error_tag = structured_result
             .as_ref()
             .and_then(|value| value.get("error_kind"))
-            .and_then(Value::as_str)
-            .and_then(astra_core::ErrorKind::parse_tag)
-            .unwrap_or(astra_core::ErrorKind::ContractViolation);
+            .and_then(Value::as_str);
+        let error_kind = match error_tag {
+            Some("tool_call_arguments_invalid") => astra_core::ErrorKind::ToolInvalidArgs,
+            _ => error_tag
+                .and_then(astra_core::ErrorKind::parse_tag)
+                .unwrap_or(astra_core::ErrorKind::ContractViolation),
+        };
         let rejection_detail = structured_result
             .as_ref()
             .and_then(|value| value.get("error"))
@@ -112,6 +116,18 @@ pub(crate) fn record_pre_execution_rejections(
             None => (None, None),
         };
         state.stall.tool_call_records.push(ToolCallRecord {
+            provider_tool_call_id: astra_turn_core::tool::args::shape::provider_tool_call_id(
+                rejected.invocation.physical_provider_call(),
+            )
+            .map(str::to_owned),
+            pre_dispatch_rejection: (error_kind == astra_core::ErrorKind::ToolInvalidArgs
+                && (error_tag == Some("tool_call_arguments_invalid")
+                    || structured_result
+                        .as_ref()
+                        .is_some_and(|value| value.get("validation").is_some())))
+            .then_some(
+                astra_services::session_journal::ToolPreDispatchRejection::ProviderSchemaValidation,
+            ),
             tool_call_id: Some(call_id),
             name: logical_name,
             ok: false,

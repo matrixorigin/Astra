@@ -2561,7 +2561,13 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
         state.current_session_id.as_deref(),
         state.current_run_owner_generation,
     ) {
-        if let Err(error) = buffer.bind_trace_ingestion(owner, session, generation, sender) {
+        if let Err(error) = buffer.bind_trace_ingestion(
+            owner,
+            session,
+            generation,
+            sender,
+            state.telemetry.trace_span_ingestion,
+        ) {
             tracing::warn!(error, "turn trace sink binding rejected");
         }
     }

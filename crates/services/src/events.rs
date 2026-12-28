@@ -1685,6 +1685,18 @@ impl EventService for DatabaseEventService {
         .execute(&mut *tx)
         .await
         .map_err(internal_error)?;
+        for statement in [
+            "DELETE FROM agent_tool_call_details WHERE user_id = ? AND event_id = ?",
+            "DELETE FROM agent_model_call_details WHERE user_id = ? AND event_id = ?",
+            "DELETE FROM agent_model_attempts WHERE user_id = ? AND invocation_event_id = ?",
+        ] {
+            query(statement)
+                .bind(&user_id)
+                .bind(&event_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal_error)?;
+        }
         let delete_result = query(
             "DELETE FROM agent_events
              WHERE event_id = ? AND user_id = ? AND session_id = ? AND ingestion_write_id = ?",

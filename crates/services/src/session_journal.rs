@@ -13,6 +13,9 @@
 //! background tasks running on different Tokio worker threads.
 
 pub mod append;
+mod trace_coverage;
+mod trace_input;
+pub use trace_input::{ModelInputError, reconstruct_model_input};
 pub mod projection;
 
 use serde::{Deserialize, Serialize};
@@ -1025,10 +1028,19 @@ pub struct ToolCallRecord {
     /// Full guidance authority when runtime_advisories carries its bounded preview.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_advisory_artifact: Option<ToolResultArtifactDescriptor>,
-    /// Provider/model tool call id. Stable linkage between assistant tool call,
-    /// tool result, DB trace row, and any child-agent lifecycle event.
+    /// Runtime-canonical tool call id. Stable linkage between assistant tool
+    /// call, tool result, DB trace row, and any child-agent lifecycle event.
+    /// Server admission replaces the provider id with a scoped digest; see
+    /// [`Self::provider_tool_call_id`] for the model's original id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// The id the model assigned to this call, when it differs from the
+    /// canonical id. Observation linkage only, never execution identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_tool_call_id: Option<String>,
+    /// Matched against the requesting provider batch before journal admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_invocation_event_id: Option<String>,
     /// Tool name.
     pub name: String,
     /// Whether the observed result was successfully delivered and accepted.
@@ -1099,8 +1111,8 @@ pub struct ToolCallRecord {
     /// boundary. This is separate from `result_full`: the durable field may
     /// be an owner-scoped artifact replacement, which is a storage pointer
     /// rather than observation evidence. The live lane is skipped on
-    /// serialization and is only used while the current runtime evaluates
-    /// feedback.
+    /// serialization. The journal copy can carry the final model-facing text
+    /// for consented tracing without changing runtime feedback.
     #[serde(skip)]
     pub runtime_model_result_full: Option<String>,
     /// Producer-verified content for compaction only. Indexes the live result
@@ -1254,6 +1266,18 @@ pub enum ToolPreDispatchRejection {
 }
 
 impl ToolCallDisposition {
+    /// The snake_case wire spelling shared with serde.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Executed => "executed",
+            Self::Unknown => "unknown",
+            Self::Rejected => "rejected",
+            Self::Reused => "reused",
+            Self::Suppressed => "suppressed",
+            Self::Deferred => "deferred",
+        }
+    }
+
     pub fn terminal_event_type(self, ok: bool) -> &'static str {
         match self {
             Self::Executed if ok => "tool_call_completed",
@@ -3105,8 +3129,22 @@ const TURN_EVENT_EARLY_CAP: usize = TURN_EVENT_BUFFER_CAP / 2;
 const TURN_EVENT_DROPPED_META_KEY: &str = "dropped_events_before";
 const TURN_EVENTS_OMITTED_META_KEY: &str = "turn_events_omitted";
 
+struct RequestedTools {
+    run_id: String,
+    invocation: String,
+    provider_ids: std::collections::HashSet<String>,
+}
+
 pub struct TurnEventBuffer {
+    trace_coverage: std::sync::Mutex<trace_coverage::Coverage>,
+    input_prefix: trace_input::Prefix,
     trace_ingestion: Option<(String, String, u64, crate::event_ingestion::IngestionSender)>,
+    /// Trace spans are uploaded only for explain runs; tool terminals always.
+    trace_span_ingestion: bool,
+    /// Model invocations recorded before the sink was bound.
+    pending_model_invocations: Vec<crate::event_ingestion::ModelInvocationRecord>,
+    /// Only provider-requested calls in the next matching batch have a model parent.
+    requested_tools: Option<RequestedTools>,
     early_events: Vec<JournalEvent>,
     events: std::collections::VecDeque<JournalEvent>,
     journal_owner: Option<OwnerScope>,
@@ -3161,6 +3199,11 @@ impl TurnEventBuffer {
     pub fn begin_turn_with_round(session_id: Option<&str>, turn: u32, round: u32) -> Self {
         Self {
             trace_ingestion: None,
+            trace_coverage: Default::default(),
+            input_prefix: Default::default(),
+            trace_span_ingestion: false,
+            pending_model_invocations: Vec::new(),
+            requested_tools: None,
             early_events: Vec::new(),
             events: std::collections::VecDeque::new(),
             journal_owner: None,
@@ -3185,6 +3228,11 @@ impl TurnEventBuffer {
     pub fn begin_producer_turn(session_id: Option<&str>, producer_turn: u32) -> Self {
         Self {
             trace_ingestion: None,
+            trace_coverage: Default::default(),
+            input_prefix: Default::default(),
+            trace_span_ingestion: false,
+            pending_model_invocations: Vec::new(),
+            requested_tools: None,
             early_events: Vec::new(),
             events: std::collections::VecDeque::new(),
             journal_owner: None,
@@ -3359,7 +3407,20 @@ impl TurnEventBuffer {
         evt.ttft_ms = r.ttft_ms;
         evt.duration_ms = r.duration_ms;
         evt.tool_calls_returned = Some(r.tool_calls_returned);
-        if let Some(tool_calls) = r.tool_calls {
+        let mut requested = self
+            .requested_tools
+            .take()
+            .filter(|batch| r.run_id.as_ref() == Some(&batch.run_id));
+        if let Some(mut tool_calls) = r.tool_calls {
+            for tool in &mut tool_calls {
+                tool.model_invocation_event_id = requested.as_mut().and_then(|batch| {
+                    let id = tool.provider_tool_call_id.as_ref()?;
+                    batch
+                        .provider_ids
+                        .remove(id)
+                        .then(|| batch.invocation.clone())
+                });
+            }
             evt = evt.with_tool_calls(tool_calls);
         }
         let mut meta = serde_json::Map::new();
@@ -3406,7 +3467,9 @@ impl TurnEventBuffer {
             meta.insert("source".into(), serde_json::json!(source));
         }
         evt.metadata = Some(serde_json::Value::Object(meta));
-        self.push_event(evt.with_qualified_usage(r.usage));
+        let evt = evt.with_qualified_usage(r.usage);
+        self.enqueue_tool_call_terminals(&evt);
+        self.push_event(evt);
         self.round += 1;
     }
 
@@ -3442,6 +3505,11 @@ impl TurnEventBuffer {
         self.early_events.is_empty() && self.events.is_empty()
     }
 
+    /// Model invocations wait here until a trace sink is bound.
+    pub fn has_pending_model_invocations(&self) -> bool {
+        !self.pending_model_invocations.is_empty()
+    }
+
     /// Flush all collected events to the journal (one IO, with fsync).
     pub fn flush(&mut self, writer: &JournalWriter) -> std::io::Result<()> {
         if self.is_empty() {
@@ -3473,6 +3541,7 @@ impl TurnEventBuffer {
         session: &str,
         generation: u64,
         sender: crate::event_ingestion::IngestionSender,
+        trace_spans: bool,
     ) -> Result<(), &'static str> {
         if user.is_empty() || self.session_id.as_deref() != Some(session) {
             return Err("trace ingestion owner/session mismatch");
@@ -3492,10 +3561,112 @@ impl TurnEventBuffer {
             };
         }
         self.trace_ingestion = Some((user.into(), session.into(), generation, sender));
+        self.trace_span_ingestion = trace_spans;
+        // A late binding still owns invocations and rounds recorded before it.
+        for record in std::mem::take(&mut self.pending_model_invocations) {
+            self.enqueue_model_invocation(record);
+        }
+        for event in self.early_events.iter().chain(self.events.iter()) {
+            self.enqueue_tool_call_terminals(event);
+        }
         Ok(())
     }
 
+    /// Only collect ephemeral model-facing text when the bound sink requests it.
+    pub fn captures_trace_bodies(&self) -> bool {
+        !self.scope_rejected
+            && self
+                .trace_ingestion
+                .as_ref()
+                .is_some_and(|(_, _, _, sender)| sender.trace_bodies())
+    }
+
+    /// Record one logical model invocation. The next tool round links its
+    /// terminals to this invocation.
+    pub fn record_model_invocation(
+        &mut self,
+        record: crate::event_ingestion::ModelInvocationRecord,
+    ) {
+        let Some(session) = self.session_id.as_deref() else {
+            return;
+        };
+        self.requested_tools = record
+            .run_id
+            .as_ref()
+            .filter(|_| !record.tool_calls.is_empty())
+            .map(|run| RequestedTools {
+                run_id: run.clone(),
+                invocation: crate::event_ingestion::IngestionEvent::model_invocation_event_id(
+                    &record, session,
+                ),
+                provider_ids: record
+                    .tool_calls
+                    .iter()
+                    .filter_map(|call| call.provider_tool_call_id.clone())
+                    .collect(),
+            });
+        if self.trace_ingestion.is_some() {
+            self.enqueue_model_invocation(record);
+        } else {
+            self.pending_model_invocations.push(record);
+        }
+    }
+
+    fn enqueue_model_invocation(&self, record: crate::event_ingestion::ModelInvocationRecord) {
+        let Some((user, session, _, sender)) = &self.trace_ingestion else {
+            return;
+        };
+        if self.scope_rejected {
+            return;
+        }
+        self.enqueue_call(
+            sender,
+            crate::event_ingestion::IngestionEvent::model_invocation(
+                record,
+                user,
+                session,
+                sender.trace_bodies(),
+            ),
+        );
+    }
+
+    /// Persist the round's tool terminals as soon as the round is recorded,
+    /// so a later eviction from the bounded window or an interrupted turn
+    /// cannot lose a completed call. The local journal keeps the full round.
+    fn enqueue_tool_call_terminals(&self, event: &JournalEvent) {
+        let Some((user, session, _, sender)) = &self.trace_ingestion else {
+            return;
+        };
+        if self.scope_rejected || event.session_id.as_deref() != Some(session.as_str()) {
+            return;
+        }
+        match crate::event_ingestion::IngestionEvent::tool_call_terminals_from_llm_round(
+            event,
+            user,
+            sender.redact_content(),
+            sender.trace_bodies(),
+        ) {
+            Ok(terminals) => {
+                for terminal in terminals {
+                    self.enqueue_call(sender, terminal);
+                }
+            }
+            Err(error) => {
+                astra_core::sync_poison::recover_mutex_lock(&self.trace_coverage).invalid = true;
+                tracing::warn!(
+                    target: "astra_services::session_journal",
+                    session_id = %session,
+                    error = %error,
+                    "tool call terminals rejected before ingestion"
+                )
+            }
+        }
+    }
+
     fn enqueue_traces(&self, batch: &[JournalEvent]) {
+        if !self.trace_span_ingestion {
+            return;
+        }
         if let Some((user, session, _, sender)) = &self.trace_ingestion {
             for event in batch {
                 if event.event_type == JournalEventType::TraceSpan
@@ -12545,7 +12716,8 @@ mod turn_event_buffer_tests {
             crate::event_ingestion::IngestionSender::for_tests(TURN_EVENT_BUFFER_CAP * 2);
         let mut buf = TurnEventBuffer::begin_turn(Some(session), 1);
         buf.bind_journal_owner(Some(owner), session).unwrap();
-        buf.bind_trace_ingestion(owner, session, 1, sender).unwrap();
+        buf.bind_trace_ingestion(owner, session, 1, sender, true)
+            .unwrap();
         let total = TURN_EVENT_BUFFER_CAP + 71;
         for index in 0..total {
             buf.record_trace_span_v2(
@@ -12609,7 +12781,8 @@ mod turn_event_buffer_tests {
         let (sender, mut receiver) = crate::event_ingestion::IngestionSender::for_tests(20);
         let mut buf = TurnEventBuffer::begin_turn(Some(session), 1);
         buf.bind_journal_owner(Some(owner), session).unwrap();
-        buf.bind_trace_ingestion(owner, session, 1, sender).unwrap();
+        buf.bind_trace_ingestion(owner, session, 1, sender, true)
+            .unwrap();
         for index in 0..TURN_EVENT_BUFFER_CAP + 64 {
             buf.record_trace_span_v2(
                 TraceSpanBuilder::default()

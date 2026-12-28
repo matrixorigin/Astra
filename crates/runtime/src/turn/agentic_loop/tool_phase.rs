@@ -1454,6 +1454,20 @@ fn observed_tool_execution_ms(
     )
 }
 
+fn attach_provider_tool_call_id(
+    record: &mut ToolCallRecord,
+    provider_ids_by_call_id: &HashMap<String, String>,
+) {
+    if record.provider_tool_call_id.is_none()
+        && let Some(provider_id) = record
+            .tool_call_id
+            .as_deref()
+            .and_then(|id| provider_ids_by_call_id.get(id))
+    {
+        record.provider_tool_call_id = Some(provider_id.clone());
+    }
+}
+
 pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
     host: &'a mut H,
     state: &'a mut AgenticLoopState,
@@ -1743,6 +1757,18 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             &mut state.turn_guard,
         );
         let attempted_tool_count = attempted_logical_calls.len();
+        // Observation linkage back to the model's own ids; execution keeps
+        // using the canonical id on every record.
+        let provider_ids_by_call_id = admitted_tool_calls
+            .iter()
+            .chain(admission.rejected.iter().map(|call| &call.invocation))
+            .filter_map(|call| {
+                let provider_id = astra_turn_core::tool::args::shape::provider_tool_call_id(
+                    call.physical_provider_call(),
+                )?;
+                Some((call.provider_call_id()?.to_owned(), provider_id.to_owned()))
+            })
+            .collect::<HashMap<_, _>>();
 
         let valid_tool_names = host.valid_tool_names().clone();
         let deferred_tool_names = host.deferred_tool_names();
@@ -1828,6 +1854,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             if record.round.is_none() {
                 record.round = Some(obs_llm_round);
             }
+            attach_provider_tool_call_id(record, &provider_ids_by_call_id);
         }
         let transcript_append_start = state.messages.len();
         let edge_round_superseded = matches!(
@@ -2049,6 +2076,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 if rec.round.is_none() {
                     rec.round = Some(obs_llm_round);
                 }
+                attach_provider_tool_call_id(rec, &provider_ids_by_call_id);
                 if let Some(batch) = rec
                     .tool_call_id
                     .as_ref()
@@ -2178,6 +2206,31 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             == astra_turn_types::InferencePurpose::SubAgent)
             .then(|| state.self_agent_id.clone());
         if let Some(ref mut buf) = state.turn_event_buffer {
+            if buf.captures_trace_bodies() {
+                // Capture the final tool message, including compacted and pre-resolved
+                // responses. The execution ledger keeps its original feedback record.
+                let delivered: HashMap<_, _> = state
+                    .messages
+                    .iter()
+                    .skip(transcript_append_start)
+                    .filter(|message| message["role"] == "tool")
+                    .filter_map(|message| {
+                        Some((
+                            message["tool_call_id"].as_str()?,
+                            message["content"].as_str()?,
+                        ))
+                    })
+                    .collect();
+                for record in &mut journal_tool_calls {
+                    let content = record
+                        .tool_call_id
+                        .as_deref()
+                        .and_then(|id| delivered.get(id).copied());
+                    if record.runtime_model_result_full.as_deref() != content {
+                        record.runtime_model_result_full = content.map(str::to_owned);
+                    }
+                }
+            }
             buf.record_llm_round(astra_services::session_journal::LlmRoundRecord {
                 purpose: state.inference_purpose,
                 ttft_ms: turn_result.ttft_ms,
@@ -4175,6 +4228,24 @@ mod tests {
         calls.clear();
         assert!(calls.is_empty());
         assert_eq!(facts, (1, vec!["web_fetch".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn text_only_rejection_preserves_the_provider_id_alongside_the_runtime_id() {
+        let mut host = MockHost::new(Vec::new());
+        let mut state = make_state();
+        let calls=crate::turn::agentic::tool_interception::accept_provider_tool_calls(
+            vec![json!({"id":"provider-rejected","type":"function","function":{"name":"bash","arguments":"{}"}})],
+            "owner","session",Some("run"),Some("chain"),0).unwrap();
+        settle_text_only_provider_attempts(&mut host, &mut state, &calls, Some("tool_calls"))
+            .await
+            .unwrap();
+        let record = &state.stall.tool_call_records[0];
+        assert_eq!(record.tool_call_id.as_deref(), calls[0]["id"].as_str());
+        assert_eq!(
+            record.provider_tool_call_id.as_deref(),
+            Some("provider-rejected")
+        );
     }
 
     #[tokio::test]

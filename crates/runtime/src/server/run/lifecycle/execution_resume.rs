@@ -777,9 +777,8 @@ impl AgenticRunLifecycleService {
             &mut state,
             &run.user_id,
             &run.session_id,
-            self.trace_ingestion
-                .clone()
-                .filter(|_| astra_services::runs::run_requested_explain_analyze(run)),
+            self.trace_ingestion.clone(),
+            astra_services::runs::run_requested_explain_analyze(run),
         )
         .await;
         let mut executor = self.build_root_runtime_tool_executor(

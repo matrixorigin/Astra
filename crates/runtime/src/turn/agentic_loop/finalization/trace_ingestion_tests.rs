@@ -84,6 +84,8 @@ async fn exercise_exit(cancelled: bool, rejected: bool, writer_unavailable: bool
     state.current_run_id = Some("trace-loop-run".into());
     state.current_run_owner_generation = Some(7);
     state.telemetry.trace_ingestion = Some(sender);
+    // An explain run: trace spans share the tool terminal sink.
+    state.telemetry.trace_span_ingestion = true;
     assert!(state.turn_event_buffer.is_none());
     let mut host = ExitHost {
         inner: MockHost::new(Vec::new()),
@@ -202,4 +204,69 @@ async fn trace_ingestion_loop_error_enqueues_before_writer_initialization() {
 #[serial_test::serial(session_journal_dir)]
 async fn trace_ingestion_loop_pre_admission_rejection_discards_bound_buffer() {
     exercise_exit(false, true, false).await;
+}
+
+#[tokio::test]
+#[serial_test::serial(session_journal_dir)]
+async fn a_tool_round_reaches_ingestion_with_the_model_call_id_outside_explain() {
+    use crate::turn::agentic_loop::host::tests::{
+        edge_tool_result, make_edge_tool_with_args, text_result,
+    };
+    use astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD;
+
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = JournalDirGuard::new(dir.path());
+    let (sender, mut receiver) = IngestionSender::for_tests(64);
+    let mut turn = edge_tool_result(
+        vec![make_edge_tool_with_args(
+            "glob",
+            serde_json::json!({"pattern":"*.rs"}),
+            "[]",
+        )],
+        10,
+        2,
+        None,
+    );
+    turn.response.accum.tool_calls[0][PROVIDER_TOOL_CALL_ID_FIELD] =
+        serde_json::json!("call_model_1");
+    let mut host =
+        MockHost::new(vec![turn, text_result("done", 10, 2, None)]).with_valid_tools(&["glob"]);
+    let mut state = make_state();
+    state.current_session_id = Some(SESSION.into());
+    state.owner_user_id = Some(OWNER.into());
+    state.current_run_id = Some("tool-loop-run".into());
+    state.current_run_owner_generation = Some(7);
+    state.telemetry.trace_ingestion = Some(sender);
+
+    run_agentic_loop_with_host(&mut host, &mut state)
+        .await
+        .unwrap();
+
+    let mut terminals = Vec::new();
+    while let Ok(event) = receiver.try_recv() {
+        assert_ne!(
+            event.event_type, "trace_span",
+            "spans stay local outside explain runs"
+        );
+        if event.tool_call_detail.is_some() {
+            terminals.push(event);
+        }
+    }
+    assert_eq!(terminals.len(), 1);
+    let terminal = &terminals[0];
+    assert_eq!(terminal.event_type, "tool_call_completed");
+    assert_eq!(terminal.run_id.as_deref(), Some("tool-loop-run"));
+    assert_eq!(
+        terminal.metadata.as_ref().unwrap()["tool_call_id"],
+        "req-glob"
+    );
+    assert_eq!(
+        terminal
+            .tool_call_detail
+            .as_ref()
+            .unwrap()
+            .provider_tool_call_id
+            .as_deref(),
+        Some("call_model_1")
+    );
 }

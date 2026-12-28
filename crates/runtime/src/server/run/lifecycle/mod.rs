@@ -4357,17 +4357,18 @@ fn flush_turn_observability(
     }
     let generation_matches = execution_generation.is_some()
         && state.current_run_owner_generation == execution_generation;
+    let trace_spans = state.telemetry.trace_span_ingestion;
     let Some(buf) = state.turn_event_buffer.as_mut() else {
         return;
     };
-    if buf.is_empty() {
+    if buf.is_empty() && !buf.has_pending_model_invocations() {
         return;
     }
     if generation_matches
         && let (Some(sender), Some(generation)) = (ingestion, execution_generation)
     {
         if let Err(error) =
-            buf.bind_trace_ingestion(user_id, session_id, generation, sender.clone())
+            buf.bind_trace_ingestion(user_id, session_id, generation, sender.clone(), trace_spans)
         {
             tracing::warn!(error, "turn trace sink binding rejected");
         }
@@ -4398,8 +4399,10 @@ async fn configure_runtime_controllers(
     user_id: &str,
     session_id: &str,
     trace_ingestion: Option<astra_services::event_ingestion::IngestionSender>,
+    trace_spans: bool,
 ) {
     loop_state.telemetry.trace_ingestion = trace_ingestion;
+    loop_state.telemetry.trace_span_ingestion = trace_spans;
     let context_trace_persistence = shared_pool.map(|pool| ContextTracePersistenceContext {
         user_id: user_id.to_string(),
         artifact_store: astra_services::DatabaseSessionArtifactStore::new(matrixone.clone())
@@ -14754,7 +14757,7 @@ impl AgenticRunLifecycleService {
         let bg_workspace_provider_guard = self.selected_server_workspace_provider.clone();
         let bg_workspace_record_store = self.workspace_record_store.clone();
         let bg_shared_pool = self.shared_pool.clone();
-        let bg_trace_ingestion = explain.then(|| self.trace_ingestion.clone()).flatten();
+        let bg_trace_ingestion = self.trace_ingestion.clone();
         let bg_explain = explain;
         let missing_lifecycle_spawner = descendant_spawner;
         let bg_metrics_registry = self.metrics_registry.clone();
@@ -16120,11 +16123,30 @@ impl AgenticRunLifecycleService {
                         .settle(owner_terminal_committed.then_some(persisted_status))
                         .await;
                 }
+                let coverage = if owner_terminal_committed
+                    && let (Some(pool), Some(buffer)) = (
+                        persist_ctx.shared_pool.as_ref(),
+                        state.turn_event_buffer.as_mut(),
+                    ) {
+                    Some(buffer.persist_trace_coverage(
+                        pool.get(),
+                        &bg_user_id,
+                        &bg_session_id,
+                        &bg_run_id,
+                        execution_owner_generation,
+                    ))
+                } else {
+                    None
+                };
                 drop(state);
                 drop(bg_root_runtime_context_guard);
-                // Release resident capacity after dropping the resident
-                // context and its interaction sender clones. This run task
-                // retains cleanup custody without keeping the stream open.
+                // The owned task retains cleanup custody without holding stream
+                // senders or the resident context during the bounded receipt write.
+                if let Some(coverage) = coverage
+                    && let Err(error) = coverage.await
+                {
+                    tracing::warn!(target:"astra_runtime::run_lifecycle",run_id=%bg_run_id,%error,"trace coverage unavailable");
+                }
             }),
             "agentic_loop_owned_execution",
         );
@@ -17341,7 +17363,8 @@ impl AgenticRunLifecycleService {
                 &mut state,
                 &user_id,
                 &session_id,
-                self.trace_ingestion.clone().filter(|_| request.explain),
+                self.trace_ingestion.clone(),
+                request.explain,
             )
             .await;
 
@@ -26966,7 +26989,8 @@ impl ServerSubRunExecutor {
             &mut loop_state,
             &config.user_id,
             &config.session_id,
-            None,
+            self.trace_ingestion.clone(),
+            false,
         )
         .await;
 
@@ -27429,7 +27453,7 @@ impl ServerSubRunExecutor {
         }
         flush_turn_observability(&mut loop_state, &config.user_id, &config.session_id,
             control_authority == Some(DurableSubrunControlAuthority::Cancelled),
-            None, execution_owner_generation);
+            self.trace_ingestion.as_ref(), execution_owner_generation);
 
         if let Some(pool) = self.shared_pool.as_ref()
             && let Err(error) = materialize_server_run_transcript_evidence(
@@ -27487,6 +27511,16 @@ impl ServerSubRunExecutor {
                 termination,
                 server_subrun_live_reason(&outcome, &loop_state),
             );
+        }
+        if durable_terminal_committed
+            && let (Some(pool), Some(buffer), Some(generation)) = (
+                self.shared_pool.as_ref(), loop_state.turn_event_buffer.as_mut(), execution_owner_generation,
+            )
+            && let Err(error) = buffer.persist_trace_coverage(
+                pool.get(), &config.user_id, &config.session_id, &config.run_id, generation,
+            ).await
+        {
+            tracing::warn!(target:"astra_runtime::run_lifecycle",run_id=%config.run_id,%error,"subrun trace coverage unavailable");
         }
         if let Some(authority) = control_authority {
             return Ok(astra_services::coordination::AgentResult {
