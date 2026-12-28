@@ -23691,7 +23691,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         install_interrupted_summary_sink(client.as_mut(), &self.auxiliary_summary_usage);
         let accounted_client =
             AccountedSummaryClient::new(client.as_ref(), Arc::clone(&self.auxiliary_summary_usage));
-        let public_history = match crate::turn::llm::model_origin::public_summary_history(
+        let public_history = match crate::turn::llm::model_origin::compaction_input(
             &state.messages[..spill_count],
         ) {
             Ok(history) => history,

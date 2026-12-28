@@ -4236,14 +4236,15 @@ fn build_provider_request_body_with_cache_capability(
     );
     // Project runtime roles once for the final provider protocol.
     let projected_messages;
-    let needs_role_projection = messages
+    let needs_role_projection = messages.iter().any(|m| {
+        crate::turn::wire_assembly::is_runtime_system_context(m)
+            || m.get(astra_turn_core::cloud::answered_history::ANSWERED)
+                .is_some()
+    }) || messages
         .iter()
-        .any(crate::turn::wire_assembly::is_runtime_system_context)
-        || messages
-            .iter()
-            .filter(|message| message["role"] == "system")
-            .count()
-            > 1;
+        .filter(|message| message["role"] == "system")
+        .count()
+        > 1;
     let messages = if matches!(
         llm_provider_protocol(provider),
         LlmProviderProtocol::OpenAiCompatible
@@ -4295,6 +4296,8 @@ fn build_provider_request_body_with_cache_capability(
                     })
                 })
             || [
+                astra_turn_core::cloud::answered_history::COMPLETED_FOR,
+                astra_turn_core::cloud::answered_history::ANSWERED,
                 astra_turn_types::RUN_USER_INPUT_PROVENANCE_FIELD,
                 astra_turn_core::tool_result_storage::TOOL_RESULT_RUN_ID_FIELD,
                 astra_turn_core::tool_result_storage::TOOL_RESULT_ARTIFACT_DESCRIPTOR_FIELD,
@@ -5028,6 +5031,8 @@ fn strip_internal_runtime_markers_with_ids(
             object.remove(astra_turn_types::APPEND_ONLY_RUNTIME_AUTHORITY_POLICY_FIELD);
             object.remove(astra_turn_types::USER_TURN_SEMANTICS_FIELD);
             object.remove(astra_turn_types::TURN_MESSAGE_PROVENANCE_FIELD);
+            object.remove(astra_turn_core::cloud::answered_history::COMPLETED_FOR);
+            object.remove(astra_turn_core::cloud::answered_history::ANSWERED);
             object.remove(astra_turn_types::RUN_USER_INPUT_PROVENANCE_FIELD);
             object.remove(astra_turn_types::MODEL_ITEM_ID_FIELD);
             object.remove(astra_turn_types::MODEL_REPLAY_ORIGIN_FIELD);

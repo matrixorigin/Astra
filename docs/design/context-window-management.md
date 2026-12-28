@@ -146,6 +146,26 @@ multiple messages, prior summaries, long or multimodal requests, the handoff
 keeps the resolved goal and exclusions so that earlier instructions do not
 override subsequent corrections. Original history supplies exact wording.
 
+### Previously answered questions
+
+A successful, uninterrupted run can bind its final text reply to its opening
+input by run ID at canonical commit. During compaction, if the final reply is
+removed together with the intervening rounds, the opening keeps its exact
+text and provenance. The provider sees the question once, as quoted
+`[User]` evidence in a `<conversation-history>` block alongside the answer.
+The live request, in-run guidance, controls and retained tool groups keep
+their existing roles. Unmatched, interrupted, multimodal or legacy turns
+without completion evidence do not acquire an inferred answer.
+
+Short answers use `[Assistant]`. The existing summary inference can supply
+a one-line `[Assistant Summary]` for a long reply. An explicitly marked
+`[Assistant Excerpt]` quotes the source when there is no unique bounded
+summary. Answer text is limited to 160 estimated tokens per reply, with a
+shared allowance of at most 1/16 of the input budget and 1,280 tokens.
+Older entries beyond that allowance retain an explicit omission marker.
+Runtime identifiers stay out of provider requests. Compaction makes no
+additional inference or storage reads for these associations.
+
 The `compaction_summary` trace span reports the trigger pressure, input limit,
 history size in messages, elapsed time and measured usage for a pre-turn
 summary. The preceding measured request, when available, describes a

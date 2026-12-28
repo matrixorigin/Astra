@@ -962,7 +962,7 @@ async fn compact_history(
         )])
     });
     if count > 0
-        && let Ok(public_history) = crate::turn::llm::model_origin::public_summary_history(history)
+        && let Ok(public_history) = crate::turn::llm::model_origin::compaction_input(history)
         && let Some(summary) = astra_turn_core::cloud_summary::generate_compact_summary(
             &public_history,
             summary_client,
@@ -986,11 +986,15 @@ async fn compact_history(
         );
         // The request owner delivers the summary exactly once, in canonical
         // history when accepted or in the request preamble otherwise.
+        result.history_summary = candidate
+            .messages
+            .iter()
+            .find_map(history_summary_text)
+            .map(str::to_owned);
         result.messages = candidate.messages;
         result
             .messages
             .retain(|message| history_summary_text(message).is_none());
-        result.history_summary = Some(summary);
     }
 
     result

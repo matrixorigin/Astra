@@ -137,7 +137,8 @@ fn project_runtime_instruction(
 /// Share primary and estimate projections without placing historical task
 /// state in the stable system prefix or creating a canonical human request.
 fn project_history_summary(original: &Value, preceding: &mut Vec<Value>) -> Option<Value> {
-    let summary = astra_turn_core::cloud::history_summary::summary_evidence_message(original)?;
+    let summary = astra_turn_core::cloud::answered_history::evidence(original)
+        .or_else(|| astra_turn_core::cloud::history_summary::summary_evidence_message(original))?;
     if preceding.iter().all(|message| message["role"] == "system") {
         preceding.push(serde_json::json!({
             "role":"user",

@@ -70,7 +70,7 @@ pub(crate) fn prepare_archive_summary(
 fn prepare_retained_summary(
     messages: &[Value],
     keep: Vec<bool>,
-    summary: Value,
+    mut summary: Value,
     schema_tokens: usize,
     max_tokens: u64,
     system_prompt_tokens: Option<usize>,
@@ -78,21 +78,25 @@ fn prepare_retained_summary(
 ) -> Option<(PrefixSummaryCompaction, Option<usize>)> {
     let first_removed = keep.iter().position(|keep| !keep)?;
     let mut compacted = Vec::with_capacity(messages.len());
-    let mut mapped_prefix = sent_prefix.map(|_| 0usize);
-    for (index, message) in messages.iter().enumerate() {
-        if index == first_removed {
-            compacted.push(summary.clone());
-            if sent_prefix.is_some_and(|prefix| index < prefix) {
-                *mapped_prefix.as_mut()? += 1;
-            }
-        }
-        if keep[index] {
-            compacted.push(message.clone());
-            if sent_prefix.is_some_and(|prefix| index < prefix) {
-                *mapped_prefix.as_mut()? += 1;
-            }
-        }
-    }
+    let mapped_prefix = sent_prefix.map(|prefix| {
+        keep.iter().take(prefix).filter(|&&kept| kept).count() + usize::from(first_removed < prefix)
+    });
+    compacted.extend(
+        messages
+            .iter()
+            .zip(&keep)
+            .filter(|(_, kept)| **kept)
+            .map(|(message, _)| message.clone()),
+    );
+    astra_turn_core::cloud::answered_history::attach_answers(
+        messages,
+        &keep,
+        &mut summary,
+        &mut compacted,
+        (max_tokens as usize) / 16,
+    );
+    // Nothing before the first removed message was dropped.
+    compacted.insert(first_removed, summary);
     astra_turn_types::validate_canonical_tool_pairing(&compacted).ok()?;
     let estimate = |history: &[Value]| {
         crate::turn::agentic_loop::lifecycle::estimate_context_pressure_with_system_prompt_tokens(
@@ -1689,6 +1693,145 @@ mod tests {
     }
     fn assistant(content: &str) -> Value {
         json!({"role": "assistant", "content": content})
+    }
+
+    #[test]
+    fn answered_history_survives_summary_resume_and_another_compaction() {
+        use crate::turn::llm::model_origin::{compaction_input, public_summary_history};
+        use crate::turn::wire_assembly::project_runtime_roles;
+        use astra_turn_core::cloud::answered_history::ANSWERED;
+        use astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics as restore;
+
+        let mut history = vec![
+            user("Which workshops?"),
+            assistant("Two workshops."),
+            user("List the events."),
+            assistant(&"event details ".repeat(300)),
+            user("How do I prepare for an exam?"),
+        ];
+        for (i, id) in [(0, "first-private-id"), (2, "second-private-id")] {
+            astra_turn_types::mark_run_user_input(&mut history[i], id, true);
+            let text = history[i + 1]["content"].as_str().unwrap().to_owned();
+            astra_turn_core::cloud::answered_history::bind_final_answer(
+                &mut history[i + 1],
+                id,
+                &format!("{text}\n"),
+            );
+        }
+        let history = restore(history).unwrap();
+        let public = compaction_input(&history[..4]).unwrap();
+        assert!(
+            public[3]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[Reply 3]")
+        );
+        assert!(
+            !serde_json::to_string(&public)
+                .unwrap()
+                .contains("private-id")
+        );
+        assert_eq!(
+            public_summary_history(&history).unwrap()[3]["content"],
+            history[3]["content"]
+        );
+        let compact = |source: &[Value], text: &str| {
+            let count = source.len() - 1;
+            let (candidate, _) = prepare_conversation_summary(
+                source,
+                count,
+                conversation_summary_message(count, text),
+                0,
+                32000,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(candidate.tokens_after < candidate.tokens_before);
+            restore(candidate.messages).unwrap()
+        };
+        let mut compacted = compact(
+            &history,
+            "Old topics\n[Reply 3] Seven events including a conference.",
+        );
+        for pass in 0..2 {
+            assert_eq!(compacted[0]["content"], history[0]["content"]);
+            assert!(compacted[0].get(ANSWERED).is_some());
+            let projected = project_runtime_roles(&compacted);
+            let body = crate::turn::llm::client::build_provider_request_body(
+                &compacted,
+                &[],
+                "test",
+                "openai",
+                None,
+                None,
+                false,
+                &astra_turn_core::thinking_config::ThinkingConfig::Off,
+            );
+            assert_eq!(body["messages"], json!(projected));
+            assert_eq!(projected.last(), history.last());
+            assert!(!projected.iter().any(|m| m["role"] == "user"
+                && (m["content"] == history[0]["content"]
+                    || m["content"] == history[2]["content"])));
+            for view in [projected, compaction_input(&compacted).unwrap()] {
+                let text = serde_json::to_string(&view).unwrap();
+                assert_eq!(text.matches("Which workshops?").count(), 1);
+                assert_eq!(text.matches("List the events.").count(), 1);
+                assert_eq!(text.matches("Seven events").count(), 1);
+                assert!(text.contains("[Assistant Summary]"));
+                assert!(text.contains("[Assistant]"));
+                assert!(!text.contains("private-id") && !text.contains("[Reply 3]"));
+            }
+            if pass == 0 {
+                compacted.insert(
+                    compacted.len() - 1,
+                    assistant(&"other details ".repeat(300)),
+                );
+                compacted = compact(&compacted, "Revised overview");
+            }
+        }
+    }
+
+    #[test]
+    fn answered_history_requires_a_matching_settled_response() {
+        use astra_turn_core::cloud::answered_history::{ANSWERED, COMPLETED_FOR};
+        let mut source = vec![
+            user("A"),
+            assistant(&"long partial answer ".repeat(300)),
+            user("B"),
+        ];
+        astra_turn_types::mark_run_user_input(&mut source[0], "a", true);
+        for (owner, opening) in [
+            (None, true),
+            (Some("different"), true),
+            (Some("a"), false),
+            (Some("a"), true),
+        ] {
+            astra_turn_types::mark_run_user_input(&mut source[0], "a", opening);
+            source[1][COMPLETED_FOR] = json!(owner);
+            let (candidate, _) = prepare_conversation_summary(
+                &source,
+                2,
+                conversation_summary_message(2, "Some history"),
+                0,
+                32000,
+                None,
+                None,
+            )
+            .unwrap();
+            let receipt = candidate.messages[0].get(ANSWERED);
+            if opening && owner == Some("a") {
+                assert!(
+                    receipt
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .starts_with("[Assistant Excerpt]")
+                );
+            } else {
+                assert!(receipt.is_none());
+            }
+        }
     }
 
     #[test]

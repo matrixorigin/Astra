@@ -226,11 +226,49 @@ fn has_calls(message: &Value) -> bool {
 pub(crate) fn public_summary_history(
     messages: &[Value],
 ) -> Result<Vec<Value>, astra_core::ClassifiedError> {
+    public_history(messages, false)
+}
+
+/// Annotate only the auxiliary request. The exact archive never contains
+/// synthetic reply labels or private run identifiers.
+pub(crate) fn compaction_input(
+    messages: &[Value],
+) -> Result<Vec<Value>, astra_core::ClassifiedError> {
+    public_history(messages, true)
+}
+
+fn public_history(
+    messages: &[Value],
+    compact: bool,
+) -> Result<Vec<Value>, astra_core::ClassifiedError> {
+    use astra_turn_core::cloud::answered_history;
+    let long = if compact {
+        answered_history::long_replies(messages).collect::<Vec<_>>()
+    } else {
+        vec![]
+    };
     let public: Vec<Value> = messages
         .iter()
-        .filter_map(|message| {
+        .enumerate()
+        .filter_map(|(index, message)| {
+            if compact && let Some(evidence) = answered_history::evidence(message) {
+                return Some(
+                    astra_turn_core::cloud::history_summary::history_summary_message(
+                        astra_turn_core::cloud_summary::history_preview(
+                            evidence["content"].as_str()?,
+                        ),
+                    ),
+                );
+            }
             let mut public = message.clone();
+            if long.contains(&index)
+                && let Some(text) = message["content"].as_str()
+            {
+                public["content"] = json!(format!("[Reply {index}] {text}"));
+            }
             if let Some(object) = public.as_object_mut() {
+                object.remove(answered_history::COMPLETED_FOR);
+                object.remove(answered_history::ANSWERED);
                 object.remove(astra_turn_types::RUN_USER_INPUT_PROVENANCE_FIELD);
             }
             if let Some(object) = public.as_object_mut()

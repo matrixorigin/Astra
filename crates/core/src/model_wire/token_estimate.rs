@@ -147,7 +147,12 @@ pub fn measure_message(message: &Value) -> MessageTokenEstimate {
         ..Default::default()
     };
     for (key, value) in object {
-        if canonical && key == super::RUN_USER_INPUT_PROVENANCE_FIELD {
+        if canonical
+            && matches!(
+                key.as_str(),
+                super::RUN_USER_INPUT_PROVENANCE_FIELD | super::COMPLETED_ANSWER_FOR
+            )
+        {
             continue;
         }
         if canonical && key == super::responses::CONTINUATION_KEY {

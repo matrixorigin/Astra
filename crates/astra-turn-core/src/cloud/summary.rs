@@ -162,7 +162,10 @@ Tie each result to its evidence and revision or scope. Keep earlier outcomes \
 and distinguish resolved failures from untested paths. Copy IDs verbatim from \
 their source or describe where to verify them. \
 Distinguish the latest attempt from cumulative \
-results and process exit from task completion.";
+results and process exit from task completion. For each assistant response \
+starting with [Reply N], include a separate line in Current State starting \
+with that exact label followed by one short sentence summarizing only that \
+answer. Keep the user’s ongoing constraints separate from answered requests.";
 
 /// Which history projection an inline compaction request is allowed to use.
 /// The append-only mode is explicit because retaining runtime user-role frames
