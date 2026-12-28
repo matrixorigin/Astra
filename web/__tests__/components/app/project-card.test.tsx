@@ -15,6 +15,23 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("describes each star control with its own project name across updates", () => {
+  const cards = (name: string, starred: boolean) => (
+    <>
+      <ProjectCard project={project} />
+      <ProjectCard project={{ ...project, id: "p2", name, starred }} />
+    </>
+  );
+  const { rerender } = render(cards("Planning", false));
+  const [first, second] = screen.getAllByRole("button", { name: "Star project" });
+  expect(first).toHaveAccessibleDescription("Release");
+  expect(second).toHaveAccessibleDescription("Planning");
+
+  rerender(cards("Launch plan", true));
+  expect(screen.getByRole("button", { name: "Star project" })).toHaveAccessibleDescription("Release");
+  expect(screen.getByRole("button", { name: "Unstar project" })).toHaveAccessibleDescription("Launch plan");
+});
+
 it("keeps a project star consistent when repeated clicks encounter a failed write", async () => {
   const first = Promise.withResolvers<Response>();
   const second = Promise.withResolvers<Response>();
