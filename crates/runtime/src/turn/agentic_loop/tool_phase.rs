@@ -2206,7 +2206,7 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             == astra_turn_types::InferencePurpose::SubAgent)
             .then(|| state.self_agent_id.clone());
         if let Some(ref mut buf) = state.turn_event_buffer {
-            if buf.captures_trace_bodies() {
+            if buf.trace_bodies_enabled() {
                 // Capture the final tool message, including compacted and pre-resolved
                 // responses. The execution ledger keeps its original feedback record.
                 let delivered: HashMap<_, _> = state

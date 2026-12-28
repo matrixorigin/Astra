@@ -416,21 +416,26 @@ impl TraceBody {
     /// Apply the deployment body policy while the producer still borrows
     /// the response. With capture off only the byte length is retained.
     pub fn captured(text: &str, capture: bool) -> Self {
-        let bytes = Some(text.len() as u64);
         if !capture {
-            return Self::of(TraceBodyStatus::Disabled, bytes);
+            return Self::of(TraceBodyStatus::Disabled, Some(text.len() as u64));
         }
+        Self::bounded(text, TRACE_BODY_MAX_BYTES)
+    }
+
+    // A diagnostic preview has the same partial-value hazards as a tool body.
+    fn bounded(text: &str, limit: usize) -> Self {
+        let bytes = Some(text.len() as u64);
         use astra_text_utils::credential_redaction::{
             redact_credentials_for_display_streaming,
             redact_credentials_in_json_with_embedded_json, redact_unparsed_credential_json,
         };
 
-        let end = text.floor_char_boundary(TRACE_BODY_MAX_BYTES);
+        let end = text.floor_char_boundary(limit);
         let (body, status) = if end < text.len() {
             // The boundary can split a credential or a structured field.
             // Never publish a partial secret by inspecting a prefix as a complete value.
             let Ok((mut preview, 0)) =
-                redact_credentials_for_display_streaming(&text[..end], TRACE_BODY_MAX_BYTES)
+                redact_credentials_for_display_streaming(&text[..end], limit)
             else {
                 return Self::of(TraceBodyStatus::Redacted, bytes);
             };
@@ -638,24 +643,9 @@ impl ToolCallDetail {
 const MODEL_ERROR_MESSAGE_MAX_BYTES: usize = 4 * 1024;
 
 fn bounded_error_message(message: &str) -> String {
-    let end = message.floor_char_boundary(MODEL_ERROR_MESSAGE_MAX_BYTES);
-    let mut value = Value::String(message[..end].to_owned());
-    if let Value::String(text) = &mut value
-        && end < message.len()
-        && astra_text_utils::credential_redaction::redact_unparsed_credential_json(text, true) > 0
-    {
-        return "[REDACTED]".into();
-    }
-    if astra_text_utils::credential_redaction::redact_credentials_in_json_with_embedded_json(
-        &mut value,
-    ) > 0
-    {
-        return "[REDACTED]".into();
-    }
-    match value {
-        Value::String(text) => text,
-        _ => "[REDACTED]".into(),
-    }
+    TraceBody::bounded(message, MODEL_ERROR_MESSAGE_MAX_BYTES)
+        .text
+        .unwrap_or_else(|| "[REDACTED]".into())
 }
 
 /// Token lanes of one invocation or attempt. `None` is unknown, never zero.
@@ -771,6 +761,22 @@ pub struct ModelCallDetail {
 }
 
 impl ModelCallDetail {
+    // The database key includes a signed INT. Never collapse two physical
+    // requests into one row or poison other deliveries in the same batch.
+    fn valid_attempt_ids(&self) -> bool {
+        let valid = |attempt: &ModelAttemptDetail| i32::try_from(attempt.attempt_index).is_ok();
+        match self.attempts.as_slice() {
+            [] => true,
+            [only] => valid(only),
+            attempts => {
+                let mut seen = HashSet::with_capacity(attempts.len());
+                attempts
+                    .iter()
+                    .all(|a| valid(a) && seen.insert(a.attempt_index))
+            }
+        }
+    }
+
     /// Whether this invocation stores any body text that the retention
     /// window must later clear.
     pub fn holds_body(&self) -> bool {
@@ -1684,6 +1690,18 @@ impl IngestionSender {
             observation.mark(IngestionMeasurementPhase::Submitted);
         }
         let priority = event.priority();
+        if event
+            .model_call_detail
+            .as_ref()
+            .is_some_and(|detail| !detail.valid_attempt_ids())
+        {
+            reject_observation(
+                observation.as_deref(),
+                IngestionRejectionReason::IdentityCollision,
+            );
+            self.record_drop_before_acceptance(priority);
+            return;
+        }
         if priority == IngestionEventPriority::Telemetry {
             let reserve_slots = telemetry_channel_reserve_slots(self.tx.max_capacity());
             let available_slots = self.tx.capacity();
@@ -3792,6 +3810,13 @@ mod tests {
         let preview = TraceBody::captured(&oversized, true);
         assert_eq!(preview.status, TraceBodyStatus::Redacted);
         assert!(preview.text.is_none());
+    }
+
+    #[test]
+    fn ordinary_error_preview_preserves_complete_characters() {
+        let prefix = "x".repeat(MODEL_ERROR_MESSAGE_MAX_BYTES - 1);
+        assert_eq!(bounded_error_message(&format!("{prefix}界")), prefix);
+        assert_eq!(bounded_error_message("provider 429"), "provider 429");
     }
 
     #[test]

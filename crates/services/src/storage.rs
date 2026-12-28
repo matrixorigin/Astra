@@ -1932,7 +1932,8 @@ fn usage_columns(usage: &crate::event_ingestion::ModelUsage) -> [Option<i64>; 4]
 }
 
 /// Insert the 1:1 detail rows of newly inserted `model_invocation` events and
-/// the physical attempts of each invocation.
+/// the physical attempts of each invocation. The parent event already
+/// fenced replays. A conflicting child must roll back the transaction.
 pub async fn insert_agent_model_call_details_batch<T>(
     tx: &mut T,
     rows: &[AgentModelCallDetailInsert<'_>],
@@ -1943,7 +1944,7 @@ where
     const DETAIL_BINDS: usize = 33;
     for chunk in rows.chunks(65_535 / DETAIL_BINDS) {
         let mut builder = QueryBuilder::<MySql>::new(
-            "INSERT IGNORE INTO agent_model_call_details \
+            "INSERT INTO agent_model_call_details \
              (user_id, event_id, session_id, operation_id, logical_attempt, purpose, model, \
               provider, status, finish_reason, effective_finish_reason, error_kind, \
               error_message, usage_status, input_tokens, cache_read_tokens, \
@@ -2038,7 +2039,7 @@ where
     const ATTEMPT_BINDS: usize = 22;
     for chunk in attempts.chunks(65_535 / ATTEMPT_BINDS) {
         let mut builder = QueryBuilder::<MySql>::new(
-            "INSERT IGNORE INTO agent_model_attempts \
+            "INSERT INTO agent_model_attempts \
              (user_id, invocation_event_id, attempt_index, session_id, request_id, protocol, \
               request_hash, wire_bytes, dispatch_started, http_status, upstream_request_id, status, error_kind, error_message, \
               usage_status, input_tokens, cache_read_tokens, cache_creation_tokens, \
@@ -2130,7 +2131,7 @@ where
     const ROWS_PER_STATEMENT: usize = 65_535 / BINDS_PER_ROW;
     for chunk in rows.chunks(ROWS_PER_STATEMENT) {
         let mut builder = QueryBuilder::<MySql>::new(
-            "INSERT IGNORE INTO agent_tool_call_details \
+            "INSERT INTO agent_tool_call_details \
              (user_id, event_id, session_id, invocation_key, provider_tool_call_id, \
               disposition, execution_ok, failure_stage, error_kind, error_message, \
               arguments, arguments_status, arguments_bytes, \

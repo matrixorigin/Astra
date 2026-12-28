@@ -863,3 +863,127 @@ async fn coverage_write_times_out_when_no_connection_can_be_acquired() {
     );
     delete_session(&shared, &owner).await;
 }
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn error_previews_withhold_a_partial_url_authority_at_the_byte_limit() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let owner = Owner::create(pool, "preview").await;
+    let prefix = " https://synthetic";
+    let message = format!(
+        "{}{prefix}@example.invalid/path",
+        "x".repeat(4096 - prefix.len())
+    );
+    let mut attempts = retried_attempts();
+    attempts[0].error_message = Some(message.clone());
+    let mut invocation = owner.invocation(0, attempts);
+    invocation.error_message = Some(message.clone());
+    let mut tool = tool_call();
+    tool.ok = false;
+    tool.error = Some(message);
+    owner.ingest(pool, true, vec![invocation], vec![tool]).await;
+    for table in [
+        "agent_model_attempts",
+        "agent_model_call_details",
+        "agent_tool_call_details",
+    ] {
+        let safe: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT error_message = '[REDACTED]' FROM {table}
+             WHERE user_id=? AND error_message IS NOT NULL"
+        )))
+        .bind(&owner.user_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(safe, "unredacted partial error in {table}");
+    }
+    delete_session(&shared, &owner).await;
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn conflicting_attempt_ids_reject_only_the_invalid_invocation() {
+    check_incomplete_call_receipt(false).await;
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn missing_tool_name_cannot_produce_a_complete_receipt() {
+    check_incomplete_call_receipt(true).await;
+}
+
+async fn check_incomplete_call_receipt(missing_name: bool) {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let owner = Owner::create(pool, "invalid-call").await;
+    let (sender, shutdown, _, handle) =
+        EventIngestionWorker::spawn(pool.clone(), IngestionConfig::default());
+    let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
+    buffer
+        .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
+        .unwrap();
+    let mut attempts = retried_attempts();
+    let mut tool = tool_call();
+    if missing_name {
+        tool.name.clear();
+    } else {
+        attempts[1].attempt_index = attempts[0].attempt_index;
+    }
+    buffer.record_model_invocation(owner.invocation(0, attempts));
+    let mut round = LlmRoundRecord::new(InferencePurpose::PrimaryAgent);
+    round.run_id = Some(owner.run_id.clone());
+    round.tool_calls_returned = 1;
+    round.tool_calls = Some(vec![tool]);
+    buffer.record_llm_round(round);
+    shutdown.signal();
+    sender.shutdown();
+    handle.await.unwrap();
+    sqlx::query(
+        "UPDATE agent_runs SET terminal_at=now(6), run_generation=1, status='completed'
+         WHERE user_id=? AND run_id=?",
+    )
+    .bind(&owner.user_id)
+    .bind(&owner.run_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    buffer
+        .persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1)
+        .await
+        .unwrap();
+    let receipt: (String, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT delivery_status, expected_models, expected_tools, rejected, unresolved
+         FROM agent_run_trace_coverage WHERE user_id=? AND run_id=?",
+    )
+    .bind(&owner.user_id)
+    .bind(&owner.run_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(receipt, ("incomplete".into(), 1, 1, 1, 0));
+    let attempts: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT attempt_index, request_id FROM agent_model_attempts
+         WHERE user_id=? ORDER BY attempt_index",
+    )
+    .bind(&owner.user_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let tools: Vec<String> = sqlx::query_scalar(
+        "SELECT provider_tool_call_id FROM agent_tool_call_details WHERE user_id=?",
+    )
+    .bind(&owner.user_id)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    if missing_name {
+        assert_eq!(attempts, [(0, "request-0".into()), (1, "request-1".into())]);
+        assert!(tools.is_empty());
+    } else {
+        assert_eq!(owner.count(pool, "agent_model_call_details").await, 0);
+        assert!(attempts.is_empty());
+        assert_eq!(tools, ["call_search_1"]);
+    }
+    delete_session(&shared, &owner).await;
+}

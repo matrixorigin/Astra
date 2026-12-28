@@ -517,7 +517,12 @@ receipt of headers, even if the response stream subsequently fails. A gateway
 retry that never reaches this client is unobservable. Never infer its count
 from a response id, latency or the eventual Run outcome.
 
-The producer counts calls before queue admission. The worker reports each
+The producer counts calls before queue admission. An unnamed tool record
+counts as a rejected delivery even when the local journal omits it.
+Duplicate or out-of-range physical attempt indices reject that invocation
+before batching. Valid peers can still commit. Only parent events classify
+replays. Conflicting detail rows roll back the transaction.
+The worker reports each
 commit, rejection or uncertain outcome through its existing bounded receipt
 channel. After durable terminal settlement, the same execution owner records
 the result in `agent_run_trace_coverage`. There are at most 256 outstanding

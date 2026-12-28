@@ -3421,7 +3421,15 @@ impl TurnEventBuffer {
                         .then(|| batch.invocation.clone())
                 });
             }
+            // Journal normalization omits unnamed records. Count the rejected
+            // calls before the evidence disappears, including on late binding.
+            let observed = tool_calls.len();
             evt = evt.with_tool_calls(tool_calls);
+            let retained = evt.tool_calls.as_ref().map_or(0, Vec::len);
+            if retained < observed {
+                astra_core::sync_poison::recover_mutex_lock(&self.trace_coverage)
+                    .reject_tools(r.run_id.as_deref(), observed - retained);
+            }
         }
         let mut meta = serde_json::Map::new();
         meta.insert("purpose".into(), serde_json::json!(r.purpose));
@@ -3570,15 +3578,6 @@ impl TurnEventBuffer {
             self.enqueue_tool_call_terminals(event);
         }
         Ok(())
-    }
-
-    /// Only collect ephemeral model-facing text when the bound sink requests it.
-    pub fn captures_trace_bodies(&self) -> bool {
-        !self.scope_rejected
-            && self
-                .trace_ingestion
-                .as_ref()
-                .is_some_and(|(_, _, _, sender)| sender.trace_bodies())
     }
 
     /// Record one logical model invocation. The next tool round links its

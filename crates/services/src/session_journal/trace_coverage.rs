@@ -22,6 +22,20 @@ pub(super) struct Coverage {
 }
 
 impl Coverage {
+    fn bind_run(&mut self, run: Option<&str>) {
+        match (self.run.as_deref(), run) {
+            (None, Some(run)) => self.run = Some(run.to_owned()),
+            (Some(bound), Some(run)) if bound == run => {}
+            _ => self.invalid = true,
+        }
+    }
+
+    pub(super) fn reject_tools(&mut self, run: Option<&str>, count: usize) {
+        self.bind_run(run);
+        self.tools += count as i64;
+        self.rejected += count as i64;
+    }
+
     fn account(&mut self, outcome: IngestionDeliveryTerminal) {
         // Reservations and unobservable calls start unresolved. A timeout
         // leaves all outstanding permits counted, even after we drop the receiver.
@@ -103,11 +117,7 @@ impl Coverage {
 impl TurnEventBuffer {
     pub(super) fn enqueue_call(&self, sender: &IngestionSender, event: IngestionEvent) {
         let mut c = recover_mutex_lock(&self.trace_coverage);
-        match (c.run.as_deref(), event.run_id.as_deref()) {
-            (None, Some(run)) => c.run = Some(run.to_owned()),
-            (Some(bound), Some(run)) if bound == run => {}
-            _ => c.invalid = true,
-        }
+        c.bind_run(event.run_id.as_deref());
         if event.model_call_detail.is_some() {
             c.models += 1;
         } else {
