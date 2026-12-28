@@ -168,13 +168,20 @@ their existing roles. Unmatched, interrupted, multimodal or legacy turns
 without completion evidence do not acquire an inferred answer.
 
 Short answers use `[Assistant]`. The existing summary inference can supply
-a one-line `[Assistant Summary]` for a long reply. An explicitly marked
-`[Assistant Excerpt]` quotes the source when there is no unique bounded
-summary. Answer text is limited to 160 estimated tokens per reply, with a
-shared allowance of at most 1/16 of the input budget and 1,280 tokens.
-Older entries beyond that allowance retain an explicit omission marker.
-Runtime identifiers stay out of provider requests. Compaction makes no
-additional inference or storage reads for these associations.
+a one-line `[Assistant Summary]` for a pairable long reply in the spill prefix.
+Reply labels and attachment use the same retention mask and run-pairing rules.
+A missing, ambiguous or oversized note produces `[Answer omitted]`, never an
+automatic excerpt of the source answer. Notes that cannot be paired remain in
+the global summary without their internal reply indices. Answer text is limited
+to 160 estimated tokens per reply. The actual projected evidence, including its
+wrapper and escaping, shares at most 1/16 of the input budget and 1,280 tokens
+and must preserve real savings. Candidates are considered newest first; older
+or uneconomical entries retain the explicit omission marker. On repeated
+compaction, only genuine global summaries use the leading summary-evidence
+position. Answered exchanges remain assistant evidence at their original
+history position, with a wire-only user preamble when the first would otherwise
+be an assistant message. Runtime identifiers stay out of provider requests.
+Compaction makes no additional inference or storage reads for these associations.
 
 The `compaction_summary` trace span reports the trigger pressure, input limit,
 history size in messages, elapsed time and measured usage for a pre-turn

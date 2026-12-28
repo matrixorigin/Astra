@@ -75,7 +75,9 @@ pub(crate) const PER_MESSAGE_OVERHEAD: usize = 4;
 
 /// Estimate visible message text without charging opaque replay data as prose.
 pub(crate) fn estimate_single_message_tokens(m: &serde_json::Value) -> usize {
-    astra_core::model_wire::token_estimate::measure_message(m).text_tokens
+    let projected = astra_turn_core::cloud::answered_history::evidence(m);
+    astra_core::model_wire::token_estimate::measure_message(projected.as_ref().unwrap_or(m))
+        .text_tokens
 }
 
 // ---------------------------------------------------------------------------

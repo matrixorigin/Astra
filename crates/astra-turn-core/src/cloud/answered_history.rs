@@ -30,6 +30,9 @@ pub(crate) fn completed_answer(message: &Value) -> Option<(&str, &str)> {
     if message["role"] != "assistant"
         || astra_turn_types::is_runtime_owned_message(message)
         || message.get("tool_calls").is_some()
+        || message
+            .get(crate::prompt_facing::INCOMPLETE_TOOL_GROUP_FIELD)
+            .is_some()
     {
         return None;
     }
@@ -43,28 +46,67 @@ fn opening(message: &Value) -> Option<&str> {
     (input.opening && message["content"].is_string()).then_some(input.run_id)
 }
 
-/// Reuse the existing summary inference. Indices refer to the input to the
-/// rewrite, before private provider fields or empty responses are stripped.
-pub fn long_replies(history: &[Value]) -> impl Iterator<Item = usize> + '_ {
-    history
+/// Pair only a removed terminal answer with a retained opening from the same
+/// run. Retained intervening input, guidance and tool rounds block the pair.
+fn paired_answers(source: &[Value], keep: &[bool]) -> Vec<Option<usize>> {
+    assert_eq!(source.len(), keep.len());
+    let mut paired = vec![None; source.len()];
+    let mut answer = None;
+    for (index, message) in source.iter().enumerate().rev() {
+        if !keep[index] {
+            if let Some((run, _)) = completed_answer(message) {
+                answer = Some((run, index));
+            }
+            continue;
+        }
+        let pending = answer.take();
+        let Some(run) = opening(message) else {
+            continue;
+        };
+        if let Some((_, answer)) = pending.filter(|(owner, _)| *owner == run) {
+            paired[index] = Some(answer);
+        }
+    }
+    paired
+}
+
+fn long_replies_from_pairs<'a>(
+    source: &'a [Value],
+    paired: &'a [Option<usize>],
+) -> impl Iterator<Item = usize> + 'a {
+    paired
         .iter()
-        .enumerate()
         .rev()
-        .filter_map(|(index, message)| {
-            let (_, text) = completed_answer(message)?;
+        .filter_map(|answer| {
+            let index = (*answer)?;
+            let (_, text) = completed_answer(&source[index])?;
             (prefix_within_tokens(text, ANSWER_TOKENS).len() < text.len()).then_some(index)
         })
         .take(MAX_QUOTES)
 }
 
+/// Reuse the existing summary inference for the same pairable prefix answers
+/// that the rewrite can attach. Indices remain relative to the supplied source.
+pub fn long_replies(source: &[Value], keep: &[bool]) -> Vec<usize> {
+    let paired = paired_answers(source, keep);
+    long_replies_from_pairs(source, &paired).collect()
+}
+
 fn answer_line(line: &str) -> Option<(usize, &str)> {
-    let (id, text) = line.strip_prefix("[Reply ")?.split_once("] ")?;
+    let (id, text) = line.strip_prefix("[Reply ")?.split_once(']')?;
+    if !text.is_empty() && !text.starts_with(' ') {
+        return None;
+    }
     Some((id.parse().ok()?, text.trim()))
 }
 
-/// Consume only runtime-requested reply notes. A missing or ambiguous note is
-/// not a summary: quote a clearly identified excerpt of the actual response.
-fn split_notes(summary: &mut Value, source: &[Value]) -> std::collections::HashMap<usize, String> {
+/// Consume only notes requested for answers that can actually be attached.
+/// Unrequested notes remain anonymous global-summary text: their conclusion is
+/// useful, but an internal source index must never escape into the handoff.
+fn split_notes(
+    summary: &mut Value,
+    requested: &[usize],
+) -> std::collections::HashMap<usize, String> {
     let mut notes = std::collections::HashMap::new();
     let Some(text) = summary["content"]
         .as_str()
@@ -72,16 +114,20 @@ fn split_notes(summary: &mut Value, source: &[Value]) -> std::collections::HashM
     else {
         return notes;
     };
-    let requested = long_replies(source).collect::<Vec<_>>();
     let mut body = String::new();
     for line in text.split_inclusive('\n') {
-        if let Some((id, note)) = answer_line(line.trim().trim_start_matches("- "))
-            && requested.contains(&id)
-        {
-            notes
-                .entry(id)
-                .and_modify(|v: &mut String| v.clear())
-                .or_insert_with(|| note.to_owned());
+        if let Some((id, note)) = answer_line(line.trim().trim_start_matches("- ")) {
+            if requested.contains(&id) {
+                notes
+                    .entry(id)
+                    .and_modify(|v: &mut String| v.clear())
+                    .or_insert_with(|| note.to_owned());
+            } else {
+                body.push_str(note);
+                if line.ends_with('\n') {
+                    body.push('\n');
+                }
+            }
         } else {
             body.push_str(line);
         }
@@ -93,53 +139,99 @@ fn split_notes(summary: &mut Value, source: &[Value]) -> std::collections::HashM
 /// The original user message stays canonical, including its identity and
 /// semantics. Only attach a receipt when its own terminal answer leaves and
 /// no intervening retained control, guidance or tool round needs that anchor.
-pub fn attach_answers(
+/// `message_tokens` measures the provider-visible projection, including the
+/// answered-evidence wrapper and its escaped text.
+pub fn attach_answers<F>(
     source: &[Value],
     keep: &[bool],
     summary: &mut Value,
     retained: &mut [Value],
     budget: usize,
-) {
-    let notes = split_notes(summary, source);
-    let mut answer = None;
-    let mut remaining = budget.min(MAX_QUOTES * ANSWER_TOKENS);
-    let mut rows = retained.iter_mut().rev();
-    for (i, message) in source.iter().enumerate().rev() {
-        if !keep[i] {
-            if let Some((run, text)) = completed_answer(message) {
-                answer = Some((run, text, i));
-            }
+    message_tokens: F,
+) where
+    F: Fn(&Value) -> usize,
+{
+    struct QuoteCandidate {
+        row: usize,
+        quote: String,
+        full_cost: usize,
+        omitted_cost: usize,
+    }
+
+    let paired = paired_answers(source, keep);
+    let requested = long_replies_from_pairs(source, &paired).collect::<Vec<_>>();
+    let notes = split_notes(summary, &requested);
+    let before = source.iter().map(&message_tokens).sum::<usize>();
+    let mut after_omissions = message_tokens(summary);
+    let mut candidates = Vec::new();
+    let mut row_index = retained.len();
+    for (index, message) in source.iter().enumerate().rev() {
+        if !keep[index] {
             continue;
         }
-        let row = rows.next().expect("one retained row per keep bit");
-        let pending = answer.take();
-        let Some(run) = opening(message) else {
+        row_index -= 1;
+        let row = &mut retained[row_index];
+        if opening(message).is_none() {
+            after_omissions += message_tokens(row);
             continue;
-        };
+        }
         let quote = if let Some(existing) = message.get(ANSWERED).and_then(Value::as_str) {
-            existing.to_owned()
-        } else if let Some((_, text, index)) = pending.filter(|(owner, _, _)| *owner == run) {
+            if evidence(message).is_some() {
+                existing.to_owned()
+            } else {
+                OMITTED.to_owned()
+            }
+        } else if let Some(answer) = paired[index] {
+            let (_, text) = completed_answer(&source[answer]).expect("paired completed answer");
             let prefix = prefix_within_tokens(text, ANSWER_TOKENS);
             if prefix.len() == text.len() {
                 format!("[Assistant] {text}")
             } else if let Some(note) = notes
-                .get(&index)
+                .get(&answer)
                 .filter(|s| !s.is_empty() && estimate_str_tokens(s) <= ANSWER_TOKENS)
             {
                 format!("[Assistant Summary] {note}")
             } else {
-                format!("[Assistant Excerpt] {prefix}…")
+                OMITTED.to_owned()
             }
         } else {
+            after_omissions += message_tokens(row);
             continue;
         };
-        let cost = estimate_str_tokens(&quote);
-        row[ANSWERED] = if cost <= remaining {
-            remaining -= cost;
-            Value::String(quote)
-        } else {
-            json!(OMITTED)
-        };
+
+        row[ANSWERED] = json!(OMITTED);
+        let omitted_cost = message_tokens(row);
+        after_omissions += omitted_cost;
+        if quote == OMITTED {
+            continue;
+        }
+        row[ANSWERED] = json!(quote.clone());
+        let full_cost = message_tokens(row);
+        row[ANSWERED] = json!(OMITTED);
+        candidates.push(QuoteCandidate {
+            row: row_index,
+            quote,
+            full_cost,
+            omitted_cost,
+        });
+    }
+
+    // Preserve at least one token of savings. Candidates are already newest
+    // first; each upgrade is charged at its full projected cost against the
+    // shared answer allowance and at its delta against actual total savings.
+    let mut remaining = budget.min(MAX_QUOTES * ANSWER_TOKENS);
+    let mut savings = before as i128 - after_omissions as i128 - 1;
+    for candidate in candidates {
+        if candidate.full_cost > remaining {
+            continue;
+        }
+        let delta = candidate.full_cost as i128 - candidate.omitted_cost as i128;
+        if delta > savings {
+            continue;
+        }
+        remaining -= candidate.full_cost;
+        savings -= delta;
+        retained[candidate.row][ANSWERED] = Value::String(candidate.quote);
     }
 }
 

@@ -962,7 +962,13 @@ async fn compact_history(
         )])
     });
     if count > 0
-        && let Ok(public_history) = crate::turn::llm::model_origin::compaction_input(history)
+        && let Some(reply_keep) = crate::turn::cloud::compaction::summary_keep_mask(
+            history,
+            count,
+            crate::turn::cloud::compaction::SummaryCoverage::Semantic,
+        )
+        && let Ok(public_history) =
+            crate::turn::llm::model_origin::compaction_input(history, &reply_keep)
         && let Some(summary) = astra_turn_core::cloud_summary::generate_compact_summary(
             &public_history,
             summary_client,

@@ -23697,8 +23697,16 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         install_interrupted_summary_sink(client.as_mut(), &self.auxiliary_summary_usage);
         let accounted_client =
             AccountedSummaryClient::new(client.as_ref(), Arc::clone(&self.auxiliary_summary_usage));
+        let Some(reply_keep) = crate::turn::cloud::compaction::summary_keep_mask(
+            &state.messages,
+            spill_count,
+            crate::turn::cloud::compaction::SummaryCoverage::Semantic,
+        ) else {
+            return Err("Tool history is incomplete and cannot be summarized.");
+        };
         let public_history = match crate::turn::llm::model_origin::compaction_input(
             &state.messages[..spill_count],
+            &reply_keep[..spill_count],
         ) {
             Ok(history) => history,
             Err(error) => {

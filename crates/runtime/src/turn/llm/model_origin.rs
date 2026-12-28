@@ -226,39 +226,35 @@ fn has_calls(message: &Value) -> bool {
 pub(crate) fn public_summary_history(
     messages: &[Value],
 ) -> Result<Vec<Value>, astra_core::ClassifiedError> {
-    public_history(messages, false)
+    public_history(messages, None)
 }
 
 /// Annotate only the auxiliary request. The exact archive never contains
-/// synthetic reply labels or private run identifiers.
+/// synthetic reply labels or private run identifiers. `keep` is the real spill
+/// retention mask used to determine which replies can be paired and attached.
 pub(crate) fn compaction_input(
     messages: &[Value],
+    keep: &[bool],
 ) -> Result<Vec<Value>, astra_core::ClassifiedError> {
-    public_history(messages, true)
+    public_history(messages, Some(keep))
 }
 
 fn public_history(
     messages: &[Value],
-    compact: bool,
+    compact: Option<&[bool]>,
 ) -> Result<Vec<Value>, astra_core::ClassifiedError> {
     use astra_turn_core::cloud::answered_history;
-    let long = if compact {
-        answered_history::long_replies(messages).collect::<Vec<_>>()
-    } else {
-        vec![]
-    };
+    let long = compact
+        .map(|keep| answered_history::long_replies(messages, keep))
+        .unwrap_or_default();
     let public: Vec<Value> = messages
         .iter()
         .enumerate()
         .filter_map(|(index, message)| {
-            if compact && let Some(evidence) = answered_history::evidence(message) {
-                return Some(
-                    astra_turn_core::cloud::history_summary::history_summary_message(
-                        astra_turn_core::cloud_summary::history_preview(
-                            evidence["content"].as_str()?,
-                        ),
-                    ),
-                );
+            if compact.is_some()
+                && let Some(evidence) = answered_history::evidence(message)
+            {
+                return Some(evidence);
             }
             let mut public = message.clone();
             if long.contains(&index)

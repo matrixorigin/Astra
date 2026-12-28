@@ -374,9 +374,19 @@ pub async fn generate_inline_summary(
     // Keep historical evidence in assistant context while satisfying
     // providers that require the first conversation message to be user.
     // This preamble belongs only to the auxiliary request, never history.
+    let first_history_is_assistant = rounds
+        .iter()
+        .find_map(|round| {
+            if runtime_frames_visible {
+                round.messages().first()
+            } else {
+                round.summary_messages().next()
+            }
+        })
+        .is_some_and(|message| message["role"] == "assistant");
     let mut messages: Vec<Value> = Vec::with_capacity(system_messages.len() + history.len() + 2);
     messages.extend(system_messages.iter().cloned());
-    if !summaries.is_empty() {
+    if !summaries.is_empty() || first_history_is_assistant {
         messages.push(json!({
             "role": "user",
             "content": super::history_summary::HISTORY_SUMMARY_EVIDENCE_PREAMBLE,
@@ -854,6 +864,62 @@ mod tests {
             client.recorded_purposes(),
             [astra_turn_types::InferencePurpose::RequiredCompaction]
         );
+    }
+
+    #[tokio::test]
+    async fn inline_summary_preserves_answered_evidence_position_and_user_first_wire() {
+        use super::super::answered_history::{ANSWERED, evidence};
+        use super::super::history_summary::{
+            HISTORY_SUMMARY_EVIDENCE_PREAMBLE, history_summary_message, history_summary_text,
+            summary_evidence_message,
+        };
+
+        for with_global_summary in [false, true] {
+            let global = history_summary_message("earlier global summary".into());
+            let mut opening = json!({"role":"user","content":"switch to English"});
+            astra_turn_types::mark_run_user_input(&mut opening, "answered-run", true);
+            opening[ANSWERED] = json!("[Assistant] earlier answer");
+            let answered = evidence(&opening).unwrap();
+            let call = json!({"role":"assistant","content":"decision","tool_calls":[{
+                "id":"call","type":"function","function":{"name":"read_file","arguments":"{}"}
+            }]});
+            let result = json!({"role":"tool","tool_call_id":"call","content":"evidence"});
+            let mut history = Vec::new();
+            if with_global_summary {
+                history.push(global.clone());
+                history.push(json!({"role":"user","content":"legacy: answer in Chinese"}));
+            }
+            history.extend([
+                answered,
+                json!({"role":"user","content":"latest request"}),
+                call,
+                result,
+            ]);
+            let client = MockSummaryClient::success(valid_summary());
+            generate_inline_summary(
+                &[],
+                &history,
+                InlineSummaryHistoryProjection::Semantic,
+                &client,
+            )
+            .await
+            .expect("ordered answered history should summarize");
+
+            let mut expected = vec![json!({
+                "role":"user","content":HISTORY_SUMMARY_EVIDENCE_PREAMBLE
+            })];
+            if with_global_summary {
+                expected.push(summary_evidence_message(&global).unwrap());
+            }
+            expected.extend(
+                history
+                    .iter()
+                    .filter(|message| history_summary_text(message).is_none())
+                    .cloned(),
+            );
+            expected.push(json!({"role":"user","content":INLINE_COMPACT_INSTRUCTION}));
+            assert_eq!(client.recorded_requests().pop().unwrap(), expected);
+        }
     }
 
     #[tokio::test]
