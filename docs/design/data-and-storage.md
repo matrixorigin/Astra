@@ -262,6 +262,14 @@ The standalone Agent configuration catalog and its CRUD service are retired.
 Edge registration, heartbeat, AgentBindings and Run execution retain their
 canonical owners; no replacement Agent metadata projection is stored.
 
+### Trace 调用记录
+
+新库契约 `2026-12-28-v142` 在首次建库时创建四张表。
+`agent_tool_call_details` 同行保存工具日志结果和模型侧工具文本，两者内容相同时只保留一份。
+`agent_model_call_details` 记录逻辑模型调用，`agent_model_attempts` 记录每次物理请求。
+`agent_run_trace_coverage` 在 Run 终态提交后单独记录投递结果，回执失败不修改 Run 的终态。
+再次启动时按同一契约检查表、列和索引。不同版本的数据库会被拒绝，须另行准备新库，旧数据不会自动迁移。
+
 ### Trace 租户归属
 
 从新库契约 `2026-12-16-v141` 开始，`agent_sessions`、`agent_runs` 和

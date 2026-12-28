@@ -106,7 +106,120 @@ pub const AGENT_ID_LEN: usize = 255;
 pub const AGENT_EVENT_ID_LEN: usize = 128;
 static CORE_SCHEMA_INIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-16-v141";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-28-v142";
+
+const AGENT_TOOL_CALL_DETAILS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_tool_call_details (
+            user_id VARCHAR(128) NOT NULL,
+            event_id VARCHAR(128) NOT NULL,
+            session_id VARCHAR(64) NOT NULL,
+            invocation_key VARCHAR(80) NULL,
+            provider_tool_call_id VARCHAR(512) NULL,
+            disposition VARCHAR(16) NOT NULL,
+            execution_ok BOOL NULL,
+            failure_stage VARCHAR(32) NULL,
+            error_kind VARCHAR(64) NULL,
+            error_message TEXT NULL,
+            arguments LONGTEXT NULL,
+            arguments_status VARCHAR(16) NOT NULL,
+            arguments_bytes BIGINT NULL,
+            result LONGTEXT NULL,
+            result_status VARCHAR(16) NOT NULL,
+            result_bytes BIGINT NULL,
+            model_result LONGTEXT NULL,
+            model_result_status VARCHAR(16) NULL,
+            model_result_bytes BIGINT NULL,
+            batch_id VARCHAR(128) NULL,
+            dispatched_in_parallel BOOL NULL,
+            body_captured_at DATETIME(6) NULL,
+            created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+            PRIMARY KEY (user_id, event_id),
+            INDEX idx_agent_tool_call_details_owner_session (user_id, session_id),
+            INDEX idx_agent_tool_call_details_body_retention (body_captured_at)
+        )";
+
+const AGENT_MODEL_CALL_DETAILS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_model_call_details (
+            user_id VARCHAR(128) NOT NULL,
+            event_id VARCHAR(128) NOT NULL,
+            session_id VARCHAR(64) NOT NULL,
+            operation_id VARCHAR(128) NOT NULL,
+            logical_attempt BIGINT NOT NULL,
+            purpose VARCHAR(32) NOT NULL,
+            model VARCHAR(255) NOT NULL,
+            provider VARCHAR(64) NOT NULL,
+            status VARCHAR(16) NOT NULL,
+            finish_reason VARCHAR(64) NULL,
+            effective_finish_reason VARCHAR(64) NULL,
+            error_kind VARCHAR(64) NULL,
+            error_message TEXT NULL,
+            usage_status VARCHAR(16) NOT NULL,
+            input_tokens BIGINT NULL,
+            cache_read_tokens BIGINT NULL,
+            cache_creation_tokens BIGINT NULL,
+            output_tokens BIGINT NULL,
+            provider_response_id VARCHAR(255) NULL,
+            ttft_ms BIGINT NULL,
+            duration_ms BIGINT NOT NULL,
+            attempt_count INT NOT NULL,
+            failed_attempt_count INT NOT NULL,
+            first_attempt_error_kind VARCHAR(64) NULL,
+            last_attempt_error_kind VARCHAR(64) NULL,
+            tool_call_count INT NOT NULL,
+            tool_calls LONGTEXT NULL,
+            input_delta LONGTEXT NULL,
+            input_status VARCHAR(16) NOT NULL,
+            input_bytes BIGINT NULL,
+            output_text LONGTEXT NULL,
+            output_status VARCHAR(16) NOT NULL,
+            output_bytes BIGINT NULL,
+            body_captured_at DATETIME(6) NULL,
+            created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+            PRIMARY KEY (user_id, event_id),
+            INDEX idx_agent_model_call_details_owner_session (user_id, session_id),
+            INDEX idx_agent_model_call_details_body_retention (body_captured_at)
+        )";
+
+const AGENT_RUN_TRACE_COVERAGE_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_run_trace_coverage (
+            user_id VARCHAR(128) NOT NULL,
+            run_id VARCHAR(64) NOT NULL,
+            session_id VARCHAR(64) NOT NULL,
+            expected_models BIGINT NOT NULL,
+            expected_tools BIGINT NOT NULL,
+            rejected BIGINT NOT NULL,
+            unresolved BIGINT NOT NULL,
+            delivery_status VARCHAR(16) NOT NULL,
+            PRIMARY KEY (user_id, run_id),
+            INDEX idx_agent_run_trace_coverage_session (user_id, session_id)
+        )";
+
+const AGENT_MODEL_ATTEMPTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_model_attempts (
+            user_id VARCHAR(128) NOT NULL,
+            invocation_event_id VARCHAR(128) NOT NULL,
+            attempt_index INT NOT NULL,
+            session_id VARCHAR(64) NOT NULL,
+            request_id VARCHAR(64) NOT NULL,
+            protocol VARCHAR(32) NOT NULL,
+            request_hash VARCHAR(80) NOT NULL,
+            wire_bytes BIGINT NOT NULL,
+            dispatch_started BOOL NOT NULL,
+            http_status INT NULL,
+            upstream_request_id VARCHAR(512) NULL,
+            status VARCHAR(32) NULL,
+            error_kind VARCHAR(64) NULL,
+            error_message TEXT NULL,
+            usage_status VARCHAR(16) NOT NULL,
+            input_tokens BIGINT NULL,
+            cache_read_tokens BIGINT NULL,
+            cache_creation_tokens BIGINT NULL,
+            output_tokens BIGINT NULL,
+            provider_response_id VARCHAR(255) NULL,
+            started_at DATETIME(6) NULL,
+            ended_at DATETIME(6) NULL,
+            body_captured_at DATETIME(6) NULL,
+            created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+            PRIMARY KEY (user_id, invocation_event_id, attempt_index),
+            INDEX idx_agent_model_attempts_owner_session (user_id, session_id),
+            INDEX idx_agent_model_attempts_body_retention (body_captured_at)
+        )";
 
 /// Serialize text for durable storage without buffering beyond its byte budget.
 pub(crate) fn encode_bounded_json<T: serde::Serialize>(
@@ -3260,6 +3373,27 @@ async fn ensure_core_schema_while_leased(
         .execute(&pool)
         .await?;
 
+    core_schema_create!(pool, "agent_tool_call_details", AGENT_TOOL_CALL_DETAILS_DDL)
+        .execute(&pool)
+        .await?;
+    core_schema_create!(
+        pool,
+        "agent_model_call_details",
+        AGENT_MODEL_CALL_DETAILS_DDL
+    )
+    .execute(&pool)
+    .await?;
+    core_schema_create!(pool, "agent_model_attempts", AGENT_MODEL_ATTEMPTS_DDL)
+        .execute(&pool)
+        .await?;
+    core_schema_create!(
+        pool,
+        "agent_run_trace_coverage",
+        AGENT_RUN_TRACE_COVERAGE_DDL
+    )
+    .execute(&pool)
+    .await?;
+
     let workspace_schema = pool.owned_by("workspace_records");
     for (table_name, ddl) in [
         (
@@ -4657,6 +4791,107 @@ async fn verify_core_schema_shape(
             ][..],
         ),
         ("agent_events", &["tenant_id", "session_id"][..]),
+        (
+            "agent_tool_call_details",
+            &[
+                "session_id",
+                "invocation_key",
+                "provider_tool_call_id",
+                "disposition",
+                "execution_ok",
+                "failure_stage",
+                "error_kind",
+                "error_message",
+                "arguments",
+                "arguments_status",
+                "arguments_bytes",
+                "result",
+                "result_status",
+                "result_bytes",
+                "model_result",
+                "model_result_status",
+                "model_result_bytes",
+                "batch_id",
+                "dispatched_in_parallel",
+                "body_captured_at",
+                "created_at",
+            ][..],
+        ),
+        (
+            "agent_model_call_details",
+            &[
+                "session_id",
+                "operation_id",
+                "purpose",
+                "model",
+                "provider",
+                "logical_attempt",
+                "status",
+                "error_kind",
+                "error_message",
+                "usage_status",
+                "input_tokens",
+                "cache_read_tokens",
+                "cache_creation_tokens",
+                "output_tokens",
+                "finish_reason",
+                "effective_finish_reason",
+                "provider_response_id",
+                "ttft_ms",
+                "duration_ms",
+                "attempt_count",
+                "failed_attempt_count",
+                "first_attempt_error_kind",
+                "last_attempt_error_kind",
+                "tool_call_count",
+                "tool_calls",
+                "input_delta",
+                "input_status",
+                "input_bytes",
+                "output_text",
+                "output_status",
+                "output_bytes",
+                "body_captured_at",
+                "created_at",
+            ][..],
+        ),
+        (
+            "agent_model_attempts",
+            &[
+                "session_id",
+                "request_id",
+                "protocol",
+                "request_hash",
+                "wire_bytes",
+                "dispatch_started",
+                "http_status",
+                "upstream_request_id",
+                "status",
+                "error_kind",
+                "error_message",
+                "usage_status",
+                "input_tokens",
+                "cache_read_tokens",
+                "cache_creation_tokens",
+                "output_tokens",
+                "provider_response_id",
+                "started_at",
+                "ended_at",
+                "body_captured_at",
+                "created_at",
+            ][..],
+        ),
+        (
+            "agent_run_trace_coverage",
+            &[
+                "session_id",
+                "expected_models",
+                "expected_tools",
+                "rejected",
+                "unresolved",
+                "delivery_status",
+            ][..],
+        ),
         ("agent_runs", &["tenant_id"][..]),
         ("session_context_heads", &["fork_base_json"][..]),
         (
@@ -4802,6 +5037,48 @@ async fn verify_core_schema_shape(
             .entry((table, index))
             .or_default()
             .push(row.try_get("COLUMN_NAME")?);
+    }
+
+    for (table, primary, session_index) in [
+        (
+            "agent_tool_call_details",
+            &["user_id", "event_id"][..],
+            "idx_agent_tool_call_details_owner_session",
+        ),
+        (
+            "agent_model_call_details",
+            &["user_id", "event_id"][..],
+            "idx_agent_model_call_details_owner_session",
+        ),
+        (
+            "agent_model_attempts",
+            &["user_id", "invocation_event_id", "attempt_index"][..],
+            "idx_agent_model_attempts_owner_session",
+        ),
+        (
+            "agent_run_trace_coverage",
+            &["user_id", "run_id"][..],
+            "idx_agent_run_trace_coverage_session",
+        ),
+    ] {
+        ensure_index_shape(&indexes, table, "PRIMARY", primary)?;
+        ensure_index_shape(&indexes, table, session_index, &["user_id", "session_id"])?;
+    }
+    for (table, index) in [
+        (
+            "agent_tool_call_details",
+            "idx_agent_tool_call_details_body_retention",
+        ),
+        (
+            "agent_model_call_details",
+            "idx_agent_model_call_details_body_retention",
+        ),
+        (
+            "agent_model_attempts",
+            "idx_agent_model_attempts_body_retention",
+        ),
+    ] {
+        ensure_index_shape(&indexes, table, index, &["body_captured_at"])?;
     }
 
     for obsolete in [
