@@ -7892,6 +7892,50 @@ async fn collect_llm_stream(
     .await
 }
 
+/// Pick the provider's native calls before applying admission. A rejected
+/// native call must never promote an example from the message body.
+/// Returns whether decoding saw any calls or leaked native markup.
+fn recover_tool_calls(text: &mut String, calls: &mut Vec<Value>, text_only: bool) -> bool {
+    let degraded = astra_turn_core::xml_tool_call_fallback::analyze_degraded_tool_calls(text);
+    // The private summary adapter needs the original invalid output for bounded repair.
+    if text_only && !degraded.calls.is_empty() {
+        return true;
+    }
+    *text = degraded.stripped_text;
+    if calls.is_empty() && !degraded.calls.is_empty() {
+        astra_core::agent_warn!(
+            "llm",
+            "recovered {} tool call(s) from degraded text in content",
+            degraded.calls.len()
+        );
+        *calls = degraded.calls;
+    }
+    !calls.is_empty() || degraded.has_kimi_markup
+}
+
+fn retain_admitted_calls(calls: &mut Vec<Value>, authorized: &HashSet<String>) {
+    calls.retain(|call| {
+        tool_call_name(call)
+            .and_then(canonical_valid_tool_name)
+            .is_some_and(|name| authorized.contains(name))
+    });
+}
+
+/// A tool-only reply cannot become a successful empty answer during decoding or admission.
+fn validate_tool_reply(
+    had_calls: bool,
+    calls: &[Value],
+    text: &str,
+) -> Result<(), astra_core::ClassifiedError> {
+    if had_calls && calls.is_empty() && text.trim().is_empty() {
+        return Err(astra_core::ClassifiedError::new(
+            astra_core::ErrorKind::ProviderFailure,
+            "Provider emitted tool calls without usable text or admitted tool calls",
+        ));
+    }
+    Ok(())
+}
+
 async fn collect_llm_stream_for_wire(
     stream: impl futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Unpin + Send + 'static,
     model_name: &str,
@@ -8472,51 +8516,10 @@ async fn collect_llm_stream_with_usage_observer(
         .into_iter()
         .map(|(_, v)| Value::Object(v))
         .collect();
-    // A non-empty provider surface is an exact execution authority. Keep an
-    // explicitly tool-less response intact for the private summary adapter so
-    // it can classify a provider-emitted call as invalid structured output;
-    // those calls never enter the agent executor. Ordinary tool-bearing turns
-    // retain only names present in the exact wire surface.
-    if let Some(authorized) = authorized_tool_names
-        && !authorized.is_empty()
-    {
-        tool_calls.retain(|call| {
-            tool_call_name(call)
-                .and_then(canonical_valid_tool_name)
-                .is_some_and(|name| authorized.contains(name))
-        });
-    }
-
-    // Degraded tool-call fallback is governed by the same exact wire surface
-    // as native tool-call deltas. Analyze `full_text` once and reuse the
-    // result across call recovery, stripping, and markup validation.
-    let degraded = astra_turn_core::xml_tool_call_fallback::analyze_degraded_tool_calls(&full_text);
-    let text_only_degraded_response =
-        authorized_tool_names.is_some_and(HashSet::is_empty) && !degraded.calls.is_empty();
-    if !degraded.calls.is_empty() {
-        let admitted = degraded
-            .calls
-            .into_iter()
-            .filter(|call| {
-                let Some(name) = tool_call_name(call).and_then(canonical_valid_tool_name) else {
-                    return false;
-                };
-                authorized_tool_names.is_none_or(|authorized| authorized.contains(name))
-            })
-            .collect::<Vec<_>>();
-        if tool_calls.is_empty() && !admitted.is_empty() {
-            astra_core::agent_warn!(
-                "llm",
-                "recovered {} tool call(s) from degraded text in content (stream)",
-                admitted.len()
-            );
-            tool_calls = admitted;
-        }
-    }
-    let had_kimi_degraded_markup =
-        !text_only_degraded_response && tool_calls.is_empty() && degraded.has_kimi_markup;
-    if !text_only_degraded_response {
-        full_text = degraded.stripped_text;
+    let text_only = authorized_tool_names.is_some_and(HashSet::is_empty);
+    let had_calls = recover_tool_calls(&mut full_text, &mut tool_calls, text_only);
+    if let Some(authorized) = authorized_tool_names.filter(|names| !names.is_empty()) {
+        retain_admitted_calls(&mut tool_calls, authorized);
     }
     reasoning = astra_turn_core::xml_tool_call_fallback::filter_dsml_tool_call_markup_for_display(
         &reasoning,
@@ -8533,12 +8536,9 @@ async fn collect_llm_stream_with_usage_observer(
         }
     }
 
-    if had_kimi_degraded_markup && tool_calls.is_empty() && full_text.trim().is_empty() {
+    if let Err(error) = validate_tool_reply(had_calls, &tool_calls, &full_text) {
         return Err(StreamCollectError::Provider {
-            error: astra_core::ClassifiedError::new(
-                astra_core::ErrorKind::ProviderFailure,
-                "Provider emitted native tool-call markup without usable text or admitted tool calls",
-            ),
+            error,
             partial: partial_result(
                 &response_id,
                 &full_text,
@@ -10248,18 +10248,8 @@ async fn call_llm_nonstream_attempts(
             .filter_map(canonical_valid_tool_name)
             .map(str::to_string)
             .collect::<HashSet<_>>();
-        result.tool_calls.retain(|call| {
-            tool_call_name(call)
-                .and_then(canonical_valid_tool_name)
-                .is_some_and(|name| authorized_tool_names.contains(name))
-        });
-        // Filtering the last call cannot turn a tool-only response into
-        // a successful empty completion, even when no tools were offered.
-        if result.tool_calls.is_empty() && result.full_text.trim().is_empty() {
-            let error = astra_core::ClassifiedError::new(
-                astra_core::ErrorKind::ProviderFailure,
-                "Provider emitted native tool-call markup without usable text or admitted tool calls",
-            );
+        retain_admitted_calls(&mut result.tool_calls, &authorized_tool_names);
+        if let Err(error) = validate_tool_reply(true, &result.tool_calls, &result.full_text) {
             finish_observed_provider_error(attempt_observer, observed_attempt, &error)
                 .await
                 .map_err(with_response_evidence)?;
@@ -10381,10 +10371,10 @@ fn parse_bedrock_nonstream_response(v: &Value, model_name: &str) -> LlmCallResul
 
 #[cfg(test)]
 fn parse_openai_compatible_nonstream_response(v: &Value, model_name: &str) -> LlmCallResult {
-    parse_openai_compatible_nonstream_response_with_kimi_markup(v, model_name).0
+    parse_openai_compatible_nonstream_response_with_call_evidence(v, model_name).0
 }
 
-fn parse_openai_compatible_nonstream_response_with_kimi_markup(
+fn parse_openai_compatible_nonstream_response_with_call_evidence(
     v: &Value,
     model_name: &str,
 ) -> (LlmCallResult, bool) {
@@ -10427,19 +10417,7 @@ fn parse_openai_compatible_nonstream_response_with_kimi_markup(
         .and_then(Value::as_str)
         .map(String::from);
 
-    // Degraded tool-call fallback: single-pass analysis reused for recovery,
-    // stripping, and Kimi markup presence.
-    let degraded = astra_turn_core::xml_tool_call_fallback::analyze_degraded_tool_calls(&full_text);
-    if !degraded.calls.is_empty() && tool_calls.is_empty() {
-        astra_core::agent_warn!(
-            "llm",
-            "recovered {} tool call(s) from degraded text in content (non-stream)",
-            degraded.calls.len()
-        );
-        tool_calls = degraded.calls;
-    }
-    full_text = degraded.stripped_text;
-    let had_kimi_markup = degraded.has_kimi_markup;
+    let had_calls = recover_tool_calls(&mut full_text, &mut tool_calls, false);
     reasoning = astra_turn_core::xml_tool_call_fallback::filter_dsml_tool_call_markup_for_display(
         &reasoning,
     );
@@ -10469,7 +10447,7 @@ fn parse_openai_compatible_nonstream_response_with_kimi_markup(
             finish_reason,
             effective_finish_reason: None,
         },
-        had_kimi_markup,
+        had_calls,
     )
 }
 
@@ -10664,15 +10642,9 @@ fn parse_nonstream_response_for_provider(
         LlmProviderProtocol::BedrockConverse => Ok(parse_bedrock_nonstream_response(v, model_name)),
         LlmProviderProtocol::AnthropicMessages => parse_anthropic_nonstream_response(v, model_name),
         LlmProviderProtocol::OpenAiCompatible | LlmProviderProtocol::TypeSafeSystemOne => {
-            let (result, had_kimi_markup) =
-                parse_openai_compatible_nonstream_response_with_kimi_markup(v, model_name);
-            if result.tool_calls.is_empty() && result.full_text.trim().is_empty() && had_kimi_markup
-            {
-                return Err(astra_core::ClassifiedError::new(
-                    astra_core::ErrorKind::ProviderFailure,
-                    "Provider emitted native tool-call markup without usable text or admitted tool calls",
-                ));
-            }
+            let (result, had_calls) =
+                parse_openai_compatible_nonstream_response_with_call_evidence(v, model_name);
+            validate_tool_reply(had_calls, &result.tool_calls, &result.full_text)?;
             Ok(result)
         }
     }
@@ -30912,8 +30884,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn collect_llm_stream_hides_kimi_backtick_arguments_and_rejects_unadmitted_only_calls() {
-        // 1. Valid K2 write_file call whose JSON argument contains backticks must
+    async fn collect_llm_stream_hides_kimi_backtick_arguments() {
+        // A valid K2 write_file call whose JSON argument contains backticks must
         //    recover the call while never publishing `example` through the text callback.
         let write_payload = concat!(
             "<|tool_calls_section_begin|>",
@@ -30960,64 +30932,69 @@ mod tests {
             );
             assert_eq!(result.full_text, "");
         }
+    }
 
-        // 2. Syntactically valid K2 call for an unadmitted tool (`missing`) when
-        //    only `read_file` is offered must fail as ProviderFailure instead of
-        //    silently returning Ok(("", [])).
-        let unadmitted = concat!(
-            "<|tool_calls_section_begin|>",
-            "<|tool_call_begin|>functions.missing:0<|tool_call_argument_begin|>",
-            r#"{"path":"demo"}"#,
-            "<|tool_call_end|><|tool_calls_section_end|>"
-        );
-        let frames = vec![
-            Ok(Bytes::from(format!(
-                "data: {}\n\n",
-                json!({"choices":[{"delta":{"content":unadmitted}}]})
-            ))),
-            Ok(Bytes::from("data: [DONE]\n\n")),
-        ];
-        let err = collect_llm_stream_for_wire(
-            stream::iter(frames),
-            "kimi-k2.5",
-            Instant::now(),
-            None,
-            LlmCancel::None,
-            stream_idle_timeout(),
-            stream_idle_timeout_after_progress(),
-            &HashSet::from(["read_file".to_owned()]),
-            None,
-            None,
+    #[tokio::test]
+    async fn streamed_tool_admission_preserves_only_usable_outcomes() {
+        async fn collect(
+            delta: Value,
+            names: &[&str],
+        ) -> Result<LlmCallResult, StreamCollectError> {
+            let event = json!({"choices":[{"delta":delta}]});
+            let frames = vec![Ok(Bytes::from(format!(
+                "data: {event}\n\ndata: [DONE]\n\n"
+            )))];
+            collect_llm_stream_for_wire(
+                stream::iter(frames),
+                "kimi-k2.5",
+                Instant::now(),
+                None,
+                LlmCancel::None,
+                stream_idle_timeout(),
+                stream_idle_timeout_after_progress(),
+                &names.iter().map(|s| s.to_string()).collect(),
+                None,
+                None,
+            )
+            .await
+        }
+        let unadmitted = r#"<|tool_calls_section_begin|><|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"c"}<|tool_call_end|><|tool_calls_section_end|>"#;
+        let native = json!({"index":0,"id":"a","type":"function","function":{"name":"read_file","arguments":"{}"}});
+        for delta in [
+            json!({"tool_calls":[native]}),
+            json!({"content":unadmitted}),
+            json!({"content":r#"<invoke name="read_file"><parameter name="path">z</parameter></invoke>"#}),
+            json!({"content":r#"<tool_call>read_file {"path":"t"}</tool_call>"#}),
+            json!({"content":r#"<｜DSML｜ calls><｜DSML｜ invoke name="read_file"><｜DSML｜ parameter name="path" string="true">b</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"#}),
+        ] {
+            let err = collect(delta.clone(), &["bash"])
+                .await
+                .expect_err("blank after admission");
+            assert!(
+                matches!(err, StreamCollectError::Provider {error,..} if error.kind == astra_core::ErrorKind::ProviderFailure)
+            );
+            let admitted = collect(delta, &["read_file"]).await.unwrap();
+            assert_eq!(admitted.tool_calls.len(), 1);
+        }
+        let residual = collect(
+            json!({"content":format!("Useful text.\n{unadmitted}")}),
+            &["bash"],
         )
         .await
-        .expect_err("unadmitted-only Kimi call with no text must fail closed");
-        let StreamCollectError::Provider { error, .. } = err else {
-            panic!("expected StreamCollectError::Provider, got {err:?}");
-        };
-        assert_eq!(error.kind, astra_core::ErrorKind::ProviderFailure);
+        .unwrap();
+        assert_eq!(residual.full_text.trim(), "Useful text.");
+        assert!(residual.tool_calls.is_empty());
+        let admitted = json!({"index":1,"id":"b","type":"function","function":{"name":"bash","arguments":"{}"}});
+        let mixed = collect(json!({"tool_calls":[native, admitted]}), &["bash"])
+            .await
+            .unwrap();
+        assert_eq!(mixed.tool_calls.len(), 1);
+        assert_eq!(mixed.tool_calls[0]["function"]["name"], "bash");
+        let example = unadmitted.replace("read_file", "bash");
+        let rejected = collect(json!({"tool_calls":[native],"content":example}), &["bash"]).await;
+        assert!(matches!(rejected, Err(StreamCollectError::Provider { .. })));
 
-        // 3. Text-only requests (empty authorized set) keep their existing separate behavior.
-        let frames = vec![
-            Ok(Bytes::from(format!(
-                "data: {}\n\n",
-                json!({"choices":[{"delta":{"content":unadmitted}}]})
-            ))),
-            Ok(Bytes::from("data: [DONE]\n\n")),
-        ];
-        let text_only = collect_llm_stream_for_wire(
-            stream::iter(frames),
-            "kimi-k2.5",
-            Instant::now(),
-            None,
-            LlmCancel::None,
-            stream_idle_timeout(),
-            stream_idle_timeout_after_progress(),
-            &HashSet::new(),
-            None,
-            None,
-        )
-        .await
-        .expect("text-only request keeps its separate raw-text contract");
+        let text_only = collect(json!({"content":unadmitted}), &[]).await.unwrap();
         assert!(text_only.tool_calls.is_empty());
         assert_eq!(text_only.full_text, unadmitted);
     }
