@@ -9,8 +9,8 @@
 use serde_json::{Value, json};
 
 use super::compaction::{
-    CompactBoundary, CompactResult, CompactTrigger, compact_tiered_impl,
-    prepare_conversation_summary, summary_spill_count,
+    CompactBoundary, CompactResult, CompactTrigger, compact_tiered_impl, prepare_retained_summary,
+    summary_spill_count,
 };
 use crate::prompts::{CompactConfig, CompactionTier};
 use astra_turn_core::cloud::compact_prompt::REQUIRED_SUMMARY_HEADINGS;
@@ -962,17 +962,29 @@ async fn compact_history(
         )])
     });
     if count > 0
-        && let Ok(public_history) = crate::turn::llm::model_origin::public_summary_history(history)
-        && let Some(summary) = astra_turn_core::cloud_summary::generate_compact_summary(
-            &public_history,
-            summary_client,
-        )
-        .await
-        && crate::prompts::estimate_str_tokens(&summary) <= cfg.summary_token_budget
-        && let Some((candidate, _)) = prepare_conversation_summary(
+        && let Some(reply_keep) = crate::turn::cloud::compaction::summary_keep_mask(
             history,
             count,
-            history_summary_message(summary.clone()),
+            crate::turn::cloud::compaction::SummaryCoverage::Semantic,
+        )
+        && let Ok((public_history, opening)) =
+            crate::turn::llm::model_origin::compaction_input(history, &reply_keep)
+        && let Some(summary) =
+            astra_turn_core::cloud_summary::generate_compact_summary_with_opening(
+                &public_history,
+                opening,
+                summary_client,
+            )
+            .await
+        && crate::prompts::estimate_str_tokens(&summary) <= cfg.summary_token_budget
+        && let Some((candidate, _)) = prepare_retained_summary(
+            history,
+            &reply_keep,
+            astra_turn_core::cloud::answered_history::PreparedSummary::semantic(
+                history,
+                &reply_keep,
+                history_summary_message(summary.clone()),
+            ),
             0,
             budget_tokens as u64,
             None,
@@ -986,11 +998,15 @@ async fn compact_history(
         );
         // The request owner delivers the summary exactly once, in canonical
         // history when accepted or in the request preamble otherwise.
+        result.history_summary = candidate
+            .messages
+            .iter()
+            .find_map(history_summary_text)
+            .map(str::to_owned);
         result.messages = candidate.messages;
         result
             .messages
             .retain(|message| history_summary_text(message).is_none());
-        result.history_summary = Some(summary);
     }
 
     result

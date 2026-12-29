@@ -6713,6 +6713,7 @@ impl AgenticRunLifecycleService {
         rewrite_proof: Option<&CanonicalRewriteProof>,
         allow_empty_delta: bool,
         completed_reasoning_scope: Option<(&str, &str)>,
+        completed_answer: Option<&str>,
         run_id: &str,
     ) -> Result<
         Option<astra_services::session_context_coordinator::PreparedSessionContextCommit>,
@@ -6735,6 +6736,19 @@ impl AgenticRunLifecycleService {
             else {
                 return Ok(None);
             };
+            // Bind only an actual settled final answer. Interrupted runs may
+            // persist visible text too; its mere presence proves nothing.
+            if let Some(text) = completed_answer
+                && let Some(last) = messages.last()
+                && last["role"] == "assistant"
+                && last["content"]
+                    .as_str()
+                    .is_some_and(|s| s.trim() == text.trim())
+                && !astra_turn_types::is_runtime_owned_message(last)
+                && let Some(answer) = logical_segments.last_mut().and_then(|pack| pack.last_mut())
+            {
+                astra_turn_core::cloud::answered_history::bind_final_answer(answer, run_id, text);
+            }
             // A completed CurrentTurn route no longer needs its reasoning in
             // either an appended suffix or an authorized replacement. Other
             // routes' continuation state stays untouched.
@@ -15137,6 +15151,7 @@ impl AgenticRunLifecycleService {
                         (completed && !manual_compaction)
                             .then(|| host.completed_responses_reasoning_scope())
                             .flatten(),
+                        (completed && !manual_compaction).then_some(state.final_text.as_str()),
                         &bg_run_id,
                     )
                 };

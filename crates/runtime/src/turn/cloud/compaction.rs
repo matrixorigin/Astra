@@ -36,6 +36,33 @@ pub(crate) fn prepare_conversation_summary(
     sent_prefix: Option<usize>,
 ) -> Option<(PrefixSummaryCompaction, Option<usize>)> {
     let keep = summary_keep_mask(messages, spill_count, SummaryCoverage::Semantic)?;
+    let summary = astra_turn_core::cloud::answered_history::PreparedSummary::semantic(
+        &messages[..spill_count],
+        &keep[..spill_count],
+        summary,
+    );
+    prepare_retained_summary(
+        messages,
+        &keep,
+        summary,
+        schema_tokens,
+        max_tokens,
+        system_prompt_tokens,
+        sent_prefix,
+    )
+}
+
+/// Install a mechanical preview without interpreting its historical text as notes.
+pub(crate) fn prepare_mechanical_summary(
+    messages: &[Value],
+    keep: &[bool],
+    summary: Value,
+    schema_tokens: usize,
+    max_tokens: u64,
+    system_prompt_tokens: Option<usize>,
+    sent_prefix: Option<usize>,
+) -> Option<(PrefixSummaryCompaction, Option<usize>)> {
+    let summary = astra_turn_core::cloud::answered_history::PreparedSummary::mechanical(summary);
     prepare_retained_summary(
         messages,
         keep,
@@ -50,11 +77,10 @@ pub(crate) fn prepare_conversation_summary(
 /// The caller must persist the exact source before installing this candidate.
 pub(crate) fn prepare_archive_summary(
     state: &crate::turn::agentic_loop::host::AgenticLoopState,
-    spill_count: usize,
+    keep: &[bool],
     summary: Value,
 ) -> Option<(PrefixSummaryCompaction, Option<usize>)> {
-    let keep = summary_keep_mask(&state.messages, spill_count, SummaryCoverage::ExactArchive)?;
-    prepare_retained_summary(
+    prepare_mechanical_summary(
         &state.messages,
         keep,
         summary,
@@ -67,10 +93,10 @@ pub(crate) fn prepare_archive_summary(
     )
 }
 
-fn prepare_retained_summary(
+pub(super) fn prepare_retained_summary(
     messages: &[Value],
-    keep: Vec<bool>,
-    summary: Value,
+    keep: &[bool],
+    summary: astra_turn_core::cloud::answered_history::PreparedSummary,
     schema_tokens: usize,
     max_tokens: u64,
     system_prompt_tokens: Option<usize>,
@@ -78,21 +104,25 @@ fn prepare_retained_summary(
 ) -> Option<(PrefixSummaryCompaction, Option<usize>)> {
     let first_removed = keep.iter().position(|keep| !keep)?;
     let mut compacted = Vec::with_capacity(messages.len());
-    let mut mapped_prefix = sent_prefix.map(|_| 0usize);
-    for (index, message) in messages.iter().enumerate() {
-        if index == first_removed {
-            compacted.push(summary.clone());
-            if sent_prefix.is_some_and(|prefix| index < prefix) {
-                *mapped_prefix.as_mut()? += 1;
-            }
-        }
-        if keep[index] {
-            compacted.push(message.clone());
-            if sent_prefix.is_some_and(|prefix| index < prefix) {
-                *mapped_prefix.as_mut()? += 1;
-            }
-        }
-    }
+    let mapped_prefix = sent_prefix.map(|prefix| {
+        keep.iter().take(prefix).filter(|&&kept| kept).count() + usize::from(first_removed < prefix)
+    });
+    compacted.extend(
+        messages
+            .iter()
+            .zip(keep)
+            .filter(|(_, kept)| **kept)
+            .map(|(message, _)| message.clone()),
+    );
+    astra_turn_core::cloud::answered_history::attach_answers(
+        messages,
+        keep,
+        summary,
+        &mut compacted,
+        first_removed,
+        (max_tokens as usize) / 16,
+        crate::prompts::estimate_message_batch_tokens,
+    );
     astra_turn_types::validate_canonical_tool_pairing(&compacted).ok()?;
     let estimate = |history: &[Value]| {
         crate::turn::agentic_loop::lifecycle::estimate_context_pressure_with_system_prompt_tokens(
@@ -122,7 +152,7 @@ fn prepare_retained_summary(
 /// preflight.  The mask is derived from semantic messages, but the eventual
 /// rewrite still retains the original wire messages so provider continuation
 /// metadata is never copied into the summary input or reconstructed by guess.
-fn summary_keep_mask(
+pub(crate) fn summary_keep_mask(
     messages: &[Value],
     spill_count: usize,
     coverage: SummaryCoverage,
@@ -365,8 +395,13 @@ pub(crate) fn adjust_spill_boundary_for_tool_pairs(
     spill_count
 }
 
-pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
+pub(crate) fn build_spill_summary(messages: &[serde_json::Value], keep: &[bool]) -> String {
     const OBSERVATIONS: &str = "[Spill observations]\n";
+    let represented_answers =
+        astra_turn_core::cloud::answered_history::paired_answers(messages, keep)
+            .into_iter()
+            .flatten()
+            .collect::<HashSet<_>>();
     let mut historical_summaries = Vec::new();
     let mut tool_counts = std::collections::BTreeMap::<String, usize>::new();
     let mut file_operation_targets = Vec::new();
@@ -428,7 +463,7 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
         }
     };
 
-    for msg in messages {
+    for (index, msg) in messages.iter().enumerate() {
         if astra_turn_types::is_runtime_owned_message(msg) {
             continue;
         }
@@ -447,7 +482,7 @@ pub(crate) fn build_spill_summary(messages: &[serde_json::Value]) -> String {
         }
         // summary_keep_mask already retains *every* human input verbatim.
         // Replaying the oldest requests here can override later corrections.
-        if msg["role"] != "assistant" {
+        if msg["role"] != "assistant" || represented_answers.contains(&index) {
             continue;
         }
         if let Some(tool_calls) = msg.get("tool_calls").and_then(Value::as_array) {
@@ -1469,7 +1504,7 @@ mod tests {
             assistant(&"long observation ".repeat(400)),
             user("[attention:correction] Only report the evidence"),
         ];
-        let summary = build_spill_summary(&messages);
+        let summary = build_spill_summary(&messages, &vec![true; messages.len()]);
         let (result, _) = prepare_conversation_summary(
             &messages,
             messages.len(),
@@ -1526,7 +1561,7 @@ mod tests {
             }),
         ];
 
-        let summary = build_spill_summary(&messages);
+        let summary = build_spill_summary(&messages, &vec![true; messages.len()]);
         assert!(summary.contains("src/updated.rs"), "{summary}");
         assert!(summary.contains("src/denied.rs"), "{summary}");
         assert!(summary.contains("**File operation targets (outcomes unverified):**"));
@@ -1547,7 +1582,7 @@ mod tests {
             }]
         })];
 
-        let summary = build_spill_summary(&messages);
+        let summary = build_spill_summary(&messages, &vec![true; messages.len()]);
         assert!(summary.contains("src/unknown.rs"), "{summary}");
         assert!(summary.contains("- str_replace"), "{summary}");
         assert!(summary.contains("outcomes unverified"), "{summary}");
@@ -1689,6 +1724,737 @@ mod tests {
     }
     fn assistant(content: &str) -> Value {
         json!({"role": "assistant", "content": content})
+    }
+
+    #[test]
+    fn answered_history_survives_summary_resume_and_another_compaction() {
+        use crate::turn::llm::model_origin::{compaction_input, public_summary_history};
+        use crate::turn::wire_assembly::project_runtime_roles;
+        use astra_turn_core::cloud::answered_history::ANSWERED;
+        use astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics as restore;
+
+        let mut history = vec![
+            user("Which workshops?"),
+            assistant("Two workshops."),
+            user("List the events."),
+            assistant(&"event details ".repeat(300)),
+            user("How do I prepare for an exam?"),
+        ];
+        for (i, id) in [(0, "first-private-id"), (2, "second-private-id")] {
+            astra_turn_types::mark_run_user_input(&mut history[i], id, true);
+            let text = history[i + 1]["content"].as_str().unwrap().to_owned();
+            astra_turn_core::cloud::answered_history::bind_final_answer(
+                &mut history[i + 1],
+                id,
+                &format!("{text}\n"),
+            );
+        }
+        let history = restore(history).unwrap();
+        let (public, opening) =
+            compaction_input(&history[..4], &[true, false, true, false]).unwrap();
+        assert_eq!(
+            opening,
+            astra_turn_core::cloud_summary::SummaryOpeningStatus::Unpaired
+        );
+        assert!(
+            public[3]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[Reply 3]")
+        );
+        assert!(
+            !serde_json::to_string(&public)
+                .unwrap()
+                .contains("private-id")
+        );
+        assert_eq!(
+            public_summary_history(&history).unwrap()[3]["content"],
+            history[3]["content"]
+        );
+        let compact = |source: &[Value], text: &str| {
+            let count = source.len() - 1;
+            let (candidate, _) = prepare_conversation_summary(
+                source,
+                count,
+                conversation_summary_message(count, text),
+                0,
+                32000,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(candidate.tokens_after < candidate.tokens_before);
+            restore(candidate.messages).unwrap()
+        };
+        let mut compacted = compact(
+            &history,
+            &model_summary("[Reply 3] Seven events including a conference."),
+        );
+        for pass in 0..2 {
+            assert_eq!(compacted[0]["content"], history[0]["content"]);
+            assert!(compacted[0].get(ANSWERED).is_some());
+            let projected = project_runtime_roles(&compacted);
+            let body = crate::turn::llm::client::build_provider_request_body(
+                &compacted,
+                &[],
+                "test",
+                "openai",
+                None,
+                None,
+                false,
+                &astra_turn_core::thinking_config::ThinkingConfig::Off,
+            );
+            assert_eq!(body["messages"], json!(projected));
+            assert_eq!(projected.last(), history.last());
+            assert!(!projected.iter().any(|m| m["role"] == "user"
+                && (m["content"] == history[0]["content"]
+                    || m["content"] == history[2]["content"])));
+            let keep = vec![true; compacted.len()];
+            for view in [projected, compaction_input(&compacted, &keep).unwrap().0] {
+                assert!(
+                    view.iter()
+                        .filter(|message| {
+                            message["content"]
+                                .as_str()
+                                .is_some_and(|text| text.contains("<conversation-history>"))
+                        })
+                        .all(|message| {
+                            message["role"] == "assistant"
+                                && astra_turn_core::cloud::history_summary::history_summary_text(
+                                    message,
+                                )
+                                .is_none()
+                        })
+                );
+                let text = serde_json::to_string(&view).unwrap();
+                assert_eq!(text.matches("Which workshops?").count(), 1);
+                assert_eq!(text.matches("List the events.").count(), 1);
+                assert_eq!(text.matches("Seven events").count(), 1);
+                assert!(text.contains("[Assistant Summary]"));
+                assert!(text.contains("[Assistant]"));
+                assert!(!text.contains("private-id") && !text.contains("[Reply 3]"));
+            }
+            if pass == 0 {
+                compacted.insert(
+                    compacted.len() - 1,
+                    assistant(&"other details ".repeat(300)),
+                );
+                compacted = compact(&compacted, "Revised overview");
+            }
+        }
+    }
+
+    fn model_summary(current_state: &str) -> String {
+        format!(
+            "### Primary Request\nPrior requests\n### Pending Tasks\nNone\n### Current Work\nOverall\n### Current State\n{current_state}"
+        )
+    }
+
+    fn answered_pair(question: &str, answer: &str, run: &str) -> [Value; 2] {
+        let mut opening = user(question);
+        astra_turn_types::mark_run_user_input(&mut opening, run, true);
+        let mut response = assistant(answer);
+        astra_turn_core::cloud::answered_history::bind_final_answer(
+            &mut response,
+            run,
+            &format!("{answer}\n"),
+        );
+        [opening, response]
+    }
+
+    #[tokio::test]
+    async fn settled_opening_survives_grounding_install_and_restore() {
+        use crate::turn::llm::model_origin::compaction_input;
+        use crate::turn::wire_assembly::project_runtime_roles;
+        use astra_turn_core::cloud::answered_history::ANSWERED;
+        use astra_turn_core::cloud_summary::test_support::MockSummaryClient;
+        use astra_turn_core::cloud_summary::{
+            InlineSummaryHistoryProjection, SummaryOpeningStatus,
+            generate_inline_summary_with_opening,
+        };
+        use astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics as restore;
+
+        let [opening, response] = answered_pair(
+            "Which workshops?",
+            &"workshop details ".repeat(300),
+            "answered-run",
+        );
+        let source = vec![opening, response, user("Help with an unrelated exam.")];
+        let keep = summary_keep_mask(&source, 2, SummaryCoverage::Semantic).unwrap();
+        let (public, opening) = compaction_input(&source[..2], &keep[..2]).unwrap();
+        assert_eq!(opening, SummaryOpeningStatus::Paired);
+        assert!(
+            !serde_json::to_string(&public)
+                .unwrap()
+                .contains("answered-run")
+        );
+        let model = model_summary(
+            "[Reply 1] Workshop details were provided.\n```text\n[Reply 1] Current State fenced wrong attribution.\n```\n> [Reply 1] Quoted wrong attribution.\n`[Reply 1] Inline-code wrong attribution.`\n- [Reply 1] List wrong attribution.",
+        )
+        .replacen(
+            "### Primary Request\nPrior requests",
+            "### Primary Request\nWorkshop inquiry completed.",
+            1,
+        )
+        .replacen(
+            "### Current Work\nOverall",
+            "### Current Work\n```text\n[Reply 1] Fenced wrong attribution.\n```",
+            1,
+        );
+        let client = MockSummaryClient::success(&format!(
+            "~~~markdown\n{model}\n### All User Messages\nFabricated transcript\n~~~"
+        ));
+        let summary = generate_inline_summary_with_opening(
+            &[],
+            &public,
+            InlineSummaryHistoryProjection::Semantic,
+            opening,
+            &client,
+        )
+        .await
+        .unwrap();
+        assert!(summary.contains("### Primary Request\nWorkshop inquiry completed."));
+        assert!(summary.contains("Fenced wrong attribution."));
+        assert!(!summary.contains("Fabricated transcript"));
+        assert!(!summary.contains("~~~markdown"));
+
+        let (candidate, _) = prepare_conversation_summary(
+            &source,
+            2,
+            conversation_summary_message(2, &summary),
+            0,
+            32000,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            candidate.messages[0][ANSWERED],
+            "[Assistant Summary] Workshop details were provided."
+        );
+        let projected = project_runtime_roles(&restore(candidate.messages).unwrap());
+        let text = serde_json::to_string(&projected).unwrap();
+        assert_eq!(text.matches("Which workshops?").count(), 1);
+        assert!(text.contains("Workshop inquiry completed."));
+        assert!(text.contains("Workshop details were provided."));
+        assert!(text.contains("Help with an unrelated exam."));
+
+        let mut ongoing = user("What is still ongoing?");
+        astra_turn_types::mark_run_user_input(&mut ongoing, "ongoing-run", true);
+        let ongoing_source = vec![ongoing, assistant("Still investigating.")];
+        let ongoing_keep =
+            summary_keep_mask(&ongoing_source, 2, SummaryCoverage::Semantic).unwrap();
+        let (ongoing_public, ongoing_status) =
+            compaction_input(&ongoing_source, &ongoing_keep).unwrap();
+        assert_eq!(ongoing_status, SummaryOpeningStatus::Unpaired);
+        let client = MockSummaryClient::success(&model_summary("Still working."));
+        let summary = generate_inline_summary_with_opening(
+            &[],
+            &ongoing_public,
+            InlineSummaryHistoryProjection::Semantic,
+            ongoing_status,
+            &client,
+        )
+        .await
+        .unwrap();
+        assert!(summary.contains("### Primary Request\n- \"What is still ongoing?\""));
+        assert!(!summary.contains("### Primary Request\nPrior requests"));
+    }
+
+    #[test]
+    fn literal_reply_labels_stay_unambiguous_in_previews_and_semantic_compaction() {
+        use crate::turn::llm::model_origin::compaction_input;
+        use crate::turn::wire_assembly::project_runtime_roles;
+        use astra_turn_core::cloud::answered_history::ANSWERED;
+        use astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics as restore;
+
+        let long_a = format!("ALPHA_ANSWER_START {}", "details ".repeat(300));
+        let long_c = format!("CHARLIE_ANSWER_START {}", "details ".repeat(300));
+        let [a_opening, a_response] = answered_pair("Ticket A?", &long_a, "run-a");
+        let [b_opening, b_response] =
+            answered_pair("Ticket B?", "[Reply 1] Example for ticket B.", "run-b");
+        let [c_opening, c_response] = answered_pair("Ticket C?", &long_c, "run-c");
+        let call = json!({"role":"assistant","content":"Inspecting ticket C.","tool_calls":[{
+            "id":"call-c","type":"function","function":{"name":"read_file","arguments":"{}"}
+        }]});
+        let progress = json!({"role":"assistant","content":[{
+            "type":"text",
+            "text":"Ticket C progress.\n[Reply 7] Still checking ticket C.\n[Reply 7] Still checking ticket C."
+        }]});
+        let source = vec![
+            a_opening,
+            a_response,
+            b_opening,
+            b_response,
+            call,
+            tool_with_id("call-c", "ticket C tool observation"),
+            progress,
+            c_opening,
+            c_response,
+            assistant("[Reply 8] Retained C context."),
+            user("Current request"),
+        ];
+        let original = source.clone();
+        let keep = summary_keep_mask(&source, 9, SummaryCoverage::Semantic).unwrap();
+        let preview = build_spill_summary(&source[..9], &keep[..9]);
+        assert!(!preview.contains("ALPHA_ANSWER_START"));
+        assert!(!preview.contains("CHARLIE_ANSWER_START"));
+        assert!(!preview.contains("Example for ticket B."));
+        assert_eq!(preview.matches("Still checking ticket C.").count(), 2);
+        assert!(preview.contains("read_file"));
+
+        let public = compaction_input(&source[..9], &keep[..9]).unwrap().0;
+        assert!(
+            !public[1]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[Reply 1]")
+        );
+        assert!(
+            public[8]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[Reply 8] ")
+        );
+        assert_eq!(public[3]["content"], source[3]["content"]);
+        assert_eq!(public[6]["content"], source[6]["content"]);
+
+        let (candidate, _) = prepare_mechanical_summary(
+            &source,
+            &keep,
+            astra_turn_core::cloud::history_summary::history_summary_message(preview),
+            0,
+            32000,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(candidate.messages[0][ANSWERED], "[Answer omitted]");
+        assert_eq!(
+            candidate.messages[2][ANSWERED],
+            "[Assistant] [Reply 1] Example for ticket B."
+        );
+        assert_eq!(candidate.messages[3][ANSWERED], "[Answer omitted]");
+        let projected = project_runtime_roles(&restore(candidate.messages).unwrap());
+        let text = serde_json::to_string(&projected).unwrap();
+        assert!(!text.contains("ALPHA_ANSWER_START"));
+        assert!(!text.contains("CHARLIE_ANSWER_START"));
+        assert_eq!(text.matches("Example for ticket B.").count(), 1);
+        assert_eq!(text.matches("Still checking ticket C.").count(), 2);
+        assert!(text.contains("read_file"));
+
+        let (candidate, _) = prepare_conversation_summary(
+            &source,
+            9,
+            conversation_summary_message(
+                9,
+                &model_summary("[Reply 1] B: postponed.\n[Reply 8] C: completed."),
+            ),
+            0,
+            32000,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(candidate.messages[0][ANSWERED], "[Answer omitted]");
+        assert_eq!(
+            candidate.messages[2][ANSWERED],
+            "[Assistant] [Reply 1] Example for ticket B."
+        );
+        assert_eq!(
+            candidate.messages[3][ANSWERED],
+            "[Assistant Summary] C: completed."
+        );
+        let summary = candidate.messages[1]["content"].as_str().unwrap();
+        assert!(summary.contains("B: postponed."));
+        assert!(!summary.contains("[Reply 1] B: postponed."));
+        assert!(!summary.contains("C: completed."));
+        assert_eq!(source, original);
+    }
+
+    #[test]
+    fn adjacent_short_answered_history_shares_wrappers_and_preserves_request_order() {
+        use crate::turn::llm::model_origin::compaction_input;
+        use crate::turn::wire_assembly::{
+            project_runtime_roles, take_runtime_system_context_messages,
+        };
+
+        let batch_tokens = crate::prompts::estimate_message_batch_tokens;
+        let mut source = (0..30)
+            .flat_map(|pair| answered_pair("Status?", "OK", &format!("run-{pair}")))
+            .collect::<Vec<_>>();
+        source.push(user("What changed?"));
+        let original = source.clone();
+        let (candidate, _) = prepare_conversation_summary(
+            &source,
+            60,
+            conversation_summary_message(60, "Status checks completed."),
+            0,
+            32000,
+            None,
+            None,
+        )
+        .expect("shared wrappers make the short-answer batch profitable");
+        assert_eq!(source, original);
+
+        let projected = project_runtime_roles(&candidate.messages);
+        let before = batch_tokens(&source);
+        let after = batch_tokens(&candidate.messages);
+        assert_eq!(after, batch_tokens(&projected));
+        assert!(after < before);
+        assert_eq!(
+            candidate.tokens_before - candidate.tokens_after,
+            (before - after) as u64
+        );
+        let groups = projected
+            .iter()
+            .filter(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("<conversation-history>"))
+            })
+            .collect::<Vec<_>>();
+        // The installed global summary is a hard boundary between the first
+        // answered opening and the remaining adjacent run.
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|message| message["role"] == "assistant"));
+        let text = groups
+            .iter()
+            .map(|message| message["content"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(text.matches("<conversation-history>").count(), 2);
+        assert_eq!(text.matches("[User]").count(), 30);
+        assert_eq!(text.matches("[Assistant] \"OK\"").count(), 30);
+        assert!(!text.contains("run-"));
+        assert!(
+            !projected
+                .iter()
+                .any(|message| message["role"] == "user" && message["content"] == "Status?")
+        );
+        assert_eq!(projected.last(), source.last());
+        let mut drained = candidate.messages.clone();
+        assert!(take_runtime_system_context_messages(&mut drained).is_empty());
+        assert_eq!(drained, projected);
+
+        let body = crate::turn::llm::client::build_provider_request_body(
+            &candidate.messages,
+            &[],
+            "test",
+            "openai",
+            None,
+            None,
+            false,
+            &astra_turn_core::thinking_config::ThinkingConfig::Off,
+        );
+        assert_eq!(body["messages"], json!(projected));
+        let keep = vec![true; candidate.messages.len()];
+        let replay = compaction_input(&candidate.messages, &keep).unwrap().0;
+        let replay_groups = replay
+            .iter()
+            .filter(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("<conversation-history>"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(replay_groups, groups);
+    }
+
+    #[test]
+    fn first_summary_rejects_a_candidate_that_grows_after_projection() {
+        use astra_turn_core::cloud::answered_history::ANSWERED;
+
+        let batch_tokens = crate::prompts::estimate_message_batch_tokens;
+        let [opening, response] = answered_pair("Status?", &"a".repeat(400), "run");
+        let mut omitted = opening.clone();
+        omitted[ANSWERED] = json!("[Answer omitted]");
+        let source = vec![opening, response, user("Current question")];
+        let summary = astra_turn_core::cloud::history_summary::history_summary_message(
+            "### Primary Request\nCheck status\n### Pending Tasks\nNone\n### Current Work\nDone\n### Current State\nAll checks passed.".into(),
+        );
+        let candidate = vec![omitted, summary.clone(), source[2].clone()];
+        let projected = crate::turn::wire_assembly::project_runtime_roles(&candidate);
+        assert_eq!(batch_tokens(&candidate), batch_tokens(&projected));
+        assert!(batch_tokens(&projected) > batch_tokens(&source));
+        assert!(prepare_conversation_summary(&source, 2, summary, 0, 32000, None, None).is_none());
+    }
+
+    #[test]
+    fn unpairable_reply_notes_stay_in_the_global_summary_without_reply_ids() {
+        use crate::turn::llm::model_origin::compaction_input;
+        use astra_turn_core::cloud::answered_history::{ANSWERED, long_replies};
+
+        let long = "a".repeat(700);
+        let [opening, response] = answered_pair("opening", &long, "run");
+        let mut source = vec![opening, user("same-run supplement"), response, user("next")];
+        astra_turn_types::mark_run_user_input(&mut source[1], "run", false);
+        let keep = summary_keep_mask(&source, 3, SummaryCoverage::Semantic).unwrap();
+        assert!(long_replies(&source[..3], &keep[..3]).is_empty());
+        let public = compaction_input(&source[..3], &keep[..3]).unwrap().0;
+        assert!(
+            !public[2]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[Reply ")
+        );
+
+        let (candidate, _) = prepare_conversation_summary(
+            &source,
+            3,
+            conversation_summary_message(3, &model_summary("[Reply 2] Keep this conclusion.")),
+            0,
+            32000,
+            None,
+            None,
+        )
+        .unwrap();
+        let summary = candidate
+            .messages
+            .iter()
+            .find(|message| {
+                astra_turn_core::cloud::history_summary::history_summary_text(message).is_some()
+            })
+            .unwrap();
+        let text = summary["content"].as_str().unwrap();
+        assert!(text.contains("Overall") && text.contains("Keep this conclusion."));
+        assert!(!text.contains("[Reply 2]"));
+        assert!(candidate.messages[0].get(ANSWERED).is_none());
+        assert!(
+            !serde_json::to_string(&candidate.messages)
+                .unwrap()
+                .contains(&long)
+        );
+    }
+
+    #[test]
+    fn reply_notes_and_attachment_use_the_same_spill_candidates() {
+        use crate::turn::llm::model_origin::compaction_input;
+        use astra_turn_core::cloud::answered_history::{ANSWERED, long_replies};
+
+        let long = "a".repeat(700);
+        let source = (0..10)
+            .flat_map(|pair| {
+                answered_pair(&format!("question {pair}"), &long, &format!("run-{pair}"))
+            })
+            .collect::<Vec<_>>();
+        let keep = summary_keep_mask(&source, 18, SummaryCoverage::Semantic).unwrap();
+        let expected = (1..9).rev().map(|pair| pair * 2 + 1).collect::<Vec<_>>();
+        assert_eq!(long_replies(&source[..18], &keep[..18]), expected);
+        let public = compaction_input(&source[..18], &keep[..18]).unwrap().0;
+        assert!(
+            !public[1]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[Reply ")
+        );
+        assert!(
+            public[3]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[Reply 3] ")
+        );
+        let notes = model_summary(
+            &expected
+                .iter()
+                .map(|index| format!("[Reply {index}] summary **{index}**\n"))
+                .collect::<String>(),
+        );
+        let (candidate, _) = prepare_conversation_summary(
+            &source,
+            18,
+            conversation_summary_message(18, &notes),
+            0,
+            32000,
+            None,
+            None,
+        )
+        .unwrap();
+        let receipt = |pair| {
+            let question = format!("question {pair}");
+            candidate
+                .messages
+                .iter()
+                .find(|message| message["content"].as_str() == Some(question.as_str()))
+                .and_then(|message| message.get(ANSWERED))
+                .and_then(Value::as_str)
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(receipt(0), "[Answer omitted]");
+        assert_eq!(receipt(1), "[Assistant Summary] summary **3**");
+        assert!(
+            !serde_json::to_string(&candidate.messages)
+                .unwrap()
+                .contains("[Reply ")
+        );
+    }
+
+    #[test]
+    fn plain_text_answered_pairs_still_save_tokens() {
+        use astra_turn_core::cloud::answered_history::ANSWERED;
+
+        let answer = "a".repeat(600);
+        let mut source = (0..3)
+            .flat_map(|pair| {
+                answered_pair(&format!("question {pair}"), &answer, &format!("run-{pair}"))
+            })
+            .collect::<Vec<_>>();
+        source.push(user("current request"));
+        let (candidate, _) = prepare_conversation_summary(
+            &source,
+            6,
+            conversation_summary_message(6, "Global conclusions only."),
+            0,
+            32000,
+            None,
+            None,
+        )
+        .expect("omitting uneconomical copies preserves the generated summary");
+        assert!(candidate.tokens_after < candidate.tokens_before);
+        let latest = candidate
+            .messages
+            .iter()
+            .find(|message| message["content"] == "question 2")
+            .and_then(|message| message.get(ANSWERED))
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(latest.starts_with("[Assistant] "));
+        assert!(candidate.messages.iter().any(|message| {
+            message.get(ANSWERED).and_then(Value::as_str) == Some("[Answer omitted]")
+        }));
+    }
+
+    #[test]
+    fn answered_history_requires_a_matching_settled_response() {
+        use astra_turn_core::cloud::answered_history::{ANSWERED, COMPLETED_FOR};
+        let mut source = vec![
+            user("A"),
+            assistant(&"long partial answer ".repeat(300)),
+            user("B"),
+        ];
+        astra_turn_types::mark_run_user_input(&mut source[0], "a", true);
+        for (owner, opening) in [
+            (None, true),
+            (Some("different"), true),
+            (Some("a"), false),
+            (Some("a"), true),
+        ] {
+            astra_turn_types::mark_run_user_input(&mut source[0], "a", opening);
+            source[1][COMPLETED_FOR] = json!(owner);
+            let (candidate, _) = prepare_conversation_summary(
+                &source,
+                2,
+                conversation_summary_message(2, "Some history"),
+                0,
+                32000,
+                None,
+                None,
+            )
+            .unwrap();
+            let receipt = candidate.messages[0].get(ANSWERED);
+            if opening && owner == Some("a") {
+                assert_eq!(receipt.and_then(Value::as_str), Some("[Answer omitted]"));
+                assert!(
+                    !candidate.messages[1]["content"]
+                        .as_str()
+                        .unwrap()
+                        .contains("long partial answer")
+                );
+            } else {
+                assert!(receipt.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn multiline_inline_examples_stay_global_while_direct_note_attaches() {
+        use astra_turn_core::cloud::answered_history::ANSWERED;
+
+        let answer = "original ".repeat(300);
+        let [opening, response] = answered_pair("question", &answer, "run");
+        let source = vec![opening, response, user("next")];
+        let image = "![diagram\n[Reply 1] alt text\n](example.png)";
+        let link = "[guide\n[Reply 1] link text\n](https://example.com)";
+        let note = "[Reply 1] Keep **this** [summary](local:note).";
+        let (candidate, _) = prepare_conversation_summary(
+            &source,
+            2,
+            conversation_summary_message(
+                2,
+                &model_summary(&format!("{image}\n\n{link}\n\n{note}")),
+            ),
+            0,
+            32000,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            candidate.messages[0][ANSWERED],
+            "[Assistant Summary] Keep **this** [summary](local:note)."
+        );
+        let summary = candidate.messages[1]["content"].as_str().unwrap();
+        assert!(summary.contains(image));
+        assert!(summary.contains(link));
+        assert!(!summary.contains(note));
+    }
+
+    #[test]
+    fn ambiguous_or_oversized_reply_notes_never_restore_answer_text() {
+        use astra_turn_core::cloud::answered_history::ANSWERED;
+
+        let answer = "original ".repeat(300);
+        let [opening, response] = answered_pair("question", &answer, "run");
+        let source = vec![opening, response, user("next")];
+        for notes in [
+            "Overall\n[Reply 1] first\n[Reply 1] second".to_owned(),
+            format!("Overall\n[Reply 1] {}", "n".repeat(700)),
+            "Overall\n[Reply 1]".to_owned(),
+            "Overall\n[Reply 1]missing-space".to_owned(),
+        ] {
+            let (candidate, _) = prepare_conversation_summary(
+                &source,
+                2,
+                conversation_summary_message(2, &model_summary(&notes)),
+                0,
+                32000,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                candidate.messages[0].get(ANSWERED).and_then(Value::as_str),
+                Some("[Answer omitted]")
+            );
+            assert!(
+                candidate.messages[1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Overall")
+            );
+            assert!(
+                !serde_json::to_string(&candidate.messages)
+                    .unwrap()
+                    .contains("original ")
+            );
+        }
+    }
+
+    #[test]
+    fn multimodal_and_interrupted_turns_do_not_acquire_reply_labels() {
+        use astra_turn_core::cloud::answered_history::long_replies;
+
+        let answer = "a".repeat(700);
+        let [opening, response] = answered_pair("question", &answer, "run");
+        let mut source = vec![opening, response];
+        assert_eq!(long_replies(&source, &[true, false]), vec![1]);
+        source[0]["content"] = json!([{"type":"text","text":"question"}]);
+        assert!(long_replies(&source, &[true, false]).is_empty());
+        source[0]["content"] = json!("question");
+        source[1][astra_turn_core::prompt_facing::INCOMPLETE_TOOL_GROUP_FIELD] = json!(true);
+        assert!(long_replies(&source, &[true, false]).is_empty());
     }
 
     #[test]

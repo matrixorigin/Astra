@@ -226,57 +226,121 @@ fn has_calls(message: &Value) -> bool {
 pub(crate) fn public_summary_history(
     messages: &[Value],
 ) -> Result<Vec<Value>, astra_core::ClassifiedError> {
-    let public: Vec<Value> = messages
+    public_history(messages, None)
+}
+
+/// Annotate only the auxiliary request. The exact archive never contains
+/// synthetic reply labels or private run identifiers. `keep` is the real spill
+/// retention mask used to determine which replies can be paired and attached.
+pub(crate) fn compaction_input(
+    messages: &[Value],
+    keep: &[bool],
+) -> Result<
+    (
+        Vec<Value>,
+        astra_turn_core::cloud_summary::SummaryOpeningStatus,
+    ),
+    astra_core::ClassifiedError,
+> {
+    use astra_turn_core::cloud::answered_history::paired_answers;
+    use astra_turn_core::cloud_summary::SummaryOpeningStatus;
+
+    let paired = paired_answers(messages, keep);
+    let mut human = messages
         .iter()
-        .filter_map(|message| {
-            let mut public = message.clone();
-            if let Some(object) = public.as_object_mut() {
-                object.remove(astra_turn_types::RUN_USER_INPUT_PROVENANCE_FIELD);
-            }
-            if let Some(object) = public.as_object_mut()
-                && object.get("role").and_then(Value::as_str) == Some("assistant")
-            {
-                object.remove(astra_core::model_wire::responses::CONTINUATION_KEY);
-                object.remove(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY);
-                object.remove("reasoning_content");
-                object.remove("reasoning_signature");
-                object.remove(astra_turn_types::MODEL_REPLAY_ORIGIN_FIELD);
-                object.remove(FOREIGN_GROUP);
-                if let Some(calls) = object.get_mut("tool_calls").and_then(Value::as_array_mut) {
-                    for call in calls {
-                        if let Some(call) = call.as_object_mut() {
-                            call.remove(
-                                astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD,
-                            );
-                        }
-                    }
-                }
-                let empty = match object.get("content") {
-                    None | Some(Value::Null) => true,
-                    Some(Value::String(text)) => text.is_empty(),
-                    Some(Value::Array(parts)) => parts.is_empty(),
-                    _ => false,
-                };
-                let calls = object
-                    .get("tool_calls")
-                    .and_then(Value::as_array)
-                    .is_some_and(|calls| !calls.is_empty());
-                if empty && !calls {
-                    if incomplete(message) {
-                        object.insert(
-                            "content".into(),
-                            json!("[An earlier response or tool result was not fully recorded.]"),
-                        );
-                    } else {
-                        return None;
-                    }
-                }
-            }
-            Some(public)
+        .enumerate()
+        .filter(|(_, message)| astra_turn_types::is_human_user_message(message));
+    let opening = match (human.next(), human.next()) {
+        (Some((index, _)), None)
+            if paired[index].is_some()
+                && !messages.iter().any(|message| {
+                    astra_turn_core::cloud::history_summary::history_summary_text(message).is_some()
+                }) =>
+        {
+            SummaryOpeningStatus::Paired
+        }
+        _ => SummaryOpeningStatus::Unpaired,
+    };
+    public_history(messages, Some(&paired)).map(|history| (history, opening))
+}
+
+fn public_history(
+    messages: &[Value],
+    compact: Option<&[Option<usize>]>,
+) -> Result<Vec<Value>, astra_core::ClassifiedError> {
+    use astra_turn_core::cloud::answered_history;
+    let long = compact
+        .map(|paired| {
+            answered_history::long_replies_from_pairs(messages, paired).collect::<Vec<_>>()
         })
-        .collect();
-    super::client::validate_append_only_openai_history(&public)?;
-    Ok(public)
+        .unwrap_or_default();
+    let mut projected = Vec::with_capacity(messages.len());
+    let mut index = 0;
+    while index < messages.len() {
+        let message = &messages[index];
+        if compact.is_some()
+            && let Some((count, evidence)) = answered_history::evidence_run(&messages[index..])
+        {
+            projected.push(evidence);
+            index += count;
+            continue;
+        }
+        let mut public = message.clone();
+        if long.contains(&index)
+            && let Some(text) = message["content"].as_str()
+        {
+            public["content"] = json!(format!("[Reply {index}] {text}"));
+        }
+        if let Some(object) = public.as_object_mut() {
+            object.remove(answered_history::COMPLETED_FOR);
+            object.remove(answered_history::ANSWERED);
+            object.remove(astra_turn_types::RUN_USER_INPUT_PROVENANCE_FIELD);
+        }
+        if let Some(object) = public.as_object_mut()
+            && object.get("role").and_then(Value::as_str) == Some("assistant")
+        {
+            object.remove(astra_core::model_wire::responses::CONTINUATION_KEY);
+            object.remove(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY);
+            object.remove("reasoning_content");
+            object.remove("reasoning_signature");
+            object.remove(astra_turn_types::MODEL_REPLAY_ORIGIN_FIELD);
+            object.remove(FOREIGN_GROUP);
+            if let Some(calls) = object.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                for call in calls {
+                    if let Some(call) = call.as_object_mut() {
+                        call.remove(
+                            astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD,
+                        );
+                    }
+                }
+            }
+            let empty = match object.get("content") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(text)) => text.is_empty(),
+                Some(Value::Array(parts)) => parts.is_empty(),
+                _ => false,
+            };
+            let calls = object
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| !calls.is_empty());
+            if empty && !calls {
+                if incomplete(message) {
+                    object.insert(
+                        "content".into(),
+                        json!("[An earlier response or tool result was not fully recorded.]"),
+                    );
+                } else {
+                    index += 1;
+                    continue;
+                }
+            }
+        }
+        projected.push(public);
+        index += 1;
+    }
+    super::client::validate_append_only_openai_history(&projected)?;
+    Ok(projected)
 }
 
 fn incomplete(message: &Value) -> bool {

@@ -2,6 +2,7 @@
 //!
 //! Consolidated from the previous `cloud_*` flat module layout.
 
+pub mod answered_history;
 pub mod approval_policy;
 pub mod attachments;
 pub mod cache_diagnostics;

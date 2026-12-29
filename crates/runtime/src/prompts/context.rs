@@ -92,7 +92,9 @@ pub(crate) const PER_MESSAGE_OVERHEAD: usize = 4;
 
 /// Estimate visible message text without charging opaque replay data as prose.
 pub(crate) fn estimate_single_message_tokens(m: &serde_json::Value) -> usize {
-    astra_core::model_wire::token_estimate::measure_message(m).text_tokens
+    let projected = astra_turn_core::cloud::answered_history::evidence(m);
+    astra_core::model_wire::token_estimate::measure_message(projected.as_ref().unwrap_or(m))
+        .text_tokens
 }
 
 // ---------------------------------------------------------------------------
@@ -114,10 +116,37 @@ pub struct CacheAwareEstimate {
 }
 
 pub(crate) fn estimate_message_batch_tokens(messages: &[serde_json::Value]) -> usize {
-    messages
-        .iter()
-        .map(|m| estimate_single_message_tokens(m) + PER_MESSAGE_OVERHEAD)
-        .sum()
+    let mut tokens = 0usize;
+    let mut index = 0;
+    let mut leading = true;
+    while index < messages.len() {
+        if let Some((count, evidence)) =
+            crate::turn::wire_assembly::history_evidence(&messages[index..])
+        {
+            if leading {
+                let preamble = crate::turn::wire_assembly::history_evidence_preamble();
+                tokens = tokens.saturating_add(
+                    astra_core::model_wire::token_estimate::measure_message(&preamble).text_tokens
+                        + PER_MESSAGE_OVERHEAD,
+                );
+            }
+            tokens = tokens.saturating_add(
+                astra_core::model_wire::token_estimate::measure_message(&evidence).text_tokens
+                    + PER_MESSAGE_OVERHEAD,
+            );
+            leading = false;
+            index += count;
+            continue;
+        }
+        let message = &messages[index];
+        tokens = tokens.saturating_add(
+            astra_core::model_wire::token_estimate::measure_message(message).text_tokens
+                + PER_MESSAGE_OVERHEAD,
+        );
+        leading &= message["role"] == "system";
+        index += 1;
+    }
+    tokens
 }
 
 /// Estimate tokens with cache-awareness when the caller already has separate
