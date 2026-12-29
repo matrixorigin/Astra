@@ -5692,6 +5692,7 @@ async fn memory_context_shows_prompt_excerpts_and_prepares_a_fresh_read() {
         memory_opening_issue: Some("Preferences · The memory check timed out.".into()),
         memory_admission_recorded: true,
         repository_memories: vec![MemoryInjection {
+            excerpt_sha256: None,
             is_topic: true,
             memory_id: "release-note".into(),
             memory_type: "semantic".into(),

@@ -668,6 +668,7 @@ mod tests {
             }],
             memory_admission_recorded: true,
             repository_memories: vec![MemoryInjection {
+                excerpt_sha256: None,
                 is_topic: false,
                 memory_id: "m-42".into(),
                 memory_type: "hybrid".into(),

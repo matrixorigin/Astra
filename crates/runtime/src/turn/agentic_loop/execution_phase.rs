@@ -10903,7 +10903,7 @@ mod tests {
             ]
         })];
 
-        let summary = build_spill_summary(&messages);
+        let summary = build_spill_summary(&messages, &vec![true; messages.len()]);
 
         assert!(
             !summary.contains("rust/astra"),
@@ -18722,7 +18722,7 @@ pub(super) async fn spill_old_messages_to_artifact(
     state: &mut AgenticLoopState,
 ) -> Option<(u64, usize)> {
     use crate::turn::cloud::compaction::{
-        SummaryCoverage, budgeted_summary_tail, prepare_archive_summary,
+        SummaryCoverage, budgeted_summary_tail, prepare_archive_summary, summary_keep_mask,
         summary_spill_count_with_coverage,
     };
     if !host.context_history_artifacts_available(state) {
@@ -18757,8 +18757,9 @@ pub(super) async fn spill_old_messages_to_artifact(
         count,
     )?;
     use astra_turn_core::cloud_summary::{EARLIEST_LINK, SPILL_LINK, earliest_summary_source};
+    let reply_keep = summary_keep_mask(&state.messages, count, SummaryCoverage::ExactArchive)?;
     let prefix = &state.messages[..count];
-    let summary = build_spill_summary(prefix);
+    let summary = build_spill_summary(prefix, &reply_keep[..count]);
     let reference = format!(
         "[Context compressed — {count} earlier messages]\n\n{summary}\n{SPILL_LINK}{}",
         source.handle,
@@ -18766,7 +18767,7 @@ pub(super) async fn spill_old_messages_to_artifact(
     let prepare = |text| {
         prepare_archive_summary(
             state,
-            count,
+            &reply_keep,
             astra_turn_core::cloud::history_summary::history_summary_message(text),
         )
     };

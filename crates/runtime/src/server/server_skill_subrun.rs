@@ -848,11 +848,15 @@ impl ServerSkillSubRunExecutor {
                 task_profile,
                 runtime_ceiling,
             );
-        let admitted_context_window = admitted_model_execution
-            .as_ref()
-            .and_then(|execution| execution.context_window);
-        let max_turn_input_tokens =
-            limits.require_admitted_model_input_tokens(effective_model, admitted_context_window)?;
+        let window = admitted_model_execution
+            .and_then(|execution| execution.context_window)
+            .ok_or("admitted model execution requires positive context_window metadata")?;
+        let max_turn_input_tokens = crate::prompts::resolved_turn_input_budget(
+            limits,
+            effective_model,
+            Some(window),
+            admitted_model_execution.and_then(|execution| execution.max_completion_tokens),
+        )?;
         Ok((turn_budget, max_turn_input_tokens))
     }
 }
@@ -1049,7 +1053,9 @@ impl SkillSubRunExecutor for ServerSkillSubRunExecutor {
         );
 
         // Select the policy once for this skill execution.
-        let admitted_tool_policy = astra_config::RuntimeConfig::load().tool_policy;
+        let admitted_runtime_config = astra_config::RuntimeConfig::load();
+        let admitted_tool_policy = admitted_runtime_config.tool_policy;
+        let admitted_compression_threshold = Some(admitted_runtime_config.compression.compression_threshold);
 
         // Build the host for the sub-run.
         let mut builder = ServerAgenticLoopHostBuilder::new(
@@ -1241,6 +1247,7 @@ impl SkillSubRunExecutor for ServerSkillSubRunExecutor {
                     crate::turn::harness_adapter::HarnessSlot::empty()
                 }
             },
+            compression_threshold: admitted_compression_threshold,
             ..AgenticLoopState::fresh(
                 step_recorder,
                 agentic_turn_budget,
@@ -2096,6 +2103,18 @@ Explain only; do not modify files."#,
 
         assert_eq!(server, edge);
         assert!(server.1 > 0);
+
+        server_execution.max_completion_tokens = Some(127_999);
+        assert!(
+            build(server_execution.clone())
+                .resolve_execution_policy(
+                    astra_turn_core::chat_turn_heuristics::TaskExecutionProfile::default(),
+                    None,
+                    Some("test-model"),
+                    Some(&server_execution),
+                )
+                .is_err()
+        );
 
         let missing = ServerSkillSubRunExecutor::new(
             mock_matrixone(),

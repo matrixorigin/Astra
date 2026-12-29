@@ -5080,6 +5080,7 @@ impl LoopExecutionFacts {
         agentic_turn_budget: astra_turn_core::chat_turn_heuristics::AgenticTurnBudget,
         budget_is_explicit: bool,
         max_turn_input_tokens: u64,
+        compression_threshold: Option<f64>,
         canonical_turn_chain_id: Option<String>,
         request_constraints: &RequestConstraints,
         admitted_tool_policy: astra_config::runtime_config::ToolPolicyConfig,
@@ -5137,6 +5138,7 @@ impl LoopExecutionFacts {
                 llm_rounds_completed: 0,
                 last_request_message_count: None,
                 max_turn_input_tokens,
+                compression_threshold,
                 last_finish_reason: None,
                 final_text: String::new(),
                 final_text_model_item_id: None,
@@ -6711,6 +6713,7 @@ impl AgenticRunLifecycleService {
         rewrite_proof: Option<&CanonicalRewriteProof>,
         allow_empty_delta: bool,
         completed_reasoning_scope: Option<(&str, &str)>,
+        completed_answer: Option<&str>,
         run_id: &str,
     ) -> Result<
         Option<astra_services::session_context_coordinator::PreparedSessionContextCommit>,
@@ -6733,6 +6736,19 @@ impl AgenticRunLifecycleService {
             else {
                 return Ok(None);
             };
+            // Bind only an actual settled final answer. Interrupted runs may
+            // persist visible text too; its mere presence proves nothing.
+            if let Some(text) = completed_answer
+                && let Some(last) = messages.last()
+                && last["role"] == "assistant"
+                && last["content"]
+                    .as_str()
+                    .is_some_and(|s| s.trim() == text.trim())
+                && !astra_turn_types::is_runtime_owned_message(last)
+                && let Some(answer) = logical_segments.last_mut().and_then(|pack| pack.last_mut())
+            {
+                astra_turn_core::cloud::answered_history::bind_final_answer(answer, run_id, text);
+            }
             // A completed CurrentTurn route no longer needs its reasoning in
             // either an appended suffix or an authorized replacement. Other
             // routes' continuation state stays untouched.
@@ -12979,7 +12995,8 @@ impl AgenticRunLifecycleService {
             astra_core::RuntimeLimits::global(),
             request.model.as_deref(),
             request.admitted_model_execution.as_ref(),
-        );
+        )
+        .map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?;
         Ok(LoopExecutionFacts::initial(
             prompt_user_message,
             prompt_user_content,
@@ -12989,6 +13006,7 @@ impl AgenticRunLifecycleService {
             agentic_turn_budget,
             budget_is_explicit,
             max_turn_input_tokens,
+            Some(admitted_runtime_config.compression.compression_threshold),
             Some(format!("{}:harness", session_id)),
             request_constraints,
             admitted_runtime_config.tool_policy,
@@ -13145,6 +13163,7 @@ impl AgenticRunLifecycleService {
             task_profile: facts.original.task_profile,
             last_turn_policy: facts.last_turn_policy,
             max_turn_input_tokens: facts.original.max_turn_input_tokens,
+            compression_threshold: facts.original.compression_threshold,
             budget_wrapup_injected: facts.budget_wrapup_injected,
             context_compression_triggered: facts.original.context_compression_triggered,
             manual_compaction_requested: facts.original.manual_compaction_requested,
@@ -15132,6 +15151,7 @@ impl AgenticRunLifecycleService {
                         (completed && !manual_compaction)
                             .then(|| host.completed_responses_reasoning_scope())
                             .flatten(),
+                        (completed && !manual_compaction).then_some(state.final_text.as_str()),
                         &bg_run_id,
                     )
                 };
@@ -25692,12 +25712,14 @@ fn effective_max_turn_input_tokens(
     limits: &astra_core::RuntimeLimits,
     fallback_model: Option<&str>,
     admitted_execution: Option<&astra_services::AdmittedModelExecution>,
-) -> u64 {
+) -> Result<u64, &'static str> {
     let model = admitted_execution
         .map(|execution| execution.model_name.as_str())
         .or(fallback_model);
     let context_window = admitted_execution.and_then(|execution| execution.context_window);
-    limits.effective_max_turn_input_tokens_with_context_window(model, context_window)
+    let max_completion_tokens =
+        admitted_execution.and_then(|execution| execution.max_completion_tokens);
+    crate::prompts::resolved_turn_input_budget(limits, model, context_window, max_completion_tokens)
 }
 
 fn activation_interrupted_agent_result(
@@ -26326,7 +26348,7 @@ impl ServerSubRunExecutor {
             astra_core::RuntimeLimits::global(),
             child_model_name.as_deref(),
             admitted_model_execution.as_ref(),
-        );
+        )?;
         if let Some(sink) = config.live_event_sink.as_ref()
             && let Err(error) = sink.send(AgentLiveEvent {
                 run_id: config.run_id.clone(),
@@ -26619,7 +26641,10 @@ impl ServerSubRunExecutor {
 
         // Sub-agent / delegation path: model comes from the agent profile
         // override, not a request field.
-        let admitted_tool_policy = astra_config::RuntimeConfig::load().tool_policy;
+        let admitted_runtime_config = astra_config::RuntimeConfig::load();
+        let admitted_tool_policy = admitted_runtime_config.tool_policy;
+        let admitted_compression_threshold =
+            Some(admitted_runtime_config.compression.compression_threshold);
 
         let facts = LoopExecutionFacts::initial(
             full_task.clone(),
@@ -26630,6 +26655,7 @@ impl ServerSubRunExecutor {
             agentic_turn_budget,
             true,
             max_turn_input_tokens,
+            admitted_compression_threshold,
             // A delegated run owns one execution chain. Use its admitted run
             // identity, not the parent's chain or model-authored context, so
             // descendant admission and invocation replay share the same scope.

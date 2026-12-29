@@ -715,8 +715,17 @@ async fn explicit_model_change_rebudgets_completed_tool_batches_in_both_directio
         );
         assert_eq!(
             state.max_turn_input_tokens,
-            astra_core::RuntimeLimits::global()
-                .effective_max_turn_input_tokens_with_context_window(Some(offering), Some(window))
+            crate::prompts::resolved_turn_input_budget(
+                astra_core::RuntimeLimits::global(),
+                Some(offering),
+                Some(window),
+                state
+                    .hooks
+                    .admitted_model_execution
+                    .as_ref()
+                    .and_then(|e| e.max_completion_tokens),
+            )
+            .unwrap()
         );
         // Same observed batch on both sides of the switch. The smaller model
         // needs the whole pair archived, the larger one can keep it intact.
@@ -754,9 +763,72 @@ async fn explicit_model_change_rebudgets_completed_tool_batches_in_both_directio
     );
     assert_eq!(
         state.max_turn_input_tokens,
-        astra_core::RuntimeLimits::global()
-            .effective_max_turn_input_tokens_with_context_window(Some("economy"), Some(16_384))
+        crate::prompts::resolved_turn_input_budget(
+            astra_core::RuntimeLimits::global(),
+            Some("economy"),
+            Some(16_384),
+            state
+                .hooks
+                .admitted_model_execution
+                .as_ref()
+                .and_then(|e| e.max_completion_tokens),
+        )
+        .unwrap()
     );
+}
+
+#[tokio::test]
+async fn unusable_explicit_model_is_rejected_without_replacing_the_active_route() {
+    use crate::turn::agentic_loop::lifecycle::prepare_turn_iteration;
+    use astra_turn_types::{
+        ModelSelection, ReasoningRequirement, RunModelOutcomeKind, RunModelRequest,
+    };
+    let (catalog, engine, mut host, mut state) = fixture().await;
+    state.run_control = Some(Arc::new(engine.clone()));
+    prepare_turn_iteration(&mut host, &mut state, 0)
+        .await
+        .unwrap();
+    let budget = state.max_turn_input_tokens;
+    let run = state.current_run_id.clone().unwrap();
+    catalog
+        .models
+        .write()
+        .unwrap()
+        .get_mut("strong")
+        .unwrap()
+        .max_completion_tokens = Some(63_999);
+    engine
+        .request_run_model(
+            "router-user",
+            &run,
+            &RunModelRequest {
+                expected_session_id: "router-session".into(),
+                request_id: "switch".into(),
+                model: ModelSelection {
+                    offering_id: "strong".into(),
+                },
+                reasoning: ReasoningRequirement::ModelDefault,
+            },
+        )
+        .await
+        .unwrap();
+    prepare_turn_iteration(&mut host, &mut state, 1)
+        .await
+        .unwrap();
+    let snapshot = engine
+        .run_settings_snapshot("router-user", "router-session", &run)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(snapshot.model.outcome.unwrap().result,
+        RunModelOutcomeKind::Rejected {error_code: Some(code), ..} if code == "model_input_budget_exhausted"));
+    assert!(snapshot.model.applied.is_none());
+    assert_eq!(
+        host.admitted_model_execution.as_ref().unwrap().offering_id,
+        "economy"
+    );
+    assert!(host.model_routing.is_some());
+    assert_eq!(state.max_turn_input_tokens, budget);
 }
 
 #[tokio::test]
@@ -1694,6 +1766,7 @@ async fn unavailable_incompatible_and_cross_billing_economy_retain_strong() {
     for case in [
         "unavailable",
         "context",
+        "input_capacity",
         "output",
         "protocol",
         "billing",
@@ -1713,6 +1786,11 @@ async fn unavailable_incompatible_and_cross_billing_economy_retain_strong() {
                     .get_mut("economy")
                     .unwrap()
                     .context_window = Some(4_000)
+            }
+            "input_capacity" => {
+                let mut models = catalog.models.write().unwrap();
+                let candidate = models.get_mut("economy").unwrap();
+                candidate.max_completion_tokens = Some(candidate.context_window.unwrap() - 4096);
             }
             "output" => {
                 catalog
@@ -1826,6 +1904,104 @@ async fn changed_contract_is_rejected_but_rotated_credentials_are_reauthorized()
             .prepare_auto_model_selection(&mut state)
             .await
             .is_err()
+    );
+}
+
+#[tokio::test]
+async fn sync_revalidated_window_recomputes_budget_when_only_max_completion_tokens_changes() {
+    let (catalog, _engine, mut host, mut state) = fixture().await;
+    // Use explicit catalog admission (non-auto) so catalog metadata refresh
+    // updates the admitted execution rather than tripping auto contract pinning.
+    host.model_routing = None;
+    let initial = {
+        let mut models = catalog.models.write().unwrap();
+        let entry = models.get_mut("strong").unwrap();
+        entry.context_window = Some(131_072);
+        entry.max_completion_tokens = Some(4_096);
+        entry.clone()
+    };
+    let initial_expected = crate::prompts::resolved_turn_input_budget(
+        astra_core::RuntimeLimits::global(),
+        Some("strong"),
+        Some(131_072),
+        Some(4_096),
+    )
+    .unwrap();
+    host.admitted_model_execution = Some(initial.clone());
+    state.hooks.admitted_model_execution = Some(initial);
+    state.max_turn_input_tokens = initial_expected;
+
+    // Keep offering and context_window unchanged while increasing max_completion_tokens.
+    {
+        let mut models = catalog.models.write().unwrap();
+        models.get_mut("strong").unwrap().max_completion_tokens = Some(32_768);
+    }
+    host.admitted_model_execution.as_mut().unwrap().admitted_at = Instant::now()
+        - super::super::RESOLVED_TURN_LLM_CONFIG_CACHE_TTL
+        - std::time::Duration::from_secs(1);
+    host.revalidate_catalog_execution().await.unwrap();
+    assert_eq!(
+        host.admitted_model_execution
+            .as_ref()
+            .unwrap()
+            .max_completion_tokens,
+        Some(32_768)
+    );
+
+    host.sync_revalidated_window(&mut state).unwrap();
+    let updated_expected = crate::prompts::resolved_turn_input_budget(
+        astra_core::RuntimeLimits::global(),
+        Some("strong"),
+        Some(131_072),
+        Some(32_768),
+    )
+    .unwrap();
+    assert_ne!(initial_expected, updated_expected);
+    assert_eq!(
+        state.max_turn_input_tokens, updated_expected,
+        "completion-only catalog refresh must recompute turn input budget"
+    );
+    assert_eq!(
+        state
+            .hooks
+            .admitted_model_execution
+            .as_ref()
+            .and_then(|exec| exec.max_completion_tokens),
+        Some(32_768)
+    );
+
+    catalog
+        .models
+        .write()
+        .unwrap()
+        .get_mut("strong")
+        .unwrap()
+        .max_completion_tokens = Some(131_071);
+    host.admitted_model_execution.as_mut().unwrap().admitted_at = Instant::now()
+        - super::super::RESOLVED_TURN_LLM_CONFIG_CACHE_TTL
+        - std::time::Duration::from_secs(1);
+    assert!(
+        host.revalidate_catalog_execution()
+            .await
+            .unwrap_err()
+            .contains("no input space")
+    );
+    assert_eq!(
+        host.admitted_model_execution
+            .as_ref()
+            .unwrap()
+            .max_completion_tokens,
+        Some(32_768)
+    );
+    assert_eq!(state.max_turn_input_tokens, updated_expected);
+    assert_eq!(
+        state
+            .hooks
+            .admitted_model_execution
+            .as_ref()
+            .unwrap()
+            .max_completion_tokens,
+        Some(32_768)
     );
 }
 

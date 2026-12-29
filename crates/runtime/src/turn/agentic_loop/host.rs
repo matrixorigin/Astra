@@ -1683,13 +1683,13 @@ pub(crate) fn introspect_token_pressure(state: &AgenticLoopState) -> f64 {
 }
 
 pub(crate) fn introspect_estimated_input_tokens(state: &AgenticLoopState) -> u64 {
-    crate::prompts::estimate_tokens(
+    crate::prompts::estimate_tokens_for_input_budget(
         &state.messages,
         state.pinned_tool_schema_tokens as usize,
         crate::prompts::measured_prompt_tokens_from_manifest(
             state.last_llm_context_manifest_trace.as_ref(),
-        )
-        .unwrap_or(0),
+        ),
+        state.max_turn_input_tokens,
     ) as u64
 }
 
@@ -2958,6 +2958,9 @@ pub(crate) struct OriginalLoopExecutionFacts {
     #[serde(deserialize_with = "astra_turn_types::deserialize_required_option")]
     pub last_request_message_count: Option<usize>,
     pub max_turn_input_tokens: u64,
+    /// Optional admitted `compression_threshold` (from `RuntimeConfig.compression`).
+    #[serde(default)]
+    pub compression_threshold: Option<f64>,
     #[serde(deserialize_with = "astra_turn_types::deserialize_required_option")]
     pub last_finish_reason: Option<String>,
     pub final_text: String,
@@ -3022,6 +3025,7 @@ impl OriginalLoopExecutionFacts {
             llm_rounds_completed: state.llm_rounds_completed,
             last_request_message_count: state.last_request_message_count,
             max_turn_input_tokens: state.max_turn_input_tokens,
+            compression_threshold: state.compression_threshold,
             last_finish_reason: state.last_finish_reason.clone(),
             final_text: state.final_text.clone(),
             final_text_model_item_id: state.final_text_model_item_id.clone(),
@@ -4094,8 +4098,11 @@ pub struct AgenticLoopState {
 
     // ── Per-turn token budget ──
     /// Maximum LLM input tokens before the loop forces a graceful wind-down.
-    /// 0 = unlimited (legacy).  Set from `RuntimeLimits::max_turn_input_tokens`.
+    /// 0 = unlimited (legacy). Resolved from `ContextWindowPolicy` / `RuntimeLimits`.
     pub max_turn_input_tokens: u64,
+    /// Admitted `compression_threshold` from `RuntimeConfig.compression`.
+    /// An unconfigured loop uses the default policy.
+    pub compression_threshold: Option<f64>,
     /// Set to `true` once the budget-exceeded wrap-up message has been injected.
     /// The loop allows exactly one more LLM iteration after injection.
     pub budget_wrapup_injected: bool,
@@ -4360,6 +4367,7 @@ impl AgenticLoopState {
             pinned_tool_schema_tokens: 0,
             sticky_tool_schemas: Vec::new(),
             max_turn_input_tokens: 0,
+            compression_threshold: None,
             budget_wrapup_injected: false,
             last_turn_wrapup_origin: None,
             context_compression_triggered: false,
@@ -4380,6 +4388,19 @@ impl AgenticLoopState {
             turn_event_buffer: None,
             harness: super::super::harness_adapter::HarnessSlot::empty(),
         }
+    }
+
+    /// Effective pre-turn compaction trigger ratio for this loop state,
+    /// honoring `compression_threshold` when admitted.
+    #[must_use]
+    pub fn pre_turn_compaction_trigger(&self) -> f64 {
+        CompactionTier::pre_turn_trigger(self.compression_threshold)
+    }
+
+    /// Effective pre-turn pressure warning ratio (ten percentage points below trigger).
+    #[must_use]
+    pub fn pre_turn_compaction_warning(&self) -> f64 {
+        CompactionTier::pre_turn_warning(self.compression_threshold)
     }
 
     pub(crate) fn add_qualified_usage(
@@ -10378,7 +10399,7 @@ pub(crate) mod tests {
             state.messages.truncate(1 + 2 * pairs);
             assert!(
                 super::super::lifecycle::estimate_context_pressure_for_state(&state).0
-                    < CompactionTier::pre_turn_trigger(state.max_turn_input_tokens)
+                    < state.pre_turn_compaction_trigger()
             );
             admit_history_recovery(&mut host, &mut state);
 
@@ -14615,7 +14636,7 @@ pub(crate) mod tests {
         assert!(reactive.summary.contains("history_artifact"));
         assert!(
             super::super::lifecycle::estimate_context_pressure_for_state(&state).0
-                < CompactionTier::pre_turn_trigger(80_000)
+                < CompactionTier::pre_turn_trigger(None)
         );
         assert_eq!(
             host.history_artifacts.len(),

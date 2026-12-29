@@ -31,10 +31,27 @@ pub fn estimate_tokens(
     schema_token_total: usize,
     system_prompt_tokens: usize,
 ) -> usize {
-    let sys_tokens = if system_prompt_tokens > 0 {
-        system_prompt_tokens
-    } else {
-        DEFAULT_SYSTEM_PROMPT_TOKENS
+    estimate_tokens_for_input_budget(
+        messages,
+        schema_token_total,
+        (system_prompt_tokens > 0).then_some(system_prompt_tokens),
+        0,
+    )
+}
+
+/// Before the first assembly, leave at least half of the usable input for
+/// history and tools. An unknown system lane alone must not put a small
+/// window under pressure. Actual prompt and schema costs are never capped.
+pub(crate) fn estimate_tokens_for_input_budget(
+    messages: &[serde_json::Value],
+    schema_token_total: usize,
+    system_prompt_tokens: Option<usize>,
+    usable_input: u64,
+) -> usize {
+    let sys_tokens = match (system_prompt_tokens, usable_input) {
+        (Some(measured), _) => measured,
+        (None, 0) => DEFAULT_SYSTEM_PROMPT_TOKENS,
+        (None, limit) => (limit / 2).min(DEFAULT_SYSTEM_PROMPT_TOKENS as u64) as usize,
     };
 
     estimate_message_batch_tokens(messages) + sys_tokens + schema_token_total + MODEL_FRAMING_TOKENS
@@ -75,7 +92,9 @@ pub(crate) const PER_MESSAGE_OVERHEAD: usize = 4;
 
 /// Estimate visible message text without charging opaque replay data as prose.
 pub(crate) fn estimate_single_message_tokens(m: &serde_json::Value) -> usize {
-    astra_core::model_wire::token_estimate::measure_message(m).text_tokens
+    let projected = astra_turn_core::cloud::answered_history::evidence(m);
+    astra_core::model_wire::token_estimate::measure_message(projected.as_ref().unwrap_or(m))
+        .text_tokens
 }
 
 // ---------------------------------------------------------------------------
@@ -97,10 +116,37 @@ pub struct CacheAwareEstimate {
 }
 
 pub(crate) fn estimate_message_batch_tokens(messages: &[serde_json::Value]) -> usize {
-    messages
-        .iter()
-        .map(|m| estimate_single_message_tokens(m) + PER_MESSAGE_OVERHEAD)
-        .sum()
+    let mut tokens = 0usize;
+    let mut index = 0;
+    let mut leading = true;
+    while index < messages.len() {
+        if let Some((count, evidence)) =
+            crate::turn::wire_assembly::history_evidence(&messages[index..])
+        {
+            if leading {
+                let preamble = crate::turn::wire_assembly::history_evidence_preamble();
+                tokens = tokens.saturating_add(
+                    astra_core::model_wire::token_estimate::measure_message(&preamble).text_tokens
+                        + PER_MESSAGE_OVERHEAD,
+                );
+            }
+            tokens = tokens.saturating_add(
+                astra_core::model_wire::token_estimate::measure_message(&evidence).text_tokens
+                    + PER_MESSAGE_OVERHEAD,
+            );
+            leading = false;
+            index += count;
+            continue;
+        }
+        let message = &messages[index];
+        tokens = tokens.saturating_add(
+            astra_core::model_wire::token_estimate::measure_message(message).text_tokens
+                + PER_MESSAGE_OVERHEAD,
+        );
+        leading &= message["role"] == "system";
+        index += 1;
+    }
+    tokens
 }
 
 /// Estimate tokens with cache-awareness when the caller already has separate
@@ -471,19 +517,37 @@ pub fn budget_for_model_with_override(
 /// is deliberately not interpreted. Unknown/missing metadata follows one
 /// generic fallback rather than model-name or provider-name matching.
 pub fn budget_for_model_with_metadata(
-    _model: Option<&str>,
+    model: Option<&str>,
     config_context_window: Option<u32>,
     max_completion_tokens: Option<u32>,
 ) -> ContextBudget {
+    budget_for_model_with_metadata_and_threshold(
+        model,
+        config_context_window,
+        max_completion_tokens,
+        ContextBudget::default().compact_threshold,
+    )
+}
+
+/// Resolve an exact context policy from trusted catalog metadata with an
+/// explicit compaction trigger threshold (e.g. from `RuntimeConfig.compression.compression_threshold`).
+pub(crate) fn budget_for_model_with_metadata_and_threshold(
+    _model: Option<&str>,
+    config_context_window: Option<u32>,
+    max_completion_tokens: Option<u32>,
+    compact_threshold: f64,
+) -> ContextBudget {
     let default = ContextBudget::default();
+    let threshold = CompactionTier::pre_turn_trigger(Some(compact_threshold));
     let policy = ContextWindowPolicy::resolve(
         config_context_window,
         max_completion_tokens,
         default.compact_config.summary_token_budget,
-        default.compact_threshold,
+        threshold,
     );
     ContextBudget {
         model_limit: policy.raw_context_window_tokens,
+        compact_threshold: threshold,
         output_reserve_ratio: if policy.raw_context_window_tokens == 0 {
             1.0
         } else {
@@ -493,6 +557,30 @@ pub fn budget_for_model_with_metadata(
         resolved_policy: Some(policy),
         ..default
     }
+}
+
+/// Loop admission uses the same usable input as the physical request.
+/// Only pre-catalog calls can fall back to the process budget.
+pub(crate) fn resolved_turn_input_budget(
+    limits: &astra_core::RuntimeLimits,
+    model: Option<&str>,
+    context_window: Option<u32>,
+    max_completion_tokens: Option<u32>,
+) -> Result<u64, &'static str> {
+    let Some(window) = context_window else {
+        return Ok(limits.effective_max_turn_input_tokens(model));
+    };
+    if window == 0 {
+        return Err("admitted model execution requires positive context_window metadata");
+    }
+    let usable = budget_for_model_with_metadata(model, Some(window), max_completion_tokens)
+        .effective_input_limit() as u64;
+    if usable == 0 {
+        return Err(
+            "Model context window leaves no input space after output and protocol reserves",
+        );
+    }
+    Ok(limits.cap_input_tokens(usable))
 }
 
 /// Compatibility cap for directly constructed legacy budgets.
@@ -1188,5 +1276,47 @@ mod tests {
         let budget = ContextBudget::from_runtime_config(&config, Some("unknown-model"));
         assert_eq!(budget.compact_threshold, 0.5);
         assert_eq!(budget.keep_recent_turns, 10);
+    }
+
+    #[test]
+    fn physical_input_capacity_never_becomes_the_unlimited_sentinel() {
+        let window = 32_768;
+        let boundary = window - DEFAULT_PROTOCOL_RESERVE_TOKENS as u32;
+        for cap in [
+            0,
+            1024,
+            astra_core::RuntimeLimits::default().max_turn_input_tokens,
+        ] {
+            let limits = astra_core::RuntimeLimits {
+                max_turn_input_tokens: cap,
+                ..Default::default()
+            };
+            let budget =
+                |output| resolved_turn_input_budget(&limits, None, Some(window), Some(output));
+            assert_eq!(budget(boundary - 1).unwrap(), 1);
+            assert!(budget(boundary).is_err());
+            assert!(budget(boundary + 1).is_err());
+        }
+    }
+
+    #[test]
+    fn resolved_turn_input_budget_aligns_loop_and_pipeline_policy() {
+        for (window, output) in [(32_768, 8_192), (128_000, 4_096), (512_000, 16_200)] {
+            let policy =
+                budget_for_model_with_metadata(None, Some(window), Some(output)).window_policy();
+            let expected = policy.usable_input_limit_tokens as u64;
+            for (cap, limit) in [(0, expected), (4096, 4096), (999_999, expected)] {
+                let limits = astra_core::RuntimeLimits {
+                    max_turn_input_tokens: cap,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    resolved_turn_input_budget(&limits, None, Some(window), Some(output)),
+                    Ok(limit)
+                );
+            }
+        }
+        let limits = astra_core::RuntimeLimits::default();
+        assert!(resolved_turn_input_budget(&limits, None, Some(0), None).is_err());
     }
 }

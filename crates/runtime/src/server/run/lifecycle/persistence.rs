@@ -4070,6 +4070,7 @@ mod tests {
                 state.canonical_rewrite_proof(),
                 false,
                 completed.then_some((route.as_str(), "model")),
+                completed.then_some(state.final_text.as_str()),
                 &run_id,
             )
             .unwrap()
@@ -4523,6 +4524,7 @@ mod tests {
             &state.messages,
             None,
             false,
+            None,
             None,
             &run_id,
         );

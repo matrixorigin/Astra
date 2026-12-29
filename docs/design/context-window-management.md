@@ -1,7 +1,7 @@
 # Context window management
 
 > Status: target design contract.
-> Last updated: 2026-10-07.
+> Last updated: 2026-12-29.
 
 Context window management defines how Astra uses finite model context without losing task continuity, provider state, audit-critical facts, or prompt-cache stability.
 
@@ -20,6 +20,13 @@ Diagnostics separate provider-visible text, tool schemas, opaque reasoning
 bytes and transport metadata. Opaque data has no known token conversion. The
 runtime records its byte length and leaves its token contribution to the
 provider. Request body byte limits remain independent.
+
+Loop admission, model changes and request preparation use the catalog window
+minus the resolved output, protocol and summary reserves. An explicit operator
+cap can reduce that input limit. An exhausted window fails admission. The
+configured compression threshold applies once to usable input. A warning
+starts ten percentage points earlier. A changed output allowance also
+changes the input budget, even when the model and raw window stay the same.
 
 History reduction uses the same message token estimator as request preparation.
 Reserve the actual system, schema, framing and retrieved memory costs once.
@@ -50,10 +57,16 @@ history. Its observations remain available in structured diagnostics. The CLI
 keeps those observations out of the transcript. The server reports a summary
 as such only when it installs the canonical rewrite. A CLI or TUI attached to a
 Server run shows that report, and pressure warnings, as they stream, including
-when the turn later fails or is cancelled. The Server assigns each user-facing
-notice a `compaction_id` before live delivery and persistence. On reconnect the
-CLI uses the run and that ID to skip repeats, even when only replay has a journal
-index. For older servers the CLI uses an available index. An unindexed legacy
+when the turn later fails or is cancelled. The CLI includes confirmed root
+history savings and wire reductions in the turn's compression trace.
+
+On same-run reconnect, the CLI keeps the original request snapshot and its
+measured token usage. A root reduction first seen during replay marks that
+snapshot as compressed, even if the run fails. Replay never creates a missing
+snapshot. Warnings, duplicates, child runs and notices after root settlement
+add no savings. The Server assigns each user-facing notice a `compaction_id`
+before live delivery and persistence. On reconnect the CLI uses the run and
+that ID to skip repeats, even when only replay has a journal index. For older servers the CLI uses an available index. An unindexed legacy
 notice may repeat. A congested TUI can skip advisories without interrupting
 the answer. Stream JSON retains strict delivery.
 Plain CLI diagnostics use a bounded stderr queue and
@@ -149,12 +162,58 @@ new one.
 
 ### Handoff provenance and cost
 
-The trailing summary request belongs to the runtime. The handoff does not
-reconstruct a transcript of user messages. The runtime quotes a single text
-request directly when it fits in 1 KiB after redaction and quoting. For
-multiple messages, prior summaries, long or multimodal requests, the handoff
-keeps the resolved goal and exclusions so that earlier instructions do not
-override subsequent corrections. Original history supplies exact wording.
+The trailing summary request belongs to the runtime. The runtime quotes a
+single unpaired text request when it fits in 1 KiB after redaction and
+quoting. If that request already has a paired answer, the handoff keeps
+the model's account of what was completed. Multiple inputs, prior summaries,
+long requests and multimodal requests also keep the resolved goal and
+exclusions. The original history supplies exact wording.
+
+### Previously answered questions
+
+A successful, uninterrupted run can bind its final text reply to its opening
+input by run ID at canonical commit. During compaction, if the final reply is
+removed together with the intervening rounds, the opening keeps its exact
+text and provenance. The provider sees the question once, as quoted
+`[User]` evidence in a `<conversation-history>` block alongside the answer.
+Adjacent answered exchanges share one block and one instruction.
+A summary, tool, control, ordinary assistant or other raw message stops the
+run. The live request, in-run guidance, controls and retained tool groups keep
+their existing roles. Unmatched, interrupted, multimodal or legacy turns
+without completion evidence do not acquire an inferred answer.
+
+Short answers use `[Assistant]`. The existing summary inference can supply
+a one-line `[Assistant Summary]` for a pairable long reply in the spill prefix.
+Reply labels and attachment use the same retention mask and run-pairing rules.
+A literal assistant label in the summary input suppresses only the colliding
+generated label. Only the model summary can supply notes. They must be direct
+`[Reply N]` lines in top-level `Current State` paragraphs, so nested inline examples stay in
+the global summary. Code samples, quotations, lists and examples in other
+sections do not supply notes. Mechanical archive previews skip terminal
+answers that already appear in the history block. They still include unpaired
+progress updates and tool observations. A missing, ambiguous or oversized
+note produces `[Answer omitted]`. Unpaired notes stay in the global summary
+without their internal reply indices.
+
+The intent judge and active turn frame can use the nearest retained answer
+as a bounded, labeled preview for a follow-up. An omitted answer provides
+no preview and ends the search. Only an actual assistant message can serve
+as a feedback reference.
+
+Answer text is limited to 160 estimated tokens per reply. Measure both
+histories with the summary at its actual position, including the leading
+preamble when needed, shared wrappers and escaping. Start with omission markers. Restore replies newest
+first, charging an upper bound on the extra tokens each rendered reply adds
+over its marker. The total increase must fit both 1/16 of the input budget
+and 1,280 tokens. Accept the rewrite only if the resulting request is
+strictly smaller than the original.
+
+On repeated compaction, only genuine global summaries use the leading
+summary-evidence position. Answered exchanges remain assistant evidence at
+their original history position, with a wire-only user preamble when the
+first would otherwise be an assistant message. Runtime identifiers stay
+out of provider requests.
+Compaction makes no additional inference or storage reads for these associations.
 
 The `compaction_summary` trace span reports the trigger pressure, input limit,
 history size in messages, elapsed time and measured usage for a pre-turn
@@ -180,6 +239,13 @@ deleting completed rounds behind a fixed marker. Semantic summaries and the
 existing durable context-history artifact owner replace history; request-time
 and final-wire fallback preserve unique evidence when those owners cannot make
 a useful replacement.
+
+Before assembly, the fallback system prompt estimate is bounded by half the
+usable input budget when that budget is known. This keeps a fixed allowance
+for optional catalogs from forcing a summary on short histories. Tool selection,
+pre-turn pressure and introspection use the same estimate. Measured prompt
+cost, schema cost and history are counted in full. The final request still
+has to fit the provider's input budget.
 
 ### Recovery after a semantic summary
 

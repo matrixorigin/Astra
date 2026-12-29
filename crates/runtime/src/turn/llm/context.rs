@@ -41,6 +41,7 @@ fn active_turn_frame_payload(messages: &[Value], user_content: &str) -> Option<V
     }
 
     let previous = previous_exchange(&messages[..current_index]);
+    let prior_assistant = previous.assistant_text().map(message_preview);
     let (current_preview, current_truncated) = message_preview(&current_text);
     let mut payload = json!({
         "schema": "active_turn_frame.v1",
@@ -55,8 +56,7 @@ fn active_turn_frame_payload(messages: &[Value], user_content: &str) -> Option<V
         payload["immediate_prior_user_request_preview"] = Value::String(prior_user);
         payload["immediate_prior_user_request_truncated"] = Value::Bool(truncated);
     }
-    if let Some((_, text)) = previous.assistant {
-        let (prior_assistant, truncated) = message_preview(&text);
+    if let Some((prior_assistant, truncated)) = prior_assistant {
         payload["immediate_prior_assistant_response_preview"] = Value::String(prior_assistant);
         payload["immediate_prior_assistant_response_truncated"] = Value::Bool(truncated);
     }
@@ -984,10 +984,11 @@ pub(crate) fn assemble_context_pipeline(
     // cap, and `0` is its legacy "unlimited" sentinel. The pipeline's
     // `SessionContext::model_limit` is different: it must be the concrete
     // model context window used for section budgeting and pressure planning.
-    let window_policy = crate::prompts::budget_for_model_with_metadata(
+    let window_policy = crate::prompts::budget_for_model_with_metadata_and_threshold(
         Some(input.model_name),
         input.context_window,
         input.max_completion_tokens,
+        state.pre_turn_compaction_trigger(),
     )
     .window_policy();
     let model_context_limit =
@@ -4462,6 +4463,83 @@ mod context_cache_contract_tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn restored_receipts_supply_follow_up_previews_without_feedback_references() {
+        use crate::turn::cloud::compaction::{
+            SummaryCoverage, budgeted_summary_tail, conversation_summary_message,
+            prepare_conversation_summary,
+        };
+        use astra_turn_core::cloud::answered_history::{ANSWERED, bind_final_answer};
+        use astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics as restore;
+
+        const FOLLOW_UP: &str = "Choose the second option";
+        const RETAINED: &str = "[Assistant Summary] First is A, second is B.";
+        let answer = "final answer ".repeat(3_000);
+        let mut opening = json!({"role":"user","content":"Which option is better?"});
+        astra_turn_types::mark_run_user_input(&mut opening, "settled-run", true);
+        let mut response = json!({"role":"assistant","content":answer.clone()});
+        bind_final_answer(&mut response, "settled-run", &answer);
+        let source = vec![opening, response];
+        assert_eq!(
+            budgeted_summary_tail(&source, 32_000, 1, &[], SummaryCoverage::Semantic),
+            0
+        );
+        let summary = conversation_summary_message(
+            2,
+            "### Primary Request\nCompare the options\n### Pending Tasks\nNone\n### Current Work\nOption comparison completed\n### Current State\n[Reply 1] First is A, second is B.",
+        );
+        let (candidate, _) =
+            prepare_conversation_summary(&source, 2, summary, 0, 32_000, None, None).unwrap();
+        let mut history = restore(candidate.messages).unwrap();
+        assert_eq!(history[0][ANSWERED], RETAINED);
+        history.push(json!({"role":"user","content":FOLLOW_UP}));
+
+        let frame = active_turn_frame_payload(&history, FOLLOW_UP).unwrap();
+        assert_eq!(
+            frame["immediate_prior_assistant_response_preview"],
+            RETAINED
+        );
+        let judge = crate::turn::agentic::turn_intent::build_turn_intent_judge_context(
+            &history,
+            FOLLOW_UP,
+            FOLLOW_UP,
+            2,
+            &[],
+            &Default::default(),
+        );
+        assert_eq!(judge.prior_assistant_message.as_deref(), Some(RETAINED));
+        assert!(judge.has_prior_assistant_turn);
+        assert!(judge.source.unwrap().feedback_response.is_none());
+
+        let mut omitted =
+            json!({"role":"user","content":"Latest question with no retained answer"});
+        astra_turn_types::mark_run_user_input(&mut omitted, "omitted-run", true);
+        omitted[ANSWERED] = json!("[Answer omitted]");
+        let history = vec![
+            json!({"role":"user","content":"Older question"}),
+            json!({"role":"assistant","content":"Older answer must not be reused"}),
+            omitted,
+            json!({"role":"user","content":FOLLOW_UP}),
+        ];
+        let frame = active_turn_frame_payload(&history, FOLLOW_UP).unwrap();
+        assert!(
+            frame
+                .get("immediate_prior_assistant_response_preview")
+                .is_none()
+        );
+        let judge = crate::turn::agentic::turn_intent::build_turn_intent_judge_context(
+            &history,
+            FOLLOW_UP,
+            FOLLOW_UP,
+            3,
+            &[],
+            &Default::default(),
+        );
+        assert_eq!(judge.prior_assistant_message, None);
+        assert!(!judge.has_prior_assistant_turn);
+        assert!(judge.source.unwrap().feedback_response.is_none());
     }
 
     #[test]

@@ -58,19 +58,18 @@ impl CompactionTier {
 
     // ── Resolved-policy thresholds ──────────────────────────────────
 
-    /// Pre-turn trigger measured against the already-resolved usable-input
-    /// limit. The limit, rather than this ratio, carries catalog and reserve
-    /// differences; branching on raw window size here would apply a second,
-    /// unmeasured heuristic.
+    /// Measure once against usable input, after output and protocol reserves.
     #[must_use]
-    pub fn pre_turn_trigger(_usable_input_tokens: u64) -> f64 {
-        crate::context_budget::PRESSURE_COMPACT_HISTORY
+    pub fn pre_turn_trigger(compression_threshold: Option<f64>) -> f64 {
+        compression_threshold
+            .filter(|t| t.is_finite() && *t > 0.0 && *t <= 1.0)
+            .unwrap_or(crate::context_budget::PRESSURE_COMPACT_HISTORY)
     }
 
     /// Warn ten percentage points before the resolved trigger.
     #[must_use]
-    pub fn pre_turn_warning(_usable_input_tokens: u64) -> f64 {
-        crate::context_budget::PRESSURE_COMPACT_HISTORY - 0.10
+    pub fn pre_turn_warning(compression_threshold: Option<f64>) -> f64 {
+        (Self::pre_turn_trigger(compression_threshold) - 0.10).max(0.0)
     }
 
     /// Aggressive trigger shared with the pipeline budget selector.
@@ -284,11 +283,9 @@ impl CompactionEvent {
         }
     }
 
-    /// Pressure is high enough to warrant a pre-turn warning
-    /// (before compaction triggers). Uses the event's max_tokens
-    /// for adaptive thresholding.
+    /// A standalone event has no admitted runtime configuration.
     pub fn should_warn(&self) -> bool {
-        self.pressure >= CompactionTier::pre_turn_warning(self.max_tokens)
+        self.pressure >= CompactionTier::pre_turn_warning(None)
     }
 }
 
@@ -324,7 +321,7 @@ mod tests {
 
     #[test]
     fn compaction_event_warns_at_the_resolved_warning_threshold() {
-        let warning = CompactionTier::pre_turn_warning(100_000);
+        let warning = CompactionTier::pre_turn_warning(None);
         let low = CompactionEvent::new(
             CompactionKind::ProactiveDefault,
             warning - 0.01,
@@ -395,16 +392,26 @@ mod tests {
     fn resolved_policy_thresholds_do_not_reclassify_raw_window_sizes() {
         for usable_input_tokens in [16_000_u64, 32_000, 65_536, 200_000, 1_000_000] {
             assert_eq!(
-                CompactionTier::pre_turn_trigger(usable_input_tokens),
-                crate::context_budget::PRESSURE_COMPACT_HISTORY
-            );
-            assert_eq!(
                 CompactionTier::aggressive_trigger(usable_input_tokens),
                 crate::context_budget::PRESSURE_AGGRESSIVE_PRUNE
             );
+        }
+    }
+
+    #[test]
+    fn pre_turn_trigger_honors_configured_compression_threshold() {
+        assert_eq!(
+            CompactionTier::pre_turn_trigger(None),
+            crate::context_budget::PRESSURE_COMPACT_HISTORY
+        );
+        assert_eq!(CompactionTier::pre_turn_trigger(Some(0.8)), 0.8);
+        assert!((CompactionTier::pre_turn_warning(Some(0.8)) - 0.7).abs() < 1e-9);
+        assert_eq!(CompactionTier::pre_turn_trigger(Some(0.95)), 0.95);
+        // Invalid values fall back safely to the default trigger.
+        for invalid in [0.0, -0.5, 1.2, f64::NAN, f64::INFINITY] {
             assert_eq!(
-                CompactionTier::pre_turn_warning(usable_input_tokens),
-                crate::context_budget::PRESSURE_COMPACT_HISTORY - 0.10
+                CompactionTier::pre_turn_trigger(Some(invalid)),
+                crate::context_budget::PRESSURE_COMPACT_HISTORY
             );
         }
     }

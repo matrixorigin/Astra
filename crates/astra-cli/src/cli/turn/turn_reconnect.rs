@@ -61,7 +61,6 @@ struct ReconnectProjection<'a> {
     pending_explain: Option<(Instant, RecoveredRun)>,
     stop_hint: String,
     observer: Option<&'a dyn SessionRunObserver>,
-    shown_tool_scope: bool,
 }
 
 impl ReconnectProjection<'_> {
@@ -114,8 +113,7 @@ impl ReconnectProjection<'_> {
                         self.send(event).await?;
                     }
                 }
-                // Explain publication can keep replay open after the root settles.
-                SseRenderEffect::Compaction(event) if self.pending_explain.is_none() => {
+                SseRenderEffect::Compaction(event) => {
                     if let Some(tx) = self.tx {
                         crate::cli::stream::stream_render::try_send_observation(
                             tx,
@@ -1006,22 +1004,13 @@ async fn observe(
             if index.is_some_and(|index| index < cursor) {
                 continue;
             }
-            // Request replay is evidence of a request only. The existing
-            // executor owns its receipt. Surface the boundary once without
-            // predicting the outcome or dispatching a duplicate.
-            if kind == Some("tool_request")
-                && !projection.shown_tool_scope
-                && !checks.waits.root_terminal
-            {
-                projection.shown_tool_scope = true;
-                projection.send(StreamEvent::SystemInfo(
-                    "Reconnected in read-only mode. Local tools cannot run here. Press Ctrl+C to stop the original task.".into(),
-                )).await?;
-            }
             if kind == Some("stream_gap") && event["repair"] == "refresh_run_snapshot" {
                 checks.refresh();
             }
             match kind {
+                // Explain can keep this attachment open after the root settles.
+                // Late notices must enter neither the UI nor the savings ledger.
+                Some("compaction") if projection.pending_explain.is_some() => {}
                 Some(
                     "warning"
                     | "compaction"
@@ -1166,6 +1155,44 @@ fn stop_interaction_hint(api: &ThinClient, profile: Option<&str>, session_id: &s
     )
 }
 
+/// A replay can confirm a reduction without supplying another request snapshot.
+/// Keep the original request evidence intact and never manufacture a trace.
+fn record_replayed_compression(
+    state: &SessionState,
+    pending: Option<&mut (u32, serde_json::Value)>,
+) {
+    let turn = state.turn.saturating_add(1);
+    let snapshot = pending.and_then(|(index, trace)| {
+        if *index != turn || trace["session_id"].as_str() != state.session_id.as_deref() {
+            return None;
+        }
+        let serde_json::Value::Bool(flag) =
+            trace.pointer_mut("/token_budget/compression_triggered")?
+        else {
+            return None;
+        };
+        *flag = true;
+        Some(trace)
+    });
+
+    let Some(session) = state.observability_session.as_deref() else {
+        return;
+    };
+    let mut session = astra_core::sync_poison::recover_rwlock_write(session);
+    if Some(session.session_id.as_str()) != state.session_id.as_deref() {
+        return;
+    }
+    session.record_compression(turn);
+    // A turn can capture multiple requests. Only update the in-memory twin.
+    if let (Some(trace), Some(snapshot)) = (session.context_traces.last_mut(), snapshot)
+        && snapshot["session_id"] == trace.session_id
+        && snapshot["turn_id"] == trace.turn_id
+        && snapshot["timestamp"] == serde_json::json!(trace.timestamp)
+    {
+        trace.token_budget.compression_triggered = true;
+    }
+}
+
 pub(super) async fn recover_interactive_attempt(
     state: &mut SessionState,
     dispatch: &mut TurnDispatch<'_, '_>,
@@ -1211,7 +1238,7 @@ pub(super) async fn recover_interactive_attempt(
         };
     dispatch
         .ui
-        .show_info("Connection interrupted. Reconnecting to the original task…");
+        .show_info("Connection interrupted. Reconnecting to the original task in read-only mode. New local tool calls need a follow-up message.");
     let mut recovered = tokio::select! {
         biased;
         _ = stop.cancelled() => projection.take_pending_run().map(Ok),
@@ -1262,6 +1289,14 @@ pub(super) async fn recover_interactive_attempt(
     if !turn_retry_scope_current(state, dispatch, attachment_epoch) {
         failure.error = "The account or conversation changed while reconnecting.".into();
         return TurnAttempt::Completed(result);
+    }
+    // The live attachment finalized its trace before we started observing.
+    // Reconcile once here, before success, failure or cancellation can commit.
+    if projection.accum.projected_compactions.take_tokens_freed() > 0 {
+        record_replayed_compression(
+            state,
+            failure.partial.pending_context_assembly_trace.as_mut(),
+        );
     }
     use crate::cli::stream::streaming_types::{
         AppliedStreamUserIntent, RemoteGuidanceProjection, merge_applied_user_intents,
@@ -1471,6 +1506,7 @@ pub(super) async fn recover_interactive_attempt(
     *result = Ok(crate::StreamResult {
         session_id: partial.session_id,
         run_id: partial.run_id,
+        pending_context_assembly_trace: partial.pending_context_assembly_trace,
         full_text: partial.partial_text,
         qualified_usage: partial.qualified_usage,
         prompt_tokens: partial.prompt_tokens,
