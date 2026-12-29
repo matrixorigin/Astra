@@ -83,3 +83,39 @@ test("typed blockers and failed attempts stay visible as open attention", () => 
     open: 2,
   });
 });
+
+test("counts delegated work and distinguishes a cancelled attempt from a cancelled task", () => {
+  const run = (id: string) => ({ ...terminalRun.run, run_id: id, attempt_id: id });
+  const items = [
+    task({ item_id: "cancelled", declaration_state: "cancelled" }),
+    task({ item_id: "completed", execution: terminalRun, delivery: delivered }),
+    task({
+      item_id: "delegated",
+      execution: { status: "delegated", terminal: true, run: run("run-2") },
+    }),
+    task({
+      item_id: "interrupted",
+      execution: { status: "cancelled", terminal: true, run: run("run-3") },
+    }),
+    task({ item_id: "planned" }),
+    task({
+      item_id: "running",
+      execution: { status: "running", terminal: false, run: run("run-4") },
+    }),
+    task({ item_id: "superseded", declaration_state: "superseded" }),
+  ];
+
+  expect(workTaskCounts(items)).toEqual({
+    working: 2,
+    planned: 1,
+    attention: 1,
+    completed: 1,
+    open: 4,
+  });
+  const current = items.filter(isWorkTaskOpen);
+  const attention = items.filter(workTaskNeedsAttention);
+  expect(current.map((item) => workTaskPresentation(item).label)).toEqual([
+    "Working", "Cancelled", "Planned", "Working",
+  ]);
+  expect(attention.map((item) => item.item_id)).toEqual(["interrupted"]);
+});

@@ -1,8 +1,9 @@
-import { render } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { MessageBubble } from "@/components/app/message-bubble";
+import { ToastProvider } from "@/components/ui/toast";
 
-function renderAnswer(content: string) {
-  return render(
+function answer(content: string) {
+  return (
     <MessageBubble
       message={{
         id: "assistant-1",
@@ -11,11 +12,84 @@ function renderAnswer(content: string) {
         createdAt: "2026-10-25",
         status: "complete",
       }}
-    />,
-  ).container;
+    />
+  );
+}
+
+function renderAnswer(content: string) {
+  return render(answer(content), { wrapper: ToastProvider }).container;
 }
 
 describe("MessageBubble assistant Markdown", () => {
+  it("reports a failed code copy, clears the previous success and allows retry", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    try {
+      renderAnswer("~~~js\nconst answer = 42;\n~~~");
+      const button = screen.getByRole("button", { name: "Copy code" });
+      fireEvent.click(button);
+      await screen.findByRole("button", { name: "Code copied" });
+
+      writeText.mockRejectedValueOnce(new Error("Write failed"));
+      fireEvent.click(button);
+      expect(await screen.findByRole("alert")).toHaveTextContent("Unable to copy this code.");
+      expect(button).toHaveAccessibleName("Copy code");
+
+      fireEvent.click(button);
+      await screen.findByRole("button", { name: "Code copied" });
+      expect(writeText).toHaveBeenCalledTimes(3);
+      expect(writeText).toHaveBeenLastCalledWith("const answer = 42;");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(["success", "failure"])("keeps the latest copy %s when the first write settles last", async (outcome) => {
+    const first = Promise.withResolvers<void>();
+    const second = Promise.withResolvers<void>();
+    const writeText = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    try {
+      renderAnswer("~~~js\nconst answer = 42;\n~~~");
+      const button = screen.getByRole("button", { name: "Copy code" });
+      fireEvent.click(button);
+      fireEvent.click(button);
+      expect(writeText).toHaveBeenCalledTimes(2);
+      if (outcome === "success") {
+        await act(async () => second.resolve());
+        await act(async () => first.reject(new Error("Late failure")));
+        expect(button).toHaveAccessibleName("Code copied");
+        expect(screen.queryByRole("alert")).toBeNull();
+      } else {
+        await act(async () => second.reject(new Error("Write failed")));
+        await act(async () => first.resolve());
+        expect(button).toHaveAccessibleName("Copy code");
+        expect(screen.getByRole("alert")).toHaveTextContent("Unable to copy this code.");
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("discards copy feedback when the code changes or the block disappears", async () => {
+    const pending = Promise.withResolvers<void>();
+    const writeText = vi.fn().mockResolvedValueOnce(undefined).mockReturnValueOnce(pending.promise);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    try {
+      const view = render(answer("~~~js\nfirst\n~~~"), { wrapper: ToastProvider });
+      fireEvent.click(screen.getByRole("button", { name: "Copy code" }));
+      await screen.findByRole("button", { name: "Code copied" });
+      view.rerender(answer("~~~js\nsecond\n~~~"));
+      fireEvent.click(screen.getByRole("button", { name: "Copy code" }));
+      expect(writeText).toHaveBeenLastCalledWith("second");
+      view.rerender(answer("No code"));
+      await act(async () => pending.reject(new Error("Late failure")));
+      expect(screen.queryByRole("alert")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("renders an indented code block at the start of an answer", () => {
     const view = renderAnswer('    print("ok")');
     expect(view.querySelector("pre code")?.textContent).toBe('print("ok")\n');

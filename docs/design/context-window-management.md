@@ -48,7 +48,17 @@ the provider body. A history artifact is a recovery source, not a model summary.
 Request preparation can omit superseded controls without changing stored
 history. Its observations remain available in structured diagnostics. The CLI
 keeps those observations out of the transcript. The server reports a summary
-as such only when it installs the canonical rewrite. Summary preparation and
+as such only when it installs the canonical rewrite. A CLI or TUI attached to a
+Server run shows that report, and pressure warnings, as they stream, including
+when the turn later fails or is cancelled. The Server assigns each user-facing
+notice a `compaction_id` before live delivery and persistence. On reconnect the
+CLI uses the run and that ID to skip repeats, even when only replay has a journal
+index. For older servers the CLI uses an available index. An unindexed legacy
+notice may repeat. A congested TUI can skip advisories without interrupting
+the answer. Stream JSON retains strict delivery.
+Plain CLI diagnostics use a bounded stderr queue and
+may be dropped if the consumer stalls, preserving answer delivery on stdout.
+Summary preparation and
 installation use the same mechanically reduced history, keeping references to
 duplicate observations and their evidence together. A summary must preserve
 the protected suffix and distinguish previous results, their scope and

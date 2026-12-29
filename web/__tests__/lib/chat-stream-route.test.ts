@@ -227,19 +227,6 @@ describe("chat stream route proxy cancellation", () => {
     });
     mockResolveModelOfferingSelection.mockResolvedValue({ offeringId: "model-backend" });
     mockEnsureChatBackendSession.mockResolvedValue("chat-1");
-    mockUpdateChatWorkspaceSelection.mockResolvedValue({
-      chat: {
-        id: "chat-1",
-        title: "Chat",
-        projectId: null,
-        createdAt: "2026-06-07T00:00:00.000Z",
-        updatedAt: "2026-06-07T00:00:00.000Z",
-        archivedAt: null,
-        model: "sonnet-4.6-adaptive",
-      },
-      messages: [],
-      workspaceSelection: { kind: "server_sandbox" },
-    });
     mockBeginStreamingMessage.mockReturnValue({
       userMessage: {
         id: "user-1",
@@ -1127,7 +1114,11 @@ describe("chat stream route proxy cancellation", () => {
     await reader?.cancel();
   });
 
-  it("rejects invalid file environment selections before starting a run", async () => {
+  it.each([
+    { kind: "unknown_environment" },
+    { kind: "server_sandbox", authority: "unknown" },
+    { kind: "edge_workspace", edgeAgentId: "edge-1", cwd: "/project", authority: null },
+  ])("rejects invalid file environment %j before starting a run", async workspace => {
     const { POST } = await import("@/app/api/chats/[chatId]/stream/route");
 
     const response = await POST(
@@ -1135,7 +1126,7 @@ describe("chat stream route proxy cancellation", () => {
         method: "POST",
         body: JSON.stringify({
           content: "review the current branch",
-          workspace: { kind: "unknown_environment" },
+          workspace,
           options: {
             model: "sonnet-4.6-adaptive",
             webSearch: false,
@@ -1536,11 +1527,7 @@ describe("chat stream route proxy cancellation", () => {
     expect(response.status).toBe(200);
     expect(mockUpdateChatWorkspaceSelection).not.toHaveBeenCalled();
     expect(mockBeginStreamingMessage).toHaveBeenCalledWith(
-      "user-a",
-      "chat-1",
-      expect.objectContaining({
-        workspaceSelection: edgeWorkspace,
-      }),
+      "user-a", "chat-1", expect.objectContaining({ pendingMessageId: expect.any(String) }),
     );
 
     const reader = response.body?.getReader();
@@ -1623,11 +1610,7 @@ describe("chat stream route proxy cancellation", () => {
 
     expect(response.status).toBe(200);
     expect(mockBeginStreamingMessage).toHaveBeenCalledWith(
-      "user-a",
-      "chat-1",
-      expect.objectContaining({
-        workspaceSelection: storedWorkspace,
-      }),
+      "user-a", "chat-1", expect.objectContaining({ pendingMessageId: expect.any(String) }),
     );
 
     const reader = response.body?.getReader();

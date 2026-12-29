@@ -1085,6 +1085,26 @@ describe('streamChatMessage cancellation semantics', () => {
     ]);
   });
 
+  it('finishes the chat after receiving a multi-megabyte inline artifact', async () => {
+    const data = 'QUJD'.repeat(2 * 1024 * 1024);
+    const artifact = { artifact_id: 'large', type: 'file', data: { encoding: 'base64', data } };
+    const onArtifacts = vi.fn();
+    const onDone = vi.fn();
+    globalThis.fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      body: sseBody([
+        `data: ${JSON.stringify({ type: 'tool_call_end', call_id: 'call-1', artifacts: [artifact] })}\n\n`,
+        'data: {"type":"run_finished","run_id":"run-1","status":"completed","owner_generation":4}\n\n',
+        'data: {"type":"turn_complete","continuation_owner":"server"}\n\n',
+      ]),
+    });
+
+    await streamChatMessage('chat-123', defaultPayload, { onArtifacts, onDone });
+
+    expect(onArtifacts).toHaveBeenCalledWith([expect.objectContaining({ content: artifact.data })]);
+    expect(onDone).toHaveBeenCalledOnce();
+  });
+
   it('forwards run_started bindings to the work surface without dropping run state updates', async () => {
     const onWorkSurfaceEvent = vi.fn();
     const onRunStarted = vi.fn();

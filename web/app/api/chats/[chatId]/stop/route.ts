@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { isRunTarget, validRunBindingId } from "@/lib/api/active-run-merge";
 import { requireRuntimeUser } from "@/lib/api/auth-guard";
 import { getChat, stopActiveRun, StaleRunBindingError } from "@/lib/api/web-store";
 import type { StopRunRequest } from "@/lib/api/types";
@@ -16,12 +17,8 @@ export async function POST(
   }
 
   const body: unknown = await request.json().catch(() => null);
-  const validId = (id: unknown): id is string => typeof id === "string" &&
-    id.length > 0 && id.length <= 512 && id.trim() === id && !/[\x00-\x1f\x7f]/.test(id);
-  if (!body || typeof body !== "object" || Array.isArray(body) ||
-    !("sessionId" in body) || !validId(body.sessionId) ||
-    !("runId" in body) || !validId(body.runId) ||
-    !("assistantMessageId" in body) || body.assistantMessageId !== null && !validId(body.assistantMessageId)) {
+  if (!isRunTarget(body) ||
+    !("assistantMessageId" in body) || body.assistantMessageId !== null && !validRunBindingId(body.assistantMessageId)) {
     return NextResponse.json({ error: "a valid Stop run binding is required" }, { status: 400 });
   }
   const binding: StopRunRequest = {

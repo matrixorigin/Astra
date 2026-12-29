@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { WorkSurfacePanel } from "@/components/app/work-surface-panel";
@@ -224,7 +224,7 @@ describe("WorkSurfacePanel", () => {
     );
 
     await waitFor(() =>
-      expect(onLoadAgentRun).toHaveBeenCalledWith("child-run-1"),
+      expect(onLoadAgentRun).toHaveBeenCalledWith("child-run-1", expect.any(AbortSignal)),
     );
     await user.click(
       await screen.findByRole("button", { name: /Open transcript/i }),
@@ -344,7 +344,7 @@ describe("WorkSurfacePanel", () => {
     expect(
       await screen.findByText("Nested security finding"),
     ).toBeInTheDocument();
-    expect(onLoadAgentRun).toHaveBeenCalledWith("run-security");
+    expect(onLoadAgentRun).toHaveBeenCalledWith("run-security", expect.any(AbortSignal));
 
     await user.click(screen.getByRole("button", { name: "Main conversation" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
@@ -594,7 +594,7 @@ describe("WorkSurfacePanel", () => {
       screen.getAllByText("latest card live output").length,
     ).toBeGreaterThan(0);
     await waitFor(() => {
-      expect(loadAgentRun).toHaveBeenCalledWith("run-new");
+      expect(loadAgentRun).toHaveBeenCalledWith("run-new", expect.any(AbortSignal));
     });
     expect(await screen.findByText("Runtime")).toBeInTheDocument();
     expect(screen.getAllByText("MacBook Pro").length).toBeGreaterThan(0);
@@ -637,6 +637,99 @@ describe("WorkSurfacePanel", () => {
     expect(screen.getByText("Turn budget")).toBeInTheDocument();
     expect(screen.getByText("2/8")).toBeInTheDocument();
     expect(screen.queryByText("25%")).not.toBeInTheDocument();
+  });
+
+  it.each([390, 1280])("stops the hidden layout's child reads after resizing from %i px", async width => {
+    const load = vi.fn().mockResolvedValue({ events: [] });
+    const resize = (size: number) => {
+      vi.stubGlobal("innerWidth", size);
+      fireEvent(window, new Event("resize"));
+    };
+    vi.useFakeTimers();
+    try {
+      resize(width);
+      render(<WorkSurfacePanel
+        state={{
+          ...createEmptyWorkSurface("session", "root"), hydrated: true,
+          agents: [{ agentId: "agent", runId: "child", description: "Review", status: "running", updatedAt: 1 }],
+        }}
+        tab="agents" defaultCollapsed={width < 1024}
+        onTabChange={vi.fn()} onRefresh={vi.fn()} onLoadAgentRun={load}
+      />);
+      if (width < 1024) fireEvent.click(screen.getByRole("button", { name: "Activity" }));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(load).toHaveBeenCalledOnce();
+
+      resize(width < 1024 ? 1024 : 1023);
+      expect(load.mock.calls[0][1].aborted).toBe(true);
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(load).toHaveBeenCalledOnce();
+
+      resize(width);
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(load).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits for a slow agent read, backs off after failure and cancels on collapse", async () => {
+    const jitter = vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const slow = Promise.withResolvers<never>();
+    const load = vi.fn().mockReturnValueOnce(slow.promise).mockResolvedValue({ events: [] });
+    const panel = (runId: string, updatedAt: number) => (
+      <WorkSurfacePanel
+        state={{
+          ...createEmptyWorkSurface("session-1", runId),
+          hydrated: true,
+          agents: [{
+            agentId: "review",
+            runId: `child-${runId}`,
+            description: "Inspect output",
+            status: "running",
+            updatedAt,
+          }],
+        }}
+        tab="agents"
+        onTabChange={vi.fn()}
+        onRefresh={vi.fn()}
+        onLoadAgentRun={load}
+      />
+    );
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(panel("first", 1));
+      const card = () => screen.getByRole("button", { name: /Inspect output/ });
+      expect(card()).toHaveAttribute("aria-expanded", "true");
+      await act(() => vi.advanceTimersByTimeAsync(7_500));
+      expect(load).toHaveBeenCalledOnce();
+      const [, signal] = load.mock.calls[0];
+      expect(signal.aborted).toBe(false);
+      await act(async () => slow.reject(new Error("Temporarily unavailable")));
+      await act(() => vi.advanceTimersByTimeAsync(4_999));
+      expect(load).toHaveBeenCalledOnce();
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(load).toHaveBeenCalledTimes(2);
+      await act(() => vi.advanceTimersByTimeAsync(2_500));
+      expect(load).toHaveBeenCalledTimes(3);
+      fireEvent.click(card());
+      expect(signal.aborted).toBe(true);
+      rerender(panel("first", 2));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      expect(card()).toHaveAttribute("aria-expanded", "false");
+      expect(load).toHaveBeenCalledTimes(3);
+
+      rerender(panel("next", 3));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(card()).toHaveAttribute("aria-expanded", "true");
+      expect(load).toHaveBeenLastCalledWith("child-next", expect.any(AbortSignal));
+    } finally {
+      jitter.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("opens the first active subagent instead of chasing latest timestamps", async () => {
@@ -689,9 +782,9 @@ describe("WorkSurfacePanel", () => {
     expect(await screen.findByText("First active agent")).toBeInTheDocument();
     expect(screen.getByText("Latest active agent")).toBeInTheDocument();
     await waitFor(() => {
-      expect(loadAgentRun).toHaveBeenCalledWith("run-first");
+      expect(loadAgentRun).toHaveBeenCalledWith("run-first", expect.any(AbortSignal));
     });
-    expect(loadAgentRun).not.toHaveBeenCalledWith("run-latest");
+    expect(loadAgentRun).not.toHaveBeenCalledWith("run-latest", expect.any(AbortSignal));
   });
 
   it("renders cancelled tool cards without a failure notice", () => {

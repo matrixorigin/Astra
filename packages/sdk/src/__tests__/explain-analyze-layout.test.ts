@@ -100,6 +100,47 @@ describe("layoutExplainAnalyzeGraph", () => {
     expect(domains.every((domain) => domain.width < 2_000 && domain.height < 2_000)).toBe(true);
   });
 
+  it("counts distinct node IDs toward maxNodes separately in each clock domain", () => {
+    const facts = [
+      node("root", 0),
+      node("root", 0, { clockDomainId: "other" }),
+      node("root", 0),
+      node("read", 10),
+      node("write", 10, { clockDomainId: "other" }),
+      node("extra", 20),
+      node("other-extra", 20, { clockDomainId: "other" }),
+    ];
+
+    expect(layoutExplainAnalyzeGraph(facts, { maxNodes: 2 })).toMatchObject([
+      { clockDomainId: "clock", nodes: [{ nodeId: "root" }, { nodeId: "read" }] },
+      { clockDomainId: "other", nodes: [{ nodeId: "root" }, { nodeId: "write" }] },
+    ]);
+  });
+
+  it("keeps only parent and dependency edges between retained nodes after truncation", () => {
+    const facts = [
+      node("turn", 0, { kind: "turn" }),
+      node("read", 20, { parentNodeId: "batch" }),
+      node("merge", 30, { parentNodeId: "turn", dependencyNodeIds: ["read", "batch"] }),
+      node("batch", 10, { parentNodeId: "turn" }),
+    ];
+    const [full] = layoutExplainAnalyzeGraph(facts);
+    const [limited] = layoutExplainAnalyzeGraph(facts, { maxNodes: 3 });
+
+    expect(full.edges).toMatchObject([
+      { kind: "parent", sourceNodeId: "batch", targetNodeId: "read" },
+      { kind: "parent", sourceNodeId: "turn", targetNodeId: "merge" },
+      { kind: "dependency", sourceNodeId: "read", targetNodeId: "merge" },
+      { kind: "dependency", sourceNodeId: "batch", targetNodeId: "merge" },
+      { kind: "parent", sourceNodeId: "turn", targetNodeId: "batch" },
+    ]);
+    expect(limited.nodes.map((item) => item.nodeId)).toEqual(["turn", "read", "merge"]);
+    expect(limited.edges).toMatchObject([
+      { kind: "parent", sourceNodeId: "turn", targetNodeId: "merge" },
+      { kind: "dependency", sourceNodeId: "read", targetNodeId: "merge" },
+    ]);
+  });
+
   it("sizes a card for a long label instead of truncating it", () => {
     const [domain] = layoutExplainAnalyzeGraph([
       node("long", 0, { label: "A stage with a deliberately long label that should remain readable in the graph card" }),

@@ -956,6 +956,18 @@ fn persist_scoped_allow_rule(
     }
 }
 
+/// Replayed advisories obey the same queue reserve as live TUI observations.
+pub(crate) fn try_send_observation(
+    tx: &chat_stream::StreamEventTx,
+    event: &chat_stream::StreamEvent,
+) {
+    if tx.capacity() <= RELIABLE_STREAM_EVENT_RESERVE {
+        tracing::debug!("bounded stream observation sampled to reserve terminal delivery capacity");
+    } else {
+        try_send_stream_event(tx, event.clone());
+    }
+}
+
 /// Synchronous callers are limited to lifecycle edges and destructor-time
 /// snapshots. They must never block a Tokio worker; bounded-queue saturation
 /// is observable and durable state remains authoritative.
@@ -2586,13 +2598,7 @@ impl CliSseShared<'_> {
 
     fn try_emit_stream_event(&self, event: chat_stream::StreamEvent) {
         if let Some(tx) = &self.stream_event_tx {
-            if tx.capacity() <= RELIABLE_STREAM_EVENT_RESERVE {
-                tracing::debug!(
-                    "bounded stream observation sampled to reserve terminal delivery capacity"
-                );
-            } else {
-                try_send_stream_event(tx, event.clone());
-            }
+            try_send_observation(tx, &event);
         }
         if let Some(sink) = &self.stream_event_sink {
             sink.send(event);
@@ -5694,6 +5700,9 @@ impl SseStreamObserver for CliSseObserver<'_> {
                         model_item_id: model_item_id.clone(),
                         text: s.clone(),
                     }),
+                    SseRenderEffect::Compaction(event) => {
+                        Some(StreamEvent::Compaction(event.clone()))
+                    }
                     _ => None,
                 };
                 if let Some(ev) = ev {
@@ -5725,6 +5734,11 @@ impl SseStreamObserver for CliSseObserver<'_> {
                 }
             }
         }
+        for effect in &effects {
+            if let SseRenderEffect::Compaction(event) = effect {
+                render_compaction_notice(policy, event);
+            }
+        }
         match policy {
             RenderPolicy::Silent => return,
             RenderPolicy::FinalOnly => {
@@ -5740,7 +5754,8 @@ impl SseStreamObserver for CliSseObserver<'_> {
                         SseRenderEffect::StreamText { .. }
                         | SseRenderEffect::SystemWarning(_)
                         | SseRenderEffect::RuntimeWait { .. }
-                        | SseRenderEffect::GuidanceDisposition { .. } => {} // suppressed or already rendered
+                        | SseRenderEffect::GuidanceDisposition { .. }
+                        | SseRenderEffect::Compaction(_) => {} // suppressed or already rendered
                     }
                 }
                 return;
@@ -5753,7 +5768,8 @@ impl SseStreamObserver for CliSseObserver<'_> {
             match &effects[i] {
                 SseRenderEffect::SystemWarning(_)
                 | SseRenderEffect::RuntimeWait { .. }
-                | SseRenderEffect::GuidanceDisposition { .. } => {
+                | SseRenderEffect::GuidanceDisposition { .. }
+                | SseRenderEffect::Compaction(_) => {
                     i += 1;
                 }
                 SseRenderEffect::StopThinkingSpinner => {
@@ -9446,6 +9462,17 @@ fn render_runtime_wait_observation(waiting: bool) {
     let _ = crate::cli::stream::output_sink::try_write_stderr_line(message);
 }
 
+fn render_compaction_notice(
+    policy: RenderPolicy,
+    event: &astra_turn_core::compaction_types::CompactionEvent,
+) {
+    if !policy.suppress_headless()
+        && let Some(notice) = event.user_notice()
+    {
+        crate::cli::stream::output_sink::queue_stderr_diagnostic(format!("{}", notice.dim()));
+    }
+}
+
 fn apply_sse_render_effects(
     effects: Vec<SseRenderEffect>,
     render: &mut StreamRenderState,
@@ -9473,6 +9500,7 @@ fn apply_sse_render_effects(
             SseRenderEffect::ThinkingPreviewChunk { text: s, .. } => {
                 render.push_thinking_preview_chunk(&s)
             }
+            SseRenderEffect::Compaction(event) => render_compaction_notice(policy, &event),
         }
     }
 }
@@ -10307,6 +10335,127 @@ mod tests {
         );
         assert!(
             matches!(rx.recv().await, Some(chat_stream::StreamEvent::UserIntentApplied { intent_id, .. }) if intent_id == "intent")
+        );
+    }
+
+    fn compaction_stream_host<'a>(
+        api: &'a astra_thin_client::ThinClient,
+        root: &std::path::Path,
+        tx: chat_stream::StreamEventTx,
+    ) -> CliSseStreamHost<'a> {
+        CliSseStreamHost::from_edge_ctx(
+            EdgeSseContext {
+                api,
+                token: "unused",
+                executor_id: "unused",
+                executor: std::sync::Arc::new(crate::edge_tools::ToolExecutor::new(root)),
+                render_policy: RenderPolicy::Silent,
+                perm_manager: None,
+                cancel_token: None,
+                stream_event_tx: Some(tx),
+                stream_event_sink: None,
+                approval_request_tx: None,
+                ask_user_request_tx: None,
+                skill_resolver: None,
+                compensate_non_file_on_failure: false,
+                incremental_state: None,
+                request_session_execution_lease: None,
+            },
+            80,
+            false,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn saturated_tui_can_receive_the_answer_after_a_compaction_notice() {
+        use astra_turn_core::compaction_types::{CompactionEvent, CompactionKind};
+
+        let api = astra_thin_client::ThinClient::new("http://localhost", None).unwrap();
+        let root = tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(chat_stream::StreamEvent::StatusLine("occupied".into()))
+            .unwrap();
+        let mut host = compaction_stream_host(&api, root.path(), tx);
+        let notice = CompactionEvent::new(
+            CompactionKind::PreTurnSummary,
+            0.8,
+            5000,
+            8000,
+            10000,
+            6,
+            4,
+            vec![],
+        );
+        host.on_render_effects(vec![SseRenderEffect::Compaction(notice.clone())])
+            .await;
+        assert_eq!(host.stream_observer_error(), None);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(chat_stream::StreamEvent::StatusLine(_))
+        ));
+        host.on_render_effects(vec![SseRenderEffect::StreamText {
+            model_item_id: None,
+            text: "complete answer".into(),
+        }])
+        .await;
+        assert!(
+            matches!(rx.try_recv(), Ok(chat_stream::StreamEvent::Token { text, .. }) if text == "complete answer")
+        );
+
+        // Strict stream-json still delivers even within the terminal reserve.
+        let emitter = crate::cli::stream::stream_json::StreamJsonEmitter::stdout(1).unwrap();
+        host.observer.stream_json_exchange = Some(emitter.start_exchange(None, 1, 0).unwrap());
+        host.on_render_effects(vec![SseRenderEffect::Compaction(notice.clone())])
+            .await;
+        assert!(
+            matches!(rx.try_recv(), Ok(chat_stream::StreamEvent::Compaction(event)) if event == notice)
+        );
+    }
+
+    #[tokio::test]
+    async fn server_compaction_reaches_silent_tui_while_the_turn_streams() {
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:1", None).unwrap();
+        let root = tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let mut host = compaction_stream_host(&api, root.path(), tx);
+        let mut accum = ChatTurnSseAccum::default();
+        let mut pending = Vec::new();
+        astra_turn_core::chat_turn_sse_dispatch::dispatch_chat_turn_sse_event_block(
+            "data: {\"type\":\"run_started\",\"run_id\":\"root\"}\n\n",
+            &mut accum,
+            &mut pending,
+        );
+        let event = serde_json::json!({"type": "compaction", "run_id": "root", "data": {
+            "kind": "pre_turn_summary", "layer_descriptions": ["llm_summary"],
+            "max_tokens": 102_400, "messages_after": 37, "messages_removed": 27,
+            "pressure": 0.78, "tokens_after": 47_933, "tokens_before": 79_974,
+            "tokens_freed": 32_041
+        }});
+        let effects = astra_turn_core::chat_turn_sse_dispatch::dispatch_chat_turn_sse_event_block(
+            &format!("data: {event}\n\n"),
+            &mut accum,
+            &mut pending,
+        );
+        host.on_render_effects(effects).await;
+
+        match rx.try_recv() {
+            Ok(chat_stream::StreamEvent::Compaction(compaction)) => {
+                assert_eq!(
+                    compaction.kind,
+                    astra_turn_core::compaction_types::CompactionKind::PreTurnSummary
+                );
+                assert_eq!(compaction.tokens_after, 47_933);
+                assert!(
+                    compaction
+                        .user_notice()
+                        .is_some_and(|notice| notice.contains("79974→47933 of 102400"))
+                );
+            }
+            other => panic!("expected a live compaction event, got {other:?}"),
+        }
+        assert!(
+            accum.run_terminal.is_none(),
+            "the notice is delivered before the turn settles"
         );
     }
 

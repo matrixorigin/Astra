@@ -206,7 +206,8 @@ jobs:
           else
             code=$?
             if failure=$(python3 scripts/ci/harness_seed_failure.py "$private_dir/model-load.log" "$HARNESS_MODEL"); then
-              echo "Model connectivity check reported $failure; retrying once."
+              echo "Model connectivity check reported $failure. Retrying once in 3 seconds."
+              sleep 3
               if ./target/debug/astra admin model load "$private_dir/models.yaml" --update-existing \
                   > "$private_dir/model-load.log" 2>&1; then
                 exit 0

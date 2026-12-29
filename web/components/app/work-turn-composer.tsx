@@ -555,11 +555,8 @@ export function WorkTurnComposer({
           && event.http_status !== undefined && event.http_status >= 400
           && event.http_status < 500 && event.http_status !== 408
         ) {
-          // Only a definite pre-admission rejection releases this request.
-          if (event.code === "attachment_fenced" &&
-              event.action_hints?.includes("retry_attach") && pending.current) {
-            restoreDraft(pending.current);
-          }
+          // A definite rejection lets the user edit the guidance before a new attempt.
+          if (pending.current) restoreDraft(pending.current);
           pending.current = null;
         }
         stream.current?.close();

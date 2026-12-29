@@ -124,6 +124,7 @@ describe("chat route workspace selection patch", () => {
       "chat-1",
       workspaceSelection,
       expect.objectContaining({ get: expect.any(Function) }),
+      expect.any(AbortSignal),
     );
   });
 
@@ -160,6 +161,7 @@ describe("chat route workspace selection patch", () => {
       "chat-1",
       null,
       expect.objectContaining({ get: expect.any(Function) }),
+      expect.any(AbortSignal),
     );
   });
 

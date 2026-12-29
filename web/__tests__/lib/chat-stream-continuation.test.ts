@@ -15,7 +15,7 @@ import { requireRuntimeClient } from "@/lib/runtime-client";
 import { getStore, getChat, claimChatStreamProjection, withChatStreamProjection,
   releaseChatStreamProjection, beginStreamingMessage, createChatWithMessage, queueDeferredRunInput, resumeActiveRun, stopActiveRun, updateStreamingAssistantMessage, setChatActiveRun, getChatHydrated } from "@/lib/api/web-store";
 import { WebRuntimeClient, getRuntimeClient as getStoreRuntimeClient, requireRuntimeClient as requireStoreRuntimeClient } from "@/lib/runtime-client/server";
-import { streamExistingChatRun, streamChatMessage } from "@/lib/api/chats";
+import { startPendingChat, streamExistingChatRun, streamChatMessage } from "@/lib/api/chats";
 import { isNotFoundError, isWebChatNotFoundError } from "@/lib/api/errors";
 import { RuntimeClientError } from "@/lib/runtime-client/errors";
 
@@ -73,6 +73,7 @@ async function attach(index?: number, id = "chat") {
   return GET({ nextUrl } as never, { params: Promise.resolve({ chatId: id }) });
 }
 
+const target = { sessionId: "session", runId: "root" };
 const bootstrap = { type: "session_info", session_id: "session", run_id: "root" };
 const failure = { type: "run_error", run_id: "root", error: "Save failed", error_code: "canonical_persistence_failed" };
 const terminal = { owner_generation: 4, type: "run_finished", run_id: "root", status: "failed", error: "Save failed" };
@@ -329,6 +330,44 @@ it("binds POST continuation after creating a distinct backend session", async ()
   expect(selectedMessage().content).toBe("Partial answer\n\nSave failed");
 });
 
+it("admits a pending first turn once and keeps the run attachable after the submitting page leaves", async () => {
+  const first = backend([bootstrap], true);
+  const client = runtime(first);
+  const { chatId, messageId } = await createChatWithMessage("owner", {
+    message: payload.content, model: payload.options.model, options: payload.options,
+  });
+  vi.spyOn(globalThis, "fetch").mockImplementation((path, init) => POST(
+    new Request(new URL(String(path), "http://web.test"), init) as never,
+    { params: Promise.resolve({ chatId }) },
+  ));
+
+  await expect(startPendingChat(chatId)).resolves.toBe(true);
+  await vi.waitFor(() => expect(first.releaseLock).toHaveBeenCalled());
+  const detail = getChat("owner", chatId)!;
+  expect(detail.pendingTurn).toBeUndefined();
+  expect(detail.activeRun).toMatchObject({ runId: "root", status: "running" });
+  expect(detail.messages.map(message => message.role)).toEqual(["user", "assistant"]);
+  expect(detail.messages[0].id).toBe(messageId);
+  await expect(startPendingChat(chatId)).resolves.toBe(false);
+  expect(client.fetchResponse).toHaveBeenCalledExactlyOnceWith("/chat/stream", expect.objectContaining({
+    json: expect.objectContaining({
+      message: payload.content, context: expect.objectContaining({ client_message_id: messageId }),
+    }),
+  }));
+
+  assistantId = detail.activeRun!.assistantMessageId!;
+  const resumed = runtime(backend([
+    bootstrap, { type: "text_delta", content: "Recovered answer", index: 0 },
+    { owner_generation: 4, type: "run_finished", run_id: "root", status: "completed", index: 1 },
+  ]));
+  vi.mocked(globalThis.fetch).mockResolvedValue(await attach(0, chatId));
+  await expect(streamExistingChatRun(chatId, "root", {}, {
+    sessionId: "session", assistantMessageId: assistantId, nextEventIndex: 0,
+  })).resolves.toBe("Recovered answer");
+  expect(resumed.fetchResponse).toHaveBeenCalledExactlyOnceWith("/chat/runs/root/stream?last_index=0", expect.anything());
+  expect(getChat("owner", chatId)?.activeRun).toBeUndefined();
+});
+
 it.each(["disconnect", "idle deadline"])("shares a pending Session creation after a first-stream %s", async cause => {
   vi.useFakeTimers();
   let deliverSession: (() => void) | undefined;
@@ -446,7 +485,7 @@ function queuedRuntime(events: Array<Record<string, unknown>> = [], pending = fa
 it("keeps accepted queued input idempotent after its projection has received text", async () => {
   await prefix("Previous partial answer");
   const client = queuedRuntime([bootstrap, { type: "text_delta", content: "Next answer" }], true);
-  const queued = await queueDeferredRunInput("owner", "chat", { content: "follow up", pendingMessageId: "queued-user" });
+  const queued = await queueDeferredRunInput("owner", "chat", { ...target, content: "follow up", pendingMessageId: "queued-user" });
   assistantId = queued!.assistantMessage.id;
   const response = await attach(8);
   expect(response.status).toBe(200);
@@ -455,7 +494,7 @@ it("keeps accepted queued input idempotent after its projection has received tex
   await vi.waitFor(() => expect(selectedMessage().content).toBe("Next answer"));
   const projection = getStore("owner").chats.find(item => item.id === "chat")!.streamProjection!;
   const writer = projection.writer;
-  const retry = await queueDeferredRunInput("owner", "chat", { content: "follow up", pendingMessageId: "queued-user" });
+  const retry = await queueDeferredRunInput("owner", "chat", { ...target, content: "follow up", pendingMessageId: "queued-user" });
   expect(retry!.assistantMessage.id).toBe(assistantId);
   expect(getStore("owner").chats.find(item => item.id === "chat")!.streamProjection).toBe(projection);
   expect(projection.state.assistantRawText).toBe("Next answer");
@@ -475,8 +514,8 @@ it("converges concurrent retries on one selected assistant without resetting its
   const client = queuedRuntime([bootstrap, { type: "text_delta", content: "Next answer" }], true);
   const replies: Array<() => void> = [];
   vi.mocked(client.sdk.submitRunInput).mockImplementation(() => new Promise(resolve => { replies.push(() => resolve({} as never)); }));
-  const first = queueDeferredRunInput("owner", "chat", { content: "follow up", pendingMessageId: "same-action" });
-  const second = queueDeferredRunInput("owner", "chat", { content: "follow up", pendingMessageId: "same-action" });
+  const first = queueDeferredRunInput("owner", "chat", { ...target, content: "follow up", pendingMessageId: "same-action" });
+  const second = queueDeferredRunInput("owner", "chat", { ...target, content: "follow up", pendingMessageId: "same-action" });
   await vi.waitFor(() => expect(replies).toHaveLength(2));
   replies[0]();
   const accepted = await first;
@@ -504,11 +543,11 @@ it.each([8, undefined])("creates a missing queued assistant only from a validate
   if (cursor === undefined) {
     // Omit the SDK field deliberately; this owner must not invent a zero cursor.
     vi.mocked(client.sdk.getRunStatus).mockResolvedValue({ runId: "root", sessionId: "session", status: "running" } as never);
-    await expect(queueDeferredRunInput("owner", "chat", { content: "already accepted", pendingMessageId: "accepted-user" }))
+    await expect(queueDeferredRunInput("owner", "chat", { ...target, content: "already accepted", pendingMessageId: "accepted-user" }))
       .rejects.toThrow("valid continuation cursor");
     expect(record.streamProjection).toBe(previous);
   } else {
-    const result = await queueDeferredRunInput("owner", "chat", { content: "already accepted", pendingMessageId: "accepted-user" });
+    const result = await queueDeferredRunInput("owner", "chat", { ...target, content: "already accepted", pendingMessageId: "accepted-user" });
     expect(record.streamProjection?.assistantMessageId).toBe(result!.assistantMessage.id);
     expect(record.streamProjection?.state).toMatchObject({ assistantRawText: "", nextEventIndex: cursor });
   }
@@ -527,7 +566,7 @@ it.each(["rejected", "client", "status", "submission", "session"])("retains the 
   if (point === "status") vi.mocked(client.sdk.getRunStatus).mockImplementation(async () => { changeRun(); return { runId: "root", sessionId: "session", status: "running", eventsCount: 8 } as never; });
   if (point === "session") vi.mocked(client.sdk.submitRunInput).mockImplementation(async () => { record.backendSessionId = "replacement"; return {} as never; });
   if (point === "submission") vi.mocked(client.sdk.submitRunInput).mockImplementation(async () => { changeRun(); return {} as never; });
-  await expect(queueDeferredRunInput("owner", "chat", { content: "follow up", pendingMessageId: "new-action" })).rejects.toThrow();
+  await expect(queueDeferredRunInput("owner", "chat", { ...target, content: "follow up", pendingMessageId: "new-action" })).rejects.toThrow();
   expect(record.streamProjection).toBe(previous);
   expect(record.messages).toHaveLength(count);
   if (point === "client" || point === "status") expect(client.sdk.submitRunInput).not.toHaveBeenCalled();
@@ -536,11 +575,11 @@ it.each(["rejected", "client", "status", "submission", "session"])("retains the 
 it("does not reselect an older queued assistant when its action is retried", async () => {
   await prefix("Previous answer");
   const client = queuedRuntime();
-  const first = await queueDeferredRunInput("owner", "chat", { content: "first", pendingMessageId: "first-action" });
-  const second = await queueDeferredRunInput("owner", "chat", { content: "second", pendingMessageId: "second-action" });
+  const first = await queueDeferredRunInput("owner", "chat", { ...target, content: "first", pendingMessageId: "first-action" });
+  const second = await queueDeferredRunInput("owner", "chat", { ...target, content: "second", pendingMessageId: "second-action" });
   const record = getStore("owner").chats.find(item => item.id === "chat")!;
   const current = record.streamProjection;
-  const retry = await queueDeferredRunInput("owner", "chat", { content: "first", pendingMessageId: "first-action" });
+  const retry = await queueDeferredRunInput("owner", "chat", { ...target, content: "first", pendingMessageId: "first-action" });
   expect(retry!.assistantMessage.id).toBe(first!.assistantMessage.id);
   expect(retry!.activeRun?.assistantMessageId).toBe(second!.assistantMessage.id);
   expect(record.streamProjection).toBe(current);
@@ -558,7 +597,7 @@ it("retires only the old observer and fences its late release when queued input 
   const client = queuedRuntime([bootstrap, { type: "text_delta", content: "New answer" }], true);
   const cancelOldRun = vi.spyOn(oldClient.sdk, "cancelRun");
   const cancelNewRun = vi.spyOn(client.sdk, "cancelRun");
-  const result = await queueDeferredRunInput("owner", "chat", { content: "follow up", pendingMessageId: "next-action" });
+  const result = await queueDeferredRunInput("owner", "chat", { ...target, content: "follow up", pendingMessageId: "next-action" });
   assistantId = result!.assistantMessage.id;
   expect(oldWriter.signal.aborted).toBe(true);
   const reader = (await attach(8)).body!.getReader();
@@ -587,7 +626,7 @@ it("resumes the same completed paused assistant through GET and the public consu
     { owner_generation: 4, type: "run_finished", run_id: "root", status: "completed", index: 11 },
       { type: "turn_complete", continuation_owner: "server" }]));
   vi.spyOn(client.sdk, "resumeRun").mockResolvedValue({ status: "running" });
-  const resumed = await resumeActiveRun("owner", "chat");
+  const resumed = await resumeActiveRun("owner", "chat", target);
   expect(resumed?.activeRun).toMatchObject({ assistantMessageId: assistantId, nextEventIndex: 9 });
   vi.spyOn(globalThis, "fetch").mockResolvedValue(await attach(resumed!.activeRun!.nextEventIndex!));
   const onReasoning = vi.fn();
@@ -605,7 +644,7 @@ it.each(["fetch failure", "EOF"])("retires the paused receipt after resume succe
   const client = runtime(backend([bootstrap]));
   vi.spyOn(client.sdk, "resumeRun").mockResolvedValue({ status: "running" });
   if (transport === "fetch failure") vi.mocked(client.fetchResponse).mockRejectedValue(new TypeError("fetch failed"));
-  await expect(resumeActiveRun("owner", "chat")).resolves.toMatchObject({ activeRun: { status: "running" } });
+  await expect(resumeActiveRun("owner", "chat", target)).resolves.toMatchObject({ activeRun: { status: "running" } });
   vi.spyOn(globalThis, "fetch").mockResolvedValue(await attach(9));
   const onDone = vi.fn(), onPaused = vi.fn();
   await expect(streamExistingChatRun("chat", "root", { onDone, onPaused },
@@ -640,7 +679,7 @@ it.each(["waiting", "child", "canonical failure"])("orders resume acknowledgemen
   const client = runtime(backend([bootstrap, ...events]));
   let acknowledge!: (value: { status: string }) => void;
   const resume = vi.spyOn(client.sdk, "resumeRun").mockImplementation(() => new Promise(resolve => { acknowledge = resolve; }));
-  const pending = resumeActiveRun("owner", "chat");
+  const pending = resumeActiveRun("owner", "chat", target);
   await vi.waitFor(() => expect(resume).toHaveBeenCalledOnce());
   await (await attach(9)).text();
   acknowledge({ status: "running" });
@@ -660,7 +699,7 @@ it("keeps the paused receipt when resume is rejected", async () => {
     { owner_generation: 4, type: "run_finished", run_id: "root", status: "paused" });
   const client = runtime(backend([]));
   vi.spyOn(client.sdk, "resumeRun").mockRejectedValue(new Error("Resume rejected"));
-  await expect(resumeActiveRun("owner", "chat")).rejects.toThrow("Resume rejected");
+  await expect(resumeActiveRun("owner", "chat", target)).rejects.toThrow("Resume rejected");
   vi.mocked(client.fetchResponse).mockRejectedValue(new TypeError("fetch failed"));
   vi.spyOn(globalThis, "fetch").mockResolvedValue(await attach(9));
   const onPaused = vi.fn();
@@ -724,7 +763,7 @@ it.each(["client-root", "ack-root", "ack-session", "ack-message"])("fences resum
   };
   const resume = vi.spyOn(client.sdk, "resumeRun").mockImplementation(async () => { change(); return { status: "running" }; });
   if (point === "client-root") vi.mocked(requireStoreRuntimeClient).mockImplementationOnce(async () => { change(); return client; });
-  await expect(resumeActiveRun("owner", "chat")).rejects.toThrow("run changed");
+  await expect(resumeActiveRun("owner", "chat", target)).rejects.toThrow("run changed");
   if (point === "client-root") expect(resume).not.toHaveBeenCalled();
   expect(selectedMessage().content).toBe("Paused answer");
   expect(record.activeRun?.status).not.toBe("running");
@@ -1076,7 +1115,7 @@ it.each(["cancel", "replace", "resume"].flatMap(mode =>
       await reader.cancel();
     } else if (mode === "resume") {
       vi.spyOn(client.sdk, "resumeRun").mockResolvedValue({ status: "running" });
-      await resumeActiveRun("owner", "chat");
+      await resumeActiveRun("owner", "chat", target);
       successor = claimChatStreamProjection("owner", "chat", oldAssistantId, new AbortController(),
         { sessionId: "session", runId: "root" });
     } else {

@@ -956,10 +956,12 @@ describe("AstraClient — Session lifecycle and reflect", () => {
       next_before_seq: null,
       has_more: false,
     });
+    const { signal } = new AbortController();
     const result = await createClient().getSessionTranscript("sx", {
       before_seq: 10,
       limit: 5,
-    });
+    }, { signal });
+    expect(globalThis.fetch).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ signal }));
     expect(result.items).toEqual([]);
     const url = (globalThis.fetch as ReturnType<typeof vi.fn>).mock
       .calls[0][0] as string;

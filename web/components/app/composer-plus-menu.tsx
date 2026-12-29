@@ -387,7 +387,7 @@ export function ComposerPlusMenu({
   webAccess: WebAccessAvailability;
   onWebSearchChange: (value: boolean) => void;
   activeSkills: string[];
-  onActiveSkillsChange: (skills: string[]) => void;
+  onActiveSkillsChange?: (skills: string[]) => void;
   workspaceSelection?: WorkspaceSelection | null;
   edgeWorkspaces?: EdgeStatusResponse['edges'];
   edgeWorkspacesLoading?: boolean;
@@ -411,7 +411,7 @@ export function ComposerPlusMenu({
         }
       }}
     >
-      {panel === 'skills' ? (
+      {panel === 'skills' && onActiveSkillsChange ? (
         <SkillPickerPanel
           selected={activeSkills}
           onChange={onActiveSkillsChange}
@@ -447,6 +447,7 @@ export function ComposerPlusMenu({
           <Row
             icon={Puzzle}
             label="Skills"
+            disabled={!onActiveSkillsChange}
             onClick={() => setPanel('skills')}
             trailing={activeSkills.length ? (
               <span className="rounded-full bg-surface-muted px-2 py-0.5 text-xs text-text-muted">

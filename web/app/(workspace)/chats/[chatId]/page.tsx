@@ -13,5 +13,5 @@ export default async function ChatPage({ params }: { params: Promise<{ chatId: s
   if (!detail) {
     notFound();
   }
-  return <ChatView initial={detail} />;
+  return <ChatView initial={detail} ownerId={auth.user.user_id} />;
 }

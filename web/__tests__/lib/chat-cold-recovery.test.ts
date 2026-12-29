@@ -14,6 +14,7 @@ import { beginStreamingMessage, createProject, ensureChatBackendSession, updateC
 import { GET as GETDetail, PATCH as PATCHDetail } from "@/app/api/chats/[chatId]/route";
 import ProjectChatPage from "@/app/(workspace)/projects/[projectId]/chats/[chatId]/page";
 import { DELETE as DELETEArchived, GET as GETList } from "@/app/api/chats/route";
+import { POST as POSTResume } from "@/app/api/chats/[chatId]/resume/route";
 import { POST as POSTInput } from "@/app/api/chats/[chatId]/input/route";
 import { POST as POSTMessage } from "@/app/api/chats/[chatId]/messages/route";
 import { GET, POST as POSTStream } from "@/app/api/chats/[chatId]/stream/route";
@@ -67,6 +68,56 @@ function setup() {
   return runtime;
 }
 
+it.each(["resume", "input"])("reports a failed %s lookup without submitting a mutation", async action => {
+  const runtime = setup();
+  const resumeRun = vi.fn();
+  Object.assign(runtime.sdk, { resumeRun });
+  runtime.sdk.getSessionConversation.mockRejectedValue(new Error("unavailable"));
+  const post = action === "resume" ? POSTResume : POSTInput;
+  const response = await post(new Request(`http://web.test/api/chats/session/${action}`, {
+    method: "POST", body: JSON.stringify({ sessionId: "session", runId: "run", content: "continue" }),
+  }), { params: Promise.resolve({ chatId: "session" }) });
+  expect(response.status).toBe(502);
+  await expect(response.json()).resolves.toMatchObject({ code: "chat_read_unavailable", phase: "conversation" });
+  expect(resumeRun).not.toHaveBeenCalled();
+  expect(runtime.sdk.submitRunInput).not.toHaveBeenCalled();
+});
+
+it("does not dispatch input when a run status read completes after cancellation", async () => {
+  const runtime = setup();
+  const abort = new AbortController();
+  runtime.sdk.getRunStatus.mockImplementationOnce(async () => {
+    abort.abort();
+    return { sessionId: "session", runId: "run", status: "running", eventsCount: 1 };
+  });
+  const response = await POSTInput(new Request("http://web.test/api/chats/session/input", {
+    method: "POST", signal: abort.signal, body: JSON.stringify({ sessionId: "session", runId: "run", content: "continue" }),
+  }), { params: Promise.resolve({ chatId: "session" }) });
+  expect(runtime.sdk.submitRunInput).not.toHaveBeenCalled();
+  expect(response.ok).toBe(false);
+  expect(getChat("owner", "session")?.activeRun?.runId).toBe("run");
+});
+
+it.each(["run", "successor"])("resumes only the selected paused root on a cold worker (%s)", async runId => {
+  const runtime = setup();
+  runtime.sdk.getSessionConversation.mockResolvedValue(conversation(runId, "paused"));
+  const resumeRun = vi.fn().mockResolvedValue({ status: "running" });
+  Object.assign(runtime.sdk, { resumeRun });
+  const response = await POSTResume(new Request("http://web.test/api/chats/session/resume", {
+    method: "POST", body: JSON.stringify({ sessionId: "session", runId: "run" }),
+  }), { params: Promise.resolve({ chatId: "session" }) });
+  if (runId === "run") {
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({ activeRun: { runId, status: "running" } });
+    expect(resumeRun).toHaveBeenCalledExactlyOnceWith(runId);
+  } else {
+    expect(response.status).toBe(409);
+    expect(resumeRun).not.toHaveBeenCalled();
+  }
+  expect(runtime.sdk.listRuns).not.toHaveBeenCalled();
+  expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledOnce();
+});
+
 it.each([false, true])("reports terminal deferred input as a conflict without clearing a successor (replacement=%s)", async replacement => {
   const runtime = setup();
   const sdk = new AstraClient({ baseUrl: "http://localhost" });
@@ -77,7 +128,7 @@ it.each([false, true])("reports terminal deferred input as a conflict without cl
     return Response.json({ error_code: "run_intent_run_terminal", error: "Already finished" }, { status: 409 });
   });
   try {
-    const response = await POSTInput({ json: async () => ({ content: "follow up", pendingMessageId: "pending" }) } as never,
+    const response = await POSTInput({ json: async () => ({ sessionId: "session", runId: "run", content: "follow up", pendingMessageId: "pending" }) } as never,
       { params: Promise.resolve({ chatId: "session" }) });
     expect(request).toHaveBeenCalledExactlyOnceWith("http://localhost/chat/runs/run/intents", expect.objectContaining({ method: "POST" }));
     expect(response.status).toBe(409);
@@ -96,7 +147,7 @@ it("keeps the live run when deferred input conflicts with an existing intent", a
   await getChatHydrated("owner", "session");
   const error = new AstraApiError(409, "Intent conflict", "/chat/runs/run/intents", "run_intent_identity_conflict");
   runtime.sdk.submitRunInput.mockRejectedValueOnce(error);
-  await expect(queueDeferredRunInput("owner", "session", { content: "other input" })).rejects.toBe(error);
+  await expect(queueDeferredRunInput("owner", "session", { sessionId: "session", runId: "run", content: "other input" })).rejects.toBe(error);
   expect(getChat("owner", "session")?.activeRun?.runId).toBe("run");
 });
 
@@ -114,7 +165,7 @@ it("archives a sidebar chat on a cold Web process with one exact identity lookup
     { signal: expect.any(AbortSignal) },
   );
   expect(runtime.sdk.listRuns).not.toHaveBeenCalled();
-  expect(update).toHaveBeenCalledExactlyOnceWith("session", { status: "archived" });
+  expect(update).toHaveBeenCalledExactlyOnceWith("session", { status: "archived" }, { signal: expect.any(AbortSignal) });
 });
 
 it("opens a project chat on a cold Web process and checks its project", async () => {
@@ -509,7 +560,7 @@ it.each(["completed", "failed"])("retains the exact warm parser and deferred gui
   const runtime = setup();
   const first = await getChatHydrated("owner", "session");
   updateStreamingAssistantMessage("owner", "session", first!.activeRun!.assistantMessageId!, { content: "first partial" });
-  const next = await queueDeferredRunInput("owner", "session", { content: "guidance", pendingMessageId: "guidance-1" });
+  const next = await queueDeferredRunInput("owner", "session", { sessionId: "session", runId: "run", content: "guidance", pendingMessageId: "guidance-1" });
   updateStreamingAssistantMessage("owner", "session", next!.assistantMessage.id, { content: "second partial" });
   const before = getChat("owner", "session")!.messages;
   const parser = getStore("owner").chats[0].streamProjection;
@@ -521,8 +572,8 @@ it.each(["completed", "failed"])("retains the exact warm parser and deferred gui
   expect(hydrated?.activeRun?.assistantMessageId).toBe(next!.assistantMessage.id);
   expect(hydrated?.activeRun?.nextEventIndex).toBe(4);
   expect(runtime.sdk.getSessionConversation).toHaveBeenCalledTimes(2);
-  expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledTimes(2);
-  expect(runtime.sdk.listRuns).toHaveBeenCalledTimes(1);
+  expect(runtime.sdk.listRuntimeSessions).toHaveBeenCalledOnce();
+  expect(runtime.sdk.listRuns).not.toHaveBeenCalled();
 });
 
 it.each(["failed", "cancelled"])("keeps the exact accepted input on a cold %s Run without a live placeholder", async status => {
@@ -567,7 +618,7 @@ it.each([false, true])("fences a stale conversation response/error when deferred
   const runtime = setup();
   await getChatHydrated("owner", "session");
   runtime.sdk.getSessionConversation.mockImplementationOnce(async () => {
-    await queueDeferredRunInput("owner", "session", { content: "guidance", pendingMessageId: "guidance-1" });
+    await queueDeferredRunInput("owner", "session", { sessionId: "session", runId: "run", content: "guidance", pendingMessageId: "guidance-1" });
     if (fail) throw new Error("stale read error");
     return conversation("run", "failed");
   });
@@ -1151,6 +1202,139 @@ function metadataWriter(runtime: ReturnType<typeof setup>) {
   return sdk.updateRuntimeSession;
 }
 
+function chooseWorkspace(workspaceSelection: object | null) {
+  return PATCHDetail(new Request("http://web.test/api/chats/session", {
+    method: "PATCH", body: JSON.stringify({ workspaceSelection }),
+  }) as never, { params: Promise.resolve({ chatId: "session" }) });
+}
+
+it.each(["model", "workspace"])("drops a cancelled cold %s save before it can overwrite a newer choice", async field => {
+  const runtime = setup();
+  const reading = deferred<RuntimeConversationResponse>();
+  runtime.sdk.getSessionConversation.mockReturnValueOnce(reading.promise).mockResolvedValue(conversation("old", "completed"));
+  const writer = metadataWriter(runtime);
+  const abort = new AbortController();
+  const patch = (body: object, signal?: AbortSignal) => PATCHDetail(new Request("http://web.test/api/chats/session", {
+    method: "PATCH", body: JSON.stringify(body), signal,
+  }) as never, { params: Promise.resolve({ chatId: "session" }) });
+
+  const first = patch(field === "model" ? { model: "old" } : { workspaceSelection: { kind: "server_sandbox" } }, abort.signal);
+  await vi.waitFor(() => expect(runtime.sdk.getSessionConversation).toHaveBeenCalledOnce());
+  abort.abort();
+  const next = await patch(field === "model" ? { model: "new" } : { workspaceSelection: null });
+  expect(next.status).toBe(200);
+  reading.resolve(conversation("old", "completed"));
+  expect((await first).status).toBe(408);
+  expect(writer.mock.calls.map(([, body]) => body.metadata_patch)).toEqual([
+    field === "model" ? { current_model: "new" } : { workspace_selection: null },
+  ]);
+});
+
+it("uses one deadline through authentication, lookup and Edge verification even if the Edge reply arrives late", async () => {
+  const runtime = setup();
+  const writer = metadataWriter(runtime);
+  const expired = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(expired.signal);
+  const lookup = deferred<{ edges: { edge_agent_id: string; workspace_dir: string }[] }>();
+  const get = vi.fn().mockReturnValueOnce(lookup.promise);
+  Object.assign(runtime, { get });
+  try {
+    const pending = chooseWorkspace({ kind: "edge_workspace", edgeAgentId: "edge", cwd: "/project" });
+    await vi.waitFor(() => expect(get).toHaveBeenCalledOnce());
+    const signal = vi.mocked(requireRuntimeUser).mock.lastCall![0]!.signal;
+    expect(runtime.sdk.getSessionConversation.mock.lastCall?.at(-1)).toEqual({ signal });
+    expect(get.mock.lastCall![1].signal).toBe(signal);
+    expired.abort(new DOMException("Expired", "TimeoutError"));
+    lookup.resolve({ edges: [{ edge_agent_id: "edge", workspace_dir: "/project" }] });
+    expect((await pending).status).toBe(504);
+    expect(writer).not.toHaveBeenCalled();
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
+it("orders a Web clear behind an earlier Edge check and restores the final choice", async () => {
+  const runtime = setup();
+  await getChatHydrated("owner", "session");
+  const lookup = deferred<{ edges: { edge_agent_id: string; workspace_dir: string }[] }>();
+  const get = vi.fn().mockReturnValueOnce(lookup.promise);
+  Object.assign(runtime, { get });
+  const writer = metadataWriter(runtime);
+  const first = chooseWorkspace({ kind: "edge_workspace", edgeAgentId: "edge", cwd: "/project", authority: "read_only" });
+  await vi.waitFor(() => expect(get).toHaveBeenCalledOnce());
+  const clear = chooseWorkspace(null);
+  // Let both PATCH handlers reach the write boundary while Edge is still unresolved.
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(writer).not.toHaveBeenCalled();
+  lookup.resolve({ edges: [{ edge_agent_id: "edge", workspace_dir: "/project" }] });
+  expect((await first).status).toBe(200);
+  expect((await clear).status).toBe(200);
+  const writes = writer.mock.calls.map(([, body]) => body.metadata_patch.workspace_selection);
+  expect(writes).toEqual([expect.objectContaining({ kind: "edge_workspace", authority: "read_only" }), null]);
+  expect(getChat("owner", "session")?.workspaceSelectionExplicit).toBe(false);
+
+  // Runtime removes the key on clear. A warm reader must forget the saved Edge too.
+  const saved = conversation();
+  saved.session = { ...session, metadata: { ...session.metadata, workspace_selection: writes[0] } };
+  runtime.sdk.getSessionConversation.mockResolvedValueOnce(saved);
+  expect((await getChatHydrated("owner", "session"))?.workspaceSelection?.authority).toBe("read_only");
+  expect((await getChatHydrated("owner", "session"))?.workspaceSelectionExplicit).toBe(false);
+});
+
+it.each([true, false])("uses the opened run for follow-ups during an unconfirmed Edge switch (Edge=%s)", async useEdge => {
+  const runtime = setup();
+  const edge = { kind: "edge_workspace", edgeAgentId: "edge", cwd: "/home/test/app", authority: "read_only" };
+  const workspace = useEdge ? edge : null;
+  const saved = conversation("old", "completed");
+  if (!useEdge) saved.session = { ...session, metadata: { ...session.metadata, workspace_selection: edge } };
+  runtime.sdk.getSessionConversation.mockResolvedValue(saved);
+  Object.assign(runtime, { get: vi.fn().mockResolvedValue({ edges: [{ edge_agent_id: "edge", workspace_dir: edge.cwd }] }) });
+  await getChatHydrated("owner", "session");
+  const write = deferred<typeof session>();
+  const writer = metadataWriter(runtime).mockReturnValueOnce(write.promise);
+  const saving = chooseWorkspace(workspace);
+  await vi.waitFor(() => expect(writer).toHaveBeenCalledOnce());
+
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  runtime.fetchResponse.mockResolvedValueOnce(new Response(new ReadableStream<Uint8Array>({
+    start(controller) { stream = controller; },
+  }), { headers: { "x-astra-agent-interaction-api-major": "3" } }));
+  const context = { params: Promise.resolve({ chatId: "session" }) };
+  const response = await POSTStream(new Request("http://web.test/api/chats/session/stream", {
+    method: "POST", body: JSON.stringify({ content: "summarize", workspace, options: { model: "offering" } }),
+  }) as never, context);
+  expect(response.status).toBe(200);
+  const reading = response.text();
+  stream.enqueue(new TextEncoder().encode('data: {"type":"run_started","run_id":"run","index":0}\n\n'));
+  await vi.waitFor(() => expect(getChat("owner", "session")?.activeRun?.runId).toBe("run"));
+  expect(runtime.fetchResponse).toHaveBeenCalledWith("/chat/stream", expect.objectContaining({
+    json: expect.objectContaining({
+      workspace_binding: expect.objectContaining(useEdge
+        ? { kind: "edge_workspace", root: edge.cwd, authority: "read_only" }
+        : { kind: "none", authority: "none" }),
+      executor_binding: expect.objectContaining({ kind: useEdge ? "edge_agent" : "server_local" }),
+    }),
+  }));
+
+  runtime.sdk.getSessionConversation.mockResolvedValue({ ...conversation(), session: saved.session });
+  runtime.sdk.getRunStatus.mockResolvedValue({
+    sessionId: "session", runId: "run", status: "running", eventsCount: 1,
+    workspace: useEdge ? { kind: "edge_workspace", cwd: edge.cwd, authority: "read_only" } : { kind: "none" },
+    executor: useEdge ? { kind: "edge_agent", executor_id: edge.edgeAgentId } : { kind: "server_local" },
+  });
+  const queued = await POSTInput(new Request("http://web.test/api/chats/session/input", {
+    method: "POST", body: JSON.stringify({ sessionId: "session", runId: "run", content: "review /home/test/app/README.md" }),
+  }) as never, context);
+  write.resolve(session);
+  stream.enqueue(new TextEncoder().encode('data: {"type":"run_finished","run_id":"run","status":"completed","index":1,"owner_generation":4}\n\n'));
+  stream.close();
+  await reading;
+  expect((await saving).status).toBe(200);
+  expect(writer).toHaveBeenCalledOnce();
+  expect(queued.status).toBe(useEdge ? 200 : 409);
+  expect(runtime.sdk.submitRunInput).toHaveBeenCalledTimes(useEdge ? 1 : 0);
+});
+
 it("commits an acknowledged model to the current shell after a reader replaces it", async () => {
   const runtime = setup();
   await getChatHydrated("owner", "session");
@@ -1239,17 +1423,31 @@ it("binds the current shell after Session creation overlaps a metadata commit an
   runtime.sdk.getSessionConversation.mockResolvedValue(conversation("old", "completed"));
   await getChatHydrated("owner", "session");
   getStore("owner").chats[0].backendSessionId = null;
+  await updateChatModel("owner", "session", "saved-before-creation");
   const creation = deferred<typeof session>();
   runtime.sdk.createRuntimeSession.mockReturnValueOnce(creation.promise);
   const creating = ensureChatBackendSession("owner", "session", { model: "offering" });
   await vi.waitFor(() => expect(runtime.sdk.createRuntimeSession).toHaveBeenCalledTimes(1));
+  expect(runtime.sdk.createRuntimeSession).toHaveBeenCalledWith(expect.objectContaining({
+    metadata: expect.objectContaining({ initial_model: "offering", current_model: "saved-before-creation" }),
+  }));
   const project = createProject("owner", { name: "new project" });
   const writer = metadataWriter(runtime);
   const moving = moveChat("owner", "session", project.id);
+  const workspace = { kind: "server_sandbox", authority: "read_only" } as const;
+  const selecting = updateChatWorkspaceSelection("owner", "session", workspace);
+  const switching = updateChatModel("owner", "session", "next-offering");
   expect(writer).not.toHaveBeenCalled();
   creation.resolve(session);
-  await moving;
-  expect(writer.mock.calls.map(call => call.slice(0, 2))).toEqual([["session", { metadata_patch: { project_id: project.id } }]]);
+  await Promise.all([moving, selecting, switching]);
+  expect(writer).toHaveBeenCalledTimes(3);
+  expect(writer.mock.calls.map(call => call.slice(0, 2))).toEqual(expect.arrayContaining([
+    ["session", { metadata_patch: { project_id: project.id } }],
+    ["session", { metadata_patch: { workspace_selection: workspace } }],
+    ["session", { metadata_patch: { current_model: "next-offering" } }],
+  ]));
+  expect(getChat("owner", "session")?.chat.model).toBe("next-offering");
+  expect(getChat("owner", "session")?.workspaceSelection).toEqual(workspace);
   expect(await creating).toBe("session");
   expect(getChat("owner", "session")?.session?.backendSessionId).toBe("session");
   expect(getChat("owner", "session")?.chat.projectId).toBe(project.id);
@@ -1261,8 +1459,11 @@ it("binds the current shell after Session creation overlaps a metadata commit an
   expect(response.status).toBe(200);
   await response.text();
   expect(runtime.sdk.createRuntimeSession).toHaveBeenCalledTimes(1);
-  const calls = runtime.fetchResponse.mock.calls as unknown as Array<[string, { json?: { session_id?: string } }]>;
-  expect(calls.find(([path]) => path === "/chat/stream")?.[1].json?.session_id).toBe("session");
+  expect(runtime.fetchResponse).toHaveBeenCalledWith("/chat/stream", expect.objectContaining({
+    json: expect.objectContaining({ session_id: "session", model_selection: { offering_id: "offering" } }),
+  }));
+  expect(getChat("owner", "session")?.chat.model).toBe("next-offering");
+  expect(getChat("owner", "session")?.workspaceSelection).toEqual(workspace);
 });
 
 it.each(["running", "completed"])("fences a missing Session across A-B-A metadata commits (%s)", async status => {
@@ -1354,7 +1555,7 @@ it.each(["restore", "rebind"])("rechecks queued archived chats before deleting t
     const response = await PATCHDetail({ json: async () => ({ archived: false }) } as never,
       { params: Promise.resolve({ chatId: "web-b" }) });
     expect(response.status).toBe(200);
-    expect(update).toHaveBeenCalledExactlyOnceWith("b", { status: "active" });
+    expect(update).toHaveBeenCalledExactlyOnceWith("b", { status: "active" }, { signal: expect.any(AbortSignal) });
   } else {
     runtime.sdk.listRuntimeSessions.mockResolvedValue({
       sessions: sessions.map(item => ({ ...item, session_id: `next-${item.session_id}` })),

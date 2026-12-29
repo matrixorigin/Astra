@@ -1,4 +1,5 @@
 import {
+  artifactFromRuntime,
   artifactsFromToolCallEnd,
   mergeChatArtifacts,
 } from "@/lib/api/stream-artifacts";
@@ -55,7 +56,8 @@ describe("stream artifact projection", () => {
     ]);
   });
 
-  it("drops malformed inline base64 while preserving artifact download metadata", () => {
+  const malformed = ["!", "AAAAA", "YQ=", "YWJj=", "Y=Q=", "A===", "YQ==\n"];
+  it.each(malformed)("keeps download metadata for invalid base64 %j", (data) => {
     expect(
       artifactsFromToolCallEnd({
         type: "tool_call_end",
@@ -66,7 +68,7 @@ describe("stream artifact projection", () => {
             name: "report.pdf",
             data: {
               encoding: "base64",
-              data: "!",
+              data,
               download_url: "/api/files/file-1",
             },
           },
@@ -80,6 +82,24 @@ describe("stream artifact projection", () => {
         content: null,
       }),
     ]);
+  });
+
+  it("validates restored files and distinguishes a zero-byte payload from missing data", () => {
+    const restored = artifactFromRuntime({
+      artifact_id: "restored", artifact_kind: "file", source: "publish_artifact",
+      metadata: { normalize_version: "artifact_file_v1" },
+      content: { encoding: "base64", data: "Y=Q=" },
+    });
+    expect(restored).toMatchObject({ id: "restored", content: null });
+    const [empty, missing] = artifactsFromToolCallEnd({
+      type: "tool_call_end",
+      artifacts: [
+        { artifact_id: "a", type: "file", data: { encoding: "base64", byte_size: 0, data: "" } },
+        { artifact_id: "b", type: "file", data: { encoding: "base64", byte_size: 0 } },
+      ],
+    });
+    expect(empty.content).toMatchObject({ data: "" });
+    expect(missing.content).toBeNull();
   });
 
   it("keeps valid padded and unpadded inline base64", () => {

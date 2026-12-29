@@ -1,7 +1,8 @@
 'use client';
 
 import { Edit3, FilePlus2, Plus } from 'lucide-react';
-import { useRouter } from 'next/navigation';
+import Link from 'next/link';
+import { useNewChat } from '@/hooks/use-new-chat';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { IconButton } from '@/components/ui/icon-button';
@@ -11,7 +12,7 @@ import { InstructionsModal } from '@/components/app/instructions-modal';
 import { KnowledgeCard } from '@/components/app/knowledge-card';
 import { KnowledgeItem } from '@/components/app/knowledge-item';
 import { ChatRow } from '@/components/app/chat-row';
-import { createChat, getEdgeStatus } from '@/lib/api/chats';
+import { getEdgeStatus } from '@/lib/api/chats';
 import { getProject, updateProject, uploadProjectFile } from '@/lib/api/projects';
 import type {
   EdgeStatusResponse,
@@ -24,7 +25,6 @@ import { subscribeChatLifecycleChange } from '@/lib/chat-lifecycle-events';
 type FileError = 'unconfirmed' | 'refresh-error';
 
 export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
-  const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const refreshGeneration = useRef(0);
   // A newer project read inherits the outstanding file-list confirmation.
@@ -33,9 +33,9 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
   const [refreshFailed, setRefreshFailed] = useState(false);
   const [detail, setDetail] = useState(initial);
   const [instructionsAtOpen, setInstructionsAtOpen] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
   const [workspaceSelection, setWorkspaceSelection] =
     useState<WorkspaceSelection | null>(null);
+  const { busy, submit } = useNewChat(detail.project.id, workspaceSelection);
   const [edgeWorkspaces, setEdgeWorkspaces] =
     useState<EdgeStatusResponse['edges']>([]);
   const [edgeWorkspacesLoading, setEdgeWorkspacesLoading] = useState(false);
@@ -101,9 +101,9 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
   return (
     <div className="grid h-full overflow-y-auto overscroll-contain grid-cols-[minmax(0,1fr)_var(--right-panel-width)] gap-0 max-lg:grid-cols-1">
       <section className="min-w-0 px-8 py-8">
-        <button type="button" onClick={() => router.back()} className="mb-5 text-sm text-text-secondary hover:text-text">
+        <Link href="/projects" className="mb-5 inline-block text-sm text-text-secondary hover:text-text">
           ← All projects
-        </button>
+        </Link>
         {refreshFailed && (
           <div role="alert" className="mb-4 text-sm text-danger">
             Could not refresh this project. Showing the last available details.
@@ -133,26 +133,7 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
           edgeWorkspacesError={edgeWorkspacesError}
           onWorkspaceSelectionChange={setWorkspaceSelection}
           onRefreshEdgeWorkspaces={refreshEdgeWorkspaces}
-          onSubmit={async ({ text, options }) => {
-            setBusy(true);
-            try {
-              const result = await createChat({
-                message: text,
-                model: options.model,
-                options: {
-                  webSearch: options.webSearch,
-                  thinking: options.thinking,
-                  activeSkills: options.activeSkills,
-                  activeTools: options.activeTools,
-                },
-                projectId: detail.project.id,
-                workspaceSelection,
-              });
-              router.push(`/projects/${detail.project.id}/chats/${result.chatId}`);
-            } finally {
-              setBusy(false);
-            }
-          }}
+          onSubmit={submit}
         />
 
         <div className="mt-8">

@@ -26,11 +26,13 @@ test("loads one exact revision-pinned Task Graph continuation", async () => {
       cursor,
     }),
   ).resolves.toEqual({ ok: true, page });
+  const signal = requireClient.mock.calls[0][0]?.signal;
+  expect(signal).toBeInstanceOf(AbortSignal);
   expect(getWorkTaskGraph).toHaveBeenCalledWith("work-1", "branch-1", {
     cursor,
     itemLimit: 8,
     dependencyLimit: 128,
-    signal: expect.any(AbortSignal),
+    signal,
   });
 });
 

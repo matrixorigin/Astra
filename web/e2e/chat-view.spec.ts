@@ -225,6 +225,36 @@ async function closeMobileWorkSurfaceIfOpen(page: Page) {
   }
 }
 
+test('retrying slash commands restores the caret and keyboard selection', async ({ page, isMobile }) => {
+  await mockChatApis(page);
+  await page.route('**/api/skills**', route => route.fulfill({
+    json: { skills: [{ skill_id: 's1', skill_name: 'review', version: '1' }], next_cursor: null },
+  }));
+  await page.route('**/api/skills**', route => route.fulfill({
+    status: 503, json: { error: 'Catalog unavailable' },
+  }), { times: 1 });
+  await page.goto('/e2e/chat-view?status=idle');
+  const editor = page.locator('[data-composer-input="true"]');
+  await editor.click();
+  await page.keyboard.type('later');
+  await page.keyboard.press('Home');
+  await page.keyboard.type('/rev');
+  const retry = page.getByRole('button', { name: 'Retry', exact: true });
+  await expect(retry).toBeVisible();
+  if (isMobile) {
+    await retry.tap();
+  } else {
+    await page.keyboard.press('Tab');
+    await expect(retry).toBeFocused();
+    await page.keyboard.press('Enter');
+  }
+  await expect(page.getByRole('button', { name: /review/i })).toBeVisible();
+  await expect(editor).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(editor.locator('[data-composer-skill-token]')).toHaveText('/review');
+  await expect(editor).toContainText('later');
+});
+
 test('IME confirmation and a non-text paste leave the selected draft intact', async ({ page }) => {
   await mockChatApis(page);
   await page.goto('/e2e/chat-view?status=idle');
@@ -244,6 +274,133 @@ test('IME confirmation and a non-text paste leave the selected draft intact', as
   });
   await expect(editor).toHaveText('保留这段文字');
   await expect(page.getByRole('button', { name: 'Send message' })).toBeEnabled();
+});
+
+test('a failed archive check keeps the draft through retry and unarchive', async ({ page }) => {
+  await mockChatApis(page);
+  await page.goto('/e2e/chat-view?status=idle');
+  const editor = page.locator('[data-composer-input="true"]');
+  await editor.fill('Unsent note');
+  await expect(page.getByRole('button', { name: 'Send message' })).toBeEnabled();
+  let reads = 0;
+  await page.route('**/api/chats/chat-e2e', route => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    if (++reads === 1) return route.fulfill({ status: 503, json: { error: 'Temporarily offline' } });
+    return route.fulfill({ json: { chat: { id: 'chat-e2e', archivedAt: '2026-06-07T01:00:00Z' } } });
+  });
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('astra:chat-lifecycle', {
+    detail: { action: 'archive', chatId: 'chat-e2e' },
+  })));
+  await expect(page.getByRole('main').getByRole('alert')).toContainText('Temporarily offline');
+  await expect(editor).not.toBeEditable();
+  await page.getByRole('button', { name: 'Retry archive check' }).click();
+  await expect(editor).toBeHidden();
+  await page.getByRole('button', { name: 'Unarchive' }).click();
+  await expect(editor).toBeEditable();
+  await expect(editor).toHaveText('Unsent note');
+  await expect(transcriptMessage(page, 'Existing message')).toBeVisible();
+  expect(reads).toBe(2);
+});
+
+async function holdQueueRefresh(page: Page) {
+  await page.route('**/api/chats/chat-e2e/input', route =>
+    route.fulfill({ status: 409, json: { error: 'No active run' } }));
+  const read = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<void>();
+  await page.route('**/api/chats/chat-e2e', async route => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    read.resolve();
+    await reply.promise;
+    await route.fulfill({ json: {
+      chat: { id: 'chat-e2e', archivedAt: null, model: 'sonnet-4.6-adaptive' },
+      workspaceSelection: { kind: 'server_sandbox' }, workspaceSelectionExplicit: true,
+      messages: [{ id: 'reply', role: 'assistant', content: 'Final answer', status: 'complete',
+        createdAt: '2026-06-07T00:00:00Z' }],
+    } });
+  });
+  await page.goto('/e2e/chat-view?status=running');
+  await typeComposerMessage(page, 'Keep this follow-up');
+  await page.getByRole('button', { name: 'Send message' }).click();
+  await read.promise;
+  return reply.resolve;
+}
+
+async function mockLaptop(page: Page) {
+  await mockChatApis(page);
+  const workspace = { kind: 'edge_workspace', edgeAgentId: 'edge-1', displayName: 'Laptop', cwd: '/work/project' };
+  await page.route('**/api/edges/status', route => route.fulfill({ json: { edges: [{
+    edge_agent_id: workspace.edgeAgentId, hostname: workspace.displayName, workspace_dir: workspace.cwd,
+  }] } }));
+  return workspace;
+}
+
+test('switching back to Web takes effect before either preference save returns', async ({ page }) => {
+  const laptop = await mockLaptop(page);
+  const saving = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const writes: unknown[] = [];
+  await page.route('**/api/chats/chat-e2e', async route => {
+    if (route.request().method() !== 'PATCH') return route.fallback();
+    const { workspaceSelection } = route.request().postDataJSON();
+    writes.push(workspaceSelection);
+    saving.resolve();
+    await release.promise;
+    await route.fulfill({ json: {
+      chat: { id: 'chat-e2e' }, workspaceSelection, workspaceSelectionExplicit: Boolean(workspaceSelection),
+    } });
+  });
+  await page.goto('/e2e/chat-view?status=idle');
+  await page.getByRole('button', { name: 'Environment: Web' }).click();
+  await page.getByRole('button', { name: /Laptop/ }).click();
+  await saving.promise;
+  await page.getByRole('button', { name: 'Environment: Laptop' }).click();
+  await page.getByRole('button', { name: /Web Chat, web, memory/ }).click();
+  await typeComposerMessage(page, 'Summarize our conversation');
+  const sent = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/chats/chat-e2e/stream'));
+  await page.getByRole('button', { name: 'Send message' }).click();
+  expect((await sent).postDataJSON().workspace).toBeNull();
+  expect(writes).toEqual([laptop]);
+  release.resolve();
+  await expect.poll(() => writes).toEqual([laptop, null]);
+  await expect(page.getByRole('button', { name: 'Environment: Web' })).toBeVisible();
+});
+
+test('the next message uses the workspace confirmed during a queue refresh', async ({ page }) => {
+  const workspace = await mockLaptop(page);
+  await page.route('**/api/chats/chat-e2e', route => {
+    if (route.request().method() !== 'PATCH') return route.fallback();
+    expect(route.request().postDataJSON()).toEqual({ workspaceSelection: workspace });
+    return route.fulfill({ json: {
+      chat: { id: 'chat-e2e' }, workspaceSelection: workspace, workspaceSelectionExplicit: true,
+    } });
+  });
+  const release = await holdQueueRefresh(page);
+  await page.getByRole('button', { name: 'Environment: Web' }).click();
+  await page.getByRole('button', { name: /Laptop/ }).click();
+  const stored = () => page.evaluate(() => localStorage.getItem('astra.web.workspaceSelection.chat-e2e'));
+  await expect.poll(stored).toBe(JSON.stringify(workspace));
+  release();
+  await expect(transcriptMessage(page, 'Final answer')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Environment: Laptop' })).toBeVisible();
+  const sent = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/chats/chat-e2e/stream'));
+  await page.getByRole('button', { name: 'Send message' }).click();
+  expect((await sent).postDataJSON().workspace).toEqual(workspace);
+});
+
+test('a late queue refresh keeps the archive read-only and the rejected draft recoverable', async ({ page }) => {
+  await mockChatApis(page);
+  const release = await holdQueueRefresh(page);
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('astra:chat-lifecycle', {
+    detail: { action: 'archive', chatId: 'chat-e2e', archivedAt: '2026-06-07T01:00:00Z' },
+  })));
+  const editor = page.locator('[data-composer-input="true"]');
+  await expect(editor).toBeHidden();
+  release();
+  await expect(transcriptMessage(page, 'Final answer')).toBeVisible();
+  await expect(editor).toBeHidden();
+  await page.getByRole('button', { name: 'Unarchive' }).click();
+  await expect(editor).toBeEditable();
+  await expect(editor).toHaveText('Keep this follow-up');
 });
 
 test('moving a chat keeps its draft and transcript while changing the link', async ({ page }) => {
@@ -726,9 +883,12 @@ test('agent cards expand into live child run details with runtime metadata', asy
   await surface.getByRole('button', { name: /Agents/ }).click();
   const agent = surface.getByRole('button', { name: /Child of Main conversation code review/ });
   await expect(agent).toHaveAttribute('aria-expanded', 'true');
+  await expect(surface.getByText('Child run events')).toBeVisible();
   await agent.click();
+  await expect(agent).toHaveAttribute('aria-expanded', 'false');
   await expect(surface.getByText('Child run events')).not.toBeVisible();
   await agent.click();
+  await expect(agent).toHaveAttribute('aria-expanded', 'true');
 
   await expect(surface.getByText('Live activity')).toBeVisible();
   await expect(surface.getByText('Child run events')).toBeVisible();

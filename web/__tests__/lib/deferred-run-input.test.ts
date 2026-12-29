@@ -5,11 +5,9 @@ vi.mock('@/lib/runtime-client/server', () => ({
 }));
 
 import {
-  StaleDeferredRunError,
   getChatHydrated,
   getStore,
   queueDeferredRunInput,
-  resumeActiveRun,
   stopActiveRun,
 } from '@/lib/api/web-store';
 import {
@@ -119,6 +117,7 @@ describe('queueDeferredRunInput', () => {
     });
 
     const result = await queueDeferredRunInput('user-a', 'chat-1', {
+      sessionId: 'chat-1', runId: 'run-1',
       content: 'clear previous skill constraints',
       pendingMessageId: 'user-input-1',
       options: {
@@ -188,10 +187,12 @@ describe('queueDeferredRunInput', () => {
     });
 
     const first = await queueDeferredRunInput('user-a', 'chat-1', {
+      sessionId: 'chat-1', runId: 'run-1',
       content: 'continue from here',
       pendingMessageId: 'user-input-1',
     });
     const second = await queueDeferredRunInput('user-a', 'chat-1', {
+      sessionId: 'chat-1', runId: 'run-1',
       content: 'continue from here',
       pendingMessageId: 'user-input-1',
     });
@@ -244,6 +245,7 @@ describe('queueDeferredRunInput', () => {
 
     await expect(
       queueDeferredRunInput('user-a', 'chat-1', {
+        sessionId: 'chat-1', runId: 'run-1',
         content: 'do not orphan this',
         options: {
           webSearch: false,
@@ -302,9 +304,10 @@ describe('queueDeferredRunInput', () => {
 
     await expect(
       queueDeferredRunInput('user-a', 'chat-1', {
+        sessionId: 'chat-1', runId: 'run-1',
         content: 'start a new turn instead',
       }),
-    ).rejects.toBeInstanceOf(StaleDeferredRunError);
+    ).rejects.toMatchObject({ status: 409, code: 'run_changed' });
 
     expect(submitRunInput).not.toHaveBeenCalled();
     expect(store.chats[0].messages).toEqual([]);
@@ -340,6 +343,7 @@ describe('queueDeferredRunInput', () => {
 
     await expect(
       queueDeferredRunInput('user-a', 'chat-1', {
+        sessionId: 'chat-1', runId: 'run-1',
         content: 'x'.repeat(20_001),
         options: {
           webSearch: false,
@@ -352,106 +356,6 @@ describe('queueDeferredRunInput', () => {
 
     expect(submitRunInput).not.toHaveBeenCalled();
     expect(store.chats[0].messages).toEqual([]);
-  });
-
-  it('hydrates a lost in-memory active run before submitting deferred input', async () => {
-    const listRuntimeSessions = vi.fn().mockResolvedValue({
-      sessions: [
-        {
-          session_id: 'chat-1',
-          user_id: 'user-a',
-          title: 'Deferred test',
-          metadata: { source: 'web_v1' },
-          status: 'active',
-          created_at: '2026-06-07T00:00:00.000Z',
-          updated_at: '2026-06-07T00:00:00.000Z',
-        },
-      ],
-      total: 1,
-      limit: 200,
-      next_cursor: null,
-    });
-    const listRuns = vi.fn().mockResolvedValue({
-      runs: [
-        {
-          runId: 'run-recovered',
-          sessionId: 'chat-1',
-          parentRunId: null,
-          rootRunId: 'run-recovered',
-          depth: 0,
-          status: 'running',
-          waitingFor: null,
-        },
-      ],
-      total: 1,
-      limit: 200,
-    });
-    const submitRunInput = vi.fn().mockResolvedValue({
-      runId: 'run-recovered',
-      accepted: true,
-      duplicate: false,
-    });
-    const getRunStatus = vi.fn().mockResolvedValue({
-      runId: 'run-recovered',
-      sessionId: 'chat-1',
-      status: 'running',
-      eventsCount: 1,
-      waitingFor: null,
-    });
-
-    mockGetRuntimeClient.mockResolvedValue({
-      sdk: {
-        listRuntimeSessions,
-        listRuns,
-      },
-    } as never);
-    mockRequireRuntimeClient.mockResolvedValue({
-      sdk: {
-        getRunStatus,
-        submitRunInput,
-      },
-    } as never);
-
-    const store = getStore('user-a');
-    store.chats.push({
-      id: 'chat-1',
-      title: 'Deferred test',
-      projectId: null,
-      createdAt: '2026-06-07T00:00:00.000Z',
-      lastMessageAt: '2026-06-07T00:00:00.000Z',
-      lastMessagePreview: 'hello',
-      model: 'sonnet-4.6-adaptive',
-      messages: [],
-      activeRun: undefined,
-    });
-
-    const result = await queueDeferredRunInput('user-a', 'chat-1', {
-      content: 'recover before queueing',
-      options: {
-        webSearch: false,
-        thinking: true,
-        model: 'sonnet-4.6-adaptive',
-        activeSkills: [],
-      },
-    });
-
-    expect(listRuntimeSessions).toHaveBeenCalledWith({ limit: 200 });
-    expect(listRuns).toHaveBeenCalledWith({ limit: 200 });
-    expect(submitRunInput).toHaveBeenCalledWith('run-recovered', {
-      idempotencyKey: expect.any(String),
-      input: {
-        content: 'recover before queueing',
-        active_skills: [],
-        active_tools: [],
-      },
-    });
-    expect(result?.activeRun).toEqual({
-      runId: 'run-recovered',
-      status: 'input-queued',
-      waitingFor: 'user_input',
-      assistantMessageId: result?.assistantMessage.id,
-      nextEventIndex: 1,
-    });
   });
 
   it('hydrates active runs when opening chat detail after in-memory store loss', async () => {
@@ -999,68 +903,5 @@ describe('queueDeferredRunInput', () => {
     expect(detail?.activeRun).toBeUndefined();
     expect(store.chats[0].locallyStoppedRuns?.['run-stop']).toBeDefined();
     expect(getSessionConversation).toHaveBeenCalled();
-  });
-
-  it('hydrates a lost paused run before resuming it', async () => {
-    const listRuntimeSessions = vi.fn().mockResolvedValue({
-      sessions: [
-        {
-          session_id: 'chat-resume',
-          user_id: 'user-a',
-          title: 'Resume test',
-          metadata: { source: 'web_v1' },
-          status: 'active',
-          created_at: '2026-06-07T00:00:00.000Z',
-          updated_at: '2026-06-07T00:00:00.000Z',
-        },
-      ],
-      total: 1,
-      limit: 200,
-      next_cursor: null,
-    });
-    const listRuns = vi.fn().mockResolvedValue({
-      runs: [
-        {
-          runId: 'run-resume',
-          sessionId: 'chat-resume',
-          parentRunId: null,
-          rootRunId: 'run-resume',
-          depth: 0,
-          status: 'paused',
-          waitingFor: null,
-        },
-      ],
-      total: 1,
-      limit: 200,
-    });
-    const resumeRun = vi.fn().mockResolvedValue({ status: "running", disposition: "applied" });
-
-    mockGetRuntimeClient.mockResolvedValue({
-      sdk: { listRuntimeSessions, listRuns },
-    } as never);
-    mockRequireRuntimeClient.mockResolvedValue({
-      sdk: { resumeRun },
-    } as never);
-
-    getStore('user-a').chats.push({
-      id: 'chat-resume',
-      title: 'Resume test',
-      projectId: null,
-      createdAt: '2026-06-07T00:00:00.000Z',
-      lastMessageAt: '2026-06-07T00:00:00.000Z',
-      lastMessagePreview: 'hello',
-      model: 'sonnet-4.6-adaptive',
-      messages: [],
-      activeRun: undefined,
-    });
-
-    const result = await resumeActiveRun('user-a', 'chat-resume');
-
-    expect(resumeRun).toHaveBeenCalledWith('run-resume');
-    expect(result?.activeRun).toEqual({
-      runId: 'run-resume',
-      status: 'running',
-      waitingFor: null,
-    });
   });
 });

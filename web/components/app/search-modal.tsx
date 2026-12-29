@@ -2,7 +2,7 @@
 
 import { Command } from 'cmdk';
 import { useRouter } from 'next/navigation';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { TuiEntityMark } from '@/components/app/tui-entity-mark';
 import { Modal } from '@/components/ui/modal';
 import { searchWorkspace } from '@/lib/api/search';
@@ -12,6 +12,7 @@ import { useDebouncedValue } from '@/hooks/use-debounced-value';
 
 export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const router = useRouter();
+  const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState('');
   const debounced = useDebouncedValue(query, 250);
   const [retry, setRetry] = useState(0);
@@ -50,6 +51,7 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
     <Modal open={open} onOpenChange={onOpenChange} title="Search workspace" titleHidden width={720}>
       <Command shouldFilter={false} className="bg-surface p-3">
         <Command.Input
+          ref={inputRef}
           autoFocus
           value={query}
           onValueChange={setQuery}
@@ -60,10 +62,21 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
           <Command.Empty className="px-3 py-8 text-center text-sm text-text-muted">
             {emptyText}
             {currentPage && !results && (
-              <button type="button" className="ml-2 underline" onClick={() => {
-                setPage(null);
-                setRetry(value => value + 1);
-              }}>Retry</button>
+              <button
+                type="button"
+                className="ml-2 underline"
+                onKeyDown={event => {
+                  // cmdk would cancel the button's native Enter activation.
+                  if (event.key === 'Enter') event.stopPropagation();
+                }}
+                onClick={() => {
+                  inputRef.current?.focus();
+                  setPage(null);
+                  setRetry(value => value + 1);
+                }}
+              >
+                Retry
+              </button>
             )}
           </Command.Empty>
 
