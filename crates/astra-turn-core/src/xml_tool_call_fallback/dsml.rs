@@ -1231,11 +1231,12 @@ pub(super) fn decode_tags(text: &str, tags: &[Tag]) -> Decoded {
             decoded.calls.push(super::ParsedDegradedCall {
                 span: opener.span.start..span_end,
                 call,
-                explicit_dsml: opener.family == Family::Dsml,
                 format: if opener.kind == Kind::ToolCall {
                     super::DegradedCallFormat::ToolCallTag
+                } else if opener.family == Family::Dsml {
+                    super::DegradedCallFormat::DsmlInvoke
                 } else {
-                    super::DegradedCallFormat::Invoke
+                    super::DegradedCallFormat::BareInvoke
                 },
             });
         }

@@ -10222,15 +10222,14 @@ async fn call_llm_nonstream_attempts(
                 .as_ref()
                 .expect("native judgment contract"),
         )
-        .map(|result| (result, false))
     } else {
-        parse_nonstream_response_for_provider_with_kimi_markup(
+        parse_nonstream_response_for_provider(
             value.as_ref().expect("non-TypeSafe response was decoded"),
             provider,
             model_name,
         )
     };
-    let (mut result, had_kimi_degraded_markup) = match parsed {
+    let mut result = match parsed {
         Ok(parsed) => parsed,
         Err(error) => {
             finish_observed_provider_error(attempt_observer, observed_attempt, &error)
@@ -10242,7 +10241,7 @@ async fn call_llm_nonstream_attempts(
     if provider != "typesafe" {
         result.judgment_provenance = judgment_provenance;
     }
-    if matches!(tool_choice, RuntimeToolChoice::Auto) {
+    if matches!(tool_choice, RuntimeToolChoice::Auto) && !result.tool_calls.is_empty() {
         let authorized_tool_names = tools
             .iter()
             .filter_map(tool_schema_name)
@@ -10254,11 +10253,9 @@ async fn call_llm_nonstream_attempts(
                 .and_then(canonical_valid_tool_name)
                 .is_some_and(|name| authorized_tool_names.contains(name))
         });
-        if !authorized_tool_names.is_empty()
-            && had_kimi_degraded_markup
-            && result.tool_calls.is_empty()
-            && result.full_text.trim().is_empty()
-        {
+        // Filtering the last call cannot turn a tool-only response into
+        // a successful empty completion, even when no tools were offered.
+        if result.tool_calls.is_empty() && result.full_text.trim().is_empty() {
             let error = astra_core::ClassifiedError::new(
                 astra_core::ErrorKind::ProviderFailure,
                 "Provider emitted native tool-call markup without usable text or admitted tool calls",
@@ -10655,31 +10652,17 @@ fn provider_http_error_kind_with_projection(
     }
 }
 
-#[cfg(test)]
 fn parse_nonstream_response_for_provider(
     v: &Value,
     provider: &str,
     model_name: &str,
 ) -> Result<LlmCallResult, astra_core::ClassifiedError> {
-    parse_nonstream_response_for_provider_with_kimi_markup(v, provider, model_name)
-        .map(|(result, _)| result)
-}
-
-fn parse_nonstream_response_for_provider_with_kimi_markup(
-    v: &Value,
-    provider: &str,
-    model_name: &str,
-) -> Result<(LlmCallResult, bool), astra_core::ClassifiedError> {
     match llm_provider_protocol(provider) {
         LlmProviderProtocol::OpenAiResponses => {
             unreachable!("Responses calls collect the streaming adapter's result")
         }
-        LlmProviderProtocol::BedrockConverse => {
-            Ok((parse_bedrock_nonstream_response(v, model_name), false))
-        }
-        LlmProviderProtocol::AnthropicMessages => {
-            parse_anthropic_nonstream_response(v, model_name).map(|result| (result, false))
-        }
+        LlmProviderProtocol::BedrockConverse => Ok(parse_bedrock_nonstream_response(v, model_name)),
+        LlmProviderProtocol::AnthropicMessages => parse_anthropic_nonstream_response(v, model_name),
         LlmProviderProtocol::OpenAiCompatible | LlmProviderProtocol::TypeSafeSystemOne => {
             let (result, had_kimi_markup) =
                 parse_openai_compatible_nonstream_response_with_kimi_markup(v, model_name);
@@ -10690,7 +10673,7 @@ fn parse_nonstream_response_for_provider_with_kimi_markup(
                     "Provider emitted native tool-call markup without usable text or admitted tool calls",
                 ));
             }
-            Ok((result, had_kimi_markup))
+            Ok(result)
         }
     }
 }
@@ -31422,13 +31405,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn call_llm_nonstream_rejects_unadmitted_only_kimi_call_after_allowlist_filter() {
+    async fn nonstream_tool_only_response_requires_an_admitted_call() {
         use axum::http::StatusCode;
         use axum::response::IntoResponse;
 
-        let unadmitted = concat!(
+        let content = concat!(
             "<|tool_calls_section_begin|>",
-            "<|tool_call_begin|>functions.missing:0<|tool_call_argument_begin|>",
+            "<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>",
             r#"{"path":"demo"}"#,
             "<|tool_call_end|><|tool_calls_section_end|>"
         );
@@ -31443,7 +31426,7 @@ mod tests {
                             "index": 0,
                             "message": {
                                 "role": "assistant",
-                                "content": unadmitted
+                                "content": content
                             },
                             "finish_reason": "stop"
                         }]
@@ -31477,32 +31460,48 @@ mod tests {
             request_timeout: None,
         };
         let messages = vec![json!({"role": "user", "content": "read demo"})];
-        let tools = vec![json!({
-            "type": "function",
-            "function": {
-                "name": "read_file",
-                "description": "Read a file",
-                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+        let schema = |name: &str| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": "Read a file",
+                    "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+                }
+            })
+        };
+        for (tools, allowed) in [
+            (vec![], false),
+            (vec![schema("other")], false),
+            (vec![schema("read_file")], true),
+            (vec![schema("other"), schema("read_file")], true),
+        ] {
+            let result = call_llm_nonstream(
+                global_llm_client(),
+                LlmCall {
+                    purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
+                    messages: &messages,
+                    tools: &tools,
+                    route: route.borrowed(),
+                    max_output_tokens: Some(128),
+                    temperature: None,
+                    thinking: &ThinkingConfig::Off,
+                    cache_capability: None,
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+            if allowed {
+                let result = result.unwrap();
+                assert_eq!(result.tool_calls.len(), 1);
+                assert_eq!(result.tool_calls[0]["function"]["name"], "read_file");
+            } else {
+                assert_eq!(
+                    result.unwrap_err().kind,
+                    astra_core::ErrorKind::ProviderFailure
+                );
             }
-        })];
-
-        let err = call_llm_nonstream(
-            global_llm_client(),
-            LlmCall {
-                purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
-                messages: &messages,
-                tools: &tools,
-                route: route.borrowed(),
-                max_output_tokens: Some(128),
-                temperature: None,
-                thinking: &ThinkingConfig::Off,
-                cache_capability: None,
-            },
-            std::time::Duration::from_secs(10),
-        )
-        .await
-        .expect_err("non-stream unadmitted-only Kimi call must fail closed as ProviderFailure");
-        assert_eq!(err.kind, astra_core::ErrorKind::ProviderFailure);
+        }
 
         server.abort();
     }

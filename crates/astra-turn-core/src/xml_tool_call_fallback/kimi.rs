@@ -1076,8 +1076,7 @@ impl KimiStreamEngine {
             self.decoded.calls.push(ParsedDegradedCall {
                 span,
                 call: make_tool_call(name, parsed_args),
-                explicit_dsml: true,
-                format: DegradedCallFormat::KimiNative,
+                format: DegradedCallFormat::KimiK2,
             });
             true
         } else {
@@ -1096,8 +1095,7 @@ impl KimiStreamEngine {
             self.decoded.calls.push(ParsedDegradedCall {
                 span,
                 call: make_tool_call(name, parsed_args),
-                explicit_dsml: true,
-                format: DegradedCallFormat::KimiNative,
+                format: DegradedCallFormat::Moonshot,
             });
             true
         } else {

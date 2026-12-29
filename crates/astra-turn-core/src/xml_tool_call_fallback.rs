@@ -46,7 +46,12 @@ pub fn parse_xml_tool_calls(text: &str) -> Option<Vec<Value>> {
     let calls = dsml::decode(text)
         .calls
         .into_iter()
-        .filter(|call| call.format == DegradedCallFormat::Invoke)
+        .filter(|call| {
+            matches!(
+                call.format,
+                DegradedCallFormat::BareInvoke | DegradedCallFormat::DsmlInvoke
+            )
+        })
         .map(|call| call.call)
         .collect::<Vec<_>>();
     (!calls.is_empty()).then_some(calls)
@@ -234,9 +239,11 @@ fn extract_balanced_braces(s: &str) -> Option<&str> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum DegradedCallFormat {
-    Invoke,
+    BareInvoke,
+    DsmlInvoke,
     ToolCallTag,
-    KimiNative,
+    KimiK2,
+    Moonshot,
 }
 
 #[derive(Debug, Clone)]
@@ -247,8 +254,6 @@ struct ParsedDegradedCall {
     span: Range<usize>,
     format: DegradedCallFormat,
     call: Value,
-    /// Explicit DSML is projected by its shared lexer; bare XML uses accepted spans.
-    explicit_dsml: bool,
 }
 
 #[derive(Debug, Default)]
@@ -334,7 +339,7 @@ fn include_call_delimiters(
 fn bare_invokes_form_terminal_suffix(text: &str, candidates: &[ParsedDegradedCall]) -> bool {
     let Some(first_bare_index) = candidates
         .iter()
-        .position(|call| call.format == DegradedCallFormat::Invoke && !call.explicit_dsml)
+        .position(|call| call.format == DegradedCallFormat::BareInvoke)
     else {
         return true;
     };
@@ -379,14 +384,14 @@ fn parse_degraded_response(text: &str) -> ParsedDegradedResponse {
     candidates.retain(|call| !in_literal(&kimi_decoded.strip_ranges, call.span.start));
     if candidates
         .iter()
-        .any(|call| !call.explicit_dsml && call.format == DegradedCallFormat::Invoke)
+        .any(|call| call.format == DegradedCallFormat::BareInvoke)
     {
         kimi::include_call_delimiters(text, &mut kimi_decoded);
     }
     candidates.extend(kimi_decoded.calls);
     let mut parsed = select_non_overlapping(candidates);
     if !bare_invokes_form_terminal_suffix(text, &parsed) {
-        parsed.retain(|call| call.explicit_dsml || call.format != DegradedCallFormat::Invoke);
+        parsed.retain(|call| call.format != DegradedCallFormat::BareInvoke);
     }
 
     // Only residual prose competes with ambiguous tool tags. Keep the
@@ -395,9 +400,11 @@ fn parse_degraded_response(text: &str) -> ParsedDegradedResponse {
     let mut tag_bytes = 0;
     for call in &parsed {
         match call.format {
-            DegradedCallFormat::Invoke => residual -= call.span.len(),
+            DegradedCallFormat::BareInvoke | DegradedCallFormat::DsmlInvoke => {
+                residual -= call.span.len()
+            }
             DegradedCallFormat::ToolCallTag => tag_bytes += call.span.len(),
-            DegradedCallFormat::KimiNative => {}
+            DegradedCallFormat::KimiK2 | DegradedCallFormat::Moonshot => {}
         }
     }
     if tag_bytes > 0 {
@@ -418,45 +425,32 @@ fn parse_degraded_response(text: &str) -> ParsedDegradedResponse {
         };
     }
 
+    // Keep the nth occurrence of an operation only the first time any
+    // encoding reaches n. Same-encoding repeats remain intentional.
     let mut calls = Vec::with_capacity(parsed.len());
-    // One occurrence can cancel at most one occurrence from another syntax
-    // family. Same-family duplicates remain intact.
-    let mut seen_identities =
-        std::collections::HashMap::<(DegradedCallFormat, (String, String)), usize>::new();
-    for entry in &parsed {
-        let mut duplicate = false;
-        if let Some(identity) = degraded_call_identity(&entry.call) {
-            let other_max = [
-                DegradedCallFormat::Invoke,
-                DegradedCallFormat::ToolCallTag,
-                DegradedCallFormat::KimiNative,
-            ]
-            .into_iter()
-            .filter(|&fmt| fmt != entry.format)
-            .map(|other| {
-                seen_identities
-                    .get(&(other, identity.clone()))
-                    .copied()
-                    .unwrap_or(0)
-            })
-            .max()
-            .unwrap_or(0);
-            let occurrence = seen_identities.entry((entry.format, identity)).or_default();
-            *occurrence += 1;
-            duplicate = other_max >= *occurrence;
+    let mut strip_ranges = Vec::new();
+    let mut seen = std::collections::HashMap::new();
+    let mixed = parsed.iter().any(|call| call.format != parsed[0].format);
+    for entry in parsed {
+        if matches!(
+            entry.format,
+            DegradedCallFormat::BareInvoke | DegradedCallFormat::ToolCallTag
+        ) {
+            strip_ranges.push(entry.span);
         }
-        if !duplicate {
-            calls.push(entry.call.clone());
+        if mixed && let Some(identity) = degraded_call_identity(&entry.call) {
+            let counts = seen
+                .entry(identity)
+                .or_insert([0usize; DegradedCallFormat::Moonshot as usize + 1]);
+            let previous = counts.iter().copied().max().unwrap_or_default();
+            let count = &mut counts[entry.format as usize];
+            *count += 1;
+            if *count <= previous {
+                continue;
+            }
         }
+        calls.push(entry.call);
     }
-
-    // Keep DSML bytes for the shared visible-text lexer; Kimi envelopes are
-    // already stripped in `kimi_visible_text` / `kimi_strip_ranges`.
-    let strip_ranges = parsed
-        .iter()
-        .filter(|call| !call.explicit_dsml)
-        .map(|call| call.span.clone())
-        .collect();
 
     ParsedDegradedResponse {
         calls,
@@ -2092,12 +2086,31 @@ Done."#;
     }
 
     #[test]
-    fn cross_format_dedup_consumes_only_one_occurrence() {
-        let text = r#"<invoke name="bash"><parameter name="command">echo same</parameter></invoke>
-<tool_call>bash)(echo same)</tool_call>
-<tool_call>bash)(echo same)</tool_call>"#;
-        let calls = parse_degraded_tool_calls(text).expect("fallback blocks should parse");
-        assert_eq!(calls.len(), 2);
+    fn equivalent_encodings_preserve_the_largest_repeat_count() {
+        let blocks = [
+            r#"<invoke name="bash"><parameter name="command">echo same</parameter></invoke>"#,
+            r#"<|DSML|calls><|DSML|invoke name="bash">{"command":"echo same"}</|DSML|invoke></|DSML|calls>"#,
+            r#"<tool_call>bash)(echo same)</tool_call>"#,
+            r#"<|tool_calls_section_begin|><|tool_call_begin|>functions.bash:0<|tool_call_argument_begin|>{"command":"echo same"}<|tool_call_end|><|tool_calls_section_end|>"#,
+            r#"<|open|>tools<|sep|><|open|>call tool="bash"<|sep|>{"command":"echo same"}<|close|>call<|close|>tools"#,
+        ];
+        for a in blocks {
+            for b in blocks {
+                for c in blocks {
+                    let text = [a, b, c].join("\n");
+                    let result = analyze_degraded_tool_calls(&text);
+                    let expected = if a == b && b == c {
+                        3
+                    } else if a == b || b == c || a == c {
+                        2
+                    } else {
+                        1
+                    };
+                    assert_eq!(result.calls.len(), expected, "{text}");
+                    assert!(result.stripped_text.trim().is_empty());
+                }
+            }
+        }
     }
 
     #[test]
