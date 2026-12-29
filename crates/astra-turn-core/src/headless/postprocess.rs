@@ -724,12 +724,19 @@ mod tests {
     }
 
     #[test]
-    fn observation_deadline_is_not_an_empty_query_or_execution_error() {
+    fn live_observations_are_not_empty_queries_or_execution_errors() {
         let result = json!({"ok":true,"task_id":"t1","status":"running","terminal":false,"wait_result":"timeout"});
+        let mut released = result.clone();
+        released["wait_result"] = json!("released");
+        let mut malformed = released.clone();
+        malformed["task_id"] = json!("");
         let live = json!({"result_family":"child_result", "agent_id":"child", "status":"still_running", "observation_timed_out":true});
         let invalid = json!({"status":"still_running", "observation_timed_out":true});
         for (name, result, failed, expected) in [
             ("task_output", &result, false, ResultQuality::Success),
+            ("task_output", &released, false, ResultQuality::Success),
+            ("task_output", &released, true, ResultQuality::Error),
+            ("task_output", &malformed, false, ResultQuality::Empty),
             ("task_output", &result, true, ResultQuality::Error),
             ("read_file", &result, false, ResultQuality::Empty),
             ("agent", &live, false, ResultQuality::Success),

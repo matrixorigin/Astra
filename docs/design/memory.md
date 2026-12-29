@@ -101,6 +101,13 @@ save or lookup can return its receipt on the next model request without a
 separate tool discovery round. No call is required on ordinary turns.
 Direct saves accept content, memory type and project. Use `profile` for
 preferences, `semantic` for lasting facts and `working` for session notes.
+For `remember` and `recall`, use `project="."` for the current checkout.
+Its repository name also selects that checkout, ignoring ASCII case. Both
+forms use the exact Git identity supplied by the CLI. Without one, `.` fails
+before any remote call and a name selects a named project. Other names are
+case-sensitive and require explicit recall. Omit the project for global notes.
+A confirmed save reports `project_scope` and `index_eligible`. Eligibility
+depends on type and scope. It cannot guarantee inclusion in a bounded index.
 Only `recall` accepts `scope=session` or `view`. Use `cursor` for `profile`
 pagination and `level` for `expand` depth on the full contract.
 The same compact tool definition stays visible after an empty or unavailable
@@ -134,7 +141,7 @@ assign a `trust_tier` to its own writes.
 An update requires the latest observation of that ID to include the full note.
 Expand a shortened preview or one from another project before replacing it.
 The project name alone can match across different checkouts.
-For a new project note the model should preserve the project's name in
+For a decision about the checkout, use `project="."`. For a separate named project, keep its name in
 `project` and the note text. A name chosen at the user's request can
 identify a user decision. An assistant reply alone cannot establish one.
 The current Git root is relevant only to decisions about that repository.
@@ -216,6 +223,10 @@ independently expandable even when their excerpts match.
 The section budget includes the heading, evidence markers
 and separators. Excerpt counts estimate the admitted note text before
 display truncation, excluding runtime guidance and formatting.
+When the 100-character display preview is shortened, the context trace
+includes `excerpt_sha256` for the text actually admitted after budgeting.
+It lets an observer verify a known excerpt without storing a longer preview.
+The digest cannot establish the contents of any omitted suffix.
 Only admitted text with a memory ID and type is eligible.
 If the budget fits only a marker and introductory guidance, the binder skips
 that entry and tries the next note. Trailing pagination guidance is included

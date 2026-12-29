@@ -2636,7 +2636,8 @@ fn all_tool_schemas_core() -> Vec<Value> {
                         "content": {"type": "string", "description": "Preserve other facts on update."},
                         "query": {"type": "string"},
                         "project": {"type":"string", "minLength":1, "maxLength":120,
-                            "description":"Project name or Git root. Omit if global."},
+                            "x-astra-discovery-summary":"'.' or repo name.",
+                            "description":"'.' or repo name. Other names need recall."},
                         "cursor": {"type":"string", "description":"Copy next_cursor."},
                         "memory_id": {"type": "string", "description": "Use latest ID."},
                         "memory_ids": {

@@ -293,11 +293,14 @@ impl DeferredTurnSidecarWork {
             .ok()
         });
         if let Some((_internal_turn, trace_json)) = pending_trace {
-            sidecar_events.push(session_journal::JournalEvent::context_assembly_recorded(
-                Some(&session_id),
-                state.turn,
-                trace_json.clone(),
-            ));
+            sidecar_events.push(
+                session_journal::JournalEvent::context_assembly_recorded(
+                    Some(&session_id),
+                    state.turn,
+                    trace_json.clone(),
+                )
+                .with_run_id(result.run_id.as_deref()),
+            );
         }
         extend_runtime_sidecar_events(&mut sidecar_events, state, result);
 
@@ -1705,11 +1708,20 @@ pub(super) mod tests {
             },
         ];
         trace.token_budget.total_used = 12_345;
+        result.run_id = Some("interactive-run".into());
         result.pending_context_assembly_trace = Some((99, trace.to_json_value()));
 
         commit_primary_and_project_sidecars(&mut state, "continue", &mut result, Instant::now());
 
         let events = journal_events(&state);
+        let trace_event = events
+            .iter()
+            .find(|event| event.context_assembly_trace.is_some())
+            .unwrap();
+        assert_eq!(
+            trace_event.metadata.as_ref().unwrap()["run_id"],
+            "interactive-run"
+        );
         let turn_event = events
             .iter()
             .find(|event| event.event_type == session_journal::JournalEventType::Turn)

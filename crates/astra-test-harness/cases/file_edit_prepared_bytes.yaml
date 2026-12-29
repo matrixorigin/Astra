@@ -24,7 +24,7 @@ setup_cmd: |
   cd .harness-file-edit
   test ! -e probe.rs && test ! -L probe.rs
   printf '[package]\nname = "edit-fixture"\nversion = "0.1.0"\n[lib]\npath = "probe.rs"\n' > Cargo.toml
-teardown_cmd: |
+verify_cmd: |
   set -eu
   test -d .harness-file-edit && test ! -L .harness-file-edit
   cd .harness-file-edit

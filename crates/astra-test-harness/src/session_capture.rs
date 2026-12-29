@@ -933,6 +933,96 @@ impl SessionCapture {
         calls.into_iter().map(|(call, _)| call).collect()
     }
 
+    /// Server round records and CLI sidecars may arrive in either order.
+    /// Use the canonical user turns to bind both ends of the handoff.
+    pub(crate) fn verify_memory_admission(
+        &self,
+        project_scope: &str,
+        memory_type: &str,
+        marker: &str,
+    ) -> Result<(), &'static str> {
+        use astra_turn_core::context_assembly_trace::{MemoryInjection, SystemPromptBreakdown};
+
+        let calls = self.execution_tool_calls()?;
+        let mut saves = calls.iter().filter_map(|(call, _, _)| {
+            if call.name != "memory"
+                || call.executed_outcome() != Some(true)
+                || call.runtime_metadata["execution_ok"] == false
+            {
+                return None;
+            }
+            let args = call.arguments.as_ref()?;
+            let receipt = call.result.as_ref()?;
+            let content = args["content"].as_str()?;
+            (args["action"] == "remember"
+                && content.contains(marker)
+                && receipt["status"] == "completed"
+                && receipt["project_scope"] == project_scope
+                && receipt["index_eligible"] == true)
+                .then_some((call, content))
+        });
+        let (save, content) = saves
+            .next()
+            .ok_or("no matching executed save with an eligible receipt")?;
+        if saves.next().is_some() {
+            return Err("ambiguous memory save receipts");
+        }
+        let id = save
+            .result
+            .as_ref()
+            .and_then(|v| v["memory_id"].as_str())
+            .filter(|id| !id.trim().is_empty())
+            .ok_or("missing memory ID")?;
+        let turn = save.turn.ok_or("missing memory save turn")?;
+        let next = turn.checked_add(1).ok_or("invalid memory save turn")?;
+        let one_event = |kind: &str, turn: u32| {
+            let mut events = self
+                .events
+                .iter()
+                .filter(|e| e.event_type == kind && e.raw["turn"] == turn);
+            let event = events.next()?;
+            events.next().is_none().then_some(&event.raw)
+        };
+        let owner = |turn| one_event("turn", turn).and_then(event_run_id);
+        let run = save.run_id.as_deref().ok_or("missing memory save run")?;
+        if owner(turn) != Some(run) {
+            return Err("memory save does not belong to its user turn");
+        }
+        let trace = one_event("context_assembly_recorded", next)
+            .ok_or("expected one context trace on the next user turn")?;
+        let follow = owner(next).ok_or("missing or ambiguous next user turn")?;
+        if follow == run || event_run_id(trace) != Some(follow) {
+            return Err("context trace does not belong to the next user turn");
+        }
+        let prompt =
+            SystemPromptBreakdown::deserialize(&trace["context_assembly_trace"]["system_prompt"])
+                .map_err(|_| "missing or invalid context breakdown")?;
+        let notes = prompt
+            .admitted_memories()
+            .ok_or("memory admission not recorded")?;
+        let note = notes
+            .iter()
+            .find(|note| note.memory_id == id && note.memory_type == memory_type && !note.is_topic)
+            .ok_or("saved memory missing from the next prompt")?;
+        if note.content_preview.contains(marker) {
+            return Ok(());
+        }
+
+        // A display preview can end before the marker. Require evidence for
+        // the entire saved text as rendered by the opening index, never just
+        // an ID, token estimate or matching prefix.
+        let text = astra_tools::memoria::memory_index_text(content);
+        let expected = MemoryInjection::from_excerpt(id, memory_type, &text, 0.0);
+        if !text.contains(marker)
+            || note.excerpt_sha256.is_none()
+            || note.excerpt_sha256 != expected.excerpt_sha256
+            || note.content_preview != expected.content_preview
+        {
+            return Err("next-turn memory excerpt does not confirm the saved content");
+        }
+        Ok(())
+    }
+
     /// A store receipt may refer to a pre-existing record. Only the CLI's
     /// authorized read can confirm session ownership before deletion.
     pub fn memory_cleanup_candidates(&self) -> Result<Vec<String>, &'static str> {

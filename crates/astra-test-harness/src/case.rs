@@ -123,6 +123,11 @@ pub struct Case {
     #[serde(default)]
     pub setup_cmd: Option<String>,
 
+    /// Check observable workspace effects before cleanup. Runs once after
+    /// successful setup. Exit 1 means a mismatch, other errors are inconclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_cmd: Option<String>,
+
     /// Shell command to run after the case (cleanup). Always runs,
     /// even on failure.
     #[serde(default)]
@@ -1534,32 +1539,205 @@ steps:
     }
 
     #[test]
-    fn compaction_pilot_requires_three_summary_rewrites() {
+    fn compaction_pilot_requires_every_summary_run_to_confirm_compression() {
         use crate::criteria::{Criterion, evaluate_deterministic_with_session};
         use crate::runner::RunOutcome;
         use crate::session_capture::{JournalEvent, SessionCapture};
+        use serde_json::json;
 
         let path =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/compaction/session_evidence.yaml");
         let case = Case::from_path(&path).unwrap();
-        let check = case.criteria.iter().find(|c| matches!(c, Criterion::SessionEventCount { event_type, .. } if event_type == "CompactionFired")).unwrap();
-        let mut session = SessionCapture::default();
-        for (kind, expected) in [
-            ("pressure_warning", false),
-            ("pre_turn_summary", false),
-            ("pre_turn_summary", false),
-            ("pre_turn_summary", true),
-        ] {
-            session.events.push(JournalEvent {
-                event_type: "CompactionFired".into(),
-                raw: serde_json::json!({"payload":{"kind":kind}}),
-            });
-            let results = evaluate_deterministic_with_session(
-                std::slice::from_ref(check),
-                &RunOutcome::new("fixture"),
-                Some(&session),
+        let checks: Vec<_> = case
+            .criteria
+            .into_iter()
+            .filter(|c| matches!(c, Criterion::SessionEventCount { .. }))
+            .collect();
+        let passes = |session: &SessionCapture| {
+            evaluate_deterministic_with_session(&checks, &RunOutcome::new("fixture"), Some(session))
+                .iter()
+                .all(|result| result.passed)
+        };
+        let summary = |run: &str, kind: &str| JournalEvent {
+            event_type: "CompactionFired".into(),
+            raw: json!({"run_id":run,"payload":{"kind":kind}}),
+        };
+        let trace = |run: &str, compressed: bool| JournalEvent {
+            event_type: "context_assembly_recorded".into(),
+            raw: json!({"metadata":{"run_id":run},
+                "context_assembly_trace":{"token_budget":{"compression_triggered":compressed}}}),
+        };
+        let mut session = SessionCapture {
+            events: vec![
+                trace("other", true),
+                summary("other", "pressure_warning"),
+                summary("a", "pre_turn_summary"),
+                summary("a", "pre_turn_summary"),
+                trace("a", true),
+            ],
+            ..Default::default()
+        };
+        assert!(!passes(&session));
+        session.events.push(summary("b", "pre_turn_summary"));
+        assert!(
+            !passes(&session),
+            "another run cannot supply the missing trace"
+        );
+        session.events.push(trace("b", true));
+        assert!(
+            passes(&session),
+            "one trace covers all summaries in its run"
+        );
+        session.events.push(summary("c", "pre_turn_summary"));
+        session.events.push(trace("c", false));
+        assert!(
+            !passes(&session),
+            "meeting the minimum cannot hide another unconfirmed run"
+        );
+    }
+
+    #[test]
+    fn memory_repository_requires_the_confirmed_note_in_the_next_turn() {
+        use crate::criteria::{Criterion, CriterionSeverity, evaluate_deterministic_with_session};
+        use crate::runner::RunOutcome;
+        use crate::session_capture::{JournalEvent, SessionCapture};
+        use astra_turn_core::context_assembly_trace::{MemoryInjection, SystemPromptBreakdown};
+        use serde_json::json;
+
+        let case = Case::from_path(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("cases/session_evidence/memory_repository.yaml"),
+        )
+        .unwrap();
+        let mut outcome = RunOutcome::new("fixture");
+        outcome.exit_code = 0;
+        outcome.run_id = Some("save".into());
+        let event = |name: &str, raw| JournalEvent {
+            event_type: name.into(),
+            raw,
+        };
+        let content = "Release check EMBER-724";
+        let prompt = SystemPromptBreakdown {
+            memory_admission_recorded: true,
+            repository_memories: vec![
+                MemoryInjection::from_excerpt("other", "semantic", "unrelated", 0.9),
+                MemoryInjection::from_excerpt("saved", "semantic", content, 0.8),
+            ],
+            ..Default::default()
+        };
+        let args = json!({"action":"remember", "content":content, "memory_type":"semantic"});
+        let receipt = json!({
+            "status": "completed", "memory_id": "saved",
+            "project_scope": "repository", "index_eligible": true,
+        });
+        // The CLI trace can precede the Server round in the merged capture.
+        let session = SessionCapture {
+            events: vec![
+                event("turn", json!({"turn":7, "metadata":{"run_id":"save"}})),
+                event("turn", json!({"turn":8, "metadata":{"run_id":"follow"}})),
+                event(
+                    "context_assembly_recorded",
+                    json!({
+                        "turn": 8,
+                        "metadata": {"run_id":"follow"},
+                        "context_assembly_trace": {"system_prompt": prompt}
+                    }),
+                ),
+                event(
+                    "llm_round",
+                    json!({
+                        "turn": 7,
+                        "round": 0,
+                        "producer_scope": {"run_id": "save"},
+                        "tool_calls": [{
+                            "name": "memory", "tool_call_id": "write",
+                            "ok": true, "disposition": "executed",
+                            "args_full": args.to_string(), "result_full": receipt.to_string()
+                        }]
+                    }),
+                ),
+            ],
+            ..Default::default()
+        };
+        let evaluate = |s: &SessionCapture| {
+            evaluate_deterministic_with_session(&case.criteria, &outcome, Some(s))
+        };
+        let results = evaluate(&session);
+        assert!(results.iter().all(|r| r.passed), "{results:?}");
+        let reject = |changed: &SessionCapture, field: &str| {
+            assert!(
+                evaluate(changed).iter().any(|r| {
+                    matches!(r.criterion, Criterion::SessionMemoryAdmission { .. })
+                        && r.severity == CriterionSeverity::Hard
+                        && !r.passed
+                }),
+                "accepted invalid {field}"
             );
-            assert_eq!(results[0].passed, expected);
+        };
+        // The marker falls beyond the display preview. The admission proof
+        // must distinguish equal-length notes with the same ID and prefix.
+        let prefix = "长期约定".repeat(30);
+        let mut long = session.clone();
+        let mut saved = args.clone();
+        saved["content"] = json!(format!("{prefix}\n   {content}"));
+        long.events[3].raw["tool_calls"][0]["args_full"] = json!(saved.to_string());
+        let admission = |body: &str| {
+            let mut changed = long.clone();
+            changed.events[2].raw["context_assembly_trace"]["system_prompt"]["repository_memories"]
+                [1] = json!(MemoryInjection::from_excerpt(
+                "saved", "semantic", body, 0.8
+            ));
+            changed
+        };
+        let full = admission(&format!("{prefix} {content}"));
+        assert!(evaluate(&full).iter().all(|r| r.passed));
+        reject(
+            &admission(&format!("{prefix} Release check EMBER-725")),
+            "changed suffix",
+        );
+        reject(&admission(&prefix), "budget-clipped note");
+        let mut unverified = full;
+        unverified.events[2].raw["context_assembly_trace"]["system_prompt"]["repository_memories"]
+            [1]["excerpt_sha256"] = json!(null);
+        reject(&unverified, "missing excerpt digest");
+        for (field, value) in [
+            ("memory_id", json!("unrelated")),
+            ("memory_type", json!("profile")),
+            ("content_preview", json!("different text")),
+            ("is_topic", json!(true)),
+        ] {
+            let mut changed = session.clone();
+            let prompt = &mut changed.events[2].raw["context_assembly_trace"]["system_prompt"];
+            prompt["repository_memories"][1][field] = value;
+            reject(&changed, field);
+        }
+        for (field, value) in [
+            ("memory_id", json!("")),
+            ("status", json!("failed")),
+            ("project_scope", json!("user")),
+            ("index_eligible", json!(false)),
+        ] {
+            let mut changed = session.clone();
+            let mut result = receipt.clone();
+            result[field] = value;
+            changed.events[3].raw["tool_calls"][0]["result_full"] = json!(result.to_string());
+            reject(&changed, field);
+        }
+        for (index, path, value) in [
+            (
+                2,
+                "/context_assembly_trace/system_prompt/memory_admission_recorded",
+                json!(false),
+            ),
+            (2, "/metadata/run_id", json!("other")),
+            (2, "/turn", json!(7)),
+            (1, "/turn", json!(9)),
+            (3, "/producer_scope/run_id", json!("child")),
+            (3, "/tool_calls/0/disposition", json!("deferred")),
+        ] {
+            let mut changed = session.clone();
+            *changed.events[index].raw.pointer_mut(path).unwrap() = value;
+            reject(&changed, path);
         }
     }
 

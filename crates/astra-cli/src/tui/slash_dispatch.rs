@@ -5863,6 +5863,7 @@ mod routing_tests {
         };
         trace.token_budget.total_used = 120;
         trace.system_prompt.repository_memories = vec![MemoryInjection {
+            excerpt_sha256: None,
             is_topic: false,
             memory_id: "-note with spaces".into(),
             memory_type: "profile".into(),

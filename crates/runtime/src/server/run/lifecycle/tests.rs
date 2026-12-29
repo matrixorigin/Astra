@@ -2655,17 +2655,15 @@ async fn exercise_primary_continuation_entry(
             None,
         )
         .effective_input_limit();
-        let turn_limit = astra_core::runtime_limits::RuntimeLimits::default()
-            .effective_max_turn_input_tokens_with_context_window(
-                Some(&model_name),
-                Some(context_window),
-            );
+        let threshold = astra_config::RuntimeConfig::load()
+            .compression
+            .compression_threshold;
         let estimated = crate::prompts::estimate_tokens(&history, 0, 0);
-        let requires_compact = estimated as f64 / turn_limit as f64
-            >= astra_turn_core::compaction_types::CompactionTier::pre_turn_trigger(turn_limit);
+        let requires_compact = estimated as f64 / prompt_limit as f64
+            >= astra_turn_core::compaction_types::CompactionTier::pre_turn_trigger(Some(threshold));
         assert_eq!(
             requires_compact, compact_history,
-            "fixture pressure: {estimated}/{turn_limit}"
+            "fixture pressure: {estimated}/{prompt_limit}"
         );
         assert!(
             estimated < prompt_limit,
@@ -33652,6 +33650,12 @@ fn build_initial_state_shared_assembly_preserves_supplied_execution_facts() {
             assert_eq!(legacy.unpartitioned_input_tokens, 0);
             continue;
         }
+        if field == "compression_threshold" {
+            let legacy: crate::turn::agentic_loop::host::OriginalLoopExecutionFacts =
+                serde_json::from_value(missing).unwrap();
+            assert_eq!(legacy.compression_threshold, None);
+            continue;
+        }
         assert!(
             serde_json::from_value::<crate::turn::agentic_loop::host::OriginalLoopExecutionFacts>(
                 missing
@@ -33690,6 +33694,7 @@ fn shared_child_assembly_preserves_restored_identity_budget_and_workspace_eviden
         profile.agentic_turn_budget,
         true,
         8192,
+        None,
         None,
         &constraints,
         astra_config::RuntimeConfig::load().tool_policy,
@@ -33790,10 +33795,17 @@ fn admitted_context_window_determines_loop_input_budget() {
     let mut execution = test_admitted_model_execution();
     execution.context_window = Some(1_000_000);
     let limits = astra_core::RuntimeLimits::default();
+    let expected_policy = crate::prompts::budget_for_model_with_metadata(
+        Some(&execution.model_name),
+        execution.context_window,
+        execution.max_completion_tokens,
+    )
+    .window_policy();
 
     assert_eq!(
-        effective_max_turn_input_tokens(&limits, Some("unrelated-fallback"), Some(&execution)),
-        800_000
+        effective_max_turn_input_tokens(&limits, Some("unrelated-fallback"), Some(&execution))
+            .unwrap(),
+        expected_policy.usable_input_limit_tokens as u64
     );
 
     let svc = test_service();
@@ -33807,6 +33819,7 @@ fn admitted_context_window_determines_loop_input_budget() {
             request.model.as_deref(),
             request.admitted_model_execution.as_ref(),
         )
+        .unwrap()
     );
 }
 

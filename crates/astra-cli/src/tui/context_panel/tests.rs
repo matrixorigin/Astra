@@ -424,6 +424,7 @@ fn repository_memories_lifted_from_system_prompt() {
         memory_admission_recorded: true,
         repository_memories: vec![
             MemoryInjection {
+                excerpt_sha256: None,
                 is_topic: false,
                 memory_id: "repo-1".into(),
                 memory_type: "repository".into(),
@@ -432,6 +433,7 @@ fn repository_memories_lifted_from_system_prompt() {
                 content_preview: "# Project guide".into(),
             },
             MemoryInjection {
+                excerpt_sha256: None,
                 is_topic: false,
                 memory_id: "zero".into(),
                 memory_type: "repository".into(),
