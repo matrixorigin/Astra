@@ -445,10 +445,10 @@ pub fn project_tool_result_for_request(
         .ok()?
     };
     let preview = if tool_name == "agent"
-        && let Some(receipt) = agent_list_receipt(content)
+        && let Some(receipt) = AgentPreview::parse(content)
     {
         // Keep the original message if the selected scope cannot fit.
-        render_agent_list_preview(receipt, preview_chars)?
+        receipt.render(preview_chars)?
     } else {
         astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
             content,
@@ -1321,22 +1321,35 @@ fn task_list_preview(xml: &str, budget: usize) -> Option<String> {
             .trim_end()
             .strip_suffix("</agent_fanouts>")?
             .split_once('>')?;
-        let open = format!("\n<agent_fanouts {attrs}>");
+        // The CLI may already have capped this list. Sample only real groups,
+        // then account for both that cap and any further omissions here.
+        let (count, attrs) = attrs.strip_prefix("count=\"")?.split_once('"')?;
+        let total = count.parse::<usize>().ok()?;
+        let (_, extra) = attrs.strip_prefix(" visible=\"")?.split_once('"')?;
+        let entries = entries
+            .split_once("<truncated ")
+            .map_or(entries, |(rows, _)| rows);
+        let open =
+            |shown| format!("\n<agent_fanouts count=\"{total}\" visible=\"{shown}\"{extra}>");
+        let omitted = |hidden| format!("\n<truncated hidden=\"{hidden}\" />");
         let close = "\n</agent_fanouts>";
         let limit = if tasks.trim().is_empty() {
             remaining
         } else {
             remaining / 2
         };
-        let entries = task_rows_preview(
-            entries,
-            limit.checked_sub(open.chars().count() + close.len())?,
-        )?;
-        (tasks, format!("{open}{entries}{close}"))
+        // Reserve the widest possible counters before selecting either edge.
+        let overhead = open(total).chars().count() + omitted(total).len() + close.len();
+        let (mut entries, shown) = task_rows_preview(entries, limit.checked_sub(overhead)?)?;
+        let hidden = total.checked_sub(shown)?;
+        if hidden > 0 {
+            entries.push_str(&omitted(hidden));
+        }
+        (tasks, format!("{}{entries}{close}", open(shown)))
     } else {
         (rows, String::new())
     };
-    let tasks = task_rows_preview(tasks, remaining.checked_sub(groups.chars().count())?)?;
+    let (tasks, _) = task_rows_preview(tasks, remaining.checked_sub(groups.chars().count())?)?;
     Some(format!("{root}>{tasks}{groups}{END}"))
 }
 
@@ -1351,7 +1364,7 @@ fn task_row_cost(row: &str) -> usize {
             .sum::<usize>()
 }
 
-fn task_rows_preview(rows: &str, budget: usize) -> Option<String> {
+fn task_rows_preview(rows: &str, budget: usize) -> Option<(String, usize)> {
     use std::{borrow::Cow, sync::LazyLock};
 
     const GAP: &str = "\n<!-- tasks omitted -->";
@@ -1371,8 +1384,9 @@ fn task_rows_preview(rows: &str, budget: usize) -> Option<String> {
 
     let mut rows = rows.trim();
     if rows.is_empty() {
-        return Some(String::new());
+        return Some((String::new(), 0));
     }
+    let mut shown = 0;
     let mut remaining = budget.checked_sub(GAP.len())?;
     let mut head = String::new();
     let mut tail = Vec::new();
@@ -1417,6 +1431,7 @@ fn task_rows_preview(rows: &str, budget: usize) -> Option<String> {
             continue;
         }
         remaining -= cost;
+        shown += usize::from(!row.starts_with("<truncated "));
         if front {
             head.push('\n');
             head.push_str(&displayed);
@@ -1435,7 +1450,7 @@ fn task_rows_preview(rows: &str, budget: usize) -> Option<String> {
         head.push('\n');
         head.push_str(&row);
     }
-    Some(head)
+    Some((head, shown))
 }
 
 /// Keep task controls and the sampled log separate from the synthetic
@@ -1487,26 +1502,94 @@ pub(super) fn task_output_preview(
     }
 }
 
+pub(super) enum AgentPreview {
+    List(Value),
+    Report(Value),
+}
+
+impl AgentPreview {
+    pub(super) fn parse(content: &str) -> Option<Self> {
+        use crate::orchestration::agent_result_wire::{
+            AgentControlReceipt, DecodedAgentToolResult, agent_control_result_value,
+            agent_tool_normal_result_available, decode_agent_tool_result,
+        };
+
+        let value = agent_control_result_value(content)?;
+        match decode_agent_tool_result(&value)? {
+            DecodedAgentToolResult::ControlReceipt(AgentControlReceipt::List) => {
+                Some(Self::List(value))
+            }
+            DecodedAgentToolResult::ChildResult(_)
+                if agent_tool_normal_result_available(&value) =>
+            {
+                Some(Self::Report(value))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn render(self, budget: usize) -> Option<String> {
+        match self {
+            Self::List(value) => render_agent_list_preview(value, budget),
+            Self::Report(value) => ChildReportPreview::render(&value, budget),
+        }
+    }
+}
+
+/// A sample can establish progress, never full delivery. Keep the result and
+/// collection fields of the child protocol out of this projection entirely.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChildReportPreview {
+    agent_id: String,
+    run_id: Option<String>,
+    incomplete: bool,
+    result_head: String,
+    result_tail: String,
+}
+
+impl ChildReportPreview {
+    fn render(value: &Value, budget: usize) -> Option<String> {
+        use astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars_with_marker;
+
+        let report = value["result"].as_str()?;
+        let mut preview = Self {
+            agent_id: value["agent_id"].as_str()?.to_owned(),
+            run_id: value["run_id"].as_str().map(str::to_owned),
+            incomplete: true,
+            result_head: String::new(),
+            result_tail: String::new(),
+        };
+        let mut limit =
+            budget.checked_sub(serde_json::to_string(&preview).ok()?.chars().count())?;
+        // JSON escaping can expand both slices. Refit the sanitized text,
+        // never clip an escape or mistake a user-written notice for our gap.
+        while limit > 0 {
+            let (sample, gap) = truncate_redacted_head_tail_chars_with_marker(report, limit);
+            let gap = gap.unwrap_or(sample.len()..sample.len());
+            preview.result_head = sample[..gap.start].to_owned();
+            preview.result_tail = sample[gap.end..].to_owned();
+            let rendered = serde_json::to_string(&preview).ok()?;
+            let size = rendered.chars().count();
+            if size <= budget {
+                return Some(rendered);
+            }
+            limit -= (size - budget).min(limit.div_ceil(2));
+        }
+        None
+    }
+
+    pub(crate) fn has_visible_report(text: &str) -> bool {
+        serde_json::from_str::<Self>(text).is_ok_and(|preview| {
+            preview.incomplete
+                && !preview.agent_id.trim().is_empty()
+                && (!preview.result_head.is_empty() || !preview.result_tail.is_empty())
+        })
+    }
+}
+
 /// Keep complete child controls in producer order. The full list remains
 /// in the artifact. Do not let the poll clock shift the last visible row.
-pub(super) fn agent_list_preview(content: &str, budget: usize) -> Option<String> {
-    render_agent_list_preview(agent_list_receipt(content)?, budget)
-}
-
-fn agent_list_receipt(content: &str) -> Option<Value> {
-    use crate::orchestration::agent_result_wire::{
-        AgentControlReceipt, DecodedAgentToolResult, decode_agent_tool_result,
-    };
-
-    let receipt: Value = serde_json::from_str(content).ok()?;
-    let DecodedAgentToolResult::ControlReceipt(AgentControlReceipt::List) =
-        decode_agent_tool_result(&receipt)?
-    else {
-        return None;
-    };
-    Some(receipt)
-}
-
 fn render_agent_list_preview(mut receipt: Value, budget: usize) -> Option<String> {
     let agents = std::mem::take(receipt["agents"].as_array_mut()?);
     receipt.as_object_mut()?.remove("observed_at_ms");
@@ -1558,7 +1641,7 @@ fn render_agent_list_preview(mut receipt: Value, budget: usize) -> Option<String
 pub(super) fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
     if tool_name == "agent"
         && persisted.chars().count() > budget
-        && let Some(preview) = agent_list_preview(persisted, budget)
+        && let Some(preview) = AgentPreview::parse(persisted).and_then(|p| p.render(budget))
     {
         return preview;
     }
@@ -2151,6 +2234,46 @@ mod tests {
     }
 
     #[test]
+    fn bounded_agent_report_recovers_the_original_without_certifying_delivery() {
+        use crate::orchestration::agent_result_wire::agent_tool_normal_result_available;
+        use serde_json::json;
+
+        let source = json!({
+            "result_family":"child_result", "agent_id":"worker", "run_id":"child-run",
+            "status":"completed", "result":format!("HEAD {} TAIL", "📄\n\"\\\u{001b}".repeat(150)),
+            "status_fingerprint":"never-progress", "duration_ms":123
+        })
+        .to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let mut message = json!({"role":"tool","tool_call_id":"report","content":source});
+        mark_tool_result_run_id(&mut message, Some("run")).unwrap();
+        assert!(project_tool_result_for_request(dir.path(), &message, "agent", 64).is_none());
+        let stored = project_tool_result_for_request(dir.path(), &message, "agent", 512).unwrap();
+        let preview = &stored.replacement[stored.preview_range.unwrap()];
+        assert!(preview.chars().count() <= 512);
+        let partial: Value = serde_json::from_str(preview).unwrap();
+        assert_eq!(partial["agent_id"], "worker");
+        assert_eq!(partial["run_id"], "child-run");
+        assert!(
+            partial["result_head"]
+                .as_str()
+                .unwrap()
+                .starts_with("HEAD ")
+        );
+        assert!(partial["result_tail"].as_str().unwrap().ends_with(" TAIL"));
+        assert!(!agent_tool_normal_result_available(&partial));
+        assert_eq!(
+            read_verified_persisted_result(
+                dir.path(),
+                &stored.descriptor,
+                stored.descriptor.byte_len
+            )
+            .unwrap(),
+            source
+        );
+    }
+
+    #[test]
     fn request_projection_keeps_complete_agent_status_and_recovers_hidden_children() {
         use crate::orchestration::agent_result_wire::{
             AgentControlReceipt, DecodedAgentToolResult, decode_agent_tool_result,
@@ -2198,7 +2321,8 @@ mod tests {
             agents.len() - shown["agents"].as_array().unwrap().len()
         );
         let narrower: Value =
-            serde_json::from_str(&agent_list_preview(preview, 320).unwrap()).unwrap();
+            serde_json::from_str(&AgentPreview::parse(preview).unwrap().render(320).unwrap())
+                .unwrap();
         assert_eq!(narrower["agents"], json!([]));
         assert_eq!(narrower["agents_omitted"], agents.len());
         assert_eq!(
@@ -2384,7 +2508,11 @@ mod tests {
         let shown = model_preview("task_list", &xml, 320);
         assert!(shown.chars().count() <= 320);
         assert!(shown.contains(r#"<agent_fanout id="1" status="completed" />"#));
-        assert!(shown.contains(r#"<truncated hidden="2" />"#));
+        let visible = shown.matches("<agent_fanout ").count();
+        assert!(shown.contains(&format!(
+            r#"<agent_fanouts count="10" visible="{visible}">"#
+        )));
+        assert!(shown.contains(&format!(r#"<truncated hidden="{}" />"#, 10 - visible)));
         assert!(shown.ends_with("</agent_fanouts>\n</background_tasks>"));
 
         // The default artifact path must not trim the last line of a
@@ -2395,6 +2523,17 @@ mod tests {
                 .unwrap();
         let preview = &stored.replacement[stored.preview_range.unwrap()];
         assert!(preview.contains(r#"<agent_fanout id="1""#));
+        assert!(preview.contains(r#"<agent_fanouts count="10" visible="8">"#));
+        assert!(preview.contains(r#"<truncated hidden="2" />"#));
+        assert_eq!(
+            read_verified_persisted_result(
+                dir.path(),
+                &stored.descriptor,
+                stored.descriptor.byte_len
+            )
+            .unwrap(),
+            xml
+        );
         assert!(preview.ends_with("</agent_fanouts>\n</background_tasks>"));
     }
 

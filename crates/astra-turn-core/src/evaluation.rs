@@ -3416,6 +3416,13 @@ fn settled_progress_evidence(record: &ToolCallRecord) -> Option<(EvaluationIdent
     }
     let delivery = if opaque_execution(record) {
         Delivery::Result(EvaluationIdentity::new(b"execution_result", text), None)
+    } else if record.name == "agent"
+        && record.runtime_progress_range.is_some()
+        && crate::tool_result_storage::ChildReportPreview::has_visible_report(text)
+    {
+        // This range contains only the renderer's child identity and report
+        // slices. Neither the rotating artifact handle nor hidden bytes count.
+        Delivery::Result(EvaluationIdentity::new(b"partial_child_report", text), None)
     } else if astra_turn_types::agent_tool_contract::is_agent_runtime_tool(&record.name) {
         match agent_delivery(text)? {
             (identity, Some(window)) => Delivery::ChildPage(identity, window),
@@ -3756,6 +3763,46 @@ mod tests {
         assert!(observe(64, &[&finished, &narrow]));
         assert!(!observe(64, &[&finished, &narrow]));
         assert!(observe(256, &[&finished, &wide]));
+    }
+
+    #[test]
+    fn direct_child_report_progress_ignores_undisplayed_bytes_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut seen = SettledObservations::default();
+        let mut observe = |poll: u64, head: &str, middle: &str, tail: &str| {
+            let content = json!({
+                "result_family":"child_result","agent_id":"worker","run_id":"child",
+                "status":"completed","duration_ms":poll,"status_fingerprint":format!("hash-{poll}"),
+                "result":format!("{head}{}{middle}{}{tail}", "a".repeat(5000), "b".repeat(5000))
+            })
+            .to_string();
+            let stored = crate::tool_result_storage::persist_tool_result_with_descriptor(
+                dir.path(),
+                "parent",
+                &format!("report-{poll}"),
+                "agent",
+                &content,
+            )
+            .unwrap();
+            let range = stored.preview_range.unwrap();
+            let sample = &stored.replacement[range.clone()];
+            assert!(sample.contains(head) && sample.contains(tail) && !sample.contains(middle));
+            assert!(agent_delivery(sample).is_none());
+            seen.observe(&ToolCallRecord {
+                name: "agent".into(),
+                ok: true,
+                args_full: Some(json!({"action":"get_result","agent_id":"worker"}).to_string()),
+                disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
+                result_artifact: Some(stored.descriptor),
+                runtime_progress_range: Some(range),
+                result_full: Some(stored.replacement),
+                ..Default::default()
+            })
+        };
+        assert!(observe(1, "FIRST", "hidden", "LAST"));
+        assert!(!observe(2, "FIRST", "different hidden text", "LAST"));
+        assert!(observe(3, "UPDATED", "hidden", "LAST"));
+        assert!(observe(4, "UPDATED", "hidden", "CHANGED"));
     }
 
     #[test]

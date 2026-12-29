@@ -419,6 +419,10 @@ does not make a clipped subset new evidence.
 New output, a changed task revision, a task transition or a new child
 report can advance the investigation.
 Poll timestamps, Bash display labels and unavailable inspections do not.
+For a long direct child report, only the displayed child identity and the
+sanitized beginning and end of the report count. A change confined to
+the omitted middle, the duration or the status fingerprint adds no evidence.
+The preview cannot acknowledge collection or satisfy a complete read.
 Oversized child lists keep a bounded JSON preview of complete control rows.
 Only the displayed children contribute evidence. The original list, including
 descriptions and activity, remains available through the result artifact.

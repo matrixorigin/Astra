@@ -273,6 +273,13 @@ child has unknown status. Keep any earlier terminal notices.
 Status inspection neither stops a child nor consumes its result. `get_result`
 and fanout `get_results` read snapshots without waiting for running children.
 Durable reconciliation may still require I/O.
+A long direct report can appear as an incomplete preview with a child ID,
+run ID, `result_head` and `result_tail`. Use the tool-result artifact for the
+full text. Displaying a preview does not mark the report collected.
+
+For recoverable fanout groups in `task_list`, `count` covers the full set.
+`visible` counts the groups shown in that view. When groups are omitted,
+`hidden` includes omissions from both the CLI limit and the preview budget.
 A live slot has no collection receipt and does not count as a terminal failure.
 Use `agent.wait` when no independent work remains.
 

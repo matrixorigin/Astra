@@ -5739,6 +5739,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_child_report_progress_tracks_visible_reports_across_artifact_handles() {
+        use crate::orchestration::spawner::tests::{bind_durable_child_identity, durable_run};
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
+        let workspace = tempfile::tempdir().unwrap();
+        let mut context =
+            crate::server::runtime_tool_executor::tests::test_agent_tool_context(workspace.path());
+        context.agent_id = "root".into();
+        context.run_id = "root-run".into();
+        context.fanout_admission = context.spawner.fanout_parent(&context.run_id);
+        let mut executor = server_executor_for_test_workspace(workspace.path(), "test-session");
+        executor.set_agent_tool_context(context.clone());
+        let mut seen = astra_turn_core::evaluation::SettledObservations::default();
+        for i in 0..=5 {
+            let id = format!("worker-{i}");
+            let mut child =
+                durable_run(&format!("report-run-{i}"), 1, astra_core::STATUS_COMPLETED);
+            bind_durable_child_identity(&mut child, id.clone());
+            let body = if i == 0 {
+                String::new()
+            } else {
+                "a \"测试\" line\n".repeat(1000)
+            };
+            child.events.push(json!({
+                "event_type":"text_done",
+                "data":{"full_text":format!("REPORT-{i} {body} END-{i}"), "applied_user_intents":[]}
+            }));
+            context.spawner.restore_durable_agent_runs(&[child]).await;
+            let mut first_artifact = None;
+            for attempt in 0..2 {
+                let mut h = PipelineHarness::new();
+                h.run_id = context.run_id.clone();
+                h.edge_tool_round.clear();
+                h.valid_tool_names.insert("agent".into());
+                h.tool_calls = vec![json!({
+                    "id":format!("direct-{i}-{attempt}"), "type":"function",
+                    "function":{"name":"agent","arguments":json!({"action":"get_result","agent_id":id}).to_string()}
+                })];
+                let outcome = agent_delivery_round(&mut h, Some(&executor), 100_000).await;
+                let record = &h.tool_call_records[0];
+                let shown = h.messages.last().unwrap()["content"].as_str().unwrap();
+                assert!(record.ok && shown.contains(&format!("REPORT-{i}")));
+                assert_eq!(
+                    seen.observe(record),
+                    attempt == 0,
+                    "child {i}, read {attempt}"
+                );
+                if i == 0 {
+                    assert!(record.runtime_model_result_full.is_some());
+                } else {
+                    assert!(record.runtime_model_result_full.is_none());
+                    assert!(outcome.agent_receipts.is_empty());
+                    let artifact = record.result_artifact.clone().unwrap();
+                    if let Some(previous) = first_artifact.replace(artifact.clone()) {
+                        assert_ne!(artifact, previous);
+                    }
+                    let preview = &shown[record.runtime_progress_range.clone().unwrap()];
+                    let partial: Value = serde_json::from_str(preview).unwrap();
+                    assert_eq!(partial["agent_id"], id);
+                    assert_eq!(partial["incomplete"], true);
+                    assert!(preview.contains(&format!("END-{i}")));
+                    assert!(partial.get("result").is_none());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn agent_list_progress_tracks_visible_children_across_artifact_previews() {
         use crate::orchestration::spawner::tests::{bind_durable_child_identity, durable_run};
         let journal = tempfile::tempdir().unwrap();
@@ -5896,6 +5964,42 @@ mod tests {
             assert!(shown.contains(&format!(r#"status="{status}""#)));
             assert!(shown.contains(r#"preview="log""#));
             assert_eq!(advanced, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn fanout_group_preview_reports_displayed_and_hidden_groups_after_sampling() {
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
+        let workspace = tempfile::tempdir().unwrap();
+        let mut seen = astra_turn_core::evaluation::SettledObservations::default();
+        for total in [7, 8, 10] {
+            let emitted = total.min(8);
+            let mut xml = format!(
+                r#"<background_tasks count="1"><task id="shell" status="running" command="{}" /><agent_fanouts count="{total}" visible="{emitted}" semantics="recoverable">"#,
+                "x".repeat(9000)
+            );
+            for i in 0..emitted {
+                xml.push_str(&format!(
+                    r#"<agent_fanout id="group-{i}" status="completed" result_ref="{}" />"#,
+                    "g".repeat(520)
+                ));
+            }
+            if total > emitted {
+                xml.push_str(&format!(r#"<truncated hidden="{}" />"#, total - emitted));
+            }
+            xml.push_str("</agent_fanouts></background_tasks>");
+            let (shown, spilled, _) =
+                observe_task_list(workspace.path(), &mut seen, total, xml).await;
+            assert!(spilled);
+            let displayed = shown.matches("<agent_fanout ").count();
+            assert!(displayed < emitted);
+            assert!(shown.contains(r#"<agent_fanout id="group-0""#));
+            assert!(shown.contains(&format!(r#"<agent_fanout id="group-{}""#, emitted - 1)));
+            assert!(shown.contains(&format!(
+                r#"<agent_fanouts count="{total}" visible="{displayed}" semantics="recoverable">"#
+            )));
+            assert!(shown.contains(&format!(r#"<truncated hidden="{}" />"#, total - displayed)));
         }
     }
 

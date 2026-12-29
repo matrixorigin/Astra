@@ -143,10 +143,8 @@ fn truncate_tool_result(tool_name: &str, content: &str, max_chars: usize) -> Str
     }
 
     if tool_name == "agent"
-        && let Some(preview) = super::storage::agent_list_preview(
-            content,
-            max_chars.min(super::storage::TOOL_RESULT_PREVIEW_CHARS),
-        )
+        && let Some(preview) = super::storage::AgentPreview::parse(content)
+            .and_then(|p| p.render(max_chars.min(super::storage::TOOL_RESULT_PREVIEW_CHARS)))
     {
         return preview;
     }
