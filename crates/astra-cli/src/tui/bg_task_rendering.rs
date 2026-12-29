@@ -1231,6 +1231,70 @@ mod tests {
     }
 
     #[test]
+    fn task_list_clocks_remain_visible_without_becoming_progress() {
+        use astra_services::session_journal::{ToolCallDisposition, ToolCallRecord};
+        use astra_turn_core::evaluation::settled_progress_evidence;
+
+        let mut shell = BackgroundTaskRow::shell(
+            "build",
+            BackgroundTaskStatus::Running,
+            10,
+            "build",
+            None,
+            Some(r#"value elapsed_ms="1""#.into()),
+            Some(20),
+        );
+        shell.no_recent_output_ms = Some(5);
+        let fanout = BackgroundTaskRow::new(BackgroundTaskRowInit::new(
+            "worker",
+            BackgroundTaskKind::LocalAgent,
+            "running",
+            10,
+            "review",
+        ))
+        .with_fanout(BackgroundTaskFanoutMembership {
+            group_id: "group".into(),
+            group_title: "Review".into(),
+            target_count: 1,
+            slot_index: 0,
+            slot_label: "one".into(),
+        });
+        let mut rows = [shell, fanout];
+        let evidence = |rows: &[BackgroundTaskRow]| {
+            let xml = render_background_task_rows_xml(rows);
+            let record = ToolCallRecord {
+                name: "task_list".into(),
+                args_full: Some("{}".into()),
+                ok: true,
+                disposition: Some(ToolCallDisposition::Executed),
+                runtime_model_result_full: Some(xml),
+                ..Default::default()
+            };
+            settled_progress_evidence(&record).unwrap()
+        };
+        let initial = evidence(&rows);
+        assert_ne!(initial, evidence(&rows[..1]), "membership matters");
+        rows[0].no_recent_output_ms = None;
+        assert_ne!(initial, evidence(&rows), "a new inactivity warning matters");
+        rows[0].elapsed_ms = 101;
+        rows[0].no_recent_output_ms = Some(96);
+        rows[1].elapsed_ms = 102;
+        let xml = render_background_task_rows_xml(&rows);
+        assert!(xml.contains(r#"elapsed_ms="101""#));
+        assert!(xml.contains(r#"no_recent_output_ms="96""#));
+        assert!(xml.contains(r#"elapsed_ms="102""#));
+        assert_eq!(initial, evidence(&rows));
+        rows[0].output_tail = Some(r#"value elapsed_ms="2""#.into());
+        let changed = evidence(&rows);
+        assert_ne!(initial, changed, "escaped output is evidence");
+        rows[0].total_bytes = Some(40);
+        let advanced = evidence(&rows);
+        assert_ne!(changed, advanced);
+        rows[1].status = BackgroundTaskStatus::Completed;
+        assert_ne!(advanced, evidence(&rows));
+    }
+
+    #[test]
     fn terminal_fanout_never_advertises_live_control_from_stale_child_handles() {
         let fanout = BackgroundTaskFanoutMembership {
             group_id: "review".into(),

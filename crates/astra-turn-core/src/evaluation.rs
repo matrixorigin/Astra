@@ -9,6 +9,7 @@ use crate::orchestration::agent_result_wire::{
 use astra_services::session_journal::{JournalEvent, ToolCallRecord};
 use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 
@@ -974,12 +975,9 @@ impl ToolEvaluationFact {
 /// for later recovery, not evidence delivered in this call; a preview is never
 /// enough to claim that no new evidence was delivered.
 ///
-/// Live introspection is the one structured exception: its report carries a
-/// source-owned evidence revision that excludes the diagnostic call's own
-/// counters and latency. Comparing that revision avoids treating observation
-/// overhead as new task evidence while still breaking the run when the
-/// observed runtime facts actually change. If an older/foreign result lacks
-/// the marker, the function fails closed.
+/// Compare live introspection by its source revision and task lists by their
+/// visible observations, excluding the passage of time. Other reads compare
+/// the delivered bytes exactly.
 fn observation_evidence_identities(
     record: &ToolCallRecord,
 ) -> (Option<EvaluationIdentity>, Option<EvaluationIdentity>) {
@@ -1010,26 +1008,19 @@ fn observation_evidence_identities(
     let Some(request_key) = observation_request_key(record, args_value.as_ref()) else {
         return (None, None);
     };
-    let result_key = if record.name == "introspect"
-        && args_value.as_ref().is_some_and(is_live_snapshot_request)
-    {
-        let result = delivered_model_result(record).filter(|value| !value.is_empty());
-        let Some(result) = result else {
-            return (None, None);
-        };
-        let Some(revision) = crate::introspect::extract_evidence_revision(result) else {
-            return (None, None);
-        };
-        format!("introspect_evidence_revision:{revision}")
-    } else {
-        let Some(result) = delivered_model_result(record).filter(|value| !value.is_empty()) else {
-            return (None, None);
-        };
-        result.to_string()
-    };
-    if result_key.is_empty() {
+    let Some(result) = delivered_model_result(record).filter(|value| !value.is_empty()) else {
         return (None, None);
-    }
+    };
+    let result_key = match record.name.as_str() {
+        "introspect" if args_value.as_ref().is_some_and(is_live_snapshot_request) => {
+            let Some(revision) = crate::introspect::extract_evidence_revision(result) else {
+                return (None, None);
+            };
+            Cow::Owned(format!("introspect_evidence_revision:{revision}"))
+        }
+        "task_list" => task_list_evidence(result),
+        _ => Cow::Borrowed(result),
+    };
     (
         Some(EvaluationIdentity::new(
             b"observation_request",
@@ -1037,6 +1028,29 @@ fn observation_evidence_identities(
         )),
         Some(EvaluationIdentity::new(b"observation_result", &result_key)),
     )
+}
+
+/// The task renderer escapes quotes and angle brackets in every user value.
+/// Normalize only numeric clock values on complete task rows. The appearance
+/// of an inactivity warning, output, membership and control changes all count.
+fn task_list_evidence(xml: &str) -> Cow<'_, str> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    static CLOCK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"( (?:elapsed_ms|no_recent_output_ms)=")[0-9]+""#).unwrap());
+    if !xml.starts_with("<background_tasks ") || !xml.ends_with("</background_tasks>") {
+        return Cow::Borrowed(xml);
+    }
+    let mut evidence = String::with_capacity(xml.len());
+    for tag in xml.split_inclusive('>') {
+        if tag.trim_start().starts_with("<task ") && tag.ends_with(" />") {
+            evidence.push_str(&CLOCK.replace_all(tag, r#"${1}0""#));
+        } else {
+            evidence.push_str(tag);
+        }
+    }
+    Cow::Owned(evidence)
 }
 
 fn is_live_snapshot_request(args: &serde_json::Value) -> bool {

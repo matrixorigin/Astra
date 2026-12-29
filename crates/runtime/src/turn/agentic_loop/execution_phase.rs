@@ -17215,6 +17215,36 @@ mod tests {
     }
 
     #[test]
+    fn task_list_only_resets_compaction_stagnation_on_new_observations() {
+        use crate::turn::compaction_replay::CompactionConvergenceAction as Action;
+
+        let mut state = make_state();
+        let mut poll = |ms: usize, status: &str| {
+            let mut record = executed_record("task_list", true, Some("{}"));
+            record.runtime_model_result_full = Some(format!(
+                r#"<background_tasks count="1"><task id="build" kind="shell" status="{status}" elapsed_ms="{ms}" /></background_tasks>"#
+            ));
+            let start = state.stall.tool_call_records.len();
+            state.stall.tool_call_records.push(record);
+            observe_settled_tool_round(&mut state, start);
+            state.compaction_effectiveness.record_pre_turn_summary()
+        };
+        for ms in 1..=3 {
+            assert!(!matches!(poll(ms, "running"), Action::Stop { .. }));
+        }
+        assert_eq!(poll(4, "waiting_for_input"), Action::Continue);
+        poll(5, "waiting_for_input");
+        poll(6, "waiting_for_input");
+        assert!(matches!(
+            poll(7, "waiting_for_input"),
+            Action::Stop {
+                no_progress_cycles: 3,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn compaction_tracks_distinct_execution_results_without_granting_workspace_proof() {
         use crate::turn::compaction_replay::CompactionConvergenceAction as Action;
         for name in ["bash", "run_script", "mcp_report"] {
