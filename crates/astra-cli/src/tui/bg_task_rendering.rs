@@ -1233,7 +1233,7 @@ mod tests {
     #[test]
     fn task_list_clocks_remain_visible_without_becoming_progress() {
         use astra_services::session_journal::{ToolCallDisposition, ToolCallRecord};
-        use astra_turn_core::evaluation::settled_progress_evidence;
+        use astra_turn_core::evaluation::SettledObservations;
 
         let mut shell = BackgroundTaskRow::shell(
             "build",
@@ -1260,7 +1260,8 @@ mod tests {
             slot_label: "one".into(),
         });
         let mut rows = [shell, fanout];
-        let evidence = |rows: &[BackgroundTaskRow]| {
+        let mut seen = SettledObservations::default();
+        let mut advances = |rows: &[BackgroundTaskRow]| {
             let xml = render_background_task_rows_xml(rows);
             let record = ToolCallRecord {
                 name: "task_list".into(),
@@ -1270,12 +1271,15 @@ mod tests {
                 runtime_model_result_full: Some(xml),
                 ..Default::default()
             };
-            settled_progress_evidence(&record).unwrap()
+            seen.observe(&record)
         };
-        let initial = evidence(&rows);
-        assert_ne!(initial, evidence(&rows[..1]), "membership matters");
+        assert!(advances(&rows));
+        assert!(advances(&rows[..1]), "membership matters");
+        assert!(advances(&rows));
         rows[0].no_recent_output_ms = None;
-        assert_ne!(initial, evidence(&rows), "a new inactivity warning matters");
+        assert!(advances(&rows), "removing an inactivity warning matters");
+        rows[0].no_recent_output_ms = Some(5);
+        assert!(advances(&rows), "a new inactivity warning matters");
         rows[0].elapsed_ms = 101;
         rows[0].no_recent_output_ms = Some(96);
         rows[1].elapsed_ms = 102;
@@ -1283,15 +1287,13 @@ mod tests {
         assert!(xml.contains(r#"elapsed_ms="101""#));
         assert!(xml.contains(r#"no_recent_output_ms="96""#));
         assert!(xml.contains(r#"elapsed_ms="102""#));
-        assert_eq!(initial, evidence(&rows));
+        assert!(!advances(&rows));
         rows[0].output_tail = Some(r#"value elapsed_ms="2""#.into());
-        let changed = evidence(&rows);
-        assert_ne!(initial, changed, "escaped output is evidence");
+        assert!(advances(&rows), "escaped output is evidence");
         rows[0].total_bytes = Some(40);
-        let advanced = evidence(&rows);
-        assert_ne!(changed, advanced);
+        assert!(advances(&rows));
         rows[1].status = BackgroundTaskStatus::Completed;
-        assert_ne!(advanced, evidence(&rows));
+        assert!(advances(&rows));
     }
 
     #[test]

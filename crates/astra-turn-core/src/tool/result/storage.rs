@@ -1281,6 +1281,8 @@ fn build_compact_replacement(tool_call_id: &str, tool_name: &str, artifact_uri: 
     )
 }
 
+pub(crate) const TASK_OUTPUT_PREVIEW_SEPARATOR: &str = "\nOutput preview:\n";
+
 /// Produce a useful first view of a persisted result without loading the
 /// complete artifact into the next model request. Structured content results
 /// put their most useful navigation links after a large page-content field;
@@ -1318,7 +1320,7 @@ pub(super) fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> 
             );
         }
         let controls = Value::Object(object).to_string();
-        let header = format!("{controls}\nOutput preview:\n");
+        let header = format!("{controls}{TASK_OUTPUT_PREVIEW_SEPARATOR}");
         let remaining = budget.saturating_sub(header.chars().count());
         // Reserve the omission marker. An indivisible edit anchor can still
         // exceed the allowance, in which case retain only the controls.

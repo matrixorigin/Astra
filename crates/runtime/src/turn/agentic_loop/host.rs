@@ -2196,18 +2196,8 @@ pub struct StallTrackingState {
     pub active_work_registry: Option<std::sync::Arc<astra_core::work_unit::ActiveWorkRegistry>>,
     /// Per-turn tool-call dedup signatures.
     pub turn_sigs: Vec<BTreeSet<astra_turn_core::stall::StallSignature>>,
-    /// Last observed model-delivered `(result_identity, observation_coverage)`
-    /// keyed by `observation_request_identity` from `ToolEvaluationFact` so
-    /// polling/paging calls with changing delivered observations count as
-    /// settled forward evidence while rotating storage handles and unchanged
-    /// live introspection revisions do not defeat convergence.
-    pub seen_observation_results: std::collections::BTreeMap<
-        astra_turn_core::evaluation::EvaluationIdentity,
-        (
-            astra_turn_core::evaluation::EvaluationIdentity,
-            Option<Vec<String>>,
-        ),
-    >,
+    /// Model-visible evidence since the last workspace change or user guidance.
+    pub settled_observations: astra_turn_core::evaluation::SettledObservations,
     /// Stall events: `(description, turn_number)`.
     pub events: Vec<(String, u32)>,
     /// Verdict audit trail.
@@ -10447,7 +10437,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn unique_context_history() -> Vec<Value> {
+    pub(crate) fn unique_context_history() -> Vec<Value> {
         let mut messages = vec![json!({"role":"user","content":"Inspect the resources"})];
         for index in 0..20 {
             let id = format!("unique-{index}");

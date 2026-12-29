@@ -2094,14 +2094,35 @@ async fn signalled_task_output_does_not_expose_incomplete_credential() {
 
 #[tokio::test]
 async fn task_output_completion_wait_skips_unchanged_logs_without_consuming_them() {
+    use astra_services::session_journal::{ToolCallDisposition, ToolCallRecord};
+
     let (_workspace, executor) = fixture();
     let id = launch(&executor, "printf ready; sleep 60", false, 60.0).await;
     wait_for_live_bytes(&executor, &id, 5).await;
+    let mut seen = astra_turn_core::evaluation::SettledObservations::default();
+    let mut advances = |args: &Value, output: &str| {
+        seen.observe(&ToolCallRecord {
+            name: "task_output".into(),
+            args_full: Some(args.to_string()),
+            ok: true,
+            disposition: Some(ToolCallDisposition::Executed),
+            runtime_model_result_full: Some(output.into()),
+            ..Default::default()
+        })
+    };
+    let read = json!({"task_id":id});
+    let first = call(&executor, "task_output", read.clone()).await;
+    assert!(first.output.contains("ready"), "{first:?}");
+    assert!(advances(&read, &first.output));
+    let revision = serde_json::from_str::<Value>(&first.output).unwrap()["output_revision"]
+        .as_u64()
+        .unwrap();
     for args in [
         json!({"task_id":id,"block":true,"timeout_ms":100}),
         json!({"task_id":id,"timeout_ms":100}),
+        json!({"task_id":id,"timeout_ms":100,"wake_on_output":true,"after_output_revision":revision}),
     ] {
-        let wait = call(&executor, "task_output", args).await;
+        let wait = call(&executor, "task_output", args.clone()).await;
         let body: Value = serde_json::from_str(&wait.output).unwrap();
         assert_eq!(
             wait.tool_result_fields.as_ref().unwrap()["result_class"],
@@ -2110,11 +2131,19 @@ async fn task_output_completion_wait_skips_unchanged_logs_without_consuming_them
         assert_eq!(body["wait_result"], "timeout", "{body}");
         assert_eq!(body["terminal"], false);
         assert_eq!(body["status"], "running");
-        assert!(body.get("output").is_none());
+        if args.get("after_output_revision").is_some() {
+            assert_eq!(body["output"], "");
+            assert_eq!(body["output_revision"], revision);
+        } else {
+            assert!(body.get("output").is_none());
+        }
         assert!(body["controls"].is_object());
+        assert!(!advances(&args, &wait.output), "{body}");
+        let snapshot = call(&executor, "task_output", read.clone()).await;
+        assert!(snapshot.output.contains("ready"));
+        assert!(!advances(&read, &snapshot.output));
     }
     for args in [
-        json!({"task_id":id}),
         json!({"task_id":id,"block":false,"timeout_ms":1000}),
         json!({"task_id":id,"pattern":"ready","timeout_ms":1000}),
     ] {

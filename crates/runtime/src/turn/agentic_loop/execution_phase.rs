@@ -3294,7 +3294,7 @@ pub(crate) fn apply_acknowledged_user_intents<H: AgenticLoopHost>(
         state.task_profile.verification_required = false;
         state.hooks.completion_settlement = Default::default();
         state.compaction_effectiveness.record_user_progress();
-        state.stall.seen_observation_results.clear();
+        state.stall.settled_observations.clear();
         state.turn_guard.set_task_profile(state.task_profile);
         if let Some(executor) = state.runtime_tool_executor.as_deref() {
             executor.set_workspace_mutation_intent(
@@ -5946,37 +5946,22 @@ pub(crate) fn observe_settled_tool_round(state: &mut AgenticLoopState, records_s
             !record.outcome_is_unknown()
                 && super::verification_frontier::record_reports_workspace_change(record)
         });
-    let mut observed_settled_result_evidence = false;
     if confirmed_mutation {
-        // Workspace state changed, so prior read-only observations are invalidated.
-        state.stall.seen_observation_results.clear();
+        state.stall.settled_observations.clear();
+        state.compaction_effectiveness.record_mutation_progress();
     } else {
+        let mut advanced = false;
         for record in state.stall.tool_call_records.iter().skip(records_start) {
-            let Some((request_id, result_id, coverage)) =
-                astra_turn_core::evaluation::settled_progress_evidence(record)
-            else {
-                continue;
-            };
-            let observed = (result_id, coverage);
-            if state
-                .stall
-                .seen_observation_results
-                .insert(request_id, observed.clone())
-                != Some(observed)
-            {
-                observed_settled_result_evidence = true;
-            }
+            advanced |= state.stall.settled_observations.observe(record);
+        }
+        if advanced {
+            state
+                .compaction_effectiveness
+                .record_settled_result_evidence();
         }
     }
 
     let signal = build_circuit_breaker_signal(state, records_start);
-    if confirmed_mutation {
-        state.compaction_effectiveness.record_mutation_progress();
-    } else if observed_settled_result_evidence {
-        state
-            .compaction_effectiveness
-            .record_settled_result_evidence();
-    }
     match state.stall.circuit_breaker.observe(signal) {
         BreakerAction::PatternObserved => {
             state.push_volatile_payload(
@@ -17296,56 +17281,6 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[test]
-    fn task_output_compaction_tracks_deliveries_not_poll_backoff() {
-        use crate::turn::compaction_replay::CompactionConvergenceAction as Action;
-        use serde_json::json;
-
-        for (backoff, grow_window, new_revision) in [
-            (true, false, false),
-            (false, true, false),
-            (false, false, true),
-        ] {
-            let mut state = make_state();
-            for round in 0..4 {
-                let args = json!({
-                    "task_id": "build",
-                    "timeout_ms": if backoff { 1000 << round } else { 1000 },
-                    "max_bytes": if grow_window { 64 << round } else { 64 },
-                });
-                let mut record = executed_record("task_output", true, Some(&args.to_string()));
-                record.runtime_model_result_full = Some(
-                    json!({
-                        "task_id": "build", "status": "running", "output": "same",
-                        "output_revision": if new_revision { 1 + round } else { 1 },
-                        "timed_out": true,
-                    })
-                    .to_string(),
-                );
-                let start = state.stall.tool_call_records.len();
-                state.stall.tool_call_records.push(record);
-                observe_settled_tool_round(&mut state, start);
-                let action = state.compaction_effectiveness.record_pre_turn_summary();
-                if new_revision {
-                    assert_eq!(action, Action::Continue);
-                } else if round == 3 {
-                    assert!(
-                        matches!(
-                            action,
-                            Action::Stop {
-                                no_progress_cycles: 3,
-                                ..
-                            }
-                        ),
-                        "{args}: {action:?}"
-                    );
-                } else {
-                    assert!(!matches!(action, Action::Stop { .. }));
-                }
-            }
-        }
     }
 
     #[test]

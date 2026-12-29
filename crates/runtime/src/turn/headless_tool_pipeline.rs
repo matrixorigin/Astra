@@ -5767,7 +5767,7 @@ mod tests {
 
     #[tokio::test]
     async fn retained_shell_notice_stays_visible_but_does_not_change_progress() {
-        let mut results = Vec::new();
+        let mut seen = astra_turn_core::evaluation::SettledObservations::default();
         for index in 0..2 {
             let id = format!("bg-shell-{index:032x}");
             let mut harness = PipelineHarness::new();
@@ -5791,9 +5791,8 @@ mod tests {
                     .unwrap()
                     .contains(&id)
             );
-            results.push(astra_turn_core::evaluation::settled_progress_evidence(record).unwrap());
+            assert_eq!(seen.observe(record), index == 0);
         }
-        assert_eq!(results[0], results[1]);
     }
 
     #[tokio::test]

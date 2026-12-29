@@ -7058,177 +7058,113 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proactive_compaction_does_not_double_spill_in_same_turn_after_summary() {
-        let mut host = MockHost::new(Vec::new());
-        host.pre_turn_summary_tokens_freed = Some(4_000);
-        let mut state = make_state();
-        state.max_turn_input_tokens = 20_000;
-        state.compression_threshold = Some(0.80);
-        state.messages = vec![json!({"role": "user", "content": "Inspect logs"})];
-        for idx in 0..18 {
-            let id = format!("c-{idx}");
-            state.messages.push(json!({
-                "role": "assistant",
-                "tool_calls": [{"id": id, "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]
-            }));
-            state.messages.push(json!({
-                "role": "tool",
-                "tool_call_id": id,
-                "content": format!("unique-line-{idx}: {}", "detail ".repeat(110)),
-            }));
-        }
-        let (pressure, _) = estimate_context_pressure_for_state(&state);
-        assert!(
-            (0.80..1.0).contains(&pressure),
-            "fixture should sit between trigger (0.80) and hard cap (1.0), got {pressure}"
-        );
-        super::super::host::tests::admit_history_recovery(&mut host, &mut state);
+    async fn proactive_compaction_spills_after_summary_only_at_the_hard_limit() {
+        use super::super::host::tests::{admit_history_recovery, unique_context_history};
 
-        prepare_turn_iteration(&mut host, &mut state, 1)
-            .await
-            .unwrap();
-        assert!(
-            host.compaction_events
-                .iter()
-                .any(|e| e.kind == CompactionKind::PreTurnSummary),
-            "pre-turn summary must run"
-        );
-        assert!(
-            host.history_artifacts.is_empty(),
-            "must not double-spill to artifact in the same turn when summary already ran and remaining pressure < 1.0"
-        );
+        for (percent, spill) in [(85, false), (105, true)] {
+            let mut host = MockHost::new(Vec::new());
+            host.pre_turn_summary_tokens_freed = Some(4_000);
+            let mut state = make_state();
+            state.compression_threshold = Some(0.80);
+            state.messages = unique_context_history();
+            // The mock reports a summary without rewriting the retained messages.
+            // Fix the measured overhead so changing the budget cannot change it.
+            state.last_llm_context_manifest_trace = Some(json!({"system_prompt_tokens": 1024}));
+            state.max_turn_input_tokens = 100_000;
+            let (_, retained) = estimate_context_pressure_for_state(&state);
+            state.max_turn_input_tokens = retained * 100 / percent;
+            let (pressure, _) = estimate_context_pressure_for_state(&state);
+            assert!(pressure >= state.pre_turn_compaction_trigger());
+            assert_eq!(pressure >= 1.0, spill);
+            admit_history_recovery(&mut host, &mut state);
+
+            prepare_turn_iteration(&mut host, &mut state, 1)
+                .await
+                .unwrap();
+            assert!(
+                host.compaction_events
+                    .iter()
+                    .any(|e| e.kind == CompactionKind::PreTurnSummary)
+            );
+            assert_eq!(
+                host.history_artifacts.len(),
+                usize::from(spill),
+                "pressure {pressure}"
+            );
+        }
     }
 
     #[tokio::test]
-    async fn productive_readonly_run_stays_advisory_and_does_not_stop_after_six_summaries() {
+    async fn task_output_compaction_distinguishes_progress_from_repeated_waits() {
+        use super::super::execution_phase::observe_settled_tool_round;
         use astra_services::session_journal::ToolCallDisposition;
 
-        // 1. Productive read-only polling with REPEATED signature (`task_output`,
-        //    same job_id) and CHANGING results (1/7..7/7) through real
-        //    `observe_settled_tool_round` must never stop.
-        let mut host = MockHost::new(Vec::new());
-        host.pre_turn_summary_tokens_freed = Some(15_000);
-        let mut state = make_state();
-        state.current_run_id = Some("run-readonly-1790".into());
-        state.current_session_id = Some("sess-readonly-1790".into());
-        state.max_turn_input_tokens = 20_000;
-        state.compression_threshold = Some(0.80);
+        for advancing in [false, true] {
+            let mut host = MockHost::new(Vec::new());
+            host.pre_turn_summary_tokens_freed = Some(15_000);
+            let mut state = make_state();
+            state.current_run_id = Some("monitor-task".into());
+            state.max_turn_input_tokens = 20_000;
+            state.compression_threshold = Some(0.80);
+            state.messages = vec![json!({"role":"user","content":"Monitor the build"})];
 
-        for cycle in 1..=7 {
-            let records_start = state.stall.tool_call_records.len();
-            state
-                .stall
-                .turn_sigs
-                .push(std::collections::BTreeSet::from([
-                    astra_turn_core::stall::StallSignature::new(
-                        "task_output",
-                        br#"{"job_id":"job-1"}"#,
-                    ),
-                ]));
-            state.stall.tool_call_records.push(ToolCallRecord {
-                name: "task_output".into(),
-                ok: true,
-                disposition: Some(ToolCallDisposition::Executed),
-                args_full: Some(r#"{"job_id":"job-1"}"#.into()),
-                result_full: Some(format!("progress {cycle}/7")),
-                ..Default::default()
-            });
-            super::super::execution_phase::observe_settled_tool_round(&mut state, records_start);
+            // The same tail can reflect new activity. Conversely a wait at
+            // the current revision intentionally delivers an empty delta.
+            let cycles = if advancing { 7 } else { 4 };
+            for cycle in 1..=cycles {
+                let wait = !advancing && cycle % 2 == 0;
+                let args = if wait {
+                    json!({"task_id":"build","block":true,"wake_on_output":true,
+                        "after_output_revision":1,"timeout_ms":cycle * 1000})
+                } else {
+                    json!({"task_id":"build","block":false,"max_bytes":cycle * 64})
+                };
+                let mut result = json!({"task_id":"build","status":"running","output":"same",
+                    "total_bytes":4,"output_revision":if advancing {cycle} else {1}});
+                if wait {
+                    result["output"] = json!("");
+                    result["wait_result"] = json!("timeout");
+                }
+                let start = state.stall.tool_call_records.len();
+                state.stall.tool_call_records.push(ToolCallRecord {
+                    name: "task_output".into(),
+                    ok: true,
+                    disposition: Some(ToolCallDisposition::Executed),
+                    args_full: Some(args.to_string()),
+                    runtime_model_result_full: Some(result.to_string()),
+                    ..Default::default()
+                });
+                observe_settled_tool_round(&mut state, start);
 
-            state.messages = vec![json!({"role": "user", "content": "Monitor build job"})];
-            for idx in 0..18 {
-                let id = format!("ro-{cycle}-{idx}");
-                state.messages.push(json!({
-                    "role": "assistant",
-                    "tool_calls": [{"id": id, "type": "function", "function": {"name": "read_file", "arguments": format!("{{\"path\":\"file_{cycle}_{idx}.rs\"}}")}}]
-                }));
-                state.messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": id,
-                    "content": format!("file-{cycle}-{idx}: {}", "evidence ".repeat(110)),
-                }));
-            }
-            let prep = prepare_turn_iteration(&mut host, &mut state, cycle)
-                .await
-                .unwrap();
-            assert!(matches!(prep, PreparedTurnIteration::Ready(_)));
-            assert!(
-                enforce_compaction_convergence(&mut host, &mut state, true)
+                state.last_measured_prompt_tokens = Some(18_000);
+                state.prompt_measurement_current = true;
+                let prep = prepare_turn_iteration(&mut host, &mut state, cycle)
                     .await
-                    .is_none(),
-                "productive read-only cycle {cycle} with changing results must not stop: interruption={:?}",
-                state.interruption
-            );
-            assert!(state.interruption.is_none());
-            assert_eq!(
-                state
-                    .compaction_effectiveness
-                    .consecutive_pre_turn_summaries_without_progress,
-                0
-            );
-            assert_eq!(
-                state
-                    .compaction_effectiveness
-                    .consecutive_pre_turn_summaries_without_mutation,
-                cycle as u32
-            );
-        }
-        assert!(
-            state
-                .compaction_effectiveness
-                .pre_turn_summary_escalation_emitted,
-            "advisory escalation should still fire at the no-mutation threshold"
-        );
-
-        // 2. Truly stagnant repeated polling (same signature AND identical
-        //    unchanged output across summaries) DOES stop after 3 stagnant cycles.
-        let mut stagnant = make_state();
-        stagnant.current_run_id = Some("run-stagnant-1790".into());
-        stagnant.current_session_id = Some("sess-stagnant-1790".into());
-        stagnant.max_turn_input_tokens = 20_000;
-        stagnant.compression_threshold = Some(0.80);
-        let mut stagnant_host = MockHost::new(Vec::new());
-        stagnant_host.pre_turn_summary_tokens_freed = Some(15_000);
-
-        let mut stopped = false;
-        for cycle in 1..=4 {
-            let records_start = stagnant.stall.tool_call_records.len();
-            stagnant
-                .stall
-                .turn_sigs
-                .push(std::collections::BTreeSet::from([
-                    astra_turn_core::stall::StallSignature::new(
-                        "task_output",
-                        br#"{"job_id":"job-stuck"}"#,
-                    ),
-                ]));
-            stagnant.stall.tool_call_records.push(ToolCallRecord {
-                name: "task_output".into(),
-                ok: true,
-                disposition: Some(ToolCallDisposition::Executed),
-                args_full: Some(r#"{"job_id":"job-stuck"}"#.into()),
-                result_full: Some("unchanged status".into()),
-                ..Default::default()
-            });
-            super::super::execution_phase::observe_settled_tool_round(&mut stagnant, records_start);
-
-            stagnant.last_measured_prompt_tokens = Some(18_000);
-            stagnant.prompt_measurement_current = true;
-            let _ = prepare_turn_iteration(&mut stagnant_host, &mut stagnant, cycle)
-                .await
-                .unwrap();
-            if enforce_compaction_convergence(&mut stagnant_host, &mut stagnant, true)
-                .await
-                .is_some()
-            {
-                stopped = true;
-                break;
+                    .unwrap();
+                assert!(matches!(prep, PreparedTurnIteration::Ready(_)));
+                let tracker = &state.compaction_effectiveness;
+                assert_eq!(
+                    tracker.consecutive_pre_turn_summaries_without_mutation,
+                    cycle as u32
+                );
+                assert_eq!(
+                    tracker.consecutive_pre_turn_summaries_without_progress,
+                    if advancing { 0 } else { cycle as u32 - 1 }
+                );
+                let stopped = enforce_compaction_convergence(&mut host, &mut state, true)
+                    .await
+                    .is_some();
+                assert_eq!(stopped, !advancing && cycle == 4);
+            }
+            assert_eq!(state.interruption.is_some(), !advancing);
+            if advancing {
+                assert!(
+                    state
+                        .compaction_effectiveness
+                        .pre_turn_summary_escalation_emitted
+                );
             }
         }
-        assert!(
-            stopped,
-            "repeated calls with identical unchanged output must stop after 3 stagnant summaries"
-        );
     }
 
     #[test]

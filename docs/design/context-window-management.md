@@ -22,8 +22,10 @@ runtime records its byte length and leaves its token contribution to the
 provider. Request body byte limits remain independent.
 
 Loop admission, model changes and request preparation use the catalog window
-minus the resolved output, protocol and summary reserves. An explicit operator
-cap can reduce that input limit. An exhausted window fails admission. The
+minus the resolved output, protocol and summary reserves. A positive operator
+cap can reduce that limit. Zero disables only the operator cap. A model with
+no usable input is rejected before it can replace the active model. Automatic
+routing also preserves the baseline model's effective input budget. The
 configured compression threshold applies once to usable input. A warning
 starts ten percentage points earlier. A changed output allowance also
 changes the input budget, even when the model and raw window stay the same.
@@ -34,11 +36,9 @@ For an unchanged request prefix, automatic preparation adds the local estimate
 of appended messages to the measured input, including cache reads and writes.
 Without a reliable prefix count it uses the larger of the local estimate and
 the applicable measurement. Rewriting history invalidates the pressure sample
-while retaining its accounting record. The run
-total never measures occupancy. A pressure warning marks an upward crossing
-of a warning or reduction threshold, not a reduction. Cache creation alone is
-not a cache break; the cache diagnostics owner compares request prefixes, not
-parent session turn numbers.
+while retaining its accounting record. Run totals track cumulative usage.
+A pressure warning records an upward threshold crossing. Cache diagnostics
+compare request prefixes to distinguish cache creation from a cache break.
 
 When consecutive measured requests for the same run, agent, offering and
 model have identical system and tool prefixes, a drop of at least half
@@ -387,21 +387,17 @@ original result attribution before the canonical projection removes incidental
 metadata; malformed or mismatched links cannot acquire authority through that
 projection. Provider requests still strip this internal bookkeeping.
 
-## Input capacity and repeated summaries
-
-A known context window must leave positive input capacity after reserving
-output, protocol framing and summary space. Setting the administrative input
-cap to zero removes that cap only. A model change that leaves no input space
-is rejected before replacing the active model. Automatic routing also checks
-that the candidate preserves the baseline's effective input budget.
+## Repeated pre-turn summaries
 
 After two consecutive pre-turn summaries without progress, the loop warns
 the model. After three it interrupts with `compaction_convergence_stopped`.
 New user guidance, confirmed workspace changes and newly delivered evidence
 can reset stagnation. Agent list snapshots, child reports and retained tool
 pages count when their evidence changes. For the same task and output query,
-changing the wait policy or byte limit alone does not count. A changed output
-revision or newly delivered bytes do. Poll timestamps, Bash display labels
+changing the wait policy or byte limit alone does not count. A status-only
+wait, an empty delta or a narrower view of the same snapshot preserves the
+last delivered window. A task transition, changed output revision or newly
+delivered bytes count as progress. Poll timestamps, Bash display labels
 and unavailable inspections do not reset the counter. Five summaries without
 a workspace change can prompt a reminder but never stop a productive read-only
 investigation on their own.

@@ -3174,52 +3174,141 @@ fn progress_request_identity(record: &ToolCallRecord) -> Option<EvaluationIdenti
         fields.remove(key);
     }
     Some(EvaluationIdentity::new(
-        b"operation",
-        &operation_args_identity(&record.name, &args.to_string()),
+        record.name.as_bytes(),
+        &args.to_string(),
     ))
 }
 
-/// Equality of model-visible deliveries for compaction only. An execution
-/// can advance a task without attesting to an unchanged workspace.
-pub fn settled_progress_evidence(
-    record: &ToolCallRecord,
-) -> Option<(EvaluationIdentity, EvaluationIdentity, Option<Vec<String>>)> {
+/// The most informative delivery per query in the current observation window.
+/// This is transient compaction evidence. It never authorizes reuse or a retry.
+#[derive(Default)]
+pub struct SettledObservations(std::collections::BTreeMap<EvaluationIdentity, Delivery>);
+
+impl SettledObservations {
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    /// Record every settled call, even when another call already advanced the round.
+    pub fn observe(&mut self, record: &ToolCallRecord) -> bool {
+        use std::collections::btree_map::Entry;
+
+        let Some((query, delivery)) = settled_progress_evidence(record) else {
+            return false;
+        };
+        match self.0.entry(query) {
+            Entry::Vacant(entry) => {
+                entry.insert(delivery);
+                true
+            }
+            Entry::Occupied(mut entry) => {
+                if !delivery.advances(entry.get()) {
+                    return false;
+                }
+                entry.insert(delivery);
+                true
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Delivery {
+    Result(EvaluationIdentity, Option<Vec<String>>),
+    Task(astra_core::work_unit::WorkUnitStatus, Option<TaskWindow>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TaskWindow {
+    revision: Option<u64>,
+    total_bytes: Option<u64>,
+    matching_lines: Option<u64>,
+    complete: Option<bool>,
+    bytes: usize,
+    content: EvaluationIdentity,
+}
+
+impl Delivery {
+    fn task(text: &str) -> Option<Self> {
+        use crate::tool::result::storage::TASK_OUTPUT_PREVIEW_SEPARATOR;
+        use astra_core::work_unit::WorkUnitStatus;
+
+        // A bounded preview carries the same receipt ahead of the delivered log.
+        let (header, preview) = text
+            .split_once(TASK_OUTPUT_PREVIEW_SEPARATOR)
+            .map_or((text, None), |(header, output)| (header, Some(output)));
+        let receipt: Value = serde_json::from_str(header).ok()?;
+        let status = WorkUnitStatus::parse(receipt["status"].as_str()?)?;
+        let window = receipt["output"]
+            .as_str()
+            .or(preview)
+            .map(|output| TaskWindow {
+                revision: receipt["output_revision"].as_u64(),
+                total_bytes: receipt["total_bytes"].as_u64(),
+                matching_lines: receipt["matching_lines"].as_u64(),
+                complete: receipt["output_complete"].as_bool(),
+                bytes: output.len(),
+                content: EvaluationIdentity::new(b"task_output", output),
+            });
+        Some(Self::Task(status, window))
+    }
+
+    fn advances(&self, previous: &Self) -> bool {
+        match (self, previous) {
+            // Unsampled waits report at most a lifecycle transition.
+            (Self::Task(status, None), Self::Task(prior, _)) => status != prior,
+            // Keep the widest delivery of a stable snapshot. A wait can
+            // intentionally omit old output, even when the task still has it.
+            (Self::Task(status, Some(new)), Self::Task(prior, Some(old)))
+                if status == prior && new.is_narrower_view_of(old) =>
+            {
+                false
+            }
+            _ => self != previous,
+        }
+    }
+}
+
+impl TaskWindow {
+    fn is_narrower_view_of(&self, other: &Self) -> bool {
+        self.bytes < other.bytes
+            && self.revision == other.revision
+            && self.total_bytes == other.total_bytes
+            && self.matching_lines == other.matching_lines
+            && self.complete == other.complete
+    }
+}
+
+fn settled_progress_evidence(record: &ToolCallRecord) -> Option<(EvaluationIdentity, Delivery)> {
     if !record.was_executed() || !record.ok || record.outcome_is_unknown() {
         return None;
     }
-    let execution_result = if opaque_execution(record) {
+    let delivery = if opaque_execution(record) {
         let text = delivered_model_result(record).filter(|text| !text.is_empty())?;
         let text = record
             .runtime_capture_notice_len
             .and_then(|len| text.get(len..))
             .unwrap_or(text);
-        Some(EvaluationIdentity::new(b"execution_result", text))
+        Delivery::Result(EvaluationIdentity::new(b"execution_result", text), None)
     } else if astra_turn_types::agent_tool_contract::is_agent_runtime_tool(&record.name) {
-        Some(agent_delivery_identity(delivered_model_result(record)?)?)
-    } else {
-        None
-    };
-    if let Some(result) = execution_result {
-        return Some((progress_request_identity(record)?, result, None));
-    }
-    if invalidates_workspace_evidence(record) {
-        return None;
-    }
-    if record.name == "task_output" {
-        let text = delivered_model_result(record).filter(|text| !text.is_empty())?;
-        return Some((
-            progress_request_identity(record)?,
-            EvaluationIdentity::new(b"observation_result", text),
+        Delivery::Result(
+            agent_delivery_identity(delivered_model_result(record)?)?,
             None,
-        ));
-    }
-    let (request, result) = observation_evidence_identities(record);
-    let (request, result) = request.zip(result)?;
-    let coverage = observation_coverage(record);
-    if coverage.is_none() && observation_scope(record).is_some() {
+        )
+    } else if invalidates_workspace_evidence(record) {
         return None;
-    }
-    Some((request, result, coverage))
+    } else if record.name == "task_output" {
+        Delivery::task(delivered_model_result(record)?)?
+    } else {
+        let (request, result) = observation_evidence_identities(record);
+        let (request, result) = request.zip(result)?;
+        let coverage = observation_coverage(record);
+        if coverage.is_none() && observation_scope(record).is_some() {
+            return None;
+        }
+        return Some((request, Delivery::Result(result, coverage)));
+    };
+    Some((progress_request_identity(record)?, delivery))
 }
 
 /// Whether a tool call can change the program being validated. A possible
@@ -3352,25 +3441,67 @@ mod tests {
     fn task_output_progress_preserves_queries_and_exact_retry_keys() {
         let record = |args: Value| ToolCallRecord {
             args_full: Some(args.to_string()),
-            result_full: Some("same output".to_owned()),
+            result_full: Some(json!({"status":"running","output":"same"}).to_string()),
             disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
             ..journal_ok_call("task_output")
         };
+        let mut seen = SettledObservations::default();
         let first = record(json!({"task_id":"build"}));
-        let progress = settled_progress_evidence(&first).unwrap();
-        let waiting = record(json!({"task_id":"build","block":true,"timeout_ms":1000,
+        assert!(seen.observe(&first));
+        let mut waiting = record(json!({"task_id":"build","block":true,"timeout_ms":1000,
             "wake_on_output":true,"after_output_revision":1,"max_bytes":64}));
-        assert_eq!(progress, settled_progress_evidence(&waiting).unwrap());
         assert_ne!(
             operation_identity_key(&first),
             operation_identity_key(&waiting)
         );
+        for (result, advances) in [
+            (
+                json!({"status":"running","wait_result":"timeout","notice":"waiting"}),
+                false,
+            ),
+            (
+                json!({"status":"running","output":"same","wait_result":"released"}),
+                false,
+            ),
+            (json!({"status":"running","output":"more same"}), true),
+            (json!({"status":"running","output":"same"}), false),
+            (json!({"status":"running","output":"more same"}), false),
+            (json!({"status":"running","output":"more data"}), true),
+            (json!({"wait_result":"timeout"}), false),
+            (json!({"status":"stopping","wait_result":"timeout"}), true),
+            (json!({"status":"completed","output":"done"}), true),
+        ] {
+            waiting.runtime_model_result_full = Some(result.to_string());
+            assert_eq!(seen.observe(&waiting), advances, "{result}");
+        }
 
-        let mut expanded = waiting;
-        expanded.runtime_model_result_full = Some("same output plus new bytes".into());
-        assert_ne!(progress, settled_progress_evidence(&expanded).unwrap());
+        // Wait controls take space away from a bounded log preview. Alternating
+        // between the two must not make the same bytes look new again.
+        let mut preview = record(json!({"task_id":"long"}));
+        let mut receipt = json!({
+            "status":"running", "output_revision":1,
+            "output":"x".repeat(astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS)
+        });
+        for (waiting, revision, advances) in [
+            (false, 1, true),
+            (true, 1, false),
+            (false, 1, false),
+            (false, 2, true),
+        ] {
+            receipt["output_revision"] = json!(revision);
+            if waiting {
+                receipt["wait_result"] = json!("timeout");
+            } else {
+                receipt.as_object_mut().unwrap().remove("wait_result");
+            }
+            let raw = receipt.to_string();
+            let text =
+                crate::tool::result::sanitize::truncate_tool_result_for_model("task_output", &raw);
+            assert!(text.len() < raw.len());
+            preview.runtime_model_result_full = Some(text);
+            assert_eq!(seen.observe(&preview), advances);
+        }
 
-        let mut previous = progress;
         for args in [
             json!({"task_id":"test"}),
             json!({"task_id":"test","offset":0}),
@@ -3379,9 +3510,9 @@ mod tests {
             json!({"task_id":"test","pattern":"warning"}),
             json!({"task_id":"test","pattern":"warning","context_lines":1}),
         ] {
-            let next = settled_progress_evidence(&record(args)).unwrap();
-            assert_ne!(previous, next);
-            previous = next;
+            let query = record(args);
+            assert!(seen.observe(&query));
+            assert!(!seen.observe(&query));
         }
     }
 

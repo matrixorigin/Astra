@@ -1024,7 +1024,7 @@ fn ensure_terminal_text(state: &mut AgenticLoopState, terminal_error: bool) {
 }
 
 fn reset_per_turn_advisory_state(state: &mut AgenticLoopState) {
-    state.stall.seen_observation_results.clear();
+    state.stall.settled_observations.clear();
     state.stall.work_unit_observations.clear();
     if let Some(registry) = state.stall.active_work_registry.as_ref() {
         for observation in registry.active_work_observations() {
