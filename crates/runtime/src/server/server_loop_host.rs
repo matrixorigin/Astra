@@ -22927,6 +22927,19 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             .await;
         }
 
+        // Prose accompanying a fully filtered action is provisional. Keep
+        // the captured provider response intact, but hand the loop an empty
+        // candidate so it owns the bounded repair (or interruption).
+        // A repair can supply an answer, but a provider ending on another
+        // discarded action has still not supplied a final response.
+        if result.discarded_tool_calls
+            && result.tool_calls.is_empty()
+            && (!final_answer_settlement_text_only
+                || matches!(result.lifecycle_finish_reason(), Some("tool_calls" | "function_call" | "tool_use")))
+        {
+            result.full_text.clear();
+        }
+
         // The primary response is the final typed checkpoint before any
         // provider tool can run. A speculative Work judge may already be
         // running; if BoundaryOnly deferred it, start it now only for this
@@ -39040,6 +39053,7 @@ mod tests {
             },
             model_used: "gpt-4".to_string(),
             finish_reason: Some("stop".to_string()),
+            discarded_tool_calls: false,
             effective_finish_reason: None,
         };
 

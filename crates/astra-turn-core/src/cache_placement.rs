@@ -144,6 +144,41 @@ pub enum VolatileDeliveryPolicy {
     RequiredOnly,
 }
 
+/// Opt-in prompt-cache TTL for providers supporting extended ephemeral TTLs
+/// (Anthropic `cache_control.ttl` and Bedrock `cachePoint.ttl`).
+///
+/// Defaults to 5 minutes (`FiveMinutes`), emitting the standard marker without
+/// an explicit `ttl` field so short turns incur no extra cache-write cost.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CacheTtl {
+    #[default]
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    #[serde(rename = "1h")]
+    OneHour,
+}
+
+impl CacheTtl {
+    /// Wire value to emit when an explicit non-default TTL is opted into.
+    #[must_use]
+    pub const fn as_wire_str(self) -> Option<&'static str> {
+        match self {
+            Self::FiveMinutes => None,
+            Self::OneHour => Some("1h"),
+        }
+    }
+
+    /// Parse an opt-in TTL string (`"5m"` or `"1h"`). Unknown values return `None`.
+    #[must_use]
+    pub fn parse_opt_in(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "5m" | "5min" | "default" => Some(Self::FiveMinutes),
+            "1h" | "1hr" | "60m" => Some(Self::OneHour),
+            _ => None,
+        }
+    }
+}
+
 /// How far prompt-cache reuse survives for this deployment path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CacheReuseScope {

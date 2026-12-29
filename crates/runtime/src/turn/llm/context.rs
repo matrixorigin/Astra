@@ -2606,6 +2606,7 @@ mod context_cache_contract_tests {
         let cache = PromptCacheConfig {
             cache_enabled: false,
             is_anthropic: false,
+            cache_ttl: None,
         };
         let output = assemble_context_pipeline(context_contract_input(
             &mut state,
@@ -2660,6 +2661,7 @@ mod context_cache_contract_tests {
                 let cache = PromptCacheConfig {
                     cache_enabled: false,
                     is_anthropic: false,
+                    cache_ttl: None,
                 };
                 let output = assemble_context_pipeline(context_contract_input(
                     &mut state,
@@ -2726,6 +2728,7 @@ mod context_cache_contract_tests {
         let cache = PromptCacheConfig {
             cache_enabled: false,
             is_anthropic: false,
+            cache_ttl: None,
         };
         let mut input = context_contract_input(
             &mut state,
@@ -2774,6 +2777,7 @@ mod context_cache_contract_tests {
         let cache = PromptCacheConfig {
             cache_enabled: false,
             is_anthropic: false,
+            cache_ttl: None,
         };
         let output = assemble_context_pipeline(context_contract_input(
             &mut state,
@@ -2818,6 +2822,7 @@ mod context_cache_contract_tests {
         let cache = PromptCacheConfig {
             cache_enabled: true,
             is_anthropic: false,
+            cache_ttl: None,
         };
         use astra_turn_core::context_sources::MemoryEntry;
         let bind = |entries: Vec<MemoryEntry>| {
@@ -2949,6 +2954,7 @@ mod context_cache_contract_tests {
             let cache = PromptCacheConfig {
                 cache_enabled: true,
                 is_anthropic: provider == "anthropic",
+                cache_ttl: None,
             };
             let entries = vec![
                 MemoryEntry::scored("higher value memory", 0.1),
@@ -3035,6 +3041,7 @@ mod context_cache_contract_tests {
         let cache = PromptCacheConfig {
             cache_enabled: false,
             is_anthropic: false,
+            cache_ttl: None,
         };
         let output = assemble_context_pipeline(context_contract_input(
             &mut state,
@@ -3070,6 +3077,7 @@ mod context_cache_contract_tests {
         let cache = PromptCacheConfig {
             cache_enabled: true,
             is_anthropic: true,
+            cache_ttl: None,
         };
         let assemble = |id: &str, content: &str| {
             let mut state = crate::turn::agentic_loop::host::make_test_loop_state();
@@ -3131,6 +3139,7 @@ mod context_cache_contract_tests {
             let cache = PromptCacheConfig {
                 cache_enabled: true,
                 is_anthropic: provider == "anthropic",
+                cache_ttl: None,
             };
             let mut assemble = |tools: &[Value], manifest: &str| {
                 let mut input = context_contract_input(
@@ -3193,6 +3202,7 @@ mod context_cache_contract_tests {
         let cache = PromptCacheConfig {
             cache_enabled: false,
             is_anthropic: false,
+            cache_ttl: None,
         };
         let extra = vec![
             PromptSection::dynamic(
@@ -3282,6 +3292,7 @@ mod context_cache_contract_tests {
             let cache = PromptCacheConfig {
                 cache_enabled: true,
                 is_anthropic: blocks,
+                cache_ttl: None,
             };
             let mut assemble = || {
                 let mut input = context_contract_input(
@@ -3347,6 +3358,7 @@ mod context_cache_contract_tests {
         let cache = PromptCacheConfig {
             cache_enabled: false,
             is_anthropic: false,
+            cache_ttl: None,
         };
         let assemble = |state: &mut AgenticLoopState| {
             // Use the session's normal one-time initializer with a private
@@ -3479,6 +3491,7 @@ mod context_cache_contract_tests {
         let cache_cfg = PromptCacheConfig {
             cache_enabled: true,
             is_anthropic: true,
+            cache_ttl: None,
         };
 
         annotate_tool_schemas_for_cache(&mut left, &cache_cfg, &always_load_names);
@@ -3505,6 +3518,7 @@ mod context_cache_contract_tests {
         let cache_cfg = PromptCacheConfig {
             cache_enabled: true,
             is_anthropic: true,
+            cache_ttl: None,
         };
         let always_load_names = HashSet::from(["bash".to_string(), "read_file".to_string()]);
         let round_zero_current = vec![
@@ -3721,6 +3735,7 @@ mod context_cache_contract_tests {
         let cache_cfg = PromptCacheConfig {
             cache_enabled: false,
             is_anthropic: false,
+            cache_ttl: None,
         };
         let strict_history = astra_turn_core::cache_placement::CacheCapability {
             protocol: astra_turn_core::cache_placement::CacheProtocol::StrictHistoryMatch,
@@ -3906,6 +3921,7 @@ mod context_cache_contract_tests {
         let cache_cfg = PromptCacheConfig {
             cache_enabled: false,
             is_anthropic: false,
+            cache_ttl: None,
         };
 
         let err = match assemble_context_pipeline(LlmContextAssemblyInput {

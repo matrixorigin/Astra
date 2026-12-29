@@ -15,13 +15,27 @@
 //! 2026-05-08), so the helpers and all their state (session-keyed
 //! pin map, merge logic) were removed entirely.
 
+use crate::cache_placement::CacheTtl;
 use serde_json::{Value, json};
 
 /// Anthropic ephemeral cache-control marker — the wire value all four
 /// annotation helpers place on schemas / messages / tool results.
 #[must_use]
 pub fn anthropic_ephemeral_cache_control() -> Value {
-    json!({ "type": "ephemeral" })
+    anthropic_ephemeral_cache_control_with_ttl(None)
+}
+
+/// Anthropic ephemeral cache-control marker with an optional opt-in TTL.
+///
+/// `None` or `Some(CacheTtl::FiveMinutes)` emits `{"type": "ephemeral"}`
+/// (byte-identical to the legacy default); `Some(CacheTtl::OneHour)` emits
+/// `{"type": "ephemeral", "ttl": "1h"}`.
+#[must_use]
+pub fn anthropic_ephemeral_cache_control_with_ttl(ttl: Option<CacheTtl>) -> Value {
+    match ttl.and_then(CacheTtl::as_wire_str) {
+        Some(wire_ttl) => json!({ "type": "ephemeral", "ttl": wire_ttl }),
+        None => json!({ "type": "ephemeral" }),
+    }
 }
 
 /// Annotates tool schemas with `cache_control` on the last tool in the
@@ -33,6 +47,15 @@ pub fn anthropic_ephemeral_cache_control() -> Value {
 pub fn annotate_always_load_tool_schema(
     tool_schemas: &mut [Value],
     always_load_names: &std::collections::HashSet<String>,
+) {
+    annotate_always_load_tool_schema_with_ttl(tool_schemas, always_load_names, None);
+}
+
+/// Same as [`annotate_always_load_tool_schema`], applying an optional opt-in TTL.
+pub fn annotate_always_load_tool_schema_with_ttl(
+    tool_schemas: &mut [Value],
+    always_load_names: &std::collections::HashSet<String>,
+    ttl: Option<CacheTtl>,
 ) {
     if tool_schemas.is_empty() {
         return;
@@ -53,7 +76,7 @@ pub fn annotate_always_load_tool_schema(
             tool_schemas.len() - 1
         }
     };
-    tool_schemas[marker_idx]["cache_control"] = anthropic_ephemeral_cache_control();
+    tool_schemas[marker_idx]["cache_control"] = anthropic_ephemeral_cache_control_with_ttl(ttl);
 }
 
 fn always_load_prefix_marker_index(
@@ -96,6 +119,15 @@ fn always_load_prefix_marker_index(
 ///   - trailing `role=system` messages are skipped; the marker lands on the
 ///     last non-system message before them.
 pub fn annotate_last_message_cache_breakpoint(messages: &mut [Value]) {
+    annotate_last_message_cache_breakpoint_with_ttl(messages, None);
+}
+
+/// Same as [`annotate_last_message_cache_breakpoint`], applying an optional
+/// opt-in TTL to the placed breakpoint.
+pub fn annotate_last_message_cache_breakpoint_with_ttl(
+    messages: &mut [Value],
+    ttl: Option<CacheTtl>,
+) {
     let Some(idx) = find_message_cache_breakpoint_target(messages) else {
         if !messages.is_empty() {
             tracing::warn!(
@@ -106,7 +138,38 @@ pub fn annotate_last_message_cache_breakpoint(messages: &mut [Value]) {
         }
         return;
     };
-    apply_cache_control_to_message(&mut messages[idx]);
+    apply_cache_control_to_message_with_ttl(&mut messages[idx], ttl);
+}
+
+/// Apply an opt-in TTL to any existing ephemeral `cache_control` markers on
+/// message/system blocks (for example, stable system blocks serialized earlier).
+pub fn apply_cache_ttl_to_message_markers(messages: &mut [Value], ttl: Option<CacheTtl>) {
+    let Some(wire_ttl) = ttl.and_then(CacheTtl::as_wire_str) else {
+        return;
+    };
+    fn upgrade(value: &mut Value, wire_ttl: &str) {
+        match value {
+            Value::Object(map) => {
+                if let Some(Value::Object(cc)) = map.get_mut("cache_control")
+                    && cc.get("type").and_then(Value::as_str) == Some("ephemeral")
+                {
+                    cc.insert("ttl".to_string(), Value::String(wire_ttl.to_string()));
+                }
+                if let Some(content) = map.get_mut("content") {
+                    upgrade(content, wire_ttl);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    upgrade(item, wire_ttl);
+                }
+            }
+            _ => {}
+        }
+    }
+    for msg in messages {
+        upgrade(msg, wire_ttl);
+    }
 }
 
 /// Determine which message should receive the message-level cache breakpoint.
@@ -191,23 +254,17 @@ fn value_kind(value: &Value) -> &'static str {
     }
 }
 
-fn apply_cache_control_to_message(msg: &mut Value) {
+fn apply_cache_control_to_message_with_ttl(msg: &mut Value, ttl: Option<CacheTtl>) {
+    let marker = anthropic_ephemeral_cache_control_with_ttl(ttl);
     let role = msg
         .get("role")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
     if role == "tool" {
-        // Tool messages: wrap string content into a tool_result block with
-        // content-level cache_control. If content is already an array, just
-        // attach cache_control to the last block.
-        //
-        // Array path (content is already `[{type: "tool_result", ...}]`) is
-        // safe unconditionally — we only touch `cache_control` on the last
-        // block, never synthesize a `tool_use_id`.
         if let Some(arr) = msg.get_mut("content").and_then(Value::as_array_mut) {
             if let Some(last_block) = arr.last_mut() {
-                last_block["cache_control"] = anthropic_ephemeral_cache_control();
+                last_block["cache_control"] = marker;
             } else {
                 tracing::warn!(
                     target: "astra::cache",
@@ -217,11 +274,6 @@ fn apply_cache_control_to_message(msg: &mut Value) {
             }
             return;
         }
-        // String path: we must synthesize a tool_result block, which requires
-        // a non-empty `tool_use_id`. If the upstream message lacks one, skip
-        // annotation rather than emit an invalid request (Anthropic rejects
-        // `tool_use_id: ""` with 400). Losing the cache marker here is
-        // strictly preferable to breaking the request.
         if msg.get("content").is_some_and(Value::is_string) {
             let tool_call_id = msg
                 .get("tool_call_id")
@@ -240,7 +292,7 @@ fn apply_cache_control_to_message(msg: &mut Value) {
                 "type": "tool_result",
                 "tool_use_id": tool_call_id,
                 "content": text,
-                "cache_control": anthropic_ephemeral_cache_control(),
+                "cache_control": marker,
             }]);
             return;
         }
@@ -257,11 +309,11 @@ fn apply_cache_control_to_message(msg: &mut Value) {
         msg["content"] = json!([{
             "type": "text",
             "text": text,
-            "cache_control": anthropic_ephemeral_cache_control(),
+            "cache_control": marker,
         }]);
     } else if let Some(arr) = msg.get_mut("content").and_then(Value::as_array_mut) {
         if let Some(last_block) = arr.last_mut() {
-            last_block["cache_control"] = anthropic_ephemeral_cache_control();
+            last_block["cache_control"] = marker;
         } else {
             tracing::warn!(
                 target: "astra::cache",
@@ -755,5 +807,60 @@ mod tests {
             "trailing system must not be marked. got {marks:?}",
         );
         assert_eq!(marks, vec![2]);
+    }
+
+    #[test]
+    fn extended_cache_ttl_emits_1h_when_opted_in_and_omits_by_default() {
+        use crate::cache_placement::CacheTtl;
+
+        assert_eq!(
+            anthropic_ephemeral_cache_control_with_ttl(None),
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            anthropic_ephemeral_cache_control_with_ttl(Some(CacheTtl::FiveMinutes)),
+            json!({"type": "ephemeral"})
+        );
+        assert_eq!(
+            anthropic_ephemeral_cache_control_with_ttl(Some(CacheTtl::OneHour)),
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+
+        let mut tools = vec![tool_schema("bash"), tool_schema("dynamic")];
+        let always_load: std::collections::HashSet<String> = ["bash".into()].into_iter().collect();
+        annotate_always_load_tool_schema_with_ttl(
+            &mut tools,
+            &always_load,
+            Some(CacheTtl::OneHour),
+        );
+        assert_eq!(
+            tools[0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert!(tools[1]["cache_control"].is_null());
+
+        let mut msgs = vec![
+            json!({
+                "role": "system",
+                "content": [{
+                    "type": "text",
+                    "text": "system prompt",
+                    "cache_control": {"type": "ephemeral"}
+                }]
+            }),
+            json!({"role": "user", "content": "q1"}),
+            json!({"role": "assistant", "content": "a1"}),
+            json!({"role": "user", "content": "q2"}),
+        ];
+        annotate_last_message_cache_breakpoint_with_ttl(&mut msgs, Some(CacheTtl::OneHour));
+        apply_cache_ttl_to_message_markers(&mut msgs, Some(CacheTtl::OneHour));
+        assert_eq!(
+            msgs[0]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+        assert_eq!(
+            msgs[3]["content"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
     }
 }

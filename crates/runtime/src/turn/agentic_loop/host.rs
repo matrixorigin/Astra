@@ -4106,6 +4106,13 @@ pub struct AgenticLoopState {
     /// Set to `true` once the budget-exceeded wrap-up message has been injected.
     /// The loop allows exactly one more LLM iteration after injection.
     pub budget_wrapup_injected: bool,
+    /// Read-only observability record of the wrap-up origin (`TokenRail`,
+    /// `RoundSlice`, or `ExecutionDeadline`) that fired during the most
+    /// recently finalized turn. Preserved across `reset_per_turn_advisory_state`
+    /// so callers and post-turn diagnostics can inspect why the turn wrapped up
+    /// after finalization clears `budget_wrapup_injected`, and cleared at the
+    /// start of the next turn. Never drives execution policy.
+    pub last_turn_wrapup_origin: Option<BudgetWrapupOrigin>,
     /// Whether any provider-visible context compaction occurred during this
     /// user turn. This is observability state only; unlike the budget wrap-up
     /// flag it must never change execution policy.
@@ -4362,6 +4369,7 @@ impl AgenticLoopState {
             max_turn_input_tokens: 0,
             compression_threshold: None,
             budget_wrapup_injected: false,
+            last_turn_wrapup_origin: None,
             context_compression_triggered: false,
             canonical_rewrite_state: Default::default(),
             provider_canonical_wal_base: None,

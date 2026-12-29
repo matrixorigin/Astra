@@ -2226,6 +2226,7 @@ fn cache_control_sits_on_last_always_load_tool_schema() {
     let cache_cfg = PromptCacheConfig {
         cache_enabled: true,
         is_anthropic: true,
+        cache_ttl: None,
     };
     annotate_tool_schemas_for_caching_with_always_load(&mut tools, &cache_cfg, &always_load_names);
 

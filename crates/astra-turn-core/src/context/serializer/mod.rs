@@ -209,8 +209,10 @@ fn block_index_for_marker(
 // (session 5c5cbf78, 2026-05-08).
 mod wire_cache_annotations;
 pub use wire_cache_annotations::{
-    annotate_always_load_tool_schema, annotate_last_message_cache_breakpoint,
-    anthropic_ephemeral_cache_control, message_has_cache_control,
+    annotate_always_load_tool_schema, annotate_always_load_tool_schema_with_ttl,
+    annotate_last_message_cache_breakpoint, annotate_last_message_cache_breakpoint_with_ttl,
+    anthropic_ephemeral_cache_control, anthropic_ephemeral_cache_control_with_ttl,
+    apply_cache_ttl_to_message_markers, message_has_cache_control,
 };
 
 #[cfg(test)]
