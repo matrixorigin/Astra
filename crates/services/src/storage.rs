@@ -106,7 +106,7 @@ pub const AGENT_ID_LEN: usize = 255;
 pub const AGENT_EVENT_ID_LEN: usize = 128;
 static CORE_SCHEMA_INIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-28-v142";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-29-v143";
 
 const AGENT_TOOL_CALL_DETAILS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_tool_call_details (
             user_id VARCHAR(128) NOT NULL,
@@ -152,6 +152,7 @@ const AGENT_MODEL_CALL_DETAILS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_mod
             error_kind VARCHAR(64) NULL,
             error_message TEXT NULL,
             usage_status VARCHAR(16) NOT NULL,
+            measured_input_tokens BIGINT NULL,
             input_tokens BIGINT NULL,
             cache_read_tokens BIGINT NULL,
             cache_creation_tokens BIGINT NULL,
@@ -207,6 +208,7 @@ const AGENT_MODEL_ATTEMPTS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_model_a
             error_kind VARCHAR(64) NULL,
             error_message TEXT NULL,
             usage_status VARCHAR(16) NOT NULL,
+            measured_input_tokens BIGINT NULL,
             input_tokens BIGINT NULL,
             cache_read_tokens BIGINT NULL,
             cache_creation_tokens BIGINT NULL,
@@ -1921,8 +1923,9 @@ pub struct AgentModelCallDetailInsert<'a> {
     pub detail: &'a crate::event_ingestion::ModelCallDetail,
 }
 
-fn usage_columns(usage: &crate::event_ingestion::ModelUsage) -> [Option<i64>; 4] {
+fn usage_columns(usage: &crate::event_ingestion::ModelUsage) -> [Option<i64>; 5] {
     [
+        usage.measured_input_tokens,
         usage.input_tokens,
         usage.cache_read_tokens,
         usage.cache_creation_tokens,
@@ -1941,13 +1944,13 @@ pub async fn insert_agent_model_call_details_batch<T>(
 where
     T: TransactionConnection,
 {
-    const DETAIL_BINDS: usize = 33;
+    const DETAIL_BINDS: usize = 34;
     for chunk in rows.chunks(65_535 / DETAIL_BINDS) {
         let mut builder = QueryBuilder::<MySql>::new(
             "INSERT INTO agent_model_call_details \
              (user_id, event_id, session_id, operation_id, logical_attempt, purpose, model, \
               provider, status, finish_reason, effective_finish_reason, error_kind, \
-              error_message, usage_status, input_tokens, cache_read_tokens, \
+              error_message, usage_status, measured_input_tokens, input_tokens, cache_read_tokens, \
               cache_creation_tokens, output_tokens, provider_response_id, ttft_ms, \
               duration_ms, attempt_count, failed_attempt_count, first_attempt_error_kind, \
               last_attempt_error_kind, tool_call_count, tool_calls, input_delta, input_status, input_bytes, output_text, \
@@ -2036,13 +2039,13 @@ where
                 .map(move |attempt| (insert, attempt))
         })
         .collect::<Vec<_>>();
-    const ATTEMPT_BINDS: usize = 22;
+    const ATTEMPT_BINDS: usize = 23;
     for chunk in attempts.chunks(65_535 / ATTEMPT_BINDS) {
         let mut builder = QueryBuilder::<MySql>::new(
             "INSERT INTO agent_model_attempts \
              (user_id, invocation_event_id, attempt_index, session_id, request_id, protocol, \
               request_hash, wire_bytes, dispatch_started, http_status, upstream_request_id, status, error_kind, error_message, \
-              usage_status, input_tokens, cache_read_tokens, cache_creation_tokens, \
+              usage_status, measured_input_tokens, input_tokens, cache_read_tokens, cache_creation_tokens, \
               output_tokens, provider_response_id, started_at, ended_at, body_captured_at, \
               created_at) ",
         );
@@ -5187,6 +5190,7 @@ async fn verify_core_schema_shape(
                 "error_kind",
                 "error_message",
                 "usage_status",
+                "measured_input_tokens",
                 "input_tokens",
                 "cache_read_tokens",
                 "cache_creation_tokens",
@@ -5227,6 +5231,7 @@ async fn verify_core_schema_shape(
                 "error_kind",
                 "error_message",
                 "usage_status",
+                "measured_input_tokens",
                 "input_tokens",
                 "cache_read_tokens",
                 "cache_creation_tokens",

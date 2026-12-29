@@ -800,6 +800,14 @@ counts, contradictory totals, and overflowing known subtotals are rejected at
 the shared parsing boundary. An observed but unavailable accounting sample is
 distinct from absence of an accounting sample.
 
+The model invocation and attempt tables retain `measured_input_tokens` from
+canonical usage for context analysis. It includes cache reads and writes.
+Use it on its own, never add it to the disjoint lanes or mix attempts with
+invocations. A measured prompt without a full billing split is
+`provider_partial`, including an explicitly measured zero. It does not
+complete a missing billing lane or qualify the canonical total. The value is
+bound in each existing batched insert, independently of body capture.
+
 Journal numeric evidence stays in the existing nullable token fields. Only an
 all-unknown sample carries `metadata.qualified_usage: {}` as a presence witness;
 this metadata field must not duplicate numeric lanes. Invalid witnesses or

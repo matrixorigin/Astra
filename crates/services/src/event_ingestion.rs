@@ -655,6 +655,9 @@ fn bounded_error_message(message: &str) -> String {
 /// Token lanes of one invocation or attempt. `None` is unknown, never zero.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelUsage {
+    /// Inclusive context size. Overlaps the disjoint billing lanes below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_input_tokens: Option<u64>,
     pub input_tokens: Option<u64>,
     pub cache_read_tokens: Option<u64>,
     pub cache_creation_tokens: Option<u64>,
@@ -664,6 +667,7 @@ pub struct ModelUsage {
 impl ModelUsage {
     pub fn from_canonical(usage: Option<astra_turn_types::CanonicalTokenUsage>) -> Self {
         usage.map_or_else(Self::default, |usage| Self {
+            measured_input_tokens: usage.measured_input_tokens(),
             input_tokens: usage.input_tokens(),
             cache_read_tokens: usage.cached_input_tokens(),
             cache_creation_tokens: usage.cache_creation_tokens(),
@@ -682,7 +686,7 @@ impl ModelUsage {
         ];
         match lanes.iter().filter(|lane| lane.is_some()).count() {
             4 => "provider_exact",
-            0 => "unavailable",
+            0 if self.measured_input_tokens.is_none() => "unavailable",
             _ => "provider_partial",
         }
     }
@@ -3823,6 +3827,26 @@ impl EventIngestionWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inclusive_input_is_evidence_but_not_an_extra_billing_lane() {
+        use astra_turn_types::CanonicalTokenUsage;
+        let prompt = CanonicalTokenUsage::from_json(&serde_json::json!({
+            "measured_input_tokens": 0
+        }))
+        .unwrap();
+        let measured = ModelUsage::from_canonical(Some(prompt));
+        assert_eq!(measured.status(), "provider_partial");
+        assert_eq!(measured.measured_input_tokens, Some(0));
+        assert_eq!(measured.input_tokens, None);
+        let exact = ModelUsage::from_canonical(Some(
+            CanonicalTokenUsage::new(Some(9), Some(4), Some(2), Some(3)).unwrap(),
+        ));
+        assert_eq!(exact.measured_input_tokens, Some(15));
+        assert_eq!(exact.input_tokens, Some(9));
+        assert_eq!(exact.status(), "provider_exact");
+        assert_eq!(ModelUsage::from_canonical(None).status(), "unavailable");
+    }
 
     #[test]
     fn trace_bodies_withhold_credentials_in_structured_and_truncated_values() {

@@ -116,6 +116,7 @@ impl Owner {
             error_kind: None,
             error_message: None,
             usage: ModelUsage {
+                measured_input_tokens: None,
                 input_tokens: Some(120),
                 cache_read_tokens: None,
                 cache_creation_tokens: None,
@@ -181,6 +182,7 @@ fn retried_attempts() -> Vec<ModelAttemptDetail> {
             "succeeded",
             None,
             ModelUsage {
+                measured_input_tokens: None,
                 input_tokens: Some(120),
                 cache_read_tokens: None,
                 cache_creation_tokens: None,
@@ -1025,5 +1027,42 @@ async fn check_incomplete_call_receipt(missing_name: bool) {
         assert!(attempts.is_empty());
         assert_eq!(tools, ["call_search_1"]);
     }
+    delete_session(&shared, &owner).await;
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn inclusive_prompt_measurement_survives_without_a_cache_split() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let owner = Owner::create(pool, "inclusive-input").await;
+    let evidence = astra_turn_types::CanonicalTokenUsage::from_json(&serde_json::json!({
+        "measured_input_tokens": 120, "cached_input_tokens": 40, "output_tokens": 8
+    }))
+    .unwrap();
+    let usage = ModelUsage::from_canonical(Some(evidence));
+    let mut call = owner.invocation(0, vec![attempt(0, "succeeded", None, usage)]);
+    call.usage = usage;
+    owner.ingest(pool, false, vec![call], vec![]).await;
+
+    let row = sqlx::query(
+        "SELECT d.measured_input_tokens AS prompt, a.measured_input_tokens AS physical_prompt, \
+                d.input_tokens, a.cache_creation_tokens, d.cache_read_tokens, d.output_tokens, d.usage_status \
+         FROM agent_model_call_details d JOIN agent_model_attempts a \
+           ON a.user_id=d.user_id AND a.session_id=d.session_id AND a.invocation_event_id=d.event_id \
+         WHERE d.user_id=? AND d.session_id=? AND a.attempt_index=0"
+    )
+    .bind(&owner.user_id)
+    .bind(&owner.session_id)
+    .fetch_one(pool)
+    .await
+    .expect("read measured inclusive input from both records");
+    assert_eq!(row.get::<i64, _>("prompt"), 120);
+    assert_eq!(row.get::<i64, _>("physical_prompt"), 120);
+    assert_eq!(row.get::<Option<i64>, _>("input_tokens"), None);
+    assert_eq!(row.get::<Option<i64>, _>("cache_creation_tokens"), None);
+    assert_eq!(row.get::<i64, _>("cache_read_tokens"), 40);
+    assert_eq!(row.get::<i64, _>("output_tokens"), 8);
+    assert_eq!(row.get::<String, _>("usage_status"), "provider_partial");
     delete_session(&shared, &owner).await;
 }
