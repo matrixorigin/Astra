@@ -22917,6 +22917,17 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             .await;
         }
 
+        // Prose accompanying a fully filtered action is provisional. Keep
+        // the captured provider response intact, but hand the loop an empty
+        // candidate so it owns the bounded repair (or interruption). Its
+        // text-only repair can still deliver a usable answer.
+        if !final_answer_settlement_text_only
+            && result.discarded_tool_calls
+            && result.tool_calls.is_empty()
+        {
+            result.full_text.clear();
+        }
+
         // The primary response is the final typed checkpoint before any
         // provider tool can run. A speculative Work judge may already be
         // running; if BoundaryOnly deferred it, start it now only for this

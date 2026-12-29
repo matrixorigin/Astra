@@ -7951,6 +7951,7 @@ fn validate_tool_reply(
     Ok(())
 }
 
+#[cfg(test)]
 async fn collect_llm_stream_for_wire(
     stream: impl futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Unpin + Send + 'static,
     model_name: &str,

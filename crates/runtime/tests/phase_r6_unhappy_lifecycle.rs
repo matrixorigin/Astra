@@ -56,17 +56,28 @@ async fn run_recovery(
     (messages, records, text, interruption)
 }
 
-async fn run_recovery_sequence(
-    message: Value,
-    followups: &[Value],
-    cache: Option<PromptCacheCapabilityData>,
-) -> (
+type RecoveryOutcome = (
     Vec<Value>,
     Vec<Value>,
     String,
     Option<astra_turn_core::interruption::InterruptionKind>,
     Vec<Value>,
-) {
+);
+
+async fn run_recovery_sequence(
+    message: Value,
+    followups: &[Value],
+    cache: Option<PromptCacheCapabilityData>,
+) -> RecoveryOutcome {
+    run_scripted_recovery(message, followups, cache, None).await
+}
+
+async fn run_scripted_recovery(
+    message: Value,
+    followups: &[Value],
+    cache: Option<PromptCacheCapabilityData>,
+    first_split: Option<usize>,
+) -> RecoveryOutcome {
     let workspace = tempfile::TempDir::new().unwrap();
     std::fs::write(
         workspace.path().join("evidence.txt"),
@@ -86,7 +97,7 @@ async fn run_recovery_sequence(
         })
         .sum::<u64>();
     let scripted = responses.into_iter().enumerate().map(|(index, message)| {
-        ProviderResponse::OpenAi(json!({
+        let body = json!({
             "id": format!("unhappy-response-{index}"),
             "model": "provider-fixture-model",
             "choices": [{
@@ -100,7 +111,21 @@ async fn run_recovery_sequence(
                 "completion_tokens": if message.get("tool_calls").is_some() { 5 } else { 6 },
                 "total_tokens": 21
             }
-        }))
+        });
+        if index == 0 && let Some(split) = first_split {
+            let (prefix, suffix) = message["content"].as_str().unwrap().split_at(split);
+            let first = json!({"choices":[{"index":0,"delta":{"role":"assistant","content":prefix}}]});
+            let last = json!({"choices":[{"index":0,"delta":{"content":suffix},"finish_reason":"stop"}],"usage":body["usage"]});
+            return ProviderResponse::Stream {
+                content_type: "text/event-stream",
+                chunks: vec![
+                    format!("data: {first}\n\n").into_bytes(),
+                    format!("data: {last}\n\ndata: [DONE]\n\n").into_bytes(),
+                ],
+                release_before_chunk: None,
+            };
+        }
+        ProviderResponse::OpenAi(body)
     }).collect();
     let gateway = ProviderGateway::start(vec![ProviderScript::new(
         "bounded recovery",
@@ -420,5 +445,51 @@ async fn unhappy_degraded_tool_call_to_unknown_tool_name_uses_bounded_recovery_a
                     .then_some(astra_turn_core::interruption::InterruptionKind::EmptyCompletion)
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn nested_markdown_examples_cannot_dispatch_a_read() {
+    let call = r#"<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"evidence.txt"}<|tool_call_end|>"#;
+    for prefix in ["* Item\n\n  \t>     ", "* Item\n\n    >     "] {
+        let answer = format!("{prefix}{call}");
+        for split in [None, Some(prefix.find('>').unwrap()), Some(prefix.len())] {
+            let (_, records, delivered, interruption, _) = run_scripted_recovery(
+                json!({"role":"assistant","content":answer}),
+                &[],
+                None,
+                split,
+            )
+            .await;
+            assert!(records.is_empty(), "{prefix:?}, {split:?}");
+            assert_eq!(delivered, answer);
+            assert!(interruption.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn discarded_attempts_with_prose_require_bounded_recovery() {
+    let plan = "I will check the evidence.";
+    let unknown = r#"<|tool_call_begin|>functions.nonexistent_synth_tool:0<|tool_call_argument_begin|>{}<|tool_call_end|>"#;
+    for message in [
+        json!({"role":"assistant","content":plan,"tool_calls":[{
+            "id":"call-unknown","type":"function",
+            "function":{"name":"nonexistent_synth_tool","arguments":"{}"}
+        }]}),
+        json!({"role":"assistant","content":format!("{plan}\n{unknown}")}),
+    ] {
+        let (messages, records, answer, interruption) =
+            run_recovery(message.clone(), RECOVERY, None).await;
+        assert_textless_settlement(&messages, &records);
+        assert_eq!(answer, RECOVERY);
+        assert!(interruption.is_none());
+        let (messages, records, answer, interruption) = run_recovery(message, "", None).await;
+        assert_textless_settlement(&messages, &records);
+        assert!(answer.is_empty());
+        assert_eq!(
+            interruption,
+            Some(astra_turn_core::interruption::InterruptionKind::EmptyCompletion)
+        );
     }
 }

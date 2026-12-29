@@ -736,6 +736,31 @@ mod tests {
     }
 
     #[test]
+    fn tabs_in_inherited_list_prefixes_keep_their_physical_column() {
+        let call = r#"<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"evidence.txt"}<|tool_call_end|>"#;
+        for prefix in ["* Item\n\n  \t>     ", "* Item\n\n    >     "] {
+            let example = format!("{prefix}{call}");
+            assert!(parse_degraded_tool_calls(&example).is_none(), "{prefix:?}");
+            assert_eq!(strip_degraded_tool_calls(&example), example);
+            for split in 0..=example.len() {
+                let mut filter = DsmlToolCallStreamFilter::default();
+                let visible = format!(
+                    "{}{}{}",
+                    filter.push(&example[..split]),
+                    filter.push(&example[split..]),
+                    filter.finish()
+                );
+                assert_eq!(visible, example, "split={split}");
+            }
+        }
+        let real = format!("* Item\n\n  \t> {call}");
+        assert_eq!(
+            parse_degraded_tool_calls(&real).unwrap()[0]["function"]["name"],
+            "read_file"
+        );
+    }
+
+    #[test]
     fn kimi_examples_keep_all_markdown_line_endings_literal() {
         let payload = r#"<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"evidence.txt"}<|tool_call_end|>"#;
         for newline in ["\n", "\r\n", "\r"] {

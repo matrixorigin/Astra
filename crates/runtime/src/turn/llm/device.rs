@@ -563,6 +563,12 @@ impl DevicePreview {
     }
 }
 
+#[derive(Default)]
+struct CustodyTools {
+    authorized: HashSet<String>,
+    declared: HashSet<String>,
+}
+
 async fn collect_prepared_custody_response(
     response: astra_turn_types::runner_inference::RunnerInferenceResponse,
     prepared: PreparedStreamingCall<'_>,
@@ -571,19 +577,17 @@ async fn collect_prepared_custody_response(
     preview: Option<DevicePreview>,
     usage_observer: Option<(&dyn ProviderAttemptObserver, u32)>,
 ) -> Result<LlmCallResult, astra_core::ClassifiedError> {
-    // Responses validates the advertised schema even during text-only
-    // settlement. Decoding a declared call does not authorize its execution.
-    let decode_names =
-        if prepared.route.inference_protocol == Some(LlmProviderProtocol::OpenAiResponses) {
-            &prepared.declared_tool_names
-        } else {
-            &prepared.authorized_tool_names
-        };
+    // A text-only turn can still advertise schemas for cache continuity.
+    // Preserve those attempts for rejection without granting execution.
+    let tools = CustodyTools {
+        authorized: prepared.authorized_tool_names,
+        declared: prepared.declared_tool_names,
+    };
     let mut result = collect_custody_response(
         response,
         prepared.route,
         started,
-        decode_names,
+        tools,
         prepared.wire_output_limit,
         callback,
         preview,
@@ -601,7 +605,7 @@ async fn collect_custody_response(
     response: astra_turn_types::runner_inference::RunnerInferenceResponse,
     route: LlmExecutionRoute<'_>,
     started: Instant,
-    decode_names: &HashSet<String>,
+    tools: CustodyTools,
     wire_output_limit: Option<usize>,
     callback: Option<&mut LlmStreamCallback<'_>>,
     preview: Option<DevicePreview>,
@@ -614,7 +618,7 @@ async fn collect_custody_response(
             response,
             route,
             started,
-            decode_names,
+            tools,
             wire_output_limit,
             callback,
             usage_observer,
@@ -662,7 +666,7 @@ async fn collect_custody_response(
         response,
         route,
         started,
-        decode_names,
+        tools,
         wire_output_limit,
         Some(&mut reconcile),
         usage_observer,
@@ -865,11 +869,11 @@ impl Drop for DeviceCancellation {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn collect_response(
+async fn collect_response(
     response: astra_turn_types::runner_inference::RunnerInferenceResponse,
     route: LlmExecutionRoute<'_>,
     _started: Instant,
-    decode_names: &HashSet<String>,
+    tools: CustodyTools,
     wire_output_limit: Option<usize>,
     stream_callback: Option<&mut LlmStreamCallback<'_>>,
     usage_observer: Option<(&dyn ProviderAttemptObserver, u32)>,
@@ -946,7 +950,7 @@ pub(super) async fn collect_response(
                 None,
                 &route,
                 responses::StreamSource::RunnerEvents,
-                decode_names,
+                &tools.declared,
                 LlmCancel::None,
                 stream_callback,
                 decode_started,
@@ -956,7 +960,7 @@ pub(super) async fn collect_response(
             )
             .await
         } else {
-            collect_llm_stream_for_wire(
+            collect_llm_stream_for_wire_with_declared_names(
                 futures_util::stream::iter(chunks),
                 model_name,
                 decode_started,
@@ -964,7 +968,8 @@ pub(super) async fn collect_response(
                 LlmCancel::None,
                 std::time::Duration::from_secs(30),
                 std::time::Duration::from_secs(30),
-                decode_names,
+                &tools.authorized,
+                &tools.declared,
                 stream_callback,
                 usage_observer,
             )
@@ -1838,7 +1843,7 @@ mod tests {
             observer.note_dispatch_started(index);
             let result = collect_custody_response(
                 response(vec![terminal(json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"summary"}]}])), RunnerInferenceProviderEvent::Eof], status),
-                route(), Instant::now(), &HashSet::new(), Some(100), None, None,
+                route(), Instant::now(), CustodyTools::default(), Some(100), None, None,
                 Some((&observer, index)),
             ).await;
             let terminal = match &result {
@@ -1892,7 +1897,7 @@ mod tests {
             input,
             route(),
             Instant::now(),
-            &HashSet::new(),
+            CustodyTools::default(),
             None,
             Some(&mut |update| updates.push(update)),
             Some(preview),
@@ -1943,7 +1948,7 @@ mod tests {
             response(events, RunnerInferenceTransportStatus::Complete),
             route(),
             Instant::now(),
-            &HashSet::new(),
+            CustodyTools::default(),
             None,
             Some(&mut |update| {
                 if let LlmStreamUpdate::Text(text) = update {
@@ -1991,7 +1996,7 @@ mod tests {
             input,
             route(),
             Instant::now(),
-            &HashSet::new(),
+            CustodyTools::default(),
             None,
             Some(&mut |update| updates.push(update)),
             Some(preview),
@@ -2055,7 +2060,7 @@ mod tests {
             input,
             route(),
             Instant::now(),
-            &HashSet::new(),
+            CustodyTools::default(),
             None,
             Some(&mut |update| updates.push(update)),
             Some(preview),
@@ -2112,7 +2117,7 @@ mod tests {
             retained,
             route(),
             Instant::now(),
-            &HashSet::new(),
+            CustodyTools::default(),
             None,
             Some(&mut |u| updates.push(u)),
             Some(preview),
@@ -2144,7 +2149,7 @@ mod tests {
                 response(vec![first.clone()], RunnerInferenceTransportStatus::Limit),
                 route(),
                 Instant::now(),
-                &HashSet::new(),
+                CustodyTools::default(),
                 None,
                 Some(&mut |update| updates.push(update)),
                 preview,
@@ -2185,7 +2190,7 @@ mod tests {
             response(events, RunnerInferenceTransportStatus::Complete),
             route(),
             Instant::now(),
-            &HashSet::new(),
+            CustodyTools::default(),
             None,
             None,
             Some(preview),
@@ -2214,7 +2219,7 @@ mod tests {
             input,
             route(),
             Instant::now(),
-            &HashSet::new(),
+            CustodyTools::default(),
             None,
             None,
             Some(preview),
@@ -2244,7 +2249,7 @@ mod tests {
             input,
             route(),
             Instant::now(),
-            &HashSet::new(),
+            CustodyTools::default(),
             None,
             None,
             Some(preview),
@@ -2270,7 +2275,7 @@ mod tests {
             input,
             route(),
             Instant::now(),
-            &HashSet::new(),
+            CustodyTools::default(),
             Some(100),
             None,
             None,
@@ -2292,6 +2297,84 @@ mod tests {
         assert_eq!(output.usage_presence.measured_input_tokens, Some(12));
         assert_eq!(usage.output_tokens, 3);
     }
+    #[tokio::test]
+    async fn chat_settlement_preserves_attempts_for_rejection_on_both_transports() {
+        let messages = [json!({"role":"user","content":"finish"})];
+        let tools = [json!({"type":"function","function":{
+            "name":"lookup","description":"Lookup","parameters":{"type":"object","properties":{}}
+        }})];
+        let plan = "I will look it up.";
+        let markup = r#"<|tool_call_begin|>functions.lookup:0<|tool_call_argument_begin|>{}<|tool_call_end|>"#;
+        for delta in [
+            json!({"content":plan,"tool_calls":[{"index":0,"id":"call","type":"function",
+                "function":{"name":"lookup","arguments":"{}"}}]}),
+            json!({"content":format!("{plan}\n{markup}")}),
+        ] {
+            let mut chat = route();
+            chat.inference_protocol = Some(LlmProviderProtocol::OpenAiCompatible);
+            chat.provider = "openai";
+            let prepared = prepare_streaming_call(
+                LlmCall {
+                    purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
+                    messages: &messages,
+                    tools: &tools,
+                    cache_capability: None,
+                    route: chat,
+                    max_output_tokens: Some(100),
+                    temperature: None,
+                    thinking: &ThinkingConfig::ModelDefault,
+                },
+                RuntimeToolChoice::None,
+            )
+            .unwrap();
+            assert!(prepared.authorized_tool_names.is_empty());
+            let event = json!({"choices":[{"index":0,"delta":delta,"finish_reason":"tool_calls"}]});
+            let http = collect_llm_stream_for_wire_with_declared_names(
+                futures_util::stream::iter([Ok(Bytes::from(format!(
+                    "data: {event}\n\ndata: [DONE]\n\n"
+                )))]),
+                prepared.route.model_name,
+                Instant::now(),
+                None,
+                LlmCancel::None,
+                stream_idle_timeout(),
+                stream_idle_timeout_after_progress(),
+                &prepared.authorized_tool_names,
+                &prepared.declared_tool_names,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let replay = collect_prepared_custody_response(
+                response(
+                    vec![
+                        RunnerInferenceProviderEvent::Json(event),
+                        RunnerInferenceProviderEvent::Done,
+                        RunnerInferenceProviderEvent::Eof,
+                    ],
+                    RunnerInferenceTransportStatus::Complete,
+                ),
+                prepared,
+                Instant::now(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            for result in [http, replay] {
+                assert_eq!(result.full_text.trim(), plan);
+                assert!(!result.discarded_tool_calls);
+                let [attempt] = result.tool_calls.as_slice() else {
+                    panic!("expected a single rejected attempt")
+                };
+                assert_eq!(attempt["function"]["name"], "lookup");
+                assert_eq!(attempt["function"]["arguments"], "{}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn responses_settlement_decodes_declared_calls_without_authorizing_them() {
         let messages = [json!({"role":"user","content":"finish"})];
@@ -2383,7 +2466,7 @@ mod tests {
             input,
             route(),
             Instant::now(),
-            &HashSet::new(),
+            CustodyTools::default(),
             Some(100),
             None,
             None,
@@ -2426,7 +2509,7 @@ mod tests {
                 input,
                 route(),
                 Instant::now(),
-                &HashSet::new(),
+                CustodyTools::default(),
                 None,
                 None,
                 None,
@@ -2463,7 +2546,7 @@ mod tests {
                 input,
                 route(),
                 Instant::now(),
-                &HashSet::new(),
+                CustodyTools::default(),
                 None,
                 None,
                 None,
@@ -2484,7 +2567,7 @@ mod tests {
             input,
             route(),
             Instant::now(),
-            &HashSet::new(),
+            CustodyTools::default(),
             None,
             None,
             None,
@@ -2517,7 +2600,7 @@ mod tests {
                 input,
                 route(),
                 Instant::now(),
-                &HashSet::new(),
+                CustodyTools::default(),
                 None,
                 None,
                 None,
@@ -2597,7 +2680,7 @@ mod tests {
                 response(events, status),
                 route(),
                 Instant::now(),
-                &HashSet::new(),
+                CustodyTools::default(),
                 None,
                 None,
                 None,
@@ -2630,7 +2713,10 @@ mod tests {
             input,
             route(),
             Instant::now(),
-            &HashSet::from(["lookup".into()]),
+            CustodyTools {
+                declared: HashSet::from(["lookup".into()]),
+                authorized: HashSet::from(["lookup".into()]),
+            },
             None,
             None,
             None,
@@ -2661,7 +2747,7 @@ mod tests {
                 input,
                 route(),
                 Instant::now(),
-                &HashSet::new(),
+                CustodyTools::default(),
                 None,
                 None,
                 None
@@ -2680,7 +2766,7 @@ mod tests {
             input,
             route(),
             Instant::now(),
-            &HashSet::new(),
+            CustodyTools::default(),
             None,
             None,
             None,

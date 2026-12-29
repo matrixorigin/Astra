@@ -70,7 +70,7 @@ pub(super) struct Prefix {
     pub end: usize,
     pub indented: bool,
     pub containers: Vec<Container>,
-    pub continuation_end: usize,
+    continuation: Position,
     pub left_context: bool,
     inherited: usize,
     marker_starts: Vec<usize>,
@@ -138,7 +138,7 @@ pub(super) struct Cursor {
     containers: Vec<Container>,
     next: usize,
     inherited_done: bool,
-    continuation_end: usize,
+    continuation: Position,
     left_context: bool,
     inherited: usize,
     marker_starts: Vec<usize>,
@@ -160,7 +160,7 @@ impl Cursor {
             end: at.byte,
             indented,
             containers: containers.to_vec(),
-            continuation_end: self.continuation_end,
+            continuation: self.continuation,
             left_context: self.left_context,
             inherited: self.inherited,
             marker_starts: self.marker_starts.clone(),
@@ -176,7 +176,7 @@ impl Cursor {
         if !self.inherited_done {
             match self.continue_containers(text, finish, inherited)? {
                 Context::Blank(mut prefix) => {
-                    prefix.continuation_end = prefix.end;
+                    prefix.continuation.byte = prefix.end;
                     prefix.inherited = prefix.containers.len();
                     return Some(prefix);
                 }
@@ -186,7 +186,7 @@ impl Cursor {
                 Context::Matched => {}
             }
             self.inherited_done = true;
-            self.continuation_end = self.at.byte;
+            self.continuation = self.at;
             self.inherited = self.containers.len();
         }
         let bytes = text.as_bytes();
@@ -391,7 +391,12 @@ impl Prefix {
     }
 }
 
-fn inspect_line(line: &str, previous: Option<&[Container]>, tag: Option<(&str, &str)>) -> Boundary {
+fn inspect_line(
+    line: &str,
+    prefix: &Prefix,
+    previous: Option<&[Container]>,
+    tag: Option<(&str, &str)>,
+) -> Boundary {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     let mut source = String::new();
     if let Some(containers) = previous {
@@ -408,7 +413,23 @@ fn inspect_line(line: &str, previous: Option<&[Container]>, tag: Option<(&str, &
         source.push_str("paragraph\n");
     }
     let start = source.len();
-    source.push_str(line);
+    // The probe omits inherited containers. Expand only the remaining
+    // Markdown prefix at its physical tab stops, including columns left
+    // over when a consumed tab straddled the continuation boundary.
+    let at = prefix.continuation;
+    let mut column = at.column;
+    source.extend(std::iter::repeat_n(' ', at.carry));
+    for ch in line[at.byte..prefix.end].chars() {
+        if ch == '\t' {
+            let width = 4 - column % 4;
+            source.extend(std::iter::repeat_n(' ', width));
+            column += width;
+        } else {
+            source.push(ch);
+            column += 1;
+        }
+    }
+    source.push_str(&line[prefix.end..]);
     let mut interrupts = previous.is_some();
     let mut paragraph = false;
     let mut containers = Vec::new();
@@ -562,22 +583,14 @@ impl LineProbe {
                 self.checked = text.len();
                 end?
             };
-            return Some(inspect_line(
-                &text[prefix.continuation_end..end],
-                previous,
-                None,
-            ));
+            return Some(inspect_line(&text[..end], prefix, previous, None));
         }
         if self.html_tag.is_none() {
             let scan = self.tag.scan(&text[start..], finish);
             match scan {
                 Scan::Html { end, name, .. } => self.html_tag = Some((start + end, name)),
                 Scan::Opaque { end, .. } => {
-                    return Some(inspect_line(
-                        &text[prefix.continuation_end..start + end],
-                        previous,
-                        None,
-                    ));
+                    return Some(inspect_line(&text[..start + end], prefix, previous, None));
                 }
                 _ => {
                     if !self.prefix_checked
@@ -585,7 +598,8 @@ impl LineProbe {
                     {
                         self.prefix_checked = true;
                         let boundary = inspect_line(
-                            &text[prefix.continuation_end..start + end],
+                            &text[..start + end],
+                            prefix,
                             previous,
                             Some((&text[start..start + end], name)),
                         );
@@ -594,9 +608,8 @@ impl LineProbe {
                         }
                     }
                     // Protocol tags do not start Markdown HTML blocks.
-                    return (!matches!(scan, Scan::Pending)).then(|| {
-                        inspect_line(&text[prefix.continuation_end..start + 1], previous, None)
-                    });
+                    return (!matches!(scan, Scan::Pending))
+                        .then(|| inspect_line(&text[..start + 1], prefix, previous, None));
                 }
             }
         }
@@ -621,7 +634,8 @@ impl LineProbe {
             return None;
         };
         Some(inspect_line(
-            &text[prefix.continuation_end..end],
+            &text[..end],
+            prefix,
             previous,
             Some((&text[start..*tag_end], name)),
         ))
