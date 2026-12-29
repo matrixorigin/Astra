@@ -1022,7 +1022,8 @@ textarea {
   border-right-color: rgb(var(--color-text));
 }
 
-.astra-dot-nav-item:hover .astra-dot-nav-tip {
+.astra-dot-nav-item:hover .astra-dot-nav-tip,
+.astra-dot-nav:not(:hover) .astra-dot-nav-item:focus-visible .astra-dot-nav-tip {
   transform: translateY(-50%) translateX(0);
   opacity: 1;
 }

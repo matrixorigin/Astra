@@ -913,6 +913,34 @@ async function initiallyPinnedTranscript(page: Page) {
   return scroller;
 }
 
+test('keyboard focus reveals the destination of each chat navigation dot', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'Message navigation is hidden on small screens');
+  await page.setViewportSize({ width: 1600, height: 900 });
+  await mockChatApis(page);
+  await page.goto('/e2e/chat-view?status=idle&long=1');
+  await initiallyPinnedTranscript(page);
+
+  const nav = page.getByRole('navigation', { name: 'Message navigation' });
+  const first = nav.getByRole('button', { name: /^Jump to Msg 1:/ });
+  const second = nav.getByRole('button', { name: /^Jump to Msg 6:/ });
+  const firstTip = first.getByText(/^Msg 1:/);
+  const secondTip = second.getByText(/^Msg 6:/);
+  await first.focus();
+  await page.keyboard.press('Tab');
+  await expect(second).toBeFocused();
+  await expect(secondTip).toHaveCSS('opacity', '1');
+
+  await first.hover();
+  await expect(firstTip).toHaveCSS('opacity', '1');
+  await expect(secondTip).toHaveCSS('opacity', '0');
+  await page.mouse.move(0, 0);
+  await expect(secondTip).toHaveCSS('opacity', '1');
+
+  await page.keyboard.press('Shift+Tab');
+  await expect(firstTip).toHaveCSS('opacity', '1');
+  await expect(secondTip).toHaveCSS('opacity', '0');
+});
+
 test('manual scrollback is preserved when a deferred message is appended', async ({ page }) => {
   await mockChatApis(page);
   await page.goto('/e2e/chat-view?status=running&long=1');
