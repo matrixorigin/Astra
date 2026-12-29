@@ -16099,6 +16099,11 @@ print(json.dumps({'context': 'user said: ' + msg}))
         );
         first_turn.response.accum.tool_calls[2]["function"]["arguments"] =
             json!(json!({"path":"deferred.txt", "content":"must not run"}).to_string());
+        for (index, provider_id) in [(1, "provider-read"), (2, "provider-write")] {
+            first_turn.response.accum.tool_calls[index]
+                [astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD] =
+                json!(provider_id);
+        }
         let turns = vec![
             first_turn,
             text_result("Final answer from skill output.", 200, 100, None),
@@ -16165,6 +16170,17 @@ print(json.dumps({'context': 'user said: ' + msg}))
                 );
                 assert!(records[0].is_synthetic_placeholder());
                 assert!(!records[0].was_executed());
+                let expected_id = if id == "call_rf1" {
+                    "provider-read"
+                } else {
+                    "provider-write"
+                };
+                assert_eq!(
+                    records[0].provider_tool_call_id.as_deref(),
+                    Some(expected_id)
+                );
+                assert_eq!(records[0].batch_id, None);
+                assert_ne!(records[0].parallel, Some(true));
             }
         }
         assert!(!workspace.path().join("deferred.txt").exists());

@@ -782,8 +782,6 @@ async fn db_trace_multi_turn_reconciles_stream_provider_and_storage() {
 #[ignore = "explicit ASTRA_TRACE_BENCH tier plus a disposable MatrixOne"]
 #[serial_test::serial(session_journal_dir)]
 async fn db_call_capture_capacity() {
-    use axum::{Json, Router, extract::State, routing::post};
-    use std::time::{Duration, Instant};
     let Ok(tier) = std::env::var("ASTRA_TRACE_BENCH") else {
         return;
     };
@@ -793,6 +791,33 @@ async fn db_call_capture_capacity() {
         .parse()
         .unwrap();
     assert!(samples > 0);
+    exercise_call_capture(
+        &tier,
+        samples,
+        &[
+            ("short", 0, 1, 1),
+            ("long", 0, 1, 2048),
+            ("tools", 6, 1, 1),
+            ("concurrent", 0, 4, 1),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires disposable MatrixOne and ASTRA_TEST_DB_IT=1"]
+#[serial_test::serial(session_journal_dir)]
+async fn db_repeated_tool_terminals_keep_the_issuing_model() {
+    exercise_call_capture("facts", 1, &[("tools", 6, 1, 1)]).await;
+}
+
+async fn exercise_call_capture(
+    tier: &str,
+    samples: usize,
+    scenarios: &[(&str, usize, usize, usize)],
+) {
+    use axum::{Json, Router, extract::State, routing::post};
+    use std::time::{Duration, Instant};
     async fn respond(
         State(n): State<usize>,
         Json(request): Json<Value>,
@@ -818,12 +843,7 @@ async fn db_call_capture_capacity() {
     let dir = tempfile::tempdir().unwrap();
     let _journal = astra_services::session_journal::JournalDirGuard::new(dir.path());
     let pool = setup_lifecycle_run_db_it().await;
-    for (scenario, tools, parallel, repeats) in [
-        ("short", 0usize, 1, 1),
-        ("long", 0, 1, 2048),
-        ("tools", 6, 1, 1),
-        ("concurrent", 0, 4, 1),
-    ] {
+    for &(scenario, tools, parallel, repeats) in scenarios {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let router = Router::new()
             .route("/v1/chat/completions", post(respond))
@@ -942,6 +962,38 @@ async fn db_call_capture_capacity() {
         assert_eq!(models, expected * if tools == 0 { 1 } else { 2 });
         assert_eq!(attempts, models);
         assert_eq!(calls, expected * tools as i64);
+        if tools != 0 && tier != "off" {
+            // Delivery counts alone cannot detect a detached suppression.
+            // Each Run reuses the same provider ids, so match within Run and session.
+            let links: Vec<(String, String, String, String)> = sqlx::query_as(
+                "SELECT e.run_id, t.provider_tool_call_id, t.disposition, m.tool_calls
+                 FROM agent_tool_call_details t JOIN agent_events e
+                   ON e.user_id=t.user_id AND e.session_id=t.session_id AND e.event_id=t.event_id
+                 JOIN agent_events p ON p.user_id=e.user_id AND p.session_id=e.session_id
+                   AND p.run_id=e.run_id AND p.event_id=e.parent_event_id
+                 JOIN agent_model_call_details m
+                   ON m.user_id=p.user_id AND m.session_id=p.session_id AND m.event_id=p.event_id
+                 WHERE t.user_id=? ORDER BY e.run_id,t.provider_tool_call_id",
+            )
+            .bind(&owner)
+            .fetch_all(pool.get())
+            .await
+            .unwrap();
+            assert_eq!(
+                links.len() as i64,
+                calls,
+                "every terminal must resolve to its issuer"
+            );
+            for group in links.chunk_by(|a, b| a.0 == b.0) {
+                assert_eq!(group.len(), tools);
+                for (i, (_, provider_id, disposition, requested)) in group.iter().enumerate() {
+                    let requested: Value = serde_json::from_str(requested).unwrap();
+                    assert_eq!(provider_id, &format!("probe-{i}"));
+                    assert_eq!(requested[i]["provider_tool_call_id"], *provider_id);
+                    assert_eq!(disposition, if i < 3 { "executed" } else { "suppressed" });
+                }
+            }
+        }
         assert_eq!(inputs, if tier == "full" { models } else { 0 });
     }
 }

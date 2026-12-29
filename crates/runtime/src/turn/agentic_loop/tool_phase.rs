@@ -2067,6 +2067,9 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
         let round_tool_calls = {
             let new_records = &mut state.stall.tool_call_records[evo_records_before..];
             for rec in new_records.iter_mut() {
+                // Suppression skips dispatch, not the model's request. Only
+                // the admitted canonical-to-provider mapping proves identity.
+                attach_provider_tool_call_id(rec, &provider_ids_by_call_id);
                 if rec.is_synthetic_placeholder() {
                     continue;
                 }
@@ -2076,7 +2079,6 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 if rec.round.is_none() {
                     rec.round = Some(obs_llm_round);
                 }
-                attach_provider_tool_call_id(rec, &provider_ids_by_call_id);
                 if let Some(batch) = rec
                     .tool_call_id
                     .as_ref()

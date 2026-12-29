@@ -361,7 +361,7 @@ Neither adds a row, an edge, a detail or a session event count.
 | Column | Meaning |
 | --- | --- |
 | `invocation_key` | `ToolInvocationIdentity::storage_key()`, shared with the invocation ledger. NULL when the producer recorded no identity, such as a wire-schema rejection. |
-| `provider_tool_call_id` | The id the model sent. `agent_events.tool_call_id` is the canonical runtime id. NULL when unavailable. |
+| `provider_tool_call_id` | The id the model sent, including calls suppressed before dispatch. `agent_events.tool_call_id` is the canonical runtime id. NULL when unavailable. |
 | `disposition` | `executed`, `unknown`, `rejected`, `reused`, `suppressed` or `deferred`. |
 | `execution_ok` | Known executor outcome for executed calls. NULL when the call never ran or its outcome remains unknown. A delivery failure after a successful execution keeps `true`. |
 | `failure_stage` | `argument_validation`, `capability_unavailable`, `admission`, `dispatch`, `execution` or `delivery`; NULL when the call did not fail or never needed to run. Derived from typed producer facts only. |
@@ -626,7 +626,10 @@ same provider and database versions. The `off` control disconnects ingestion
 from the lifecycle. Compare a production baseline build separately before
 changing defaults. The local provider returns deterministic SSE data.
 The concurrent scenario runs up to four sessions. The large-result probe
-measures ingestion separately and does not report provider latency.
+measures ingestion separately and does not report provider latency. The
+repeated-tool scenario also checks each terminal against the issuing model
+in the same owner, session and Run. A complete receipt alone cannot prove
+that the model linkage survived suppression.
 
 ```sh
 export ASTRA_TEST_DB_IT=1 ASTRA_TRACE_SAMPLES=100
@@ -894,9 +897,16 @@ not equal SQL execution time or cluster-wide fairness.
 
 Every accepted fact owns one admission lease from before channel entry through
 queued, retrying, and in-flight states. Global, per-owner, and per-session
-limits apply to both event count and compact-JSON bytes; one blocked session or
-owner therefore cannot consume all process-local headroom. A maximum event size
-rejects oversized payloads before acceptance. Lease release is tied to terminal
+limits apply to event count and retained bytes. The charge starts at the
+compact JSON size. With body capture enabled, the queue can losslessly
+compress a governed tool result of at least 64 KiB when it fits in half its
+original size. Only the saved UTF-8 bytes are deducted from the charge.
+Oversized events are still rejected using their original size. SQL batches
+also use the original size, so compression cannot enlarge a transaction.
+Only a permitted database attempt expands a batch, before payload hashing
+and connection acquisition. The expanded bytes are released before retry
+backoff. Uncompressible bursts can still exceed the queue budget and must
+be reported as incomplete. Lease release is tied to terminal
 drop rather than scheduler bookkeeping, so cancellation and closed-channel
 paths return capacity as well.
 

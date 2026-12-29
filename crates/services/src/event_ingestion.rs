@@ -37,6 +37,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{Semaphore, mpsc};
 
 pub mod measurement;
+mod packed_result;
 use measurement::{
     DeliveryGuard, IngestionDeliveryTerminal, IngestionDeliveryToken, IngestionMeasurementPhase,
     IngestionRejectionReason, IngestionUnknownReason,
@@ -113,7 +114,8 @@ pub struct IngestionConfig {
     /// This is also the process-local maximum accepted resident event count;
     /// the physical channel reserves a small part of it for deferred senders.
     pub channel_capacity: usize,
-    /// Maximum compact-JSON bytes retained across sender admission, deferred
+    /// Maximum queue bytes (compact JSON less packed result savings)
+    /// retained across sender admission, deferred
     /// sends, the channel, scheduler queues, retries, and in-flight attempts.
     pub max_resident_bytes: u64,
     /// Maximum compact-JSON bytes accepted for one event.
@@ -290,6 +292,7 @@ pub struct IngestionQueueReservation {
     history_work: Option<Arc<astra_core::history_work::QueueBytesReservation>>,
     admission: Option<IngestionAdmissionLease>,
     observation: Option<Arc<DeliveryGuard>>,
+    packed_result: Option<Arc<packed_result::PackedResult>>,
 }
 
 impl std::fmt::Debug for IngestionQueueReservation {
@@ -967,6 +970,7 @@ fn ingestion_queue_reservation(
         history_work,
         admission: Some(admission),
         observation: None,
+        packed_result: None,
     }
 }
 
@@ -1768,7 +1772,16 @@ impl IngestionSender {
                 return;
             }
         };
-        let lease = match self.admission.try_acquire(&event, bytes, priority) {
+        // Never admit an oversized event just because it compresses well.
+        let packed = if self.trace_bodies && bytes <= self.admission.limits.max_event_bytes {
+            packed_result::PackedResult::take(&mut event, bytes)
+        } else {
+            None
+        };
+        let resident = packed
+            .as_ref()
+            .map_or(bytes, |result| result.resident_bytes());
+        let lease = match self.admission.try_acquire(&event, resident, priority) {
             Ok(lease) => lease,
             Err(rejection) => {
                 reject_observation(
@@ -1789,7 +1802,8 @@ impl IngestionSender {
                 return;
             }
         };
-        let mut reservation = ingestion_queue_reservation(bytes, lease);
+        let mut reservation = ingestion_queue_reservation(resident, lease);
+        reservation.packed_result = packed;
         if let Some(observation) = &observation {
             observation.mark(IngestionMeasurementPhase::ResidentAdmitted);
             reservation.observation = Some(Arc::clone(observation));
@@ -3150,9 +3164,8 @@ impl EventIngestionWorker {
                         let Some(next) = queue.pending.front() else {
                             break;
                         };
-                        // Production events already carry their charged size.
-                        let bytes = delivery_lease(next)
-                            .map_or(self.config.max_event_bytes, |lease| lease.bytes);
+                        // Bound SQL work and temporary expansion by the original size.
+                        let bytes = next.batch_bytes(self.config.max_event_bytes);
                         if !events.is_empty() && batch_bytes.saturating_add(bytes) > byte_limit {
                             break;
                         }
@@ -3192,12 +3205,20 @@ impl EventIngestionWorker {
                 let result = match permit {
                     Ok(_permit) => {
                         let _attempt = IngestionDbAttemptGuard::begin(stats);
-                        EventIngestionWorker::insert_batch_on_pool(
-                            &pool,
-                            &events,
-                            db_attempt_timeout_secs,
-                        )
-                        .await
+                        // Only a permitted attempt owns expanded bytes. Restore
+                        // before hashing, and never carry the scratch into backoff.
+                        let outcome = match events.iter_mut().try_for_each(IngestionEvent::expand_result) {
+                            Ok(()) => EventIngestionWorker::insert_batch_on_pool(
+                                &pool,
+                                &events,
+                                db_attempt_timeout_secs,
+                            ).await,
+                            Err(error) => Err(error),
+                        };
+                        for event in &mut events {
+                            event.release_expanded_result();
+                        }
+                        outcome
                     }
                     Err(error) => Err(error),
                 };
@@ -3514,6 +3535,12 @@ impl EventIngestionWorker {
         db_attempt_timeout_secs: u64,
     ) -> Result<IngestionBatchOutcome, String> {
         let deadline = IngestionDbDeadline::after(db_attempt_timeout_secs);
+        // JSON projection and canonical hashing need neither a connection
+        // nor a session lock. Defer per-row errors until after scope admission.
+        let prepared = events
+            .iter()
+            .map(IngestionEventInsertValues::from_event)
+            .collect::<Vec<_>>();
         let pool_timer = ObservedAttemptTimer::start(events, ObservedAttemptPhase::Pool);
         let connection = BoundedIngestionDbConnection::acquire(pool, deadline).await;
         drop(pool_timer);
@@ -3522,7 +3549,7 @@ impl EventIngestionWorker {
             ObservedAttemptTimer::start(events, ObservedAttemptPhase::Transaction);
         let result = tokio::time::timeout_at(
             deadline.at,
-            Self::insert_batch_on_connection(connection.connection_mut(), events),
+            Self::insert_batch_on_connection(connection.connection_mut(), events, prepared),
         )
         .await;
         drop(transaction_timer);
@@ -3534,6 +3561,7 @@ impl EventIngestionWorker {
     async fn insert_batch_on_connection(
         connection: &mut sqlx::MySqlConnection,
         events: &[IngestionEvent],
+        prepared: Vec<Result<IngestionEventInsertValues<'_>, String>>,
     ) -> Result<IngestionBatchOutcome, String> {
         if events.is_empty() {
             return Err("event_ingestion.batch: empty event batch".into());
@@ -3601,12 +3629,12 @@ impl EventIngestionWorker {
             ];
         let mut accepted = Vec::with_capacity(events.len());
         let mut event_rows = Vec::with_capacity(events.len());
-        for (index, event) in events.iter().enumerate() {
+        for (index, (event, row)) in events.iter().zip(prepared).enumerate() {
             let session = &admitted[&IngestionSessionKey::from_event(event)];
             if !runs.matches(session, event.run_id.as_deref()) {
                 continue;
             }
-            let mut row = IngestionEventInsertValues::from_event(event)?;
+            let mut row = row?;
             row.tenant_id = session.tenant_id();
             accepted.push(index);
             event_rows.push(row);
@@ -4037,7 +4065,7 @@ mod tests {
         assert_eq!(projected.turn_seq, None);
     }
 
-    fn test_event(event_id: &str, session_id: &str, event_type: &str) -> IngestionEvent {
+    pub(super) fn test_event(event_id: &str, session_id: &str, event_type: &str) -> IngestionEvent {
         IngestionEvent {
             run_id: None,
             parent_run_id: None,
