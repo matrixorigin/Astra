@@ -22919,11 +22919,13 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
 
         // Prose accompanying a fully filtered action is provisional. Keep
         // the captured provider response intact, but hand the loop an empty
-        // candidate so it owns the bounded repair (or interruption). Its
-        // text-only repair can still deliver a usable answer.
-        if !final_answer_settlement_text_only
-            && result.discarded_tool_calls
+        // candidate so it owns the bounded repair (or interruption).
+        // A repair can supply an answer, but a provider ending on another
+        // discarded action has still not supplied a final response.
+        if result.discarded_tool_calls
             && result.tool_calls.is_empty()
+            && (!final_answer_settlement_text_only
+                || matches!(result.lifecycle_finish_reason(), Some("tool_calls" | "function_call" | "tool_use")))
         {
             result.full_text.clear();
         }

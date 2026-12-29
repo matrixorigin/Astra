@@ -451,10 +451,14 @@ async fn unhappy_degraded_tool_call_to_unknown_tool_name_uses_bounded_recovery_a
 #[tokio::test]
 async fn nested_markdown_examples_cannot_dispatch_a_read() {
     let call = r#"<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"evidence.txt"}<|tool_call_end|>"#;
-    for prefix in ["* Item\n\n  \t>     ", "* Item\n\n    >     "] {
+    for prefix in [
+        "* Item\n\n  \t>     ",
+        "* Item\n\n    >     ",
+        "> item\n> - example\n    \n>     ",
+    ] {
         let answer = format!("{prefix}{call}");
         for split in [None, Some(prefix.find('>').unwrap()), Some(prefix.len())] {
-            let (_, records, delivered, interruption, _) = run_scripted_recovery(
+            let (_, records, delivered, interruption, requests) = run_scripted_recovery(
                 json!({"role":"assistant","content":answer}),
                 &[],
                 None,
@@ -462,6 +466,7 @@ async fn nested_markdown_examples_cannot_dispatch_a_read() {
             )
             .await;
             assert!(records.is_empty(), "{prefix:?}, {split:?}");
+            assert_eq!(requests.len(), 1, "{prefix:?}, {split:?}");
             assert_eq!(delivered, answer);
             assert!(interruption.is_none());
         }
@@ -492,4 +497,25 @@ async fn discarded_attempts_with_prose_require_bounded_recovery() {
             Some(astra_turn_core::interruption::InterruptionKind::EmptyCompletion)
         );
     }
+}
+
+#[tokio::test]
+async fn repeated_discarded_actions_cannot_settle_on_a_plan() {
+    let attempt = |id: &str| {
+        json!({
+            "role":"assistant","content":"I will check the evidence.","tool_calls":[{
+                "id":id,"type":"function",
+                "function":{"name":"nonexistent_synth_tool","arguments":"{}"}
+            }]
+        })
+    };
+    let (messages, records, answer, interruption, requests) =
+        run_recovery_sequence(attempt("first"), &[attempt("second")], None).await;
+    assert_textless_settlement(&messages, &records);
+    assert_eq!(requests.len(), 2);
+    assert!(answer.is_empty(), "{answer:?}");
+    assert_eq!(
+        interruption,
+        Some(astra_turn_core::interruption::InterruptionKind::EmptyCompletion)
+    );
 }

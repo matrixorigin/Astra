@@ -634,16 +634,17 @@ impl Lexer {
                     self.indented = prefix.indented
                         && !continuation
                         && !matches!(self.literal, Some((_, _, false)));
-                    self.line_containers = if contextual && prefix.left_context && !interrupts {
-                        self.block_containers.clone()
-                    } else {
-                        prefix.containers.into()
-                    };
-                    self.block_containers = self.line_containers.clone();
+                    // A lazy continuation can inherit a paragraph only if
+                    // this line eventually has content. The prefix may have
+                    // streamed before we can distinguish a blank line.
+                    self.line_containers = prefix.containers.into();
+                    if !contextual || !prefix.left_context || interrupts {
+                        self.block_containers = self.line_containers.clone();
+                    }
                     self.line_opaque_block = false;
                     match boundary.and_then(|boundary| boundary.html) {
                         Some(markdown::HtmlStart::Element(end)) => {
-                            self.html.start_block(end, self.line_containers.clone());
+                            self.html.start_block(end, self.block_containers.clone());
                         }
                         Some(markdown::HtmlStart::Opaque) => self.line_opaque_block = true,
                         None => {}
@@ -806,7 +807,7 @@ impl Lexer {
                         self.consume(end);
                         self.opaque = Some(Opaque {
                             terminator,
-                            containers: self.line_containers.clone(),
+                            containers: self.block_containers.clone(),
                             block: self.line_opaque_block,
                         });
                         fragments.push(Fragment::Text {
@@ -921,7 +922,7 @@ impl Lexer {
                         };
                         if fence {
                             self.literal = Some((first, count, true));
-                            self.fence_containers = self.line_containers.clone();
+                            self.fence_containers = self.block_containers.clone();
                             self.paragraph_open = false;
                         } else if first == '`' {
                             self.open_inline(count);
@@ -1085,6 +1086,9 @@ impl Lexer {
                     index = next;
                 }
                 let blank = !self.line_has_text;
+                if blank {
+                    self.block_containers = self.line_containers.clone();
+                }
                 markdown::finish_container_line(&mut self.block_containers, blank);
                 self.html.newline(blank);
                 if blank || !self.line_paragraph {

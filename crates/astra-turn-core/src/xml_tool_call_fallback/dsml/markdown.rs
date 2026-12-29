@@ -285,6 +285,16 @@ impl Cursor {
                     let padding = at.indent(bytes, list.width);
                     if padding < list.width {
                         if blank_line_start(&bytes[at.byte..], finish)? {
+                            // A blank line may omit list padding, but not a
+                            // nested quote marker or any of its descendants.
+                            if let Some(depth) = containers[i..]
+                                .iter()
+                                .position(|c| matches!(c, Container::Quote))
+                            {
+                                self.containers.extend_from_slice(&containers[i..i + depth]);
+                                self.at = at;
+                                return Some(Context::Left);
+                            }
                             return Some(Context::Blank(self.prefix(at, false, containers)));
                         }
                         return Some(Context::Left);

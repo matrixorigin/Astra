@@ -6678,13 +6678,15 @@ fn call_prepared_llm_with_total_budget(
     attempt_observer: Option<&dyn ProviderAttemptObserver>,
     total_budget: Option<std::time::Duration>,
 ) -> impl std::future::Future<Output = Result<LlmCallResult, astra_core::ClassifiedError>> {
-    crate::server::run_trace::in_llm_call(call_prepared_llm_attempts(
+    // Keep the large multi-protocol retry future out of each caller's
+    // stack frame. The task-local scope still owns and cancels it in place.
+    crate::server::run_trace::in_llm_call(Box::pin(call_prepared_llm_attempts(
         prepared,
         cancel,
         stream_callback,
         attempt_observer,
         total_budget,
-    ))
+    )))
 }
 
 async fn call_prepared_llm_attempts(
