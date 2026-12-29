@@ -180,6 +180,11 @@ progress updates and tool observations. A missing, ambiguous or oversized
 note produces `[Answer omitted]`. Unpaired notes stay in the global summary
 without their internal reply indices.
 
+The intent judge and active turn frame can use the nearest retained answer
+as a bounded, labeled preview for a follow-up. An omitted answer provides
+no preview and ends the search. Only an actual assistant message can serve
+as a feedback reference.
+
 Answer text is limited to 160 estimated tokens per reply. Measure both
 histories with the summary at its actual position, including the leading
 preamble when needed, shared wrappers and escaping. Start with omission markers. Restore replies newest

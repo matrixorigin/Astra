@@ -290,17 +290,32 @@ fn quote(s: &str) -> String {
     Value::String(s.into()).to_string().replace('<', "\\u003c")
 }
 
+/// Borrow a usable retained answer with its explicit label intact. Omitted,
+/// malformed and empty receipts do not authorize looking into older rounds.
+pub fn retained_answer(message: &Value) -> Option<&str> {
+    opening(message)?;
+    let reply = message.get(ANSWERED)?.as_str()?;
+    if reply == OMITTED {
+        return None;
+    }
+    let (_, text) = answer_label(reply)?;
+    (!text.trim().is_empty()).then_some(reply)
+}
+
+fn answer_label(reply: &str) -> Option<(&str, &str)> {
+    let (label, text) = reply.split_once("] ")?;
+    matches!(
+        label,
+        "[Assistant" | "[Assistant Summary" | "[Assistant Excerpt"
+    )
+    .then_some((label, text))
+}
+
 fn render_answer(reply: &str) -> Option<String> {
     if reply == OMITTED {
         return Some(reply.to_owned());
     }
-    let (label, text) = reply.split_once("] ")?;
-    if !matches!(
-        label,
-        "[Assistant" | "[Assistant Summary" | "[Assistant Excerpt"
-    ) {
-        return None;
-    }
+    let (label, text) = answer_label(reply)?;
     Some(format!("{label}] {}", quote(text)))
 }
 
