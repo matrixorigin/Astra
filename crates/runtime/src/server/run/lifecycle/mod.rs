@@ -6580,7 +6580,9 @@ impl AgenticRunLifecycleService {
             background_task_count: Arc::new(AtomicUsize::new(0)),
             background_run_abort_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
             execution_handoff_requested: CancellationToken::new(),
-            run_semaphore: Arc::new(tokio::sync::Semaphore::new(50)),
+            run_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                admission_limits.global.provider_slots as usize,
+            )),
             weighted_admission: astra_services::WeightedAdmissionController::new(admission_limits)
                 .expect("per-owner weighted admission limits fit global limits"),
             metrics_registry: None,
@@ -7033,7 +7035,7 @@ impl AgenticRunLifecycleService {
     }
 
     /// Configure the maximum number of concurrent agentic loop tasks.
-    /// Default: 50. Set via env `ASTRA_RUN_CONCURRENCY_LIMIT`.
+    /// The server sets this via `ASTRA_RUN_CONCURRENCY_LIMIT`.
     pub fn with_run_concurrency_limit(mut self, limit: usize) -> Self {
         self.run_semaphore = Arc::new(tokio::sync::Semaphore::new(limit));
         self
