@@ -165,6 +165,33 @@ describe("Explain Analyze text export", () => {
     );
   });
 
+  it.each([64, 65, 70])("reports omitted recorded dependencies at the text export boundary (%i)", (count) => {
+    const prerequisites = Array.from({ length: count }, (_, index) =>
+      finished(`input-${index}`, "tool_call", index, index + 1, {
+        label: `Input ${index}`,
+      }),
+    );
+    const text = renderExplainAnalyzeText([
+      ...prerequisites,
+      finished("aggregate", "tool_call", count, count + 1, {
+        label: "Combine inputs",
+        dependency_node_ids: prerequisites.map((event) => event.node_id),
+      }),
+    ]);
+
+    const displayed = text.split("\n").filter((line) => line.includes("depends on (recorded):"));
+    expect(displayed.filter((line) => line.includes('"Input '))).toHaveLength(64);
+    expect(displayed.some((line) => line.endsWith('"Input 0"'))).toBe(true);
+    expect(displayed.some((line) => line.endsWith('"Input 63"'))).toBe(true);
+    expect(displayed.some((line) => line.endsWith('"Input 64"'))).toBe(false);
+    const omitted = displayed.filter((line) => line.includes("…"));
+    expect(omitted).toEqual(count === 64 ? [] : [
+      `  depends on (recorded): … ${count - 64} more`,
+    ]);
+    // The cap applies to dependency detail, not the recorded stages themselves.
+    expect(text).toContain(`Input ${count - 1} · 1 ms · Succeeded`);
+  });
+
   it("terminates on parent cycles and bounds deep traversal without recursive calls", () => {
     const cycle = [
       finished("cycle-a", "preparation", 0, 1, {

@@ -152,6 +152,38 @@ async fn runner_terminal_startup_streams_without_an_edge_materialization() {
         .unwrap_err()
         .contains("Runner terminal")
     );
+    // An existing pending record must neither trigger a profile login warning
+    // nor be discarded or uploaded using the terminal credential.
+    let store = astra_services::SyncOutboxStore::for_owner(&owner.owner_scope).unwrap();
+    store
+        .enqueue_journal_event(
+            astra_services::session_journal::JournalEvent::config_change(
+                Some("terminal-session"),
+                "model",
+                "test-model",
+            ),
+        )
+        .unwrap();
+    let before = store.ready_records(1).unwrap().pop().unwrap();
+    let report = crate::cli::cloud_sync::try_drain_sync_outbox(1).await;
+    assert!(!report.cloud_configured);
+    assert!(report.user_notice().is_none());
+    assert!(!crate::cli::cloud_sync::sync_cloud_access_is_blocked(
+        &owner
+    ));
+    assert_eq!(
+        store.ready_records(1).unwrap().pop().unwrap().record_id,
+        before.record_id
+    );
+    let schedule = crate::cli::cloud_sync::schedule_sync_outbox_journal_ingestion_for_owner(
+        &owner.owner_scope,
+        "terminal-session",
+    );
+    assert_eq!(
+        schedule,
+        crate::cli::cloud_sync::JournalIngestScheduleOutcome::LocalOnly
+    );
+    assert!(schedule.accepted());
     let restored = session_restore_client::restore_session_snapshot_with_client(
         None,
         &api,

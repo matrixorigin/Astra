@@ -23587,9 +23587,15 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
     }
 
     fn on_compaction(&mut self, event: astra_turn_core::compaction_types::CompactionEvent) {
+        let mut data = json!(event);
+        if event.user_notice().is_some() {
+            // The live frame is sent without the journal index. Assign the ID
+            // once before fanout so the persisted copy has the same identity.
+            data["compaction_id"] = json!(uuid::Uuid::new_v4());
+        }
         self.emit_progress_event(json!({
             "type": "compaction",
-            "data": event,
+            "data": data,
         }));
     }
 
@@ -41708,6 +41714,61 @@ mod tests {
                 .iter()
                 .all(|emitted| emitted["type"] != "headless_line")
         );
+    }
+
+    #[test]
+    fn server_compaction_identity_survives_indexed_replay() {
+        use crate::server::run::handlers::transform_stream_run_events_for_client;
+        use astra_turn_core::chat_turn_sse_dispatch::{
+            ChatTurnSseAccum, SseRenderEffect, dispatch_chat_turn_sse_event_block,
+        };
+
+        let mut host = ServerAgenticLoopHostBuilder::new(
+            mock_matrixone(),
+            mock_encryptor(),
+            "u".to_string(),
+            "s".to_string(),
+        )
+        .build();
+        let notice = CompactionEvent::new(
+            CompactionKind::PreTurnSummary,
+            0.8,
+            5000,
+            8000,
+            10000,
+            6,
+            4,
+            vec![],
+        );
+        host.on_compaction(notice.clone());
+        host.on_compaction(notice);
+        let live = host.emitted_events[0].clone();
+        assert!(live.get("index").is_none());
+        let mut replay = host.emitted_events.clone();
+        for (index, frame) in replay.iter_mut().enumerate() {
+            frame["index"] = json!(index + 8);
+        }
+        let replay = transform_stream_run_events_for_client("root", replay);
+        let mut accum = ChatTurnSseAccum {
+            run_id: Some("root".into()),
+            ..Default::default()
+        };
+        let mut project = |event: &Value| {
+            dispatch_chat_turn_sse_event_block(
+                &format!("data: {event}\n\n"),
+                &mut accum,
+                &mut Vec::new(),
+            )
+        };
+        assert!(matches!(
+            project(&live).as_slice(),
+            [SseRenderEffect::Compaction(_)]
+        ));
+        assert!(project(&replay[0]).is_empty(), "duplicate after reconnect");
+        assert!(matches!(
+            project(&replay[1]).as_slice(),
+            [SseRenderEffect::Compaction(_)]
+        ));
     }
 
     struct ContinuitySummaryClient {

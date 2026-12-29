@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useState } from 'react';
+import { usePageVisit } from '@/hooks/use-page-visit';
 import { useRouter } from 'next/navigation';
 import {
   archiveChat as archiveChatRequest,
@@ -8,16 +9,14 @@ import {
   deleteChat as deleteChatRequest,
 } from '@/lib/api/chats';
 import { emitChatLifecycleChange } from '@/lib/chat-lifecycle-events';
-import type { ChatDetail } from '@/lib/api/types';
 
 type ActionOptions = {
   redirectHref?: string;
-  redirectToChats?: boolean;
   replace?: boolean;
 };
 
 type UseChatLifecycleActionsOptions = {
-  onChatUpdated?: (chat: ChatDetail) => void;
+  pageKey?: string;
   onError?: (message: string) => void;
 };
 
@@ -25,21 +24,22 @@ function errorMessage(error: unknown, fallback: string) {
   return error instanceof Error ? error.message : fallback;
 }
 
-function navigationHref(options: ActionOptions) {
-  if (options.redirectHref) {
-    return options.redirectHref;
+function navigateAfterChange(router: ReturnType<typeof useRouter>, options: ActionOptions) {
+  const href = options.redirectHref;
+  if (!href) {
+    router.refresh();
+    return;
   }
-  if (options.redirectToChats) {
-    return '/chats';
-  }
-  return null;
+  if (options.replace) router.replace(href);
+  else router.push(href);
 }
 
 export function useChatLifecycleActions({
-  onChatUpdated,
+  pageKey,
   onError,
 }: UseChatLifecycleActionsOptions = {}) {
   const router = useRouter();
+  const captureVisit = usePageVisit(pageKey);
   const [busyChatId, setBusyChatId] = useState<string | null>(null);
   const [clearingArchived, setClearingArchived] = useState(false);
 
@@ -58,32 +58,23 @@ export function useChatLifecycleActions({
   ) => {
     try {
       setBusyChatId(chatId);
-      const chat = await archiveChatRequest(chatId, archived);
-      onChatUpdated?.(chat);
+      const isCurrent = captureVisit();
+      const detail = await archiveChatRequest(chatId, archived);
       emitChatLifecycleChange({
         action: archived ? 'archive' : 'unarchive',
         chatId,
-        archived,
-        chat,
+        // A new visit may already have observed a newer archive state.
+        ...(isCurrent() ? { archivedAt: detail.chat.archivedAt ?? null } : {}),
       });
-      const href = navigationHref(options);
-      if (href) {
-        if (options.replace) {
-          router.replace(href);
-        } else {
-          router.push(href);
-        }
-      } else {
-        router.refresh();
-      }
-      return chat;
+      if (isCurrent()) navigateAfterChange(router, options);
+      return true;
     } catch (error) {
       reportError(errorMessage(error, 'Failed to update archive state.'));
-      return null;
+      return false;
     } finally {
       setBusyChatId(null);
     }
-  }, [onChatUpdated, reportError, router]);
+  }, [reportError, router, captureVisit]);
 
   const permanentlyDelete = useCallback(async (
     chatId: string,
@@ -91,18 +82,10 @@ export function useChatLifecycleActions({
   ) => {
     try {
       setBusyChatId(chatId);
+      const isCurrent = captureVisit();
       await deleteChatRequest(chatId);
       emitChatLifecycleChange({ action: 'delete', chatId });
-      const href = navigationHref(options);
-      if (href) {
-        if (options.replace) {
-          router.replace(href);
-        } else {
-          router.push(href);
-        }
-      } else {
-        router.refresh();
-      }
+      if (isCurrent()) navigateAfterChange(router, options);
       return true;
     } catch (error) {
       reportError(errorMessage(error, 'Failed to delete chat.'));
@@ -110,37 +93,29 @@ export function useChatLifecycleActions({
     } finally {
       setBusyChatId(null);
     }
-  }, [reportError, router]);
+  }, [reportError, router, captureVisit]);
 
-  const clearArchived = useCallback(async (options: ActionOptions = {}) => {
+  const clearArchived = useCallback(async () => {
+    let deleted: number | null = null;
     try {
       setClearingArchived(true);
-      const result = await clearArchivedChatsRequest();
-      emitChatLifecycleChange({ action: 'clearArchived' });
-      const href = navigationHref(options);
-      if (href) {
-        if (options.replace) {
-          router.replace(href);
-        } else {
-          router.push(href);
-        }
-      } else {
-        router.refresh();
-      }
-      return result.deleted;
+      deleted = (await clearArchivedChatsRequest()).deleted;
+      return deleted;
     } catch (error) {
       const detail = errorMessage(error, 'Failed to clear archived chats.');
       reportError(`${detail} Some chats may already have been deleted. Check the archive before retrying.`);
       return null;
     } finally {
+      // Cleanup can partially succeed. Only the open chat can confirm its
+      // own removal, even when the server reports a positive count.
+      emitChatLifecycleChange({ action: 'clearArchived', deleted });
       setClearingArchived(false);
     }
-  }, [reportError, router]);
+  }, [reportError]);
 
   return {
     busyChatId,
     clearingArchived,
-    setArchived,
     archive: (chatId: string, options?: ActionOptions) => setArchived(chatId, true, options),
     unarchive: (chatId: string, options?: ActionOptions) => setArchived(chatId, false, options),
     permanentlyDelete,

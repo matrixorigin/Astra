@@ -3,12 +3,14 @@ vi.mock("@/lib/runtime-client", async (importOriginal) => {
   return { ...original, requireRuntimeClient: vi.fn() };
 });
 
+import { AstraClient } from "@astra/sdk";
 import { startWorkAction } from "@/app/(workspace)/works/actions";
 import { requireRuntimeClient } from "@/lib/runtime-client";
 
 const requireClient = vi.mocked(requireRuntimeClient);
 
 beforeEach(() => vi.clearAllMocks());
+afterEach(() => vi.unstubAllGlobals());
 
 test("starts one canonical Work with no model-authored accepted criteria", async () => {
   const createWork = vi.fn().mockResolvedValue({
@@ -38,6 +40,16 @@ test("returns typed invalid input without contacting a fallback owner", async ()
     retryable: false,
   });
   expect(requireClient).not.toHaveBeenCalled();
+});
+
+test("a truncated 201 receipt leaves the outcome of the write unknown", async () => {
+  const sdk = new AstraClient({ baseUrl: "https://astra.example" });
+  requireClient.mockResolvedValue({ sdk } as never);
+  const upstream = vi.fn().mockResolvedValue(new Response('{"schema_version":', { status: 201 }));
+  vi.stubGlobal("fetch", upstream);
+  await expect(startWorkAction({ requestId: "start-1", goal: "Ship a reliable change" }))
+    .resolves.toEqual({ ok: false, status: 502, code: "invalid_work_response", retryable: true });
+  expect(upstream).toHaveBeenCalledOnce();
 });
 
 test("does not misclassify a malformed runtime contract as user input", async () => {

@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { renderToString } from "react-dom/server";
 import { MessageBubble } from "@/components/app/message-bubble";
+import { artifactFromRuntime } from "@/lib/api/stream-artifacts";
 import type { ChatMessage } from "@/lib/api/types";
 
 vi.mock("react-markdown", () => ({
@@ -358,7 +359,61 @@ describe("MessageBubble", () => {
     expect(html).not.toMatch(/Thinking \d+s/);
   });
 
-  it("downloads a projected tool artifact from its safe URL", () => {
+  it.each([
+    ["utf-8", "empty.txt", "text/plain"],
+    ["base64", "empty.bin", "application/octet-stream"],
+  ])("downloads an empty %s file published by the runtime", (encoding, filename, contentType) => {
+    const artifact = artifactFromRuntime({
+      artifact_id: "empty",
+      artifact_kind: "file",
+      source: "publish_artifact",
+      metadata: { normalize_version: "artifact_file_v1", download_filename: filename },
+      content: { encoding, data: "", byte_size: 0, content_type: contentType, filename },
+    });
+    if (!artifact) throw new Error("Missing published artifact");
+
+    const createObjectURL = vi.fn(() => "blob:empty");
+    const revokeObjectURL = vi.fn();
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL = createObjectURL;
+      static revokeObjectURL = revokeObjectURL;
+    });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      render(
+        <MessageBubble message={assistantMessage({ status: "complete", artifacts: [artifact] })} />,
+      );
+      const button = screen.getByRole("button", { name: "Download" });
+      expect(button).toBeEnabled();
+      fireEvent.click(button);
+      expect(createObjectURL).toHaveBeenCalledWith(expect.objectContaining({ size: 0 }));
+      expect(click.mock.instances[0]).toMatchObject({ download: filename, href: "blob:empty" });
+      expect(revokeObjectURL).toHaveBeenCalledWith("blob:empty");
+      expect(screen.getByText(`${contentType} · 0 B`)).toBeInTheDocument();
+    } finally {
+      click.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    { sizeBytes: 0, content: { encoding: "utf-8" } },
+    { sizeBytes: 5, content: { encoding: "base64", data: "" } },
+    { content: { encoding: "utf-8", data: "" } },
+  ])("keeps Download disabled for incomplete file data %j", (fields) => {
+    render(
+      <MessageBubble message={assistantMessage({
+        status: "complete",
+        artifacts: [{ id: "missing", kind: "file", ...fields }],
+      })} />,
+    );
+    expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
+  });
+
+  it.each([
+    {},
+    { sizeBytes: 0, content: { encoding: "utf-8", data: "" } },
+  ])("downloads a projected tool artifact from its safe URL %j", (fields) => {
     let clickedHref = "";
     const click = vi
       .spyOn(HTMLAnchorElement.prototype, "click")
@@ -377,6 +432,7 @@ describe("MessageBubble", () => {
                 kind: "file",
                 filename: "report.pdf",
                 downloadUrl: "/api/files/file-1",
+                ...fields,
               },
             ],
           })}

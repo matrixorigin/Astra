@@ -7,7 +7,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { StrictMode, type ReactNode } from "react";
+import { Activity, StrictMode, type ReactNode } from "react";
 import type { WorkTaskGraphPageV2 } from "@astra/sdk";
 import { emitChatLifecycleChange, subscribeChatLifecycleChange } from "@/lib/chat-lifecycle-events";
 import { listModels } from "@/lib/api/models";
@@ -16,6 +16,7 @@ import { ToastProvider } from "@/components/ui/toast";
 import { WEB_CHAT_NOT_FOUND, WebApiError } from "@/lib/api/errors";
 import type { ChatDetail, ComposerOptions, WorkspaceSelection } from "@/lib/api/types";
 import {
+  archiveChat,
   getEdgeStatus,
   getChat,
   getChatInsights,
@@ -77,13 +78,8 @@ let composerPayload: {
   },
 };
 
-vi.mock("next/navigation", () => ({
-  useRouter: () => ({
-    push: pushMock,
-    replace: replaceMock,
-    refresh: refreshMock,
-  }),
-}));
+const router = { push: pushMock, replace: replaceMock, refresh: refreshMock };
+vi.mock("next/navigation", () => ({ useRouter: () => router }));
 
 vi.mock("next/link", () => ({
   __esModule: true,
@@ -120,10 +116,6 @@ vi.mock("lucide-react", async (importOriginal) => {
   };
 });
 
-vi.mock("@/components/app/chat-actions-menu", () => ({
-  ChatActionsMenu: () => null,
-}));
-
 vi.mock("@/components/app/chat-dot-navigator", () => ({
   ChatDotNavigator: () => null,
 }));
@@ -147,12 +139,13 @@ vi.mock("@/components/ui/icon-button", async (importOriginal) => {
 vi.mock("@/components/app/composer-plus-menu", () => ({
   ComposerPlusMenu: () => null,
   ComposerEnvironmentChip: ({ onWorkspaceSelectionChange, workspaceSelection }: {
-    onWorkspaceSelectionChange?: (value: WorkspaceSelection) => void;
+    onWorkspaceSelectionChange?: (value: WorkspaceSelection | null) => void;
     workspaceSelection?: WorkspaceSelection | null;
   }) => <>
     <span data-testid="displayed-workspace">
-      {workspaceSelection?.kind === "edge_workspace" ? workspaceSelection.displayName : "Server sandbox"}
+      {workspaceSelection?.kind === "edge_workspace" ? workspaceSelection.displayName : workspaceSelection ? "Server sandbox" : "Web"}
     </span>
+    <button type="button" onClick={() => onWorkspaceSelectionChange?.(null)}>Choose Web</button>
     <button type="button" onClick={() => onWorkspaceSelectionChange?.({ kind: "server_sandbox" })}>
       Test workspace
     </button>
@@ -170,12 +163,19 @@ vi.mock("@/hooks/use-skill-catalog", () => ({
 
 vi.mock("@/lib/api/models", () => ({ listModels: vi.fn() }));
 
-vi.mock("@/hooks/use-chat-lifecycle-actions", () => ({
-  useChatLifecycleActions: () => ({
-    busyChatId: null,
-    unarchive: vi.fn(),
-  }),
-}));
+// Simulate a concurrent snapshot from the stream owner, independently of
+// which user action is awaiting a response. Archive events carry no transcript.
+let replaceSnapshot: (detail: ChatDetail) => void;
+vi.mock("@/hooks/use-stream-lifecycle", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/use-stream-lifecycle")>();
+  return {
+    ...actual,
+    useStreamLifecycle(params: import("@/hooks/use-stream-lifecycle").UseStreamLifecycleParams) {
+      replaceSnapshot = params.setDetail;
+      return actual.useStreamLifecycle(params);
+    },
+  };
+});
 
 vi.mock("@/components/app/composer", async (importOriginal) => {
   const { Composer } = await importOriginal<typeof import("@/components/app/composer")>();
@@ -230,6 +230,7 @@ vi.mock("@/components/app/composer", async (importOriginal) => {
 });
 
 vi.mock("@/lib/api/chats", () => ({
+  archiveChat: vi.fn(),
   getEdgeStatus: vi.fn(),
   getRuntimeCapabilities: vi.fn(async () => ({ tools: [] })),
   getChat: vi.fn(),
@@ -384,13 +385,225 @@ describe("ChatView deferred-input unhappy paths", () => {
     HTMLElement.prototype.scrollTo = vi.fn();
   });
 
+  async function archiveFromMenu() {
+    useActualComposer = true;
+    vi.mocked(listModels).mockResolvedValue({
+      items: [], accesses: [], defaultOfferingId: null, catalogRevision: "sha256:catalog",
+      observedAt: "2026-06-07T00:00:00Z", source: "astra",
+    });
+    const user = userEvent.setup();
+    const request = Promise.withResolvers<ChatDetail>();
+    const initial = makeDetail(null);
+    const archived = makeDetail(null);
+    archived.chat.archivedAt = "2026-06-07T01:00:00Z";
+    vi.mocked(archiveChat).mockReturnValueOnce(request.promise);
+    const tree = (mode: "visible" | "hidden") => <Activity mode={mode}><ChatView initial={initial} /></Activity>;
+    const page = render(tree("visible"));
+    await user.click(screen.getByRole("button", { name: "Chat menu" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Archive" }));
+    expect(archiveChat).toHaveBeenCalledWith("chat-123", true);
+
+    return { user, request, initial, archived, page, tree };
+  }
+
+  it("preserves newer messages and an unsent draft when an earlier visit finishes archiving", async () => {
+    const { page, initial, request, archived } = await archiveFromMenu();
+    page.unmount();
+    const fresh = makeDetail(null);
+    fresh.messages.push({
+      id: "fresh", role: "assistant", content: "Fresh transcript", status: "complete",
+      createdAt: "2026-06-07T02:00:00Z",
+    });
+    render(<ChatView initial={fresh} />);
+    // The refreshed archive metadata is correct even if the history lags.
+    mockGetChat.mockResolvedValue(initial);
+    const editor = screen.getByRole("textbox");
+    editor.textContent = "Unsent draft";
+    fireEvent.input(editor);
+    await act(async () => request.resolve(archived));
+
+    expect(replaceMock).not.toHaveBeenCalled();
+    expect(mockGetChat).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Fresh transcript")).toBeVisible();
+    expect(screen.getByRole("textbox")).toHaveTextContent("Unsent draft");
+  });
+
+  it.each(["hidden", "visible"] as const)("restores the archive menu when the reply arrives while %s", async (mode) => {
+    const { user, request, initial, archived, page, tree } = await archiveFromMenu();
+    const editor = screen.getByRole("textbox");
+    editor.textContent = "Unsent while archiving";
+    fireEvent.input(editor);
+    page.rerender(tree("hidden"));
+    if (mode === "visible") page.rerender(tree("visible"));
+    expect(mockGetChat).not.toHaveBeenCalled();
+    mockGetChat.mockResolvedValue(archived);
+    await act(async () => request.resolve(archived));
+    if (mode === "hidden") {
+      expect(mockGetChat).not.toHaveBeenCalled();
+      page.rerender(tree("visible"));
+    }
+    expect(await screen.findByText("This chat is archived.")).toBeVisible();
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(replaceMock).not.toHaveBeenCalled();
+
+    vi.mocked(archiveChat).mockResolvedValueOnce(initial);
+    await user.click(screen.getByRole("button", { name: "Chat menu" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Unarchive" }));
+    expect(archiveChat).toHaveBeenLastCalledWith("chat-123", false);
+    expect(mockGetChat).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("textbox")).toHaveTextContent("Unsent while archiving");
+  });
+
+  it.each([
+    { result: "no deletions", deleted: 0, status: 200 },
+    { result: "another chat deleted", deleted: 1, status: 200 },
+    { result: "unrelated 404", deleted: 1, status: 404 },
+    { result: "partial failure", deleted: null, status: 200 },
+    { result: "confirmed missing chat", deleted: 1, status: 404, code: WEB_CHAT_NOT_FOUND },
+  ])("checks the open chat before leaving after cleanup ($result)", async ({ deleted, status, code }) => {
+    const current = makeDetail(null);
+    current.chat.archivedAt = "2026-06-07T01:00:00Z";
+    if (status === 200) mockGetChat.mockResolvedValueOnce(current);
+    else mockGetChat.mockRejectedValueOnce(new WebApiError(status, "Unavailable", code));
+    render(<ChatView initial={current} />);
+    await act(async () => emitChatLifecycleChange({ action: "clearArchived", deleted }));
+    expect(mockGetChat).toHaveBeenCalledTimes(deleted === 0 ? 0 : 1);
+    if (code === WEB_CHAT_NOT_FOUND) expect(replaceMock).toHaveBeenCalledExactlyOnceWith("/chats");
+    else expect(replaceMock).not.toHaveBeenCalled();
+  });
+
+  it("resumes an interrupted archive check and ignores the superseded reply", async () => {
+    const stale = Promise.withResolvers<ChatDetail>();
+    mockGetChat.mockReturnValueOnce(stale.promise);
+    const current = makeDetail(null);
+    const tree = (mode: "hidden" | "visible") => <Activity mode={mode}><ChatView initial={current} /></Activity>;
+    const page = render(tree("visible"));
+    act(() => emitChatLifecycleChange({ action: "archive", chatId: current.chat.id }));
+    page.rerender(tree("hidden"));
+    expect(mockGetChat.mock.calls[0][1]?.aborted).toBe(true);
+    await act(async () => page.rerender(tree("visible")));
+    expect(mockGetChat).toHaveBeenCalledTimes(2);
+    await act(async () => stale.reject(new WebApiError(404, "Gone", WEB_CHAT_NOT_FOUND)));
+    expect(replaceMock).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Submit composer" })).toBeEnabled();
+  });
+
+  it.each(["return", "retry"])("recovers a failed archive read on %s without resending a draft", async (trigger) => {
+    const { page, tree, request, archived, user } = await archiveFromMenu();
+    const editor = screen.getByRole("textbox");
+    editor.textContent = "Keep this draft";
+    fireEvent.input(editor);
+    page.rerender(tree("hidden"));
+    mockGetChat.mockRejectedValueOnce(new Error("Offline")).mockResolvedValue(archived);
+    await act(async () => request.resolve(archived));
+    await act(async () => page.rerender(tree("visible")));
+    expect(mockGetChat).toHaveBeenCalledTimes(1);
+    expect(editor).toHaveTextContent("Keep this draft");
+    expect(editor).toHaveAttribute("contenteditable", "false");
+    if (trigger === "return") {
+      page.rerender(tree("hidden"));
+      page.rerender(tree("visible"));
+    } else {
+      await user.click(screen.getByRole("button", { name: "Retry archive check" }));
+    }
+    expect(await screen.findByText("This chat is archived.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Retry archive check" })).toBeNull();
+    page.rerender(tree("hidden"));
+    page.rerender(tree("visible"));
+    expect(mockGetChat).toHaveBeenCalledTimes(2);
+    expect(mockStreamChatMessage).not.toHaveBeenCalled();
+  });
+
+  it("ignores an older archive read even if it resolves after cancellation", async () => {
+    const read = Promise.withResolvers<ChatDetail>();
+    mockGetChat.mockReturnValueOnce(read.promise);
+    const stale = makeDetail(null);
+    stale.chat.archivedAt = "2026-06-07T01:00:00Z";
+    render(<ChatView initial={makeDetail(null)} />);
+    act(() => emitChatLifecycleChange({ action: "archive", chatId: "chat-123" }));
+    act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", archivedAt: null }));
+    expect(mockGetChat).toHaveBeenCalledOnce();
+    expect(mockGetChat.mock.calls[0][1]?.aborted).toBe(true);
+    await act(async () => read.resolve(stale));
+    expect(screen.getByRole("button", { name: "Submit composer" })).toBeEnabled();
+  });
+
+  it("recovers a finished turn without undoing a newer archive confirmation", async () => {
+    const stale = Promise.withResolvers<ChatDetail>();
+    const archived = makeDetail(null);
+    archived.chat.archivedAt = "2026-06-07T01:00:00Z";
+    mockStreamExistingChatRun.mockImplementation(() => new Promise(() => {}));
+    mockQueueChatRunInput.mockRejectedValueOnce(new WebApiError(409, "No active run"));
+    mockGetChat.mockReturnValueOnce(stale.promise).mockResolvedValueOnce(archived);
+    render(<ChatView initial={makeDetail()} />);
+    await userEvent.setup().click(screen.getByRole("button", { name: "Submit composer" }));
+    expect(mockGetChat).toHaveBeenCalledOnce();
+    await act(async () => emitChatLifecycleChange({ action: "archive", chatId: archived.chat.id }));
+    expect(screen.getByText("This chat is archived.")).toBeVisible();
+
+    const finished = makeDetail(null);
+    finished.messages.push({
+      id: "assistant-live", role: "assistant", content: "Finished work", status: "complete",
+      createdAt: "2026-06-07T00:59:00Z",
+    });
+    await act(async () => stale.resolve(finished));
+    expect(screen.getByText("Finished work")).toBeVisible();
+    expect(screen.getByText("This chat is archived.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Submit composer" })).toBeNull();
+    expect(mockGetChat).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])("applies the settled archive state unless superseded (unarchived: %s)", async (unarchived) => {
+    mockStreamExistingChatRun.mockImplementation(() => new Promise(() => {}));
+    render(<ChatView initial={makeDetail()} />);
+    await waitFor(() => expect(mockStreamExistingChatRun).toHaveBeenCalledOnce());
+    const settled = makeDetail(null);
+    settled.chat.archivedAt = "2026-06-07T01:00:00Z";
+    const chatId = settled.chat.id;
+    act(() => {
+      if (unarchived) {
+        emitChatLifecycleChange({ action: "archive", chatId, archivedAt: settled.chat.archivedAt });
+        emitChatLifecycleChange({ action: "unarchive", chatId, archivedAt: null });
+      }
+      expect(mockStreamExistingChatRun.mock.calls[0][2].onChatSettled?.(settled)).toBe(true);
+    });
+    if (unarchived) expect(screen.getByRole("button", { name: "Submit composer" })).toBeEnabled();
+    else expect(screen.getByText("This chat is archived.")).toBeVisible();
+    expect(mockGetChat).not.toHaveBeenCalled();
+  });
+
+  function modelReceipt(model: string) {
+    const detail = makeDetail(null);
+    detail.chat.model = model;
+    return detail;
+  }
+
+  it("accepts an archived transcript even when a local model save finishes during the read", async () => {
+    mockStreamExistingChatRun.mockImplementation(() => new Promise(() => {}));
+    mockUpdateChatModel.mockResolvedValue(modelReceipt("model-b"));
+    render(<ChatView initial={makeDetail()} />);
+    await waitFor(() => expect(mockStreamExistingChatRun).toHaveBeenCalledOnce());
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Model B" })); });
+    expect(mockUpdateChatModel).toHaveBeenCalledWith("chat-123", "model-b");
+
+    const settled = makeDetail(null);
+    settled.chat.archivedAt = "2026-06-07T01:00:00Z";
+    settled.messages.push({
+      id: "done", role: "assistant", content: "Final result", status: "complete", createdAt: "2026-06-07T00:59:00Z",
+    });
+    act(() => { expect(mockStreamExistingChatRun.mock.calls[0][2].onChatSettled?.(settled)).toBe(true); });
+    expect(screen.getByText("Final result")).toBeVisible();
+    expect(screen.getByText("This chat is archived.")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Submit composer" })).toBeNull();
+  });
+
   it("keeps a newer model on the next turn when an older model save fails", async () => {
     const user = userEvent.setup();
     composerUsesInitialModel = true;
     let rejectOlder: (reason: Error) => void = () => undefined;
     mockUpdateChatModel
       .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOlder = reject; }))
-      .mockResolvedValueOnce(makeDetail(null));
+      .mockResolvedValueOnce(modelReceipt("model-c"));
     mockStreamChatMessage.mockResolvedValue("streamed answer");
     render(<ChatView initial={makeDetail(null)} />);
 
@@ -439,8 +652,9 @@ describe("ChatView deferred-input unhappy paths", () => {
 
     await user.click(screen.getByRole("button", { name: "Model B" }));
     await user.click(screen.getByRole("button", { name: "Model C" }));
-    expect(mockUpdateChatModel.mock.calls).toEqual([["chat-123", "model-b"], ["chat-123", "model-c"]]);
+    expect(mockUpdateChatModel.mock.calls).toEqual([["chat-123", "model-b"]]);
     await act(async () => rejectFirst(new Error("first save failed")));
+    expect(mockUpdateChatModel.mock.calls).toEqual([["chat-123", "model-b"], ["chat-123", "model-c"]]);
 
     await user.click(screen.getByRole("button", { name: "Submit composer" }));
     await waitFor(() => expect(mockStreamChatMessage).toHaveBeenCalledWith(
@@ -450,14 +664,14 @@ describe("ChatView deferred-input unhappy paths", () => {
     ));
   });
 
-  function deferredModelSave() {
+  function deferredChatSave() {
     let resolve!: (detail: ChatDetail) => void;
     let reject!: (reason: Error) => void;
     const promise = new Promise<ChatDetail>((done, fail) => { resolve = done; reject = fail; });
     return { promise, resolve, reject };
   }
 
-  function renderRealModelChat(model: string | null, workspaceSelection?: WorkspaceSelection, strict = false) {
+  function setupModelCatalog() {
     useActualComposer = true;
     vi.mocked(listModels).mockResolvedValue({
       items: ["A", "B", "C"].map((name) => ({
@@ -468,7 +682,14 @@ describe("ChatView deferred-input unhappy paths", () => {
       observedAt: "2026-07-20T00:00:00Z", source: "astra",
     });
     mockStreamChatMessage.mockResolvedValue("streamed answer");
-    const initial = makeDetail(null);
+  }
+
+  function renderRealModelChat(
+    model: string | null,
+    workspaceSelection?: WorkspaceSelection,
+    { strict = false, initial = makeDetail(null) }: { strict?: boolean; initial?: ChatDetail } = {},
+  ) {
+    setupModelCatalog();
     const view = <ChatView initial={{ ...initial, chat: { ...initial.chat, model }, workspaceSelection,
       workspaceSelectionExplicit: Boolean(workspaceSelection) }} />;
     return render(strict ? <StrictMode>{view}</StrictMode> : view);
@@ -481,7 +702,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     if (trigger.getAttribute("aria-expanded") === "true") fireEvent.click(trigger);
   }
 
-  async function expectRealModelSend(name: string, workspace?: Record<string, unknown>) {
+  async function expectRealModelSend(name: string, workspace?: Record<string, unknown> | null) {
     const displayed = screen.getByRole("button", { name: /^Model [ABC]$/ });
     const editor = screen.getByRole("textbox");
     editor.textContent = "check selected model";
@@ -491,16 +712,81 @@ describe("ChatView deferred-input unhappy paths", () => {
       "chat-123",
       expect.objectContaining({
         options: expect.objectContaining({ model: `model-${name.toLowerCase()}` }),
-        ...(workspace ? { workspace: expect.objectContaining(workspace) } : {}),
+        ...(workspace === undefined ? {} : { workspace: workspace && expect.objectContaining(workspace) }),
       }),
       expect.any(Object),
     ));
     expect(displayed).toHaveTextContent(`Model ${name}`);
   }
 
+  it("sends Web explicitly while clearing Edge, even before the save completes", async () => {
+    const save = deferredChatSave();
+    mockUpdateChatWorkspaceSelection.mockReturnValueOnce(save.promise);
+    renderRealModelChat("model-a", { kind: "edge_workspace", edgeAgentId: "edge-A", cwd: "/fixture/A" });
+    await screen.findByRole("button", { name: "Model A" });
+    fireEvent.click(screen.getByRole("button", { name: "Choose Web" }));
+    expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Web");
+    expect(mockUpdateChatWorkspaceSelection).toHaveBeenCalledWith("chat-123", null);
+    await expectRealModelSend("A", null);
+    await act(async () => save.resolve({ ...makeDetail(null), workspaceSelectionExplicit: false }));
+    expect(window.localStorage.getItem("astra.web.workspaceSelection.chat-123")).toBeNull();
+  });
+
+  it("applies a clear confirmed while the same chat is hidden", async () => {
+    setupModelCatalog();
+    const save = deferredChatSave();
+    mockUpdateChatWorkspaceSelection.mockReturnValueOnce(save.promise);
+    const edge = { kind: "edge_workspace", edgeAgentId: "edge-A", displayName: "Edge A", cwd: "/fixture/A" } as const;
+    const initial = makeDetail(null);
+    const tree = (mode: "visible" | "hidden") => <Activity mode={mode}>
+      <ChatView initial={{ ...initial, chat: { ...initial.chat, model: "model-a" },
+        workspaceSelection: edge, workspaceSelectionExplicit: true }} />
+    </Activity>;
+    const page = render(tree("visible"));
+    await screen.findByRole("button", { name: "Model A" });
+    fireEvent.click(screen.getByRole("button", { name: "Choose Web" }));
+    page.rerender(tree("hidden"));
+    await act(async () => save.resolve({ ...initial, workspaceSelectionExplicit: false }));
+    page.rerender(tree("visible"));
+    await screen.findByRole("button", { name: "Model A" });
+    await expectRealModelSend("A", null);
+    expect(window.localStorage.getItem("astra.web.workspaceSelection.chat-123")).toBeNull();
+  });
+
+  it.each(["one save", "overlap", "late acknowledgment"])("keeps a confirmed workspace across stale run settlement (%s)", async order => {
+    const overlap = order !== "one save";
+    const initial = makeDetail();
+    const edge = { kind: "edge_workspace", edgeAgentId: "edge-A", displayName: "Edge A", cwd: "/fixture/A" } as const;
+    const sandbox = { kind: "server_sandbox" } as const;
+    const first = deferredChatSave();
+    const second = deferredChatSave();
+    mockUpdateChatWorkspaceSelection.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    mockStreamExistingChatRun.mockImplementation(() => new Promise(() => {}));
+    renderRealModelChat("model-a", edge, { initial });
+    await waitFor(() => expect(mockStreamExistingChatRun).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole("button", { name: "Test workspace" }));
+    if (overlap) fireEvent.click(screen.getByRole("button", { name: "Select Edge B" }));
+    const confirmFirst = () => act(async () => first.resolve({
+      ...initial, workspaceSelection: sandbox, workspaceSelectionExplicit: true,
+    }));
+    if (order !== "late acknowledgment") await confirmFirst();
+    expect(screen.getByTestId("displayed-workspace")).toHaveTextContent(overlap ? "Edge B" : "Server sandbox");
+
+    const stale = {
+      ...makeDetail(null), chat: { ...initial.chat, model: "model-a" },
+      workspaceSelection: { ...edge }, workspaceSelectionExplicit: true,
+    };
+    act(() => { expect(mockStreamExistingChatRun.mock.calls[0][2].onChatSettled?.(stale)).toBe(true); });
+    if (order === "late acknowledgment") await confirmFirst();
+    if (overlap) await act(async () => second.reject(new Error("Second save failed")));
+    expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Server sandbox");
+    expect(window.localStorage.getItem("astra.web.workspaceSelection.chat-123")).toBe(JSON.stringify(sandbox));
+    await expectRealModelSend("A", sandbox);
+  });
+
   it("restores the catalog default in the real Composer without saving it again after both saves fail", async () => {
-    const automatic = deferredModelSave();
-    const manual = deferredModelSave();
+    const automatic = deferredChatSave();
+    const manual = deferredChatSave();
     mockUpdateChatModel.mockReturnValueOnce(automatic.promise).mockReturnValueOnce(manual.promise);
     renderRealModelChat(null);
     await waitFor(() => expect(mockUpdateChatModel).toHaveBeenCalledWith("chat-123", "model-a"));
@@ -514,9 +800,9 @@ describe("ChatView deferred-input unhappy paths", () => {
   });
 
   it.each([false, true])("keeps workspace and model updates independent (newest model succeeds: %s)", async newestSucceeds => {
-    const workspace = deferredModelSave();
-    const modelB = deferredModelSave();
-    const modelC = deferredModelSave();
+    const workspace = deferredChatSave();
+    const modelB = deferredChatSave();
+    const modelC = deferredChatSave();
     mockUpdateChatWorkspaceSelection.mockReturnValueOnce(workspace.promise);
     mockUpdateChatModel.mockReturnValueOnce(modelB.promise).mockReturnValueOnce(modelC.promise);
     renderRealModelChat("model-a");
@@ -527,8 +813,8 @@ describe("ChatView deferred-input unhappy paths", () => {
     const savedWorkspace = { kind: "server_sandbox" as const };
     const oldResponse = { ...prior, chat: { ...prior.chat, model: "model-a" }, workspaceSelection: savedWorkspace, workspaceSelectionExplicit: true };
     await act(async () => {
-      if (newestSucceeds) modelC.resolve(prior);
-      else modelB.resolve(prior);
+      if (newestSucceeds) modelC.resolve(modelReceipt("model-c"));
+      else modelB.resolve(modelReceipt("model-b"));
     });
     await act(async () => workspace.resolve(oldResponse));
     await act(async () => {
@@ -538,11 +824,58 @@ describe("ChatView deferred-input unhappy paths", () => {
     await expectRealModelSend(newestSucceeds ? "C" : "B", { kind: "server_sandbox" });
   });
 
-  it.each(["both fail", "older succeeds first", "older succeeds last"] as const)(
-    "restores only a confirmed workspace after overlapping saves (%s)",
+  it.each(["getItem", "removeItem", "setItem"] as const)("opens the chat when the workspace cache blocks %s", (method) => {
+    const blocked = vi.spyOn(Storage.prototype, method).mockImplementation(() => {
+      if (method === "setItem") throw new DOMException("Storage full", "QuotaExceededError");
+      throw new DOMException("Storage disabled", "SecurityError");
+    });
+    try {
+      const initial = makeDetail(null);
+      if (method === "setItem") {
+        initial.workspaceSelection = { kind: "server_sandbox" };
+        initial.workspaceSelectionExplicit = true;
+      }
+      render(<ChatView initial={initial} />);
+      expect(blocked.mock.calls[0]?.[0]).toBe("astra.web.workspaceSelection.chat-123");
+      expect(screen.getByRole("button", { name: "Submit composer" })).toBeEnabled();
+      expect(mockUpdateChatWorkspaceSelection).not.toHaveBeenCalled();
+    } finally {
+      blocked.mockRestore();
+    }
+  });
+
+  it("uses the confirmed environment on the next turn when the workspace cache is full", async () => {
+    const key = "astra.web.workspaceSelection.chat-123";
+    const confirmed = {
+      kind: "edge_workspace", edgeAgentId: "edge-A", displayName: "Edge A (confirmed)", cwd: "/canonical/A",
+    } as const;
+    mockUpdateChatWorkspaceSelection.mockResolvedValueOnce({
+      ...makeDetail(null), workspaceSelection: confirmed, workspaceSelectionExplicit: true,
+    });
+    renderRealModelChat("model-a", { kind: "server_sandbox" });
+    await screen.findByRole("button", { name: "Model A" });
+    expect(window.localStorage.getItem(key)).toContain("server_sandbox");
+    const write = vi.spyOn(Storage.prototype, "setItem").mockImplementationOnce(() => {
+      throw new DOMException("Storage full", "QuotaExceededError");
+    });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Select Edge A" }));
+      await screen.findByText("Edge A (confirmed)");
+      expect(write).toHaveBeenCalledWith(key, JSON.stringify(confirmed));
+      expect(write).toHaveBeenCalledOnce();
+      expect(window.localStorage.getItem(key)).toBeNull();
+      expect(mockUpdateChatWorkspaceSelection).toHaveBeenCalledOnce();
+      await expectRealModelSend("A", confirmed);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it.each(["both fail", "first succeeds", "both succeed"] as const)(
+    "persists workspace choices in click order and falls back to the last success (%s)",
     async (order) => {
-      const saveA = deferredModelSave();
-      const saveB = deferredModelSave();
+      const saveA = deferredChatSave();
+      const saveB = deferredChatSave();
       const sandbox = { kind: "server_sandbox" } as const;
       const edgeA = { kind: "edge_workspace", edgeAgentId: "edge-A", displayName: "Edge A (confirmed)", cwd: "/canonical/A" } as const;
       const stored = "astra.web.workspaceSelection.chat-123";
@@ -552,21 +885,22 @@ describe("ChatView deferred-input unhappy paths", () => {
       fireEvent.click(screen.getByRole("button", { name: "Select Edge B" }));
       expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Edge B");
       const acknowledged = { ...makeDetail(null), workspaceSelection: edgeA, workspaceSelectionExplicit: true };
-      if (order !== "older succeeds last") {
-        await act(async () => {
-          if (order === "both fail") saveA.reject(new Error("A failed"));
-          else saveA.resolve(acknowledged);
-        });
-        expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Edge B");
-        expect(JSON.parse(window.localStorage.getItem(stored) ?? "null"))
-          .toEqual(order === "both fail" ? sandbox : edgeA);
-      }
-      await act(async () => saveB.reject(new Error("B failed")));
-      if (order === "older succeeds last") {
-        await act(async () => saveA.resolve(acknowledged));
-      }
-      const expected = order === "both fail" ? sandbox : edgeA;
-      const label = order === "both fail" ? "Server sandbox" : "Edge A (confirmed)";
+      expect(mockUpdateChatWorkspaceSelection).toHaveBeenCalledOnce();
+      await act(async () => {
+        if (order === "both fail") saveA.reject(new Error("A failed"));
+        else saveA.resolve(acknowledged);
+      });
+      expect(mockUpdateChatWorkspaceSelection).toHaveBeenCalledTimes(2);
+      expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Edge B");
+      expect(JSON.parse(window.localStorage.getItem(stored) ?? "null"))
+        .toEqual(order === "both fail" ? sandbox : edgeA);
+      const edgeB = { ...edgeA, edgeAgentId: "edge-B", displayName: "Edge B (confirmed)", cwd: "/canonical/B" };
+      await act(async () => {
+        if (order === "both succeed") saveB.resolve({ ...acknowledged, workspaceSelection: edgeB });
+        else saveB.reject(new Error("B failed"));
+      });
+      const expected = order === "both fail" ? sandbox : order === "first succeeds" ? edgeA : edgeB;
+      const label = expected.kind === "server_sandbox" ? "Server sandbox" : expected.displayName;
       await expectRealModelSend("A", expected);
       expect(screen.getByTestId("displayed-workspace")).toHaveTextContent(label);
       expect(JSON.parse(window.localStorage.getItem(stored) ?? "null")).toEqual(expected);
@@ -574,7 +908,7 @@ describe("ChatView deferred-input unhappy paths", () => {
   );
 
   it("keeps a refreshed workspace as the next-turn fallback when its pending replacement fails", async () => {
-    const saveB = deferredModelSave();
+    const saveB = deferredChatSave();
     const sandbox = { kind: "server_sandbox" } as const;
     const initial = makeDetail(null);
     const refreshed = {
@@ -587,7 +921,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Select Edge B" }));
-    act(() => emitChatLifecycleChange({ action: "unarchive", chatId: initial.chat.id, chat: refreshed }));
+    act(() => replaceSnapshot(refreshed));
     expect(screen.getByTestId("displayed-workspace")).toHaveTextContent("Edge B");
     await act(async () => saveB.reject(new Error("B failed")));
 
@@ -596,8 +930,58 @@ describe("ChatView deferred-input unhappy paths", () => {
     expect(JSON.parse(window.localStorage.getItem("astra.web.workspaceSelection.chat-123") ?? "null")).toEqual(sandbox);
   });
 
+  it.each(["none", "failed", "succeeded"])("sends the last confirmed pick after remount with a %s follow-up save", async outcome => {
+    const edge = { kind: "edge_workspace", edgeAgentId: "edge-A", cwd: "/fixture/A" } as const;
+    const model = deferredChatSave();
+    const clear = deferredChatSave();
+    mockUpdateChatModel.mockReturnValueOnce(model.promise);
+    mockUpdateChatWorkspaceSelection.mockReturnValueOnce(clear.promise);
+    const previous = renderRealModelChat("model-a", edge);
+    await selectRealModel("A", "B");
+    fireEvent.click(screen.getByRole("button", { name: "Choose Web" }));
+    previous.unmount();
+    renderRealModelChat("model-a", edge);
+    const saved = { ...makeDetail(null), workspaceSelectionExplicit: false };
+    const sandbox = { kind: "server_sandbox" } as const;
+    if (outcome !== "none") {
+      if (outcome === "failed") {
+        mockUpdateChatModel.mockRejectedValueOnce(new Error("model unavailable"));
+        mockUpdateChatWorkspaceSelection.mockRejectedValueOnce(new Error("save failed"));
+      } else {
+        mockUpdateChatModel.mockResolvedValueOnce(modelReceipt("model-c"));
+        mockUpdateChatWorkspaceSelection.mockResolvedValueOnce({ ...saved, workspaceSelection: sandbox, workspaceSelectionExplicit: true });
+      }
+      await selectRealModel("A", "C");
+      fireEvent.click(screen.getByRole("button", { name: "Test workspace" }));
+    }
+    await act(async () => {
+      model.resolve(modelReceipt("model-b"));
+      clear.resolve(saved);
+    });
+    await expectRealModelSend(outcome === "succeeded" ? "C" : "B", outcome === "succeeded" ? sandbox : null);
+  });
+
+  it.each(["owner", "session"])("does not apply a late save to another %s with the same chat ID", async changed => {
+    setupModelCatalog();
+    const first = deferredChatSave();
+    mockUpdateChatWorkspaceSelection.mockReturnValueOnce(first.promise);
+    const initial = modelReceipt("model-a");
+    const previous = render(<ChatView initial={initial} ownerId="original" />);
+    fireEvent.click(screen.getByRole("button", { name: "Test workspace" }));
+    previous.unmount();
+    const next = modelReceipt("model-a");
+    if (changed === "session") next.session!.backendSessionId = "other-session";
+    next.workspaceSelectionExplicit = false;
+    render(<ChatView initial={next} ownerId={changed === "owner" ? "other" : "original"} />);
+    await act(async () => first.resolve({
+      ...initial, workspaceSelection: { kind: "server_sandbox" }, workspaceSelectionExplicit: true,
+    }));
+    await screen.findByRole("button", { name: "Model A" });
+    await expectRealModelSend("A", null);
+  });
+
   it.each([false, true])("ignores an unmounted workspace save after remount (old save succeeds: %s)", async oldSucceeds => {
-    const oldSave = deferredModelSave();
+    const oldSave = deferredChatSave();
     const sandbox = { kind: "server_sandbox" } as const;
     const initial = makeDetail(null);
     const edgeB = { kind: "edge_workspace", edgeAgentId: "edge-B", displayName: "Edge B", cwd: "/fixture/B" } as const;
@@ -607,13 +991,13 @@ describe("ChatView deferred-input unhappy paths", () => {
       .mockResolvedValueOnce({ ...initial, workspaceSelection: sandbox, workspaceSelectionExplicit: true });
     const previousView = renderRealModelChat("model-a", {
       kind: "edge_workspace", edgeAgentId: "edge-A", displayName: "Edge A", cwd: "/fixture/A",
-    }, true);
+    }, { strict: true });
     fireEvent.click(screen.getByRole("button", { name: "Select Edge B" }));
     previousView.unmount();
 
-    renderRealModelChat("model-a", undefined, true);
+    renderRealModelChat("model-a", undefined, { strict: true });
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Test workspace" })));
-    expect(JSON.parse(window.localStorage.getItem(stored) ?? "null")).toEqual(sandbox);
+    expect(mockUpdateChatWorkspaceSelection).toHaveBeenCalledOnce();
     await act(async () => {
       if (oldSucceeds) oldSave.resolve({ ...initial, workspaceSelection: edgeB, workspaceSelectionExplicit: true });
       else oldSave.reject(new Error("old B save failed"));
@@ -641,6 +1025,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockQueueChatRunInput).toHaveBeenCalledWith(
         "chat-123",
         expect.objectContaining({
+          sessionId: "chat-123", runId: "run-123",
           content: "queue this follow-up",
           options: composerPayload.options,
           pendingMessageId: expect.any(String),
@@ -1118,6 +1503,7 @@ describe("ChatView deferred-input unhappy paths", () => {
             model: "sonnet-4.6-adaptive",
             activeSkills: [],
           },
+          workspace: null,
           pendingMessageId: "pending-user-1",
         },
         expect.objectContaining({
@@ -1463,6 +1849,7 @@ describe("ChatView deferred-input unhappy paths", () => {
         {
           content: "queue this follow-up",
           options: composerPayload.options,
+          workspace: null,
           clientMessageId: expect.any(String),
         },
         expect.any(Object),
@@ -1489,7 +1876,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     }
     if (scope === "message") next.activeRun!.runId = "run-123";
     next.messages[0].content = "Selected queue replacement B";
-    const replace = () => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: next });
+    const replace = () => replaceSnapshot(next);
     if (!batched) act(replace);
     await act(async () => {
       if (batched) replace();
@@ -1511,7 +1898,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     await user.click(screen.getByRole("button", { name: "Submit composer" }));
     const next = makeDetail({ runId: "root-b", status: "running", assistantMessageId: "assistant-b", nextEventIndex: 12 });
     next.messages[0].content = "Selected B after queue error";
-    act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: next }));
+    act(() => replaceSnapshot(next));
     await act(async () => reject(new WebApiError(status, "queue response failed")));
     expect(screen.getByText("Selected B after queue error")).toBeInTheDocument();
     expect(pushMock).not.toHaveBeenCalled();
@@ -1665,6 +2052,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockGetChatWorkSurfaceRun).toHaveBeenCalledWith(
         "chat-123",
         "child-run",
+        expect.any(AbortSignal),
       );
     });
   });
@@ -1827,6 +2215,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockQueueChatRunInput).toHaveBeenCalledWith(
         "chat-123",
         expect.objectContaining({
+          sessionId: "chat-123", runId: "run-123",
           content: "queue this follow-up",
           options: composerPayload.options,
           pendingMessageId: expect.any(String),
@@ -1865,6 +2254,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockQueueChatRunInput).toHaveBeenCalledWith(
         "chat-123",
         expect.objectContaining({
+          sessionId: "chat-123", runId: "run-123",
           content: "queue this follow-up",
           options: composerPayload.options,
           pendingMessageId: expect.any(String),
@@ -1944,6 +2334,7 @@ describe("ChatView deferred-input unhappy paths", () => {
         {
           content: "queue this follow-up",
           options: composerPayload.options,
+          workspace: null,
           clientMessageId: expect.any(String),
         },
         expect.any(Object),
@@ -2104,9 +2495,9 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(screen.getByRole("button", { name: "Stop run" })).toBeEnabled();
       const paused = { ...initial, activeRun: { ...initial.activeRun!, status: "paused" } };
       mockGetChat.mockResolvedValue(paused);
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: paused }));
+      act(() => replaceSnapshot(paused));
       mockGetChat.mockResolvedValue(initial);
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: initial }));
+      act(() => replaceSnapshot(initial));
       for (let elapsed = 0; elapsed <= 20_000 && mockStreamExistingChatRun.mock.calls.length < 10; elapsed += 1_000) {
         await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
       }
@@ -2150,6 +2541,7 @@ describe("ChatView deferred-input unhappy paths", () => {
         {
           content: "queue this follow-up",
           options: composerPayload.options,
+          workspace: null,
           clientMessageId: expect.any(String),
         },
         expect.objectContaining({
@@ -2526,7 +2918,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     await user.click(screen.getByRole("button", { name: "Resume" }));
 
     await waitFor(() => {
-      expect(mockResumeChatRun).toHaveBeenCalledWith("chat-123");
+      expect(mockResumeChatRun).toHaveBeenCalledWith("chat-123", { sessionId: "chat-123", runId: "run-123" });
     });
     await waitFor(() => {
       expect(mockStreamExistingChatRun).toHaveBeenCalledWith(
@@ -2664,9 +3056,9 @@ describe("ChatView deferred-input unhappy paths", () => {
     render(<ChatView initial={initial} />);
     await user.click(screen.getByRole("button", { name: "Resume" }));
     if (point === "refresh") await waitFor(() => expect(mockGetChat).toHaveBeenCalled());
-    const replaceBinding = () => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: {
+    const replaceBinding = () => replaceSnapshot({
       ...initial, activeRun: { runId: "run-123", status: "running", assistantMessageId: "assistant-b", nextEventIndex: 12 },
-    } });
+    });
     if (committed) act(replaceBinding);
     await act(async () => {
       if (!committed) replaceBinding();
@@ -2713,7 +3105,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       if (mode === "replaced") {
         const next = makeDetail({ runId: "root-b", status: "running", assistantMessageId: "assistant-b", nextEventIndex: 12 });
         next.messages[0].content = "Selected B";
-        act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: next }));
+        act(() => replaceSnapshot(next));
         await act(async () => { await vi.advanceTimersByTimeAsync(0); });
         expect(mockStreamExistingChatRun).toHaveBeenCalledOnce();
         replacement = mockStreamExistingChatRun.mock.calls[0][2].signal;
@@ -3214,7 +3606,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       await waitFor(() => expect(mockStreamExistingChatRun).toHaveBeenCalledOnce());
       const old = mockStreamExistingChatRun.mock.calls[0][2];
       act(() => old.onText?.("Pending stale A"));
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: next }));
+      act(() => replaceSnapshot(next));
       await waitFor(() => expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(2));
       const current = mockStreamExistingChatRun.mock.calls[1][2];
       expect(old.signal?.aborted).toBe(true);
@@ -3227,9 +3619,9 @@ describe("ChatView deferred-input unhappy paths", () => {
         if (change === "message") finish();
         else fail(change === "root" ? new WebApiError(500, "Stale failure", "canonical_persistence_failed") : new Error("stale socket"));
       });
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: {
+      act(() => replaceSnapshot({
         ...next, activeRun: { ...next.activeRun!, status: "waiting", nextEventIndex: 20 },
-      } }));
+      }));
       expect(current.signal?.aborted).toBe(false);
       expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(2);
       expect(screen.getByText("Saved A")).toBeInTheDocument();
@@ -3252,7 +3644,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockStreamExistingChatRun).toHaveBeenCalledOnce();
       const next = { ...first, activeRun: { ...first.activeRun!, assistantMessageId: "assistant-next", nextEventIndex: 12 },
         messages: [{ id: "assistant-next", role: "assistant" as const, content: "New answer", createdAt: "2026-06-07T00:00:01Z", status: "streaming" as const }] };
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: next }));
+      act(() => replaceSnapshot(next));
       await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
       expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(2);
       expect(mockStreamExistingChatRun.mock.calls[1][3]).toMatchObject({ assistantMessageId: "assistant-next", nextEventIndex: 12 });
@@ -3406,6 +3798,27 @@ describe("ChatView deferred-input unhappy paths", () => {
     expect(mockStopChatRun).not.toHaveBeenCalled();
   });
 
+  it.each(["same", "other run", "other session"])("reconciles a terminal snapshot during Resume (%s)", async target => {
+    const initial = makeDetail({ runId: "run-123", status: "paused", assistantMessageId: "paused" });
+    mockResumeChatRun.mockResolvedValue({ activeRun: { runId: "run-123", status: "running" } });
+    const settled = makeDetail(null);
+    if (target === "other session") settled.session!.backendSessionId = "other";
+    settled.settledRun = { runId: target === "other run" ? "other" : "run-123" };
+    settled.messages = [{ id: "answer", role: "assistant", content: "Complete result",
+      status: "complete", createdAt: "2026-06-07T00:00:00Z" }];
+    mockGetChat.mockResolvedValue(settled);
+    render(<ToastProvider><ChatView initial={initial} /></ToastProvider>);
+    await userEvent.click(screen.getByRole("button", { name: "Resume" }));
+    if (target === "same") {
+      expect(await screen.findByText("Complete result")).toBeVisible();
+      expect(screen.queryByRole("button", { name: "Resume" })).toBeNull();
+    } else {
+      expect(await screen.findByText(/run changed while restoring/)).toBeVisible();
+      expect(screen.queryByText("Complete result")).toBeNull();
+    }
+    expect(mockStreamExistingChatRun).not.toHaveBeenCalled();
+  });
+
   it("refreshes chat detail when a resumed run cannot reconnect to the stream", async () => {
     const user = userEvent.setup();
     mockResumeChatRun.mockResolvedValue({
@@ -3501,7 +3914,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       await act(async () => reply());
       await waitFor(() => expect(mockGetChat).toHaveBeenCalledOnce());
     }
-    if (replaced) act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: next }));
+    if (replaced) act(() => replaceSnapshot(next));
     await act(async () => { if (point === "reply") reply(); else refresh(initial); });
     if (replaced) {
       expect(screen.getByText("Selected answer B")).toBeInTheDocument();
@@ -3525,7 +3938,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     render(<ChatView initial={makeDetail()} />);
     await userEvent.setup().click(screen.getByRole("button", { name: "Stop run" }));
     const next = makeDetail({ ...defaultActiveRun, runId: "new-root", assistantMessageId: "assistant-b" });
-    act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: next }));
+    act(() => replaceSnapshot(next));
     expect(screen.getByRole("button", { name: "Stop run" })).toBeEnabled();
     await userEvent.setup().click(screen.getByRole("button", { name: "Stop run" }));
     await act(async () => settleA());
@@ -3567,7 +3980,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockGetChat).toHaveBeenCalledOnce();
       const newer = makeDetail({ ...defaultActiveRun, status: "cancelling", nextEventIndex: 12 });
       newer.messages[0].content = "Newer cancelling output";
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: newer }));
+      act(() => replaceSnapshot(newer));
       await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
       expect(mockGetChat).toHaveBeenCalledOnce();
       await act(async () => settle(makeDetail()));
@@ -3576,7 +3989,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockGetChat).toHaveBeenCalledTimes(2);
       const next = makeDetail({ ...defaultActiveRun, runId: "new-root", assistantMessageId: "assistant-b" });
       next.messages[0].content = "Successor output";
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: next }));
+      act(() => replaceSnapshot(next));
       await act(async () => settle(makeDetail()));
       await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
       expect(mockGetChat).toHaveBeenCalledTimes(2);
@@ -3599,7 +4012,7 @@ describe("ChatView deferred-input unhappy paths", () => {
     const terminal = makeDetail(null);
     terminal.messages = [{ id: "assistant-live", role: "assistant", content: "New canonical result",
       createdAt: "2026-06-07T00:00:00Z", status: "complete" }];
-    act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: terminal }));
+    act(() => replaceSnapshot(terminal));
     await act(async () => { if (point === "ACK") settle(); else refresh(makeDetail()); });
     expect(screen.getByText("New canonical result")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Stop run" })).not.toBeInTheDocument();
@@ -3676,7 +4089,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       await act(async () => { await vi.advanceTimersByTimeAsync(500); });
       const current = makeDetail({ ...defaultActiveRun, status: "cancelling", nextEventIndex: 12 });
       current.messages[0].content = "Newer partial output";
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: current }));
+      act(() => replaceSnapshot(current));
       await act(async () => polls[0](initial));
       expect(screen.getByText("Newer partial output")).toBeInTheDocument();
       await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
@@ -3712,7 +4125,7 @@ describe("ChatView deferred-input unhappy paths", () => {
       expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(2);
       blocked.messages[0].status = "complete";
       blocked.messages[0].content = "Blocked output";
-      act(() => emitChatLifecycleChange({ action: "unarchive", chatId: "chat-123", chat: { ...blocked } }));
+      act(() => replaceSnapshot({ ...blocked }));
       await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
       expect(mockStreamExistingChatRun).toHaveBeenCalledTimes(2);
       expect(mockGetChat).toHaveBeenCalledOnce();

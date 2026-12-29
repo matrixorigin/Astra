@@ -25,6 +25,7 @@ export type RuntimeRequestInit = Omit<RequestInit, "body"> & {
 type RuntimeClientOptions = {
   auth?: RuntimeAuthMode;
   operation?: string;
+  signal?: AbortSignal;
 };
 
 export class WebRuntimeClient {
@@ -167,14 +168,22 @@ export class WebRuntimeClient {
     }
     return headers;
   }
+}
 
-
+async function clientConfig(signal?: AbortSignal): Promise<RuntimeConfig> {
+  if (!signal) return getRuntimeConfig();
+  signal.throwIfAborted();
+  const config = await getRuntimeConfig(signal);
+  signal.throwIfAborted();
+  // A bounded read just exchanged its browser credential. A second SDK
+  // refresh would run independently of this request's deadline.
+  return { ...config, refreshToken: undefined, hasRefreshToken: false };
 }
 
 export async function getRuntimeClient(
   options: RuntimeClientOptions = {},
 ): Promise<WebRuntimeClient | null> {
-  const config = await getRuntimeConfig();
+  const config = await clientConfig(options.signal);
   if (config.mode !== "live" || !config.apiUrl) {
     return null;
   }
@@ -187,7 +196,7 @@ export async function getRuntimeClient(
 export async function requireRuntimeClient(
   options: RuntimeClientOptions = {},
 ): Promise<WebRuntimeClient> {
-  const config = await getRuntimeConfig();
+  const config = await clientConfig(options.signal);
   const auth = options.auth ?? "optional";
   if (config.mode !== "live" || !config.apiUrl) {
     throw new RuntimeClientError({

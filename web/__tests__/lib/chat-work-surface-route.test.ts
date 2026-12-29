@@ -44,6 +44,28 @@ describe("chat work surface route", () => {
     } as never);
   });
 
+  it("cancels the child transcript with the same deadline as authentication and projection", async () => {
+    const { GET } = await import("@/app/api/chats/[chatId]/work-surface/runs/[runId]/route");
+    mockGetChat.mockReturnValue({ chat: { id: "chat-1" } } as never);
+    const get = vi.fn().mockResolvedValue({ run_id: "child", session_id: "child-session" });
+    const getSessionTranscript = vi.fn().mockImplementation(async (_id, _params, { signal }) => {
+      await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      return { items: [], has_more: false };
+    });
+    setAdmittedRuntime({ get, sdk: { getSessionTranscript } });
+    const controller = new AbortController();
+    const read = GET(new Request("http://web.test", { signal: controller.signal }), {
+      params: Promise.resolve({ chatId: "chat-1", runId: "child" }),
+    });
+    await vi.waitFor(() => expect(getSessionTranscript).toHaveBeenCalledOnce());
+    const signal = mockRequireRuntimeUser.mock.calls[0][0]!.signal;
+    expect(get.mock.calls[0][1].signal).toBe(signal);
+    expect(getSessionTranscript.mock.calls[0][2].signal).toBe(signal);
+    controller.abort();
+    expect(signal.aborted).toBe(true);
+    expect((await read).ok).toBe(false);
+  });
+
   it.each([
     ["running", undefined, true, true], ["failed", undefined, true, true], ["delegated", undefined, true, true],
     ["cancelled", "runtime", true, true], ["cancelled", "user", false, true],

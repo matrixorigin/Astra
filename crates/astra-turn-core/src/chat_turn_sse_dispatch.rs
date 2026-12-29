@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::time::Instant;
 
 use super::sse_blocks::{SseBlankLineUtf8Buf, SseUtf8Error};
-use crate::compaction_types::{CompactionKind, CompactionTier};
+use crate::compaction_types::{CompactionEvent, CompactionKind, CompactionTier};
 use crate::context_feedback::RuntimeFeedbackFrame;
 use crate::tool_ledger_receipt::ToolLedgerReceipt;
 
@@ -272,6 +272,9 @@ pub struct ChatTurnSseAccum {
     pub transcript_evidence: Vec<astra_turn_types::AgentTranscriptEvidence>,
     #[doc(hidden)]
     pub root_identity: StreamRootIdentity,
+    /// Notices already projected on this stream. Carry only their durable identities
+    /// across reattachment so replay can still deliver unrelated earlier events.
+    pub projected_compactions: ProjectedCompactions,
     /// Terminal lifecycle fact for the durable run that owns this physical
     /// stream.  `run_finished` is independent of the provider `[DONE]`
     /// marker: cancellation can arrive while an Edge tool is still running,
@@ -1033,6 +1036,8 @@ pub enum SseRenderEffect {
         model_item_id: Option<String>,
         text: String,
     },
+    /// A Server context reduction or pressure advisory that has a user notice.
+    Compaction(CompactionEvent),
 }
 
 fn normalize_tool_call_for_accum(event: &Value) -> Result<Value, &'static str> {
@@ -2232,6 +2237,24 @@ fn apply_one_event(
             // retroactively superseded by that earlier terminal.
             accum.attempt_error_supersession_eligible = false;
         }
+        "compaction" => {
+            // Same root scope as `context_meta`: a delegated child or a frame
+            // after settlement must not describe this conversation.
+            if accum.run_terminal.is_some()
+                || event
+                    .get("run_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|run_id| Some(run_id) != accum.root_identity.run_id())
+            {
+                return;
+            }
+            if let Some(compaction) = accum
+                .projected_compactions
+                .project(accum.root_identity.run_id(), event)
+            {
+                effects.push(SseRenderEffect::Compaction(compaction));
+            }
+        }
         "context_meta" => {
             // Only live root progress can update the prompt. A delayed frame
             // cannot restore evidence discarded at settlement.
@@ -2592,6 +2615,46 @@ fn apply_one_event(
                 }
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum CompactionIdentity {
+    Notice(uuid::Uuid),
+    Index(u32),
+}
+
+/// Presentation state shared by the live stream and its read-only reattachment.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectedCompactions(std::collections::BTreeSet<(String, CompactionIdentity)>);
+
+impl ProjectedCompactions {
+    /// Live frames nest counters under `data`. Replay can also flatten them.
+    /// Rebuild the notice from valid typed fields before recording its identity.
+    fn project(&mut self, root: Option<&str>, event: &Value) -> Option<CompactionEvent> {
+        let fields = event
+            .get("data")
+            .filter(|data| data.is_object())
+            .unwrap_or(event);
+        let compaction = CompactionEvent::from_server_fields(fields)?;
+        compaction.user_notice()?;
+
+        // Replay adds an index, so prefer the identity assigned before fanout.
+        // Older indexed frames still work. Never infer identity from text or counters.
+        let identity = fields["compaction_id"]
+            .as_str()
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .map(CompactionIdentity::Notice)
+            .or_else(|| {
+                let index = u32::try_from(event["index"].as_u64()?).ok()?;
+                Some(CompactionIdentity::Index(index))
+            });
+        if let (Some(root), Some(identity)) = (root, identity)
+            && !self.0.insert((root.to_owned(), identity))
+        {
+            return None;
+        }
+        Some(compaction)
     }
 }
 
@@ -7089,6 +7152,124 @@ mod context_manifest_trace_sse_tests {
             accum.context_compactions[1],
             serde_json::from_value(retry).unwrap()
         );
+    }
+
+    #[test]
+    fn server_compaction_frames_become_live_notices_for_the_root_run() {
+        let mut accum = ChatTurnSseAccum::default();
+        let mut pending = Vec::new();
+        dispatch_chat_turn_sse_event_block(
+            "data: {\"type\":\"run_started\",\"run_id\":\"root-run\"}\n\n",
+            &mut accum,
+            &mut pending,
+        );
+        let summary = json!({
+            "kind": "pre_turn_summary",
+            "layer_descriptions": ["llm_summary"],
+            "max_tokens": 102_400,
+            "messages_after": 38,
+            "messages_removed": 32,
+            "pressure": 0.756,
+            "summary": "server display text is not rendered",
+            "tokens_after": 47_625,
+            "tokens_before": 77_447,
+            "tokens_freed": 29_822
+        });
+        let live = json!({"type": "compaction", "run_id": "root-run", "data": summary.clone()});
+        let mut replayed = summary.as_object().unwrap().clone();
+        replayed.insert("type".into(), json!("compaction"));
+        let warning = json!({"type": "compaction", "data": {
+            "kind": "pressure_warning", "layer_descriptions": [], "max_tokens": 102_400,
+            "messages_after": 64, "messages_removed": 0, "pressure": 0.69,
+            "tokens_after": 71_313, "tokens_before": 71_313, "tokens_freed": 0
+        }});
+
+        let mut notices = Vec::new();
+        for frame in [live, Value::Object(replayed), warning] {
+            let effects = dispatch_chat_turn_sse_event_block(
+                &format!("data: {frame}\n\n"),
+                &mut accum,
+                &mut pending,
+            );
+            notices.extend(effects.into_iter().filter_map(|effect| match effect {
+                SseRenderEffect::Compaction(event) => Some(event),
+                _ => None,
+            }));
+        }
+
+        assert_eq!(notices.len(), 3);
+        assert_eq!(notices[0], notices[1], "live and replayed shapes agree");
+        assert_eq!(notices[0].kind, CompactionKind::PreTurnSummary);
+        assert_eq!(notices[0].tokens_after, 47_625);
+        assert_eq!(
+            notices[0].user_notice(),
+            Some(
+                "  ♻ pre_turn_summary: freed ~29822 tokens (77447→47625 of 102400), pressure 76% — rm 32 msgs\n    (llm_summary)"
+            )
+        );
+        assert_eq!(notices[2].kind, CompactionKind::PressureWarning);
+        assert!(
+            notices[2]
+                .user_notice()
+                .unwrap()
+                .contains("context pressure 69%")
+        );
+    }
+
+    #[test]
+    fn server_compaction_frames_without_a_user_notice_or_valid_fields_are_ignored() {
+        let mut accum = ChatTurnSseAccum::default();
+        let mut pending = Vec::new();
+        dispatch_chat_turn_sse_event_block(
+            "data: {\"type\":\"run_started\",\"run_id\":\"root-run\"}\n\n",
+            &mut accum,
+            &mut pending,
+        );
+        let valid = json!({
+            "kind": "pre_turn_summary", "layer_descriptions": [], "max_tokens": 10_000,
+            "messages_after": 4, "messages_removed": 6, "pressure": 0.8,
+            "tokens_after": 3_000, "tokens_before": 8_000, "tokens_freed": 5_000
+        });
+        let mut wire = valid.clone();
+        wire["kind"] = json!("wire_assembly");
+        let mut unknown_kind = valid.clone();
+        unknown_kind["kind"] = json!("not_a_kind");
+        let mut freed_too_much = valid.clone();
+        freed_too_much["tokens_freed"] = json!(9_000);
+        let mut zero_limit = valid.clone();
+        zero_limit["max_tokens"] = json!(0);
+        let mut inconsistent = valid.clone();
+        inconsistent["tokens_after"] = json!(99);
+        let mut replayed = inconsistent.clone();
+        replayed["type"] = json!("compaction");
+        replayed["run_id"] = json!("root-run");
+        let mut missing_limit = valid.clone();
+        missing_limit.as_object_mut().unwrap().remove("max_tokens");
+
+        let frames = [
+            json!({"type": "compaction", "data": wire}),
+            json!({"type": "compaction", "data": unknown_kind}),
+            json!({"type": "compaction", "data": freed_too_much}),
+            json!({"type": "compaction", "data": missing_limit}),
+            json!({"type": "compaction", "data": zero_limit}),
+            replayed,
+            json!({"type": "compaction", "data": inconsistent}),
+            json!({"type": "compaction", "run_id": "child-run", "data": valid}),
+        ];
+        for frame in frames {
+            let effects = dispatch_chat_turn_sse_event_block(
+                &format!("data: {frame}\n\n"),
+                &mut accum,
+                &mut pending,
+            );
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, SseRenderEffect::Compaction(_))),
+                "{frame}"
+            );
+        }
+        assert!(accum.context_compactions.is_empty());
     }
 
     #[test]

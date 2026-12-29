@@ -23,6 +23,23 @@ SPEC.loader.exec_module(extractor)
 
 
 class ExtractSlowSqlTests(unittest.TestCase):
+    def test_pool_waits_match_structured_errors_once_per_record(self) -> None:
+        timeout = "pool timed out while waiting for an open connection"
+        fields = [
+            {"message": timeout, "error": timeout},
+            {"message": "write failed", "error": f"DB query: {timeout}"},
+            {"error": timeout},
+            {"message": "write failed", "error": {"detail": timeout}},
+            {"message": "write failed", "error": "unrelated", "request_id": timeout},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "api.log"
+            records = ({"timestamp": "2026-07-03T05:54:00Z", "fields": row} for row in fields)
+            log.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+            report = extractor.build_report(log, None, None, 0.0)
+        self.assertEqual(report.summary(10)["pool_wait_by_kind"], {"pool_timeout": 3})
+        self.assertEqual(report.pool_wait_rows[1].message, "write failed")
+
     def test_reads_only_one_record_before_yielding(self) -> None:
         first = '{"timestamp":"2026-07-03T05:53:00Z"}\n'
         stream = StringIO(first + "{}\n")
@@ -146,6 +163,31 @@ class ExtractSlowSqlTests(unittest.TestCase):
         self.assertIn("pool_timeout", pool_tsv)
         self.assertEqual(summary["slow_sql_count"], 1)
         self.assertEqual(summary["pool_wait_by_kind"], {"acquire_slow": 1, "pool_timeout": 1})
+
+    def test_cli_keeps_multiline_log_fields_in_one_tsv_row(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "api.log"
+            out = Path(tmp) / "out"
+            row = {"timestamp": "2026-07-03T05:54:00Z", "fields": {
+                "message": extractor.SLOW_SQL_MESSAGE,
+                "elapsed_secs": 2,
+                "summary": "SELECT id\r\nFROM items",
+                "error": "pool timed out while waiting for an open connection",
+                "db.statement": "SELECT id\r\nFROM items\rWHERE\tactive = 1",
+            }}
+            row["span"] = {"request_id": "user\tquery", "http.route": "a\rb"}
+            log.write_text(json.dumps(row) + "\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "--log", str(log), "--output-dir", str(out)],
+                check=True, capture_output=True, text=True,
+            )
+            for filename, width in (("slow-sql.tsv", 8), ("slow-sql-counts.tsv", 2), ("db-pool-waits.tsv", 8)):
+                lines = (out / filename).read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(lines), 1, filename)
+                self.assertEqual(len(lines[0].split("\t")), width, filename)
+            columns = (out / "slow-sql.tsv").read_text(encoding="utf-8").rstrip("\n").split("\t")
+            self.assertEqual(columns[-1], "SELECT id FROM items WHERE active = 1")
+            self.assertEqual(json.loads(result.stdout)["top_slow_sql"][0]["statement"], columns[-1])
 
     def test_cli_writes_finite_durations_to_report(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

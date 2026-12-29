@@ -16,10 +16,10 @@ from typing import Any, Iterator, NamedTuple
 
 
 SLOW_SQL_MESSAGE = "slow statement: execution time exceeded alert threshold"
-POOL_WAIT_PATTERNS = (
-    "pool timed out while waiting for an open connection",
-    "acquired connection, but time to acquire exceeded slow threshold",
-)
+POOL_WAIT_PATTERNS = {
+    "pool_timeout": "pool timed out while waiting for an open connection",
+    "acquire_slow": "acquired connection, but time to acquire exceeded slow threshold",
+}
 
 
 def sql_shape(summary: str) -> str:
@@ -127,7 +127,7 @@ def parse_timestamp(value: str | None) -> Timestamp | None:
 
 
 def normalize_sql(statement: str) -> str:
-    return re.sub(r"[\n\t ]+", " ", statement).strip()
+    return re.sub(r"[\r\n\t ]+", " ", statement).strip()
 
 
 def span_value(record: dict[str, Any], key: str) -> str:
@@ -142,12 +142,12 @@ def span_value(record: dict[str, Any], key: str) -> str:
     return ""
 
 
-def pool_wait_kind(message: str) -> str:
-    if "acquired connection, but time to acquire exceeded slow threshold" in message:
-        return "acquire_slow"
-    if "pool timed out while waiting for an open connection" in message:
-        return "pool_timeout"
-    return "pool_wait"
+def pool_wait_kind(message: Any, error: Any) -> str | None:
+    # Tracing can record the SQLx error separately from the operation's message.
+    for kind, pattern in POOL_WAIT_PATTERNS.items():
+        if any(isinstance(text, str) and pattern in text for text in (message, error)):
+            return kind
+    return None
 
 
 def as_float(value: Any) -> float | None:
@@ -207,8 +207,22 @@ def build_report(
         if not isinstance(fields, dict):
             continue
         message = fields.get("message")
-        if not isinstance(message, str):
-            continue
+        if (kind := pool_wait_kind(message, fields.get("error"))) is not None:
+            pool_rows.append((
+                parsed_ts,
+                PoolWaitRow(
+                    timestamp=timestamp,
+                    level=str(record.get("level") or ""),
+                    target=str(record.get("target") or ""),
+                    kind=kind,
+                    acquire_after_secs=as_float(
+                        fields.get("aquired_after_secs") or fields.get("acquired_after_secs")
+                    ),
+                    request_id=span_value(record, "request_id"),
+                    route=span_value(record, "http.route"),
+                    message=message if isinstance(message, str) else "",
+                ),
+            ))
         if message == SLOW_SQL_MESSAGE:
             elapsed_secs = as_float(fields.get("elapsed_secs"))
             if elapsed_secs is None or elapsed_secs < min_elapsed_secs:
@@ -225,22 +239,6 @@ def build_report(
                     statement=normalize_sql(str(fields.get("db.statement") or "")),
                 )
             )
-        elif any(pattern in message for pattern in POOL_WAIT_PATTERNS):
-            pool_rows.append((
-                parsed_ts,
-                PoolWaitRow(
-                    timestamp=timestamp,
-                    level=str(record.get("level") or ""),
-                    target=str(record.get("target") or ""),
-                    kind=pool_wait_kind(message),
-                    acquire_after_secs=as_float(
-                        fields.get("aquired_after_secs") or fields.get("acquired_after_secs")
-                    ),
-                    request_id=span_value(record, "request_id"),
-                    route=span_value(record, "http.route"),
-                    message=message,
-                ),
-            ))
     slow_rows.sort(key=lambda row: row.elapsed_secs, reverse=True)
     pool_rows.sort(key=lambda entry: entry[0])
     return SlowSqlReport(
@@ -253,6 +251,14 @@ def build_report(
     )
 
 
+def tsv_line(*fields: object) -> str:
+    # Logs can include tabs and line breaks in any field, including span labels.
+    return "\t".join(
+        "" if value is None else re.sub(r"[\t\r\n]+", " ", str(value))
+        for value in fields
+    ) + "\n"
+
+
 def write_report(report: SlowSqlReport, output_dir: Path, top: int) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     slow_path = output_dir / "slow-sql.tsv"
@@ -262,44 +268,23 @@ def write_report(report: SlowSqlReport, output_dir: Path, top: int) -> None:
 
     with slow_path.open("w", encoding="utf-8") as handle:
         for row in report.slow_sql_rows:
-            handle.write(
-                "\t".join(
-                    [
-                        row.timestamp,
-                        f"{row.elapsed_secs:.9g}",
-                        row.summary,
-                        "" if row.rows_affected is None else str(row.rows_affected),
-                        "" if row.rows_returned is None else str(row.rows_returned),
-                        row.request_id,
-                        row.route,
-                        row.statement,
-                    ]
-                )
-                + "\n"
-            )
+            handle.write(tsv_line(
+                row.timestamp, f"{row.elapsed_secs:.9g}", row.summary,
+                row.rows_affected, row.rows_returned, row.request_id, row.route, row.statement,
+            ))
 
     counts = Counter(row.summary for row in report.slow_sql_rows)
     with counts_path.open("w", encoding="utf-8") as handle:
         for summary, count in counts.most_common():
-            handle.write(f"{count}\t{summary}\n")
+            handle.write(tsv_line(count, summary))
 
     with pool_path.open("w", encoding="utf-8") as handle:
         for row in report.pool_wait_rows:
-            handle.write(
-                "\t".join(
-                    [
-                        row.timestamp,
-                        row.level,
-                        row.target,
-                        row.kind,
-                        "" if row.acquire_after_secs is None else f"{row.acquire_after_secs:.9g}",
-                        row.request_id,
-                        row.route,
-                        row.message,
-                    ]
-                )
-                + "\n"
-            )
+            handle.write(tsv_line(
+                row.timestamp, row.level, row.target, row.kind,
+                None if row.acquire_after_secs is None else f"{row.acquire_after_secs:.9g}",
+                row.request_id, row.route, row.message,
+            ))
 
     with summary_path.open("w", encoding="utf-8") as handle:
         json.dump(report.summary(top), handle, indent=2, sort_keys=True)

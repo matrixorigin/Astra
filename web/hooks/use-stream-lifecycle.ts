@@ -1,6 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
+import { captureChatMetadata, mergeRunSnapshot } from "@/lib/chat-metadata";
 import { emitChatLifecycleChange } from "@/lib/chat-lifecycle-events";
 import { appendExplainFact, markExplainGap, beginExplainRepair, finishExplainRepair } from "@/lib/explain-analyze-observation";
 import {
@@ -22,7 +23,6 @@ import {
   stopChatRun,
   streamChatMessage,
   streamExistingChatRun,
-  updateChatModel,
   type PendingRunApproval,
 } from "@/lib/api/chats";
 import { appendRunFailure } from "@/lib/api/stream-event-helpers";
@@ -140,6 +140,12 @@ function streamBinding(detail: ChatDetail): StreamBinding | null {
   return binding?.assistantMessageId ? { ...binding, assistantMessageId: binding.assistantMessageId } : null;
 }
 
+function hasStreamContinuation(run: NonNullable<ChatDetail["activeRun"]>, messages: ChatMessage[]) {
+  const { assistantMessageId, nextEventIndex } = run;
+  return nextEventIndex != null && Number.isSafeInteger(nextEventIndex) && nextEventIndex >= 0 &&
+    !!assistantMessageId && messages.some(message => message.id === assistantMessageId && message.role === "assistant");
+}
+
 function retainAssistantOutput(current: ChatDetail, recovered: ChatDetail): ChatDetail {
   const previous = current.activeRun;
   const next = recovered.activeRun;
@@ -178,7 +184,6 @@ export interface UseStreamLifecycleParams {
   isArchived: boolean;
   chatListHref: string;
   workspaceSelection: WorkspaceSelection | null;
-  workspaceSelectionExplicit: boolean;
   canStopRun: boolean;
   canResumeRun: boolean;
   runControlBusy: boolean;
@@ -211,10 +216,7 @@ export interface UseStreamLifecycleReturn {
   stopActiveRun: () => void;
   resumeActiveRun: () => Promise<void>;
   hydrateWorkSurfaceForChat: (options?: { silent?: boolean }) => Promise<void>;
-  loadAgentRunProjection: (runId: string) => Promise<WorkSurfaceRunResponse>;
-  refresh: () => Promise<void>;
-  handleModelChange: (model: string) => void;
-
+  loadAgentRunProjection: (runId: string, signal: AbortSignal) => Promise<WorkSurfaceRunResponse>;
 }
 
 export function useStreamLifecycle(
@@ -229,7 +231,6 @@ export function useStreamLifecycle(
     isArchived,
     chatListHref,
     workspaceSelection,
-    workspaceSelectionExplicit,
     canStopRun,
     canResumeRun,
     runControlBusy,
@@ -263,12 +264,9 @@ export function useStreamLifecycle(
   }, []);
   const stopOperationRef = useRef<StopOperation | null>(null);
   const runControlMutationRef = useRef(false);
-  const modelSavesRef = useRef(new Map<string, {
-    confirmedModel: string | null;
-    pending: Array<{ model: string }>;
-  }>());
   const detailRef = useRef(detail);
   detailRef.current = detail;
+  const captureMetadata = useCallback(() => captureChatMetadata(detailRef.current), []);
   const [pendingApprovals, setPendingApprovals] = useState<PendingRunApproval[]>([]);
   const pendingApproval = pendingApprovals[0] ?? null;
   const [approvalResponsePending, setApprovalResponsePending] = useState(false);
@@ -619,7 +617,7 @@ export function useStreamLifecycle(
   );
 
   const loadAgentRunProjection = useCallback(
-    (runId: string) => getChatWorkSurfaceRun(detail.chat.id, runId),
+    (runId: string, signal: AbortSignal) => getChatWorkSurfaceRun(detail.chat.id, runId, signal),
     [detail.chat.id],
   );
 
@@ -665,6 +663,7 @@ export function useStreamLifecycle(
     const lease = claimAttachedRun(binding);
     let receiving = true;
     let activeBinding = binding;
+    const metadataAtAttach = captureMetadata();
     const displayed = detailRef.current.messages.find(message => message.id === binding.assistantMessageId);
     const displayedEventIndex = displayed?.displayedEventIndex ?? nextEventIndex;
     let streamCursor = nextEventIndex;
@@ -713,7 +712,7 @@ export function useStreamLifecycle(
         signal,
         onChatSettled: settled => {
           if (!canReceive() || settled.chat?.id !== chatId) return false;
-          updateDetail(settled);
+          updateDetail(current => mergeRunSnapshot(current, settled, metadataAtAttach));
           clearRunApprovals();
           return true;
         },
@@ -808,13 +807,13 @@ export function useStreamLifecycle(
       }
       if (handleProjectionFailure(error, activeBinding.assistantMessageId, assistantPatcher, updateDetail)) return;
       assistantPatcher.flushNow();
+      const metadataAtRead = captureMetadata();
       const refreshed = error instanceof WebApiError && error.phase === "conversation"
         ? null : await getChat(chatId, signal).catch(() => null);
       if (!canReceive()) return;
       const scheduled = scheduleAutoAttachRetry(activeBinding);
       if (refreshed) {
-        const recovered = refreshed;
-        updateDetail(current => retainAssistantOutput(current, recovered));
+        updateDetail(current => mergeRunSnapshot(current, retainAssistantOutput(current, refreshed), metadataAtRead));
       }
       if (!scheduled) {
         addToast(error instanceof Error ? error.message : "The active run stream could not be reconnected.", "warning");
@@ -830,7 +829,7 @@ export function useStreamLifecycle(
       assistantPatcher.cancel();
       if (reattach) _setRunAttachRetrySignal(value => value + 1);
     });
-  }, [nextStreamAbortController, claimAttachedRun, setDetail, resetWorkSurfaceRun,
+  }, [captureMetadata, nextStreamAbortController, claimAttachedRun, setDetail, resetWorkSurfaceRun,
     applyWorkSurfaceStreamEvent, applyArtifactPublication, applyExplainAnalyzeEvent, markExplainAnalyzeInvalid,
     addToast, repairExplainAnalyzeFromDurable, handleApprovalRequired,
     clearPendingInteraction, reconcileRunApprovals, clearRunApprovals, setStoppingRun, router, chatListHref, handleProjectionFailure,
@@ -957,21 +956,25 @@ export function useStreamLifecycle(
           (!streamSessionId || sessionId === streamSessionId) &&
           (!current.session?.backendSessionId || sessionId === current.session.backendSessionId);
       };
-      let pendingRead: Promise<ChatDetail> | undefined;
-      const readCurrentChat = () => pendingRead ??= getChat(detail.chat.id, signal)
-        .finally(() => { pendingRead = undefined; });
+      let pendingRead: { metadata: ReturnType<typeof captureMetadata>; result: Promise<ChatDetail> } | undefined;
+      const readCurrentChat = () => pendingRead ??= {
+        metadata: captureMetadata(),
+        result: getChat(detail.chat.id, signal).finally(() => { pendingRead = undefined; }),
+      };
       if (pendingMessageId) {
         const reconcile = async () => {
           if (!canReceive()) return;
           const timer = reconcileTimerRef.current;
-          const refreshed = await readCurrentChat().catch(() => null);
+          const read = readCurrentChat();
+          const refreshed = await read.result.catch(() => null);
           if (!canReceive() || reconcileTimerRef.current !== timer) return;
           if (refreshed && sameConversation(refreshed, detailRef.current) &&
               hasSettledTurn(refreshed, streamRunId, userMessage.id, currentUserId)) {
             stopReconcile();
             setStartingRun(false);
             setStoppingRun(false);
-            updateDetail(current => sameConversation(refreshed, current) ? refreshed : current);
+            updateDetail(current => sameConversation(refreshed, current)
+              ? mergeRunSnapshot(current, refreshed, read.metadata) : current);
             controller.abort();
           } else {
             reconcileTimerRef.current = window.setTimeout(reconcile, STREAM_RECONCILE_INTERVAL_MS);
@@ -985,7 +988,7 @@ export function useStreamLifecycle(
         ...current,
         chat: {
           ...current.chat,
-          model: options.model,
+          model: current.chat.model ?? options.model,
         },
         pendingTurn: pendingMessageId ? undefined : current.pendingTurn,
         messages: appendUser
@@ -996,9 +999,7 @@ export function useStreamLifecycle(
         content: text,
         options,
         ...(pendingMessageId ? { pendingMessageId } : { clientMessageId: userMessage.id }),
-        ...(workspaceSelectionExplicit && workspaceSelection
-          ? { workspace: workspaceSelection }
-          : {}),
+        workspace: workspaceSelection,
       };
       try {
         await streamChatMessage(detail.chat.id, streamPayload, {
@@ -1246,7 +1247,8 @@ export function useStreamLifecycle(
             return !sameRunBinding(binding, streamBinding(current)) || cursor > (current.activeRun?.nextEventIndex ?? -1);
           };
           let chatMissing = false;
-          let refreshed = await readCurrentChat().catch((cause: unknown) => {
+          let read = readCurrentChat();
+          let refreshed = await read.result.catch((cause: unknown) => {
             chatMissing = isWebChatNotFoundError(cause);
             return null;
           });
@@ -1255,7 +1257,8 @@ export function useStreamLifecycle(
           // The shared poll can predate admission or the Session insert.
           if (reusedRead && observed.activeRun?.nextEventIndex == null &&
               (chatMissing || (refreshed && !coversStream(refreshed, observed)))) {
-            refreshed = await readCurrentChat().catch(() => null);
+            read = readCurrentChat();
+            refreshed = await read.result.catch(() => null);
             if (!canReceive()) return;
             observed = detailRef.current;
           }
@@ -1263,7 +1266,8 @@ export function useStreamLifecycle(
           const binding = streamBinding(recovered ?? observed);
           const scheduled = !!binding && scheduleAutoAttachRetry(binding);
           if (recovered) {
-            updateDetail(current => coversStream(recovered, current) ? retainAssistantOutput(current, recovered) : current);
+            updateDetail(current => coversStream(recovered, current)
+              ? mergeRunSnapshot(current, retainAssistantOutput(current, recovered), read.metadata) : current);
             if (!recovered.activeRun) return;
           }
           if (!scheduled) addToast(error.detail, "warning");
@@ -1313,6 +1317,7 @@ export function useStreamLifecycle(
       handleProjectionFailure,
       scheduleAutoAttachRetry,
       chatListHref,
+      captureMetadata,
       claimAttachedRun,
       clearAttachedRun,
       detail.chat.archivedAt,
@@ -1327,7 +1332,6 @@ export function useStreamLifecycle(
       setWorkSurface,
       stopReconcile,
       workspaceSelection,
-      workspaceSelectionExplicit,
       router,
     ],
   );
@@ -1335,12 +1339,12 @@ export function useStreamLifecycle(
   // -- Queue deferred input --
   const queueDeferredInput = useCallback(
     async ({ text, options }: { text: string; options: ComposerOptions }) => {
-      if (detail.chat.archivedAt || runControlMutationRef.current) {
+      const binding = chatRunBinding(detail);
+      if (!binding || detail.chat.archivedAt || runControlMutationRef.current) {
         const error = new Error("Input was not queued. Review this session before submitting again.");
         addToast(error.message, "error");
         throw error;
       }
-      const binding = chatRunBinding(detail);
       const matchesRequestedBinding = (current: ChatDetail) => sameRunBinding(chatRunBinding(current), binding);
       runControlMutationRef.current = true;
       setQueueingDeferredInput(true);
@@ -1348,6 +1352,8 @@ export function useStreamLifecycle(
       try {
         const pendingMessageId = crypto.randomUUID();
         const result = await queueChatRunInput(detail.chat.id, {
+          sessionId: binding.sessionId,
+          runId: binding.runId,
           content: text,
           options,
           pendingMessageId,
@@ -1359,9 +1365,11 @@ export function useStreamLifecycle(
           });
       } catch (error) {
         if (error instanceof WebApiError && error.status === 409) {
+          const metadataAtRead = captureMetadata();
           const refreshed = await getChat(detail.chat.id).catch(() => null);
           if (refreshed?.chat.id === detail.chat.id) {
-            setDetail(current => matchesRequestedBinding(current) ? refreshed : current);
+            setDetail(current => matchesRequestedBinding(current)
+              ? mergeRunSnapshot(current, refreshed, metadataAtRead) : current);
           }
         }
         addToast(
@@ -1374,7 +1382,7 @@ export function useStreamLifecycle(
         setQueueingDeferredInput(false);
       }
     },
-    [addToast, detail, setDetail, setQueueingDeferredInput],
+    [addToast, captureMetadata, detail, setDetail, setQueueingDeferredInput],
   );
 
   // -- Stop active run --
@@ -1416,10 +1424,15 @@ export function useStreamLifecycle(
     const hydrate = () => {
       if (owns()) void hydrateWorkSurfaceForChat({ silent: true, isCurrent: owns });
     };
-    const applyRefresh = (refreshed: ChatDetail, snapshot: ChatDetail) => setDetail(current =>
-      owns(current) && current === snapshot && refreshed.chat.id === binding.chatId &&
-      (refreshed.session?.backendSessionId ?? refreshed.chat.id) === binding.sessionId
-        ? refreshed : current);
+    const refreshAfterStop = async (signal?: AbortSignal) => {
+      const snapshot = detailRef.current;
+      const metadata = captureMetadata();
+      const refreshed = await getChat(binding.chatId, signal);
+      if (!owns() || refreshed.chat.id !== binding.chatId ||
+          (refreshed.session?.backendSessionId ?? refreshed.chat.id) !== binding.sessionId) return;
+      setDetail(current => owns(current) && current === snapshot
+        ? mergeRunSnapshot(current, refreshed, metadata) : current);
+    };
     runControlMutationRef.current = true;
     setStoppingRun(true);
     if (sameRunBinding(attachedRunRef.current, streamBinding(detail))) clearAttachedRun(binding.runId);
@@ -1438,10 +1451,8 @@ export function useStreamLifecycle(
       const cycle = window.setTimeout(async () => {
         try {
           if (!owns() || detailRef.current.activeRun?.status !== "cancelling") return;
-          const snapshot = detailRef.current;
-          const refreshed = await getChat(binding.chatId).catch(() => null);
+          await refreshAfterStop().catch(() => null);
           if (!owns() || detailRef.current.activeRun?.status !== "cancelling") return;
-          if (refreshed) applyRefresh(refreshed, snapshot);
           hydrate();
           if (!noticeShown && Date.now() - startedAt >= STOP_RECONCILE_NOTICE_MS) {
             noticeShown = true;
@@ -1482,11 +1493,8 @@ export function useStreamLifecycle(
           router.replace(chatListHref);
           return;
         }
-        const snapshot = detailRef.current;
         try {
-          const refreshed = await getChat(binding.chatId, AbortSignal.timeout(STOP_FAILURE_REFRESH_TIMEOUT_MS));
-          if (!owns()) return;
-          applyRefresh(refreshed, snapshot);
+          await refreshAfterStop(AbortSignal.timeout(STOP_FAILURE_REFRESH_TIMEOUT_MS));
         } catch {
           setDetail(current => {
             if (!owns(current) || current.activeRun !== cancellingRun) return current;
@@ -1512,7 +1520,7 @@ export function useStreamLifecycle(
         operation.release();
       }
     })();
-  }, [addToast, canStopRun, chatListHref, clearAttachedRun, detail,
+  }, [addToast, canStopRun, captureMetadata, chatListHref, clearAttachedRun, detail,
     hydrateWorkSurfaceForChat, setDetail, setStoppingRun, stopReconcile, router]);
 
   // -- Resume active run --
@@ -1530,39 +1538,34 @@ export function useStreamLifecycle(
     const sameCurrentRun = (current = detailRef.current) => sameRunBinding(chatRunBinding(current), binding);
     setResumingRun(true);
     try {
-      const result = await resumeChatRun(detail.chat.id);
+      const result = await resumeChatRun(binding.chatId, { runId: requestedRunId, sessionId: requestedSessionId });
       if (!sameCurrentRun()) return;
       if (result.activeRun?.runId !== requestedRunId) {
         throw new Error("Resume response did not match the requested run.");
       }
       const responseRun = result.activeRun;
-      let resumedActiveRun = responseRun;
-      let messages = detailRef.current.messages;
-      let refreshedDetail: ChatDetail | undefined;
-      const hasContinuation = () => !!resumedActiveRun.assistantMessageId &&
-        messages.some(message => message.id === resumedActiveRun.assistantMessageId && message.role === "assistant") &&
-        Number.isSafeInteger(resumedActiveRun.nextEventIndex) && resumedActiveRun.nextEventIndex! >= 0;
-      if (!hasContinuation()) {
-        let refreshed: ChatDetail;
-        try {
-          refreshed = await getChat(detail.chat.id);
-        } catch (error) {
-          setDetail(current => sameCurrentRun(current) ? { ...current,
-            activeRun: { ...responseRun, nextEventIndex: undefined } } : current);
-          throw error;
-        }
-        if (!sameCurrentRun()) return;
-        if (refreshed.activeRun?.runId !== requestedRunId ||
-          refreshed.session?.backendSessionId !== requestedSessionId) {
-          throw new Error("The run changed while restoring its stream binding.");
-        }
-        refreshedDetail = refreshed;
-        resumedActiveRun = refreshed.activeRun;
-        messages = refreshed.messages;
+      if (hasStreamContinuation(responseRun, detailRef.current.messages)) {
+        setDetail(current => sameCurrentRun(current) ? { ...current, activeRun: responseRun } : current);
+        return;
       }
-      setDetail(current => sameCurrentRun(current)
-        ? { ...(refreshedDetail ?? current), activeRun: resumedActiveRun } : current);
-      if (!hasContinuation()) {
+      const metadataAtRead = captureMetadata();
+      let refreshed: ChatDetail;
+      try {
+        refreshed = await getChat(detail.chat.id);
+      } catch (error) {
+        setDetail(current => sameCurrentRun(current) ? { ...current,
+          activeRun: { ...responseRun, nextEventIndex: undefined } } : current);
+        throw error;
+      }
+      if (!sameCurrentRun()) return;
+      const settled = !refreshed.activeRun && !refreshed.pendingTurn && refreshed.settledRun?.runId === requestedRunId;
+      if (refreshed.chat.id !== binding.chatId || refreshed.session?.backendSessionId !== requestedSessionId ||
+        (!settled && refreshed.activeRun?.runId !== requestedRunId)) {
+        throw new Error("The run changed while restoring its stream binding.");
+      }
+      setDetail(current => sameCurrentRun(current) ? mergeRunSnapshot(current, refreshed, metadataAtRead) : current);
+      if (!refreshed.activeRun) return;
+      if (!hasStreamContinuation(refreshed.activeRun, refreshed.messages)) {
         throw new WebApiError(409,
           "The run resumed, but its stream continuation is unavailable. Reopen the session to inspect its recorded state.",
           "stream_continuation_unavailable");
@@ -1591,59 +1594,7 @@ export function useStreamLifecycle(
       runControlMutationRef.current = false;
       setResumingRun(false);
     }
-  }, [addToast, canResumeRun, chatListHref, detail, setDetail, setResumingRun, router]);
-
-  // -- Refresh --
-  const refresh = useCallback(async () => {
-    setDetail(await getChat(detail.chat.id));
-  }, [detail.chat.id, setDetail]);
-
-  // -- Model change --
-  const handleModelChange = useCallback(
-    (model: string) => {
-      const chatId = detail.chat.id;
-      const saves = modelSavesRef.current;
-      const state = saves.get(chatId) ?? {
-        confirmedModel: detail.chat.model ?? null,
-        pending: [],
-      };
-      saves.set(chatId, state);
-      const attempt = { model };
-      state.pending.push(attempt);
-      setDetail((current) => current.chat.id !== chatId ? current : ({
-        ...current,
-        chat: {
-          ...current.chat,
-          model,
-        },
-      }));
-
-      // An older failure may not undo a newer selection. Remove failed choices
-      // from the fallback chain so consecutive failures cannot restore one.
-      const finish = (succeeded: boolean) => {
-        const index = state.pending.indexOf(attempt);
-        if (index < 0) return;
-        const visibleAttempt = state.pending.at(-1);
-        if (succeeded) {
-          state.confirmedModel = model;
-          state.pending.splice(0, index + 1);
-        } else {
-          state.pending.splice(index, 1);
-          if (visibleAttempt === attempt) {
-            const fallback = state.pending.at(-1)?.model ?? state.confirmedModel;
-            setDetail((current) =>
-              current.chat.id === chatId && current.chat.model === model
-                ? { ...current, chat: { ...current.chat, model: fallback } }
-                : current,
-            );
-          }
-        }
-        if (state.pending.length === 0) saves.delete(chatId);
-      };
-      void updateChatModel(chatId, model).then(() => finish(true), () => finish(false));
-    },
-    [detail.chat.id, detail.chat.model, setDetail],
-  );
+  }, [addToast, canResumeRun, captureMetadata, chatListHref, detail, setDetail, setResumingRun, router]);
 
   const respondToApproval = useCallback(
     async (decision: "allow" | "deny") => {
@@ -1708,7 +1659,5 @@ export function useStreamLifecycle(
     resumeActiveRun,
     hydrateWorkSurfaceForChat,
     loadAgentRunProjection,
-    refresh,
-    handleModelChange,
   };
 }

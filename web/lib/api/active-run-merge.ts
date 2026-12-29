@@ -1,12 +1,18 @@
-import type { ChatDetail } from "@/lib/api/types";
+import type { ChatDetail, RunTarget, StopRunRequest } from "@/lib/api/types";
+
+export function validRunBindingId(id: unknown): id is string {
+  return typeof id === "string" && id.length > 0 && id.length <= 512 &&
+    id.trim() === id && !/[\x00-\x1f\x7f]/.test(id);
+}
+
+export function isRunTarget(value: unknown): value is RunTarget {
+  return !!value && typeof value === "object" && !Array.isArray(value) &&
+    "sessionId" in value && validRunBindingId(value.sessionId) &&
+    "runId" in value && validRunBindingId(value.runId);
+}
 
 /** The selected control target; cursor and status progress do not change ownership. */
-export type ChatRunBinding = {
-  chatId: string;
-  sessionId: string;
-  runId: string;
-  assistantMessageId: string | null;
-};
+export type ChatRunBinding = StopRunRequest & { chatId: string };
 
 export function chatRunBinding(detail: ChatDetail): ChatRunBinding | null {
   return detail.activeRun?.runId ? {

@@ -1559,10 +1559,15 @@ export class AstraClient {
     workId: string,
     originBranchId: string,
     operationId: string,
+    options: { signal?: AbortSignal } = {},
   ): Promise<WorkBranchCreationOperationV1> {
     const raw = await this.fetch<unknown>(
       workBranchForkPath(workId, originBranchId, operationId),
-      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
+      {
+        cache: "no-store",
+        headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR },
+        signal: options.signal,
+      },
     );
     const operation = decodeWorkBranchCreationOperationV1(raw);
     if (
@@ -1623,10 +1628,15 @@ export class AstraClient {
     workId: string,
     branchId: string,
     operationId: string,
+    options: { signal?: AbortSignal } = {},
   ): Promise<WorkBranchDeletionOperationV1> {
     const raw = await this.fetch<unknown>(
       workBranchDeletionOperationPath(workId, branchId, operationId),
-      { headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR } },
+      {
+        cache: "no-store",
+        headers: { [ASTRA_WORK_API_MAJOR_HEADER]: ASTRA_WORK_API_MAJOR },
+        signal: options.signal,
+      },
     );
     const operation = decodeWorkBranchDeletionOperationV1(raw);
     if (
@@ -2082,6 +2092,7 @@ export class AstraClient {
   async getSessionTranscript(
     sessionId: string,
     params: RuntimeTranscriptParams = {},
+    init: Pick<RequestInit, "signal"> = {},
   ): Promise<RuntimeTranscriptResponse> {
     const q = buildQueryString({
       ...(params.before_seq !== undefined
@@ -2091,6 +2102,7 @@ export class AstraClient {
     });
     return this.fetch<RuntimeTranscriptResponse>(
       `${sessionTranscriptPath(sessionId)}${q}`,
+      init,
     );
   }
 

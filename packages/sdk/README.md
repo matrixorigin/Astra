@@ -4,6 +4,11 @@ TypeScript SDK for the Astra agent runtime: JWT auth, sessions, runs, **run list
 
 Supported paths match the currently registered Rust runtime routes and [`astra-thin-client`](../../crates/astra-thin-client/src/paths.rs) (no `/api` prefix by default). Use `pathPrefix` if your gateway mounts the API under a prefix (for example `/api` → `https://host/api/auth/login`). Work and Run APIs use the current Server-owned lifecycle. Retired task-lease, task-plan, and agent-job routes are unavailable and are not exposed by this SDK.
 
+The final options argument to `getWorkBranchForkOperation` and
+`getWorkBranchDeletionOperation` accepts an `AbortSignal` as `{ signal }`.
+Aborting a read leaves the durable operation running. Check the same operation
+ID again to learn its outcome.
+
 **Distribution:** This package is versioned in the Astra monorepo and configured
 as a public scoped npm package. Publishing remains an explicit release action;
 no repository workflow publishes it automatically. The Web app consumes the

@@ -43,7 +43,7 @@ export function ChatsList({ projectId = null }: { projectId?: string | null }) {
 
         {!searching && error ? (
           <div className="mt-6 rounded-card border border-danger/20 bg-danger/5 px-4 py-3 text-sm text-danger">
-            {error}
+            <span role="alert">{error}</span>
             {!loadMore && <Button size="sm" variant="ghost" onClick={reload}>Retry</Button>}
           </div>
         ) : null}
