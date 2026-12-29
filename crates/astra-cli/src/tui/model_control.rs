@@ -509,6 +509,9 @@ impl ActiveModelControl {
                     Some("model_access_denied" | "model_authentication_failed") => {
                         "The selected model is unavailable to this account.".into()
                     }
+                    Some("model_input_budget_exhausted") => {
+                        "The selected model has no room for input after reserving output. The previous model is still active.".into()
+                    }
                     Some("model_reasoning_unsupported") => {
                         "The selected model does not support that reasoning setting.".into()
                     }

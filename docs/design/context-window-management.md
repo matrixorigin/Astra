@@ -30,9 +30,11 @@ changes the input budget, even when the model and raw window stay the same.
 
 History reduction uses the same message token estimator as request preparation.
 Reserve the actual system, schema, framing and retrieved memory costs once.
-Automatic preparation uses the larger of the local estimate and the latest
-applicable physical request input (including cache reads and writes). A history
-rewrite invalidates that measurement for pressure, not for accounting. The run
+For an unchanged request prefix, automatic preparation adds the local estimate
+of appended messages to the measured input, including cache reads and writes.
+Without a reliable prefix count it uses the larger of the local estimate and
+the applicable measurement. Rewriting history invalidates the pressure sample
+while retaining its accounting record. The run
 total never measures occupancy. A pressure warning marks an upward crossing
 of a warning or reduction threshold, not a reduction. Cache creation alone is
 not a cache break; the cache diagnostics owner compares request prefixes, not
@@ -384,6 +386,20 @@ restore. The shared validator checks unique invocation identity and
 original result attribution before the canonical projection removes incidental
 metadata; malformed or mismatched links cannot acquire authority through that
 projection. Provider requests still strip this internal bookkeeping.
+
+## Input capacity and repeated summaries
+
+A known context window must leave positive input capacity after reserving
+output, protocol framing and summary space. Setting the administrative input
+cap to zero removes that cap only. A model change that leaves no input space
+is rejected before replacing the active model. Automatic routing also checks
+that the candidate preserves the baseline's effective input budget.
+
+After two consecutive pre-turn summaries without progress, the loop warns
+the model. After three it interrupts with `compaction_convergence_stopped`.
+New user guidance, confirmed workspace changes and newly delivered evidence
+can reset stagnation. Five summaries without a workspace change can prompt a
+reminder but never stop a productive read-only investigation on their own.
 
 ## Budget zones
 
