@@ -223,6 +223,10 @@ independently expandable even when their excerpts match.
 The section budget includes the heading, evidence markers
 and separators. Excerpt counts estimate the admitted note text before
 display truncation, excluding runtime guidance and formatting.
+When the 100-character display preview is shortened, the context trace
+includes `excerpt_sha256` for the text actually admitted after budgeting.
+It lets an observer verify a known excerpt without storing a longer preview.
+The digest cannot establish the contents of any omitted suffix.
 Only admitted text with a memory ID and type is eligible.
 If the budget fits only a marker and introductory guidance, the binder skips
 that entry and tries the next note. Trailing pagination guidance is included

@@ -1669,6 +1669,32 @@ steps:
                 "accepted invalid {field}"
             );
         };
+        // The marker falls beyond the display preview. The admission proof
+        // must distinguish equal-length notes with the same ID and prefix.
+        let prefix = "长期约定".repeat(30);
+        let mut long = session.clone();
+        let mut saved = args.clone();
+        saved["content"] = json!(format!("{prefix}\n   {content}"));
+        long.events[3].raw["tool_calls"][0]["args_full"] = json!(saved.to_string());
+        let admission = |body: &str| {
+            let mut changed = long.clone();
+            changed.events[2].raw["context_assembly_trace"]["system_prompt"]["repository_memories"]
+                [1] = json!(MemoryInjection::from_excerpt(
+                "saved", "semantic", body, 0.8
+            ));
+            changed
+        };
+        let full = admission(&format!("{prefix} {content}"));
+        assert!(evaluate(&full).iter().all(|r| r.passed));
+        reject(
+            &admission(&format!("{prefix} Release check EMBER-725")),
+            "changed suffix",
+        );
+        reject(&admission(&prefix), "budget-clipped note");
+        let mut unverified = full;
+        unverified.events[2].raw["context_assembly_trace"]["system_prompt"]["repository_memories"]
+            [1]["excerpt_sha256"] = json!(null);
+        reject(&unverified, "missing excerpt digest");
         for (field, value) in [
             ("memory_id", json!("unrelated")),
             ("memory_type", json!("profile")),

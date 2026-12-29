@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 mod context_index;
 pub use astra_memoria::ContextNote;
-pub use context_index::{IndexError, OpeningIndex, SessionIndex};
+pub use context_index::{IndexError, OpeningIndex, SessionIndex, memory_index_text};
 
 /// HTTP method for Memoria API calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

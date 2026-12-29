@@ -941,28 +941,27 @@ impl SessionCapture {
         memory_type: &str,
         marker: &str,
     ) -> Result<(), &'static str> {
-        use astra_turn_core::context_assembly_trace::SystemPromptBreakdown;
+        use astra_turn_core::context_assembly_trace::{MemoryInjection, SystemPromptBreakdown};
 
-        let mut saves = self
-            .execution_tool_calls()?
-            .into_iter()
-            .filter_map(|(call, _, _)| {
-                if call.name != "memory"
-                    || call.executed_outcome() != Some(true)
-                    || call.runtime_metadata["execution_ok"] == false
-                {
-                    return None;
-                }
-                let args = call.arguments.as_ref()?;
-                let receipt = call.result.as_ref()?;
-                (args["action"] == "remember"
-                    && args["content"].as_str()?.contains(marker)
-                    && receipt["status"] == "completed"
-                    && receipt["project_scope"] == project_scope
-                    && receipt["index_eligible"] == true)
-                    .then_some(call)
-            });
-        let save = saves
+        let calls = self.execution_tool_calls()?;
+        let mut saves = calls.iter().filter_map(|(call, _, _)| {
+            if call.name != "memory"
+                || call.executed_outcome() != Some(true)
+                || call.runtime_metadata["execution_ok"] == false
+            {
+                return None;
+            }
+            let args = call.arguments.as_ref()?;
+            let receipt = call.result.as_ref()?;
+            let content = args["content"].as_str()?;
+            (args["action"] == "remember"
+                && content.contains(marker)
+                && receipt["status"] == "completed"
+                && receipt["project_scope"] == project_scope
+                && receipt["index_eligible"] == true)
+                .then_some((call, content))
+        });
+        let (save, content) = saves
             .next()
             .ok_or("no matching executed save with an eligible receipt")?;
         if saves.next().is_some() {
@@ -1001,13 +1000,25 @@ impl SessionCapture {
         let notes = prompt
             .admitted_memories()
             .ok_or("memory admission not recorded")?;
-        if !notes.iter().any(|note| {
-            note.memory_id == id
-                && note.memory_type == memory_type
-                && !note.is_topic
-                && note.content_preview.contains(marker)
-        }) {
-            return Err("saved memory excerpt missing from the next prompt");
+        let note = notes
+            .iter()
+            .find(|note| note.memory_id == id && note.memory_type == memory_type && !note.is_topic)
+            .ok_or("saved memory missing from the next prompt")?;
+        if note.content_preview.contains(marker) {
+            return Ok(());
+        }
+
+        // A display preview can end before the marker. Require evidence for
+        // the entire saved text as rendered by the opening index, never just
+        // an ID, token estimate or matching prefix.
+        let text = astra_tools::memoria::memory_index_text(content);
+        let expected = MemoryInjection::from_excerpt(id, memory_type, &text, 0.0);
+        if !text.contains(marker)
+            || note.excerpt_sha256.is_none()
+            || note.excerpt_sha256 != expected.excerpt_sha256
+            || note.content_preview != expected.content_preview
+        {
+            return Err("next-turn memory excerpt does not confirm the saved content");
         }
         Ok(())
     }

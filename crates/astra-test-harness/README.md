@@ -365,8 +365,10 @@ disposable deployment, `--fresh-owner`, session capture and a Git checkout
 as the working directory. They check a repository save against the next
 turn's admitted memory excerpts and a shell failure against visible stderr.
 The memory check follows the ID from the successful write receipt to the
-next user turn's context trace. It accepts any ranking position. A retrieval
-candidate or a correct answer from conversation history alone cannot pass.
+next user turn's context trace. It accepts any ranking position. If the
+marker falls beyond the display preview, both the preview and the admitted
+excerpt digest must match the saved text in its index form. A matching ID
+or a correct answer from conversation history alone cannot pass.
 
 After the standard suite and Edge check, the regression job runs
 [`session_evidence_after_compaction`](cases/compaction/session_evidence.yaml)

@@ -450,6 +450,11 @@ fn opening_previews<'a>(
         .collect()
 }
 
+/// The opening index presents each saved note on one line before budgeting it.
+pub fn memory_index_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn preview(row: &Value) -> Option<ContextNote> {
     let id = row["memory_id"].as_str()?;
     let kind = row["memory_type"].as_str()?;
@@ -464,7 +469,7 @@ fn preview(row: &Value) -> Option<ContextNote> {
     {
         return None;
     }
-    let mut content = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut content = memory_index_text(text);
     if contains_sensitive_memory_content(&content) {
         return None;
     }

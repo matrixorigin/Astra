@@ -1413,6 +1413,14 @@ mod tests {
             assert!(estimate_text_tokens(&section) <= budget, "{unit}");
             assert_eq!(notes[0].tokens, estimate_text_tokens(admitted));
             assert_eq!(
+                notes[0].excerpt_sha256,
+                MemoryInjection::from_excerpt("m", "profile", admitted, 0.0).excerpt_sha256
+            );
+            assert_ne!(
+                notes[0].excerpt_sha256,
+                MemoryInjection::from_excerpt("m", "profile", &body, 0.0).excerpt_sha256
+            );
+            assert_eq!(
                 notes[0].content_preview,
                 crate::context_assembly_trace::preview_snippet(admitted, 100)
             );
