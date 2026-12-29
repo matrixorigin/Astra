@@ -133,8 +133,8 @@ fn budget_pressure_and_excess() {
     }
     let mut messages = duplicate_session("custom", 2, &"evidence ".repeat(500));
     let original = messages.clone();
-    let outcome = CompactionEngine::default_pipeline_for(64_000)
-        .compress_if_needed(&mut messages, &budget(0, 100_000));
+    let outcome =
+        CompactionEngine::default().compress_if_needed(&mut messages, &budget(0, 100_000));
     assert_eq!(
         messages, original,
         "an unspecified budget has no compaction pressure"
@@ -152,7 +152,7 @@ fn no_op_compaction_leaves_empty_calls_to_the_wire_owner() {
         ];
         let expected = messages.clone();
 
-        let outcome = CompactionEngine::default_pipeline_for(64_000)
+        let outcome = CompactionEngine::default()
             .compress_if_needed(&mut messages, &budget(64_000, measured));
         assert_eq!(messages, expected);
         assert_eq!(outcome.total_tokens_freed, 0);
@@ -181,7 +181,7 @@ fn empty_small_and_unknown_values_are_lossless_without_useful_progress() {
     for measured in [100, 100_000] {
         for original in &examples {
             let mut messages = original.clone();
-            let outcome = CompactionEngine::default_pipeline_for(64_000)
+            let outcome = CompactionEngine::default()
                 .compress_if_needed(&mut messages, &budget(64_000, measured));
             assert_eq!(
                 messages, *original,
@@ -200,7 +200,7 @@ fn default_factory_trigger_is_strict_for_every_context_window() {
         let original = duplicate_session("custom", 2, &"evidence ".repeat(500));
         for (measured, should_fire) in [(max * 15 / 32, false), (max * 15 / 32 + 1, true)] {
             let mut messages = original.clone();
-            let outcome = CompactionEngine::default_pipeline_for(max)
+            let outcome = CompactionEngine::default()
                 .compress_if_needed(&mut messages, &budget(max, measured));
             assert_eq!(
                 outcome.total_tokens_freed > 0,
@@ -266,7 +266,7 @@ fn exact_duplicates_preserve_every_invocation_and_attribution() {
     ] {
         let original = duplicate_session(name, 3, &"observed bytes\n".repeat(200));
         let mut messages = original.clone();
-        let engine = CompactionEngine::default_pipeline_for(64_000);
+        let engine = CompactionEngine::default();
         let outcome = engine.compress_if_needed(&mut messages, &budget(64_000, 35_200));
         assert_eq!(stage_names(&outcome), ["duplicate_tool_output_elimination"]);
         assert_eq!(outcome.layer_results[0].1.messages_removed, 0);
@@ -319,8 +319,8 @@ fn changed_bytes_arguments_name_or_attribution_are_not_duplicates() {
         *changed.pointer_mut(pointer).unwrap() = value;
         let original = changed.as_array().unwrap().clone();
         let mut messages = original.clone();
-        let outcome = CompactionEngine::default_pipeline_for(64_000)
-            .compress_if_needed(&mut messages, &budget(64_000, 35_200));
+        let outcome =
+            CompactionEngine::default().compress_if_needed(&mut messages, &budget(64_000, 35_200));
         assert_eq!(messages, original, "counterexample {pointer}");
         assert_eq!(outcome.total_tokens_freed, 0, "counterexample {pointer}");
     }
@@ -502,8 +502,8 @@ fn duplicate_result_missing_ids_future_calls_and_structured_payloads_are_not_ded
         extra_attribution,
     ] {
         let mut messages = original.clone();
-        let outcome = CompactionEngine::default_pipeline_for(64_000)
-            .compress_if_needed(&mut messages, &budget(64_000, 35_200));
+        let outcome =
+            CompactionEngine::default().compress_if_needed(&mut messages, &budget(64_000, 35_200));
         assert_eq!(messages, original);
         assert_eq!(outcome.total_tokens_freed, 0);
     }
@@ -514,8 +514,8 @@ fn references_must_save_bytes_and_tokens_even_with_long_call_ids() {
     for content in ["", "ok", "error", "short observed output"] {
         let mut messages = duplicate_session("custom", 3, content);
         let original = messages.clone();
-        let outcome = CompactionEngine::default_pipeline_for(64_000)
-            .compress_if_needed(&mut messages, &budget(64_000, 35_200));
+        let outcome =
+            CompactionEngine::default().compress_if_needed(&mut messages, &budget(64_000, 35_200));
         assert_eq!(messages, original);
         assert_eq!(outcome.total_tokens_freed, 0);
     }
@@ -524,8 +524,8 @@ fn references_must_save_bytes_and_tokens_even_with_long_call_ids() {
     messages[4]["tool_calls"][0]["id"] = json!(long_id);
     messages[5]["tool_call_id"] = json!(long_id);
     let original = messages.clone();
-    let outcome = CompactionEngine::default_pipeline_for(64_000)
-        .compress_if_needed(&mut messages, &budget(64_000, 35_200));
+    let outcome =
+        CompactionEngine::default().compress_if_needed(&mut messages, &budget(64_000, 35_200));
     assert_eq!(messages, original);
     assert_eq!(outcome.total_tokens_freed, 0);
 
@@ -535,8 +535,8 @@ fn references_must_save_bytes_and_tokens_even_with_long_call_ids() {
         messages[2]["tool_calls"][0][provider_id] = json!("source");
         messages[4]["tool_calls"][0][provider_id] = json!(long_id);
         let original = messages.clone();
-        let outcome = CompactionEngine::default_pipeline_for(64_000)
-            .compress_if_needed(&mut messages, &budget(64_000, 35_200));
+        let outcome =
+            CompactionEngine::default().compress_if_needed(&mut messages, &budget(64_000, 35_200));
         assert_eq!(
             messages, original,
             "the provider-visible notice would cost more"
@@ -550,8 +550,8 @@ fn long_duplicate_histories_retain_one_output_and_all_executions() {
     for count in [0, 1, 2, 1024] {
         let original = duplicate_session("custom", count, &"bounded observation\n".repeat(64));
         let mut messages = original.clone();
-        let outcome = CompactionEngine::default_pipeline_for(64_000)
-            .compress_if_needed(&mut messages, &budget(64_000, 35_200));
+        let outcome =
+            CompactionEngine::default().compress_if_needed(&mut messages, &budget(64_000, 35_200));
         assert_eq!(messages.len(), original.len());
         assert_eq!(messages.last(), original.last());
         if count <= 1 {

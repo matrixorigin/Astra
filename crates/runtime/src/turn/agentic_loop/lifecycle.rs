@@ -1891,19 +1891,6 @@ pub(crate) fn estimate_context_pressure_with_measurement(state: &AgenticLoopStat
     (tokens as f64 / state.max_turn_input_tokens as f64, tokens)
 }
 
-// AgenticLoopState currently carries the effective input budget, not the full
-// model context window. This approximation is used only for skill-listing size
-// hints; callers with registry metadata should pass the full context window.
-fn approximate_context_window_from_effective_input_budget(
-    max_turn_input_tokens: u64,
-) -> Option<u32> {
-    if max_turn_input_tokens == 0 {
-        return None;
-    }
-    let approx_context_window = max_turn_input_tokens.saturating_mul(10).div_ceil(8);
-    Some(approx_context_window.min(u64::from(u32::MAX)) as u32)
-}
-
 fn record_context_compaction<H: AgenticLoopHost>(
     host: &mut H,
     state: &mut AgenticLoopState,
@@ -1973,10 +1960,11 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
             .unwrap_or_default()
             .as_secs(),
     };
+    let pre_turn_trigger = state.pre_turn_compaction_trigger();
     let pipeline = if manual || pressure >= CompactionTier::aggressive_trigger(max_tokens) {
         CompactionEngine::aggressive_pipeline()
     } else {
-        CompactionEngine::default_pipeline_for(max_tokens)
+        CompactionEngine::default_pipeline_for_threshold(pre_turn_trigger)
     };
     let rewrite_permit = state.begin_canonical_rewrite();
     if rewrite_permit
@@ -2008,7 +1996,7 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
     let mut summary_freed = 0;
     let (remaining_pressure, _) = estimate_context_pressure_with_measurement(state);
     let mut summary_error = None;
-    if manual || remaining_pressure >= CompactionTier::pre_turn_trigger(max_tokens) {
+    if manual || remaining_pressure >= pre_turn_trigger {
         let summary_kind = if manual {
             kind
         } else {
@@ -2031,7 +2019,7 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
     let needs_artifact = if manual {
         summary_freed == 0
     } else {
-        remaining_pressure >= CompactionTier::pre_turn_trigger(max_tokens)
+        remaining_pressure >= pre_turn_trigger
     };
     if needs_artifact
         && let Some((freed, messages_removed)) =
@@ -2562,9 +2550,11 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
                 let edge_skills = crate::turn::skill_tool::edge_skill_catalog(&full);
                 crate::prompts::build_skill_listing_section_with_context_window_and_caps(
                     &full,
-                    approximate_context_window_from_effective_input_budget(
-                        state.max_turn_input_tokens,
-                    ),
+                    state
+                        .hooks
+                        .admitted_model_execution
+                        .as_ref()
+                        .and_then(|execution| execution.context_window),
                     agent_spawn_available,
                 )
                 .map(|section| {
@@ -2583,10 +2573,12 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
     if requested || turn_index > 0 || state.messages.len() > 1 {
         let (pressure, tokens) = estimate_context_pressure_with_measurement(state);
         let budget = state.max_turn_input_tokens;
+        let warning_threshold = state.pre_turn_compaction_warning();
+        let trigger_threshold = state.pre_turn_compaction_trigger();
         let previous = std::mem::replace(&mut state.last_preparation_pressure, pressure);
         if [
-            CompactionTier::pre_turn_warning(budget),
-            CompactionTier::pre_turn_trigger(budget),
+            warning_threshold,
+            trigger_threshold,
             CompactionTier::aggressive_trigger(budget),
             1.0,
         ]
@@ -2604,7 +2596,7 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
                 vec![],
             ));
         }
-        if requested || pressure >= CompactionTier::pre_turn_trigger(budget) {
+        if requested || pressure >= trigger_threshold {
             let kind = if requested {
                 CompactionKind::Manual
             } else if state.prompt_measurement_current
@@ -2707,7 +2699,7 @@ mod tests {
         let mut state = make_state();
         state.messages = vec![json!({"role":"user", "content":"continue"})];
         state.max_turn_input_tokens = 100_000;
-        let high = (CompactionTier::pre_turn_warning(100_000) * 100_000.0) as u64 + 100;
+        let high = (CompactionTier::pre_turn_warning(None) * 100_000.0) as u64 + 100;
         for (measured, expected) in [(high, 1), (high + 1, 1), (100, 1), (high, 2)] {
             state.last_measured_prompt_tokens = Some(measured);
             state.prompt_measurement_current = true;
@@ -2727,7 +2719,6 @@ mod tests {
     async fn exact_duplicates_relieving_pressure_do_not_write_a_history_artifact() {
         let mut host = MockHost::new(Vec::new());
         let mut state = make_state();
-        state.max_turn_input_tokens = 32_000;
         state.messages = vec![json!({"role":"user","content":"Inspect the same file"})];
         for index in 0..32 {
             let id = format!("call-{index}");
@@ -2741,6 +2732,19 @@ mod tests {
             );
         }
         super::super::host::tests::admit_history_recovery(&mut host, &mut state);
+        // Measure the boundary independently of the local tokenizer. Before
+        // reaching it the original history must remain cacheable.
+        state.compression_threshold = Some(0.8);
+        state.max_turn_input_tokens = 100_000;
+        state.prompt_measurement_current = true;
+        state.last_measured_prompt_tokens = Some(79_999);
+        let original = state.messages.clone();
+        prepare_turn_iteration(&mut host, &mut state, 0)
+            .await
+            .unwrap();
+        assert_eq!(state.messages, original);
+        assert!(!state.context_compression_triggered);
+        state.last_measured_prompt_tokens = Some(80_000);
         prepare_turn_iteration(&mut host, &mut state, 0)
             .await
             .unwrap();
@@ -2750,8 +2754,7 @@ mod tests {
             "sufficient dedup must not schedule a database write"
         );
         assert!(
-            estimate_context_pressure_for_state(&state).0
-                < CompactionTier::pre_turn_trigger(state.max_turn_input_tokens)
+            estimate_context_pressure_for_state(&state).0 < state.pre_turn_compaction_trigger()
         );
     }
 

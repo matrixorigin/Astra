@@ -196,35 +196,18 @@ impl RuntimeLimits {
             .map(u64::from)
             .or_else(|| model.and_then(context_window_for_model))
             .map(|window| (window as f64 * MODEL_CONTEXT_INPUT_BUDGET_RATIO) as u64);
-        let default_budget = Self::default().max_turn_input_tokens;
-
-        match (model_budget, self.max_turn_input_tokens) {
-            (Some(budget), 0) => budget,
-            (Some(budget), configured) if configured == default_budget => budget,
-            (Some(budget), configured) => budget.min(configured),
-            (None, configured) => configured,
-        }
+        model_budget.map_or(self.max_turn_input_tokens, |budget| {
+            self.cap_input_tokens(budget)
+        })
     }
 
-    /// Resolve input capacity for an admitted registered model.
-    ///
-    /// Registered execution must carry its catalog context window. Falling
-    /// back to a process-wide token number would silently invent a different
-    /// physical model limit for child runs.
-    pub fn require_admitted_model_input_tokens(
-        &self,
-        model: Option<&str>,
-        context_window: Option<u32>,
-    ) -> Result<u64, String> {
-        let context_window = context_window.ok_or_else(|| {
-            "admitted model execution requires positive context_window metadata".to_string()
-        })?;
-        if context_window == 0 {
-            return Err(
-                "admitted model execution requires positive context_window metadata".to_string(),
-            );
+    /// Apply only an explicit administrative ceiling to an already reserved
+    /// input window. Zero disables the cap, never the physical limit.
+    pub fn cap_input_tokens(&self, usable: u64) -> u64 {
+        match self.max_turn_input_tokens {
+            0 | DEFAULT_MAX_TURN_INPUT_TOKENS => usable,
+            cap => usable.min(cap),
         }
-        Ok(self.effective_max_turn_input_tokens_with_context_window(model, Some(context_window)))
     }
 }
 
@@ -545,30 +528,6 @@ mod tests {
                 Some(1_000_000)
             ),
             800_000
-        );
-    }
-
-    #[test]
-    fn admitted_model_input_tokens_require_catalog_context_and_honor_admin_cap() {
-        let limits = RuntimeLimits {
-            max_turn_input_tokens: 150_000,
-            ..Default::default()
-        };
-        assert_eq!(
-            limits
-                .require_admitted_model_input_tokens(Some("custom-model"), Some(1_000_000))
-                .unwrap(),
-            150_000
-        );
-        assert!(
-            limits
-                .require_admitted_model_input_tokens(Some("custom-model"), None)
-                .is_err()
-        );
-        assert!(
-            limits
-                .require_admitted_model_input_tokens(Some("custom-model"), Some(0))
-                .is_err()
         );
     }
 }

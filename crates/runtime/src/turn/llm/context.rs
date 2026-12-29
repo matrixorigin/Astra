@@ -984,10 +984,11 @@ pub(crate) fn assemble_context_pipeline(
     // cap, and `0` is its legacy "unlimited" sentinel. The pipeline's
     // `SessionContext::model_limit` is different: it must be the concrete
     // model context window used for section budgeting and pressure planning.
-    let window_policy = crate::prompts::budget_for_model_with_metadata(
+    let window_policy = crate::prompts::budget_for_model_with_metadata_and_threshold(
         Some(input.model_name),
         input.context_window,
         input.max_completion_tokens,
+        state.pre_turn_compaction_trigger(),
     )
     .window_policy();
     let model_context_limit =

@@ -12227,9 +12227,7 @@ impl ServerAgenticLoopHost {
             return Ok(());
         }
         if let Some(execution) = self.revalidate_auto_execution().await? {
-            self.admitted_model_execution = Some(execution);
-            self.clear_resolved_llm_config();
-            return Ok(());
+            return self.install_revalidated_execution(execution);
         }
         let Some(admitted) = self.admitted_model_execution.as_ref() else {
             return Ok(());
@@ -12275,6 +12273,16 @@ impl ServerAgenticLoopHost {
                     .to_string(),
             );
         }
+        self.install_revalidated_execution(execution)
+    }
+
+    fn install_revalidated_execution(
+        &mut self,
+        execution: astra_services::AdmittedModelExecution,
+    ) -> Result<(), String> {
+        // Reject an unusable refresh before publishing it to any caller or
+        // replacing the grant that owns the cached configuration.
+        model_routing::input_budget(&execution)?;
         self.admitted_model_execution = Some(execution);
         self.clear_resolved_llm_config();
         Ok(())
@@ -19636,7 +19644,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         {
             self.prepare_auto_model_selection(state).await?;
         }
-        self.sync_revalidated_window(state);
+        self.sync_revalidated_window(state)?;
         self.start_memory_read(state);
         Ok(())
     }
@@ -21057,7 +21065,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 return Err(error);
             }
         };
-        self.sync_revalidated_window(state);
+        self.sync_revalidated_window(state)?;
         // ── 1b. Honor cooldown for the admitted Offering ──
         let cooldown = rate_limit_cooldown();
         match cooldown.with(&llm_cfg.model_name, |c| c.check_request()) {
@@ -21321,10 +21329,11 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             fixed_tokens,
             summary_preamble.as_ref(),
             Some(
-                crate::prompts::budget_for_model_with_metadata(
+                crate::prompts::budget_for_model_with_metadata_and_threshold(
                     Some(&llm_cfg.model_name),
                     llm_cfg.context_window,
                     llm_cfg.max_completion_tokens,
+                    state.pre_turn_compaction_trigger(),
                 )
                 .window_policy(),
             ),
@@ -21463,10 +21472,11 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             &mut compacted_messages,
             compact_result.boundary.is_some(),
         );
-        let budget = crate::prompts::budget_for_model_with_metadata(
+        let budget = crate::prompts::budget_for_model_with_metadata_and_threshold(
             Some(&llm_cfg.model_name),
             llm_cfg.context_window,
             llm_cfg.max_completion_tokens,
+            state.pre_turn_compaction_trigger(),
         );
         let max_output_tokens = crate::prompts::capped_output_tokens(&budget);
         let requested_output_limit = self.initial_output_limit.filter(|_| state.current_round_index == 0);
