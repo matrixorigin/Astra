@@ -1,7 +1,9 @@
 //! Receipts on settled answers and their compact, historical representation.
 //! Only the runtime pairs turns. A model can shorten an answer, never mark a
 //! request complete or supply the user's text.
-use astra_core::model_wire::token_estimate::{estimate_str_tokens, prefix_within_tokens};
+use astra_core::model_wire::token_estimate::{
+    estimate_appended_prose_tokens, estimate_str_tokens, prefix_within_tokens,
+};
 use serde_json::{Value, json};
 
 pub use astra_core::model_wire::COMPLETED_ANSWER_FOR as COMPLETED_FOR;
@@ -139,30 +141,30 @@ fn split_notes(
 /// The original user message stays canonical, including its identity and
 /// semantics. Only attach a receipt when its own terminal answer leaves and
 /// no intervening retained control, guidance or tool round needs that anchor.
-/// `message_tokens` measures the provider-visible projection, including the
-/// answered-evidence wrapper and its escaped text.
+/// `message_tokens` measures the actual provider-visible batch projection.
+/// The summary is installed before the omission baseline is measured so its
+/// evidence role, leading preamble and adjacent answered runs are all charged.
 pub fn attach_answers<F>(
     source: &[Value],
     keep: &[bool],
-    summary: &mut Value,
-    retained: &mut [Value],
+    mut summary: Value,
+    retained: &mut Vec<Value>,
+    summary_index: usize,
     budget: usize,
     message_tokens: F,
 ) where
-    F: Fn(&Value) -> usize,
+    F: Fn(&[Value]) -> usize,
 {
     struct QuoteCandidate {
         row: usize,
         quote: String,
-        full_cost: usize,
-        omitted_cost: usize,
+        delta: usize,
     }
 
     let paired = paired_answers(source, keep);
     let requested = long_replies_from_pairs(source, &paired).collect::<Vec<_>>();
-    let notes = split_notes(summary, &requested);
-    let before = source.iter().map(&message_tokens).sum::<usize>();
-    let mut after_omissions = message_tokens(summary);
+    let notes = split_notes(&mut summary, &requested);
+    let before = message_tokens(source);
     let mut candidates = Vec::new();
     let mut row_index = retained.len();
     for (index, message) in source.iter().enumerate().rev() {
@@ -172,7 +174,6 @@ pub fn attach_answers<F>(
         row_index -= 1;
         let row = &mut retained[row_index];
         if opening(message).is_none() {
-            after_omissions += message_tokens(row);
             continue;
         }
         let quote = if let Some(existing) = message.get(ANSWERED).and_then(Value::as_str) {
@@ -195,65 +196,92 @@ pub fn attach_answers<F>(
                 OMITTED.to_owned()
             }
         } else {
-            after_omissions += message_tokens(row);
             continue;
         };
 
         row[ANSWERED] = json!(OMITTED);
-        let omitted_cost = message_tokens(row);
-        after_omissions += omitted_cost;
         if quote == OMITTED {
             continue;
         }
-        row[ANSWERED] = json!(quote.clone());
-        let full_cost = message_tokens(row);
-        row[ANSWERED] = json!(OMITTED);
+        let rendered = render_answer(&quote).expect("runtime-owned answer label");
         candidates.push(QuoteCandidate {
             row: row_index,
             quote,
-            full_cost,
-            omitted_cost,
+            // Replacing the fixed 16-character omission cannot grow by more
+            // than this fully rendered, conservatively rounded answer line.
+            delta: estimate_appended_prose_tokens(&rendered).saturating_sub(4),
         });
     }
 
-    // Preserve at least one token of savings. Candidates are already newest
-    // first; each upgrade is charged at its full projected cost against the
-    // shared answer allowance and at its delta against actual total savings.
-    let mut remaining = budget.min(MAX_QUOTES * ANSWER_TOKENS);
-    let mut savings = before as i128 - after_omissions as i128 - 1;
+    retained.insert(summary_index, summary);
+    for candidate in &mut candidates {
+        if candidate.row >= summary_index {
+            candidate.row += 1;
+        }
+    }
+    let after_omissions = message_tokens(retained);
+    let allowance = budget.min(MAX_QUOTES * ANSWER_TOKENS);
+    let mut remaining = allowance.min(before.saturating_sub(after_omissions.saturating_add(1)));
+    // Candidates are already newest first. Strict per-reply upper bounds keep
+    // the final actual batch below the source without any rollback pass.
     for candidate in candidates {
-        if candidate.full_cost > remaining {
+        if candidate.delta > remaining {
             continue;
         }
-        let delta = candidate.full_cost as i128 - candidate.omitted_cost as i128;
-        if delta > savings {
-            continue;
-        }
-        remaining -= candidate.full_cost;
-        savings -= delta;
+        remaining -= candidate.delta;
         retained[candidate.row][ANSWERED] = Value::String(candidate.quote);
     }
 }
 
-pub fn evidence(message: &Value) -> Option<Value> {
+// Keep quoted data from introducing structural role lines or closing tags.
+fn quote(s: &str) -> String {
+    Value::String(s.into()).to_string().replace('<', "\\u003c")
+}
+
+fn render_answer(reply: &str) -> Option<String> {
+    if reply == OMITTED {
+        return Some(reply.to_owned());
+    }
+    let (label, text) = reply.split_once("] ")?;
+    if !matches!(
+        label,
+        "[Assistant" | "[Assistant Summary" | "[Assistant Excerpt"
+    ) {
+        return None;
+    }
+    Some(format!("{label}] {}", quote(text)))
+}
+
+fn evidence_parts(message: &Value) -> Option<(String, String)> {
     let reply = message.get(ANSWERED)?.as_str()?;
     opening(message)?;
     let question = message["content"].as_str()?;
-    // Keep quoted data from introducing structural role lines or closing tags.
-    let quote = |s: &str| Value::String(s.into()).to_string().replace('<', "\\u003c");
-    let answer = if reply == OMITTED {
-        reply.to_owned()
-    } else {
-        let (label, text) = reply.split_once("] ")?;
-        if !matches!(
-            label,
-            "[Assistant" | "[Assistant Summary" | "[Assistant Excerpt"
-        ) {
-            return None;
-        }
-        format!("{label}] {}", quote(text))
-    };
-    Some(json!({"role":"assistant", "content":format!(
-        "<conversation-history>\nPreviously answered. Keep applicable user constraints and corrections. Do not repeat the answer unless requested.\n[User] {}\n{answer}\n</conversation-history>", quote(question)
-    )}))
+    Some((quote(question), render_answer(reply)?))
+}
+
+/// Project one maximal adjacent run of typed answered receipts. Ordinary
+/// assistant messages and every other canonical boundary stop the run.
+pub fn evidence_run(messages: &[Value]) -> Option<(usize, Value)> {
+    messages.first()?.get(ANSWERED)?;
+    let mut count = 0;
+    let mut content =
+        "<conversation-history>\nPreviously answered. Keep applicable user constraints and corrections. Do not repeat the answer unless requested.".to_owned();
+    for message in messages {
+        let Some((question, answer)) = evidence_parts(message) else {
+            break;
+        };
+        content.push_str("\n[User] ");
+        content.push_str(&question);
+        content.push('\n');
+        content.push_str(&answer);
+        count += 1;
+    }
+    (count > 0).then(|| {
+        content.push_str("\n</conversation-history>");
+        (count, json!({"role":"assistant", "content":content}))
+    })
+}
+
+pub fn evidence(message: &Value) -> Option<Value> {
+    evidence_run(std::slice::from_ref(message)).map(|(_, evidence)| evidence)
 }

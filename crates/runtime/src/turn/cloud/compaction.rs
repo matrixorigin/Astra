@@ -70,7 +70,7 @@ pub(crate) fn prepare_archive_summary(
 fn prepare_retained_summary(
     messages: &[Value],
     keep: Vec<bool>,
-    mut summary: Value,
+    summary: Value,
     schema_tokens: usize,
     max_tokens: u64,
     system_prompt_tokens: Option<usize>,
@@ -91,13 +91,12 @@ fn prepare_retained_summary(
     astra_turn_core::cloud::answered_history::attach_answers(
         messages,
         &keep,
-        &mut summary,
+        summary,
         &mut compacted,
+        first_removed,
         (max_tokens as usize) / 16,
-        |message| crate::prompts::estimate_message_batch_tokens(std::slice::from_ref(message)),
+        crate::prompts::estimate_message_batch_tokens,
     );
-    // Nothing before the first removed message was dropped.
-    compacted.insert(first_removed, summary);
     astra_turn_types::validate_canonical_tool_pairing(&compacted).ok()?;
     let estimate = |history: &[Value]| {
         crate::turn::agentic_loop::lifecycle::estimate_context_pressure_with_system_prompt_tokens(
@@ -1819,6 +1818,114 @@ mod tests {
             &format!("{answer}\n"),
         );
         [opening, response]
+    }
+
+    #[test]
+    fn adjacent_short_answered_history_shares_wrappers_and_preserves_request_order() {
+        use crate::turn::llm::model_origin::compaction_input;
+        use crate::turn::wire_assembly::{
+            project_runtime_roles, take_runtime_system_context_messages,
+        };
+
+        let batch_tokens = crate::prompts::estimate_message_batch_tokens;
+        let mut source = (0..30)
+            .flat_map(|pair| answered_pair("Status?", "OK", &format!("run-{pair}")))
+            .collect::<Vec<_>>();
+        source.push(user("What changed?"));
+        let original = source.clone();
+        let (candidate, _) = prepare_conversation_summary(
+            &source,
+            60,
+            conversation_summary_message(60, "Status checks completed."),
+            0,
+            32000,
+            None,
+            None,
+        )
+        .expect("shared wrappers make the short-answer batch profitable");
+        assert_eq!(source, original);
+
+        let projected = project_runtime_roles(&candidate.messages);
+        let before = batch_tokens(&source);
+        let after = batch_tokens(&candidate.messages);
+        assert_eq!(after, batch_tokens(&projected));
+        assert!(after < before);
+        assert_eq!(
+            candidate.tokens_before - candidate.tokens_after,
+            (before - after) as u64
+        );
+        let groups = projected
+            .iter()
+            .filter(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("<conversation-history>"))
+            })
+            .collect::<Vec<_>>();
+        // The installed global summary is a hard boundary between the first
+        // answered opening and the remaining adjacent run.
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|message| message["role"] == "assistant"));
+        let text = groups
+            .iter()
+            .map(|message| message["content"].as_str().unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(text.matches("<conversation-history>").count(), 2);
+        assert_eq!(text.matches("[User]").count(), 30);
+        assert_eq!(text.matches("[Assistant] \"OK\"").count(), 30);
+        assert!(!text.contains("run-"));
+        assert!(
+            !projected
+                .iter()
+                .any(|message| message["role"] == "user" && message["content"] == "Status?")
+        );
+        assert_eq!(projected.last(), source.last());
+        let mut drained = candidate.messages.clone();
+        assert!(take_runtime_system_context_messages(&mut drained).is_empty());
+        assert_eq!(drained, projected);
+
+        let body = crate::turn::llm::client::build_provider_request_body(
+            &candidate.messages,
+            &[],
+            "test",
+            "openai",
+            None,
+            None,
+            false,
+            &astra_turn_core::thinking_config::ThinkingConfig::Off,
+        );
+        assert_eq!(body["messages"], json!(projected));
+        let keep = vec![true; candidate.messages.len()];
+        let replay = compaction_input(&candidate.messages, &keep).unwrap();
+        let replay_groups = replay
+            .iter()
+            .filter(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("<conversation-history>"))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(replay_groups, groups);
+    }
+
+    #[test]
+    fn first_summary_rejects_a_candidate_that_grows_after_projection() {
+        use astra_turn_core::cloud::answered_history::ANSWERED;
+
+        let batch_tokens = crate::prompts::estimate_message_batch_tokens;
+        let [opening, response] = answered_pair("Status?", &"a".repeat(400), "run");
+        let mut omitted = opening.clone();
+        omitted[ANSWERED] = json!("[Answer omitted]");
+        let source = vec![opening, response, user("Current question")];
+        let summary = astra_turn_core::cloud::history_summary::history_summary_message(
+            "### Primary Request\nCheck status\n### Pending Tasks\nNone\n### Current Work\nDone\n### Current State\nAll checks passed.".into(),
+        );
+        let candidate = vec![omitted, summary.clone(), source[2].clone()];
+        let projected = crate::turn::wire_assembly::project_runtime_roles(&candidate);
+        assert_eq!(batch_tokens(&candidate), batch_tokens(&projected));
+        assert!(batch_tokens(&projected) > batch_tokens(&source));
+        assert!(prepare_conversation_summary(&source, 2, summary, 0, 32000, None, None).is_none());
     }
 
     #[test]

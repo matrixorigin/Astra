@@ -1,7 +1,7 @@
 # Context window management
 
 > Status: target design contract.
-> Last updated: 2026-10-07.
+> Last updated: 2026-12-29.
 
 Context window management defines how Astra uses finite model context without losing task continuity, provider state, audit-critical facts, or prompt-cache stability.
 
@@ -163,7 +163,9 @@ input by run ID at canonical commit. During compaction, if the final reply is
 removed together with the intervening rounds, the opening keeps its exact
 text and provenance. The provider sees the question once, as quoted
 `[User]` evidence in a `<conversation-history>` block alongside the answer.
-The live request, in-run guidance, controls and retained tool groups keep
+Adjacent typed answered exchanges share one block and instruction preamble;
+a summary, tool, control, ordinary assistant or other raw message stops the
+run. The live request, in-run guidance, controls and retained tool groups keep
 their existing roles. Unmatched, interrupted, multimodal or legacy turns
 without completion evidence do not acquire an inferred answer.
 
@@ -173,14 +175,19 @@ Reply labels and attachment use the same retention mask and run-pairing rules.
 A missing, ambiguous or oversized note produces `[Answer omitted]`, never an
 automatic excerpt of the source answer. Notes that cannot be paired remain in
 the global summary without their internal reply indices. Answer text is limited
-to 160 estimated tokens per reply. The actual projected evidence, including its
-wrapper and escaping, shares at most 1/16 of the input budget and 1,280 tokens
-and must preserve real savings. Candidates are considered newest first; older
-or uneconomical entries retain the explicit omission marker. On repeated
-compaction, only genuine global summaries use the leading summary-evidence
-position. Answered exchanges remain assistant evidence at their original
-history position, with a wire-only user preamble when the first would otherwise
-be an assistant message. Runtime identifiers stay out of provider requests.
+to 160 estimated tokens per reply. Measure both histories with the summary
+at its actual position, including the leading preamble when needed, shared
+wrappers and escaping. Start with omission markers. Restore replies newest
+first, charging an upper bound on the extra tokens each rendered reply adds
+over its marker. The total increase must fit both 1/16 of the input budget
+and 1,280 tokens. Accept the rewrite only if the resulting request is
+strictly smaller than the original.
+
+On repeated compaction, only genuine global summaries use the leading
+summary-evidence position. Answered exchanges remain assistant evidence at
+their original history position, with a wire-only user preamble when the
+first would otherwise be an assistant message. Runtime identifiers stay
+out of provider requests.
 Compaction makes no additional inference or storage reads for these associations.
 
 The `compaction_summary` trace span reports the trigger pressure, input limit,

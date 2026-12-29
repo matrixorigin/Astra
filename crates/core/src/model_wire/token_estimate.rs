@@ -24,6 +24,16 @@ pub fn estimate_str_tokens(s: &str) -> usize {
     cost.tokens(ascii_divisor(s))
 }
 
+/// Upper bound for prose appended to an existing ASCII-oriented message.
+/// Unlike `estimate_str_tokens`, ASCII is rounded up rather than down.
+pub fn estimate_appended_prose_tokens(s: &str) -> usize {
+    let mut cost = TextCost::default();
+    for ch in s.chars() {
+        cost.add(ch);
+    }
+    cost.tokens(4) + usize::from(cost.ascii % 4 != 0)
+}
+
 /// Longest UTF-8 prefix that fits the same estimate as `estimate_str_tokens`.
 pub fn prefix_within_tokens(s: &str, budget: usize) -> &str {
     let mut cost = TextCost::default();

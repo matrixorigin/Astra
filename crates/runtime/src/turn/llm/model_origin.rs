@@ -247,70 +247,73 @@ fn public_history(
     let long = compact
         .map(|keep| answered_history::long_replies(messages, keep))
         .unwrap_or_default();
-    let public: Vec<Value> = messages
-        .iter()
-        .enumerate()
-        .filter_map(|(index, message)| {
-            if compact.is_some()
-                && let Some(evidence) = answered_history::evidence(message)
-            {
-                return Some(evidence);
-            }
-            let mut public = message.clone();
-            if long.contains(&index)
-                && let Some(text) = message["content"].as_str()
-            {
-                public["content"] = json!(format!("[Reply {index}] {text}"));
-            }
-            if let Some(object) = public.as_object_mut() {
-                object.remove(answered_history::COMPLETED_FOR);
-                object.remove(answered_history::ANSWERED);
-                object.remove(astra_turn_types::RUN_USER_INPUT_PROVENANCE_FIELD);
-            }
-            if let Some(object) = public.as_object_mut()
-                && object.get("role").and_then(Value::as_str) == Some("assistant")
-            {
-                object.remove(astra_core::model_wire::responses::CONTINUATION_KEY);
-                object.remove(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY);
-                object.remove("reasoning_content");
-                object.remove("reasoning_signature");
-                object.remove(astra_turn_types::MODEL_REPLAY_ORIGIN_FIELD);
-                object.remove(FOREIGN_GROUP);
-                if let Some(calls) = object.get_mut("tool_calls").and_then(Value::as_array_mut) {
-                    for call in calls {
-                        if let Some(call) = call.as_object_mut() {
-                            call.remove(
-                                astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD,
-                            );
-                        }
-                    }
-                }
-                let empty = match object.get("content") {
-                    None | Some(Value::Null) => true,
-                    Some(Value::String(text)) => text.is_empty(),
-                    Some(Value::Array(parts)) => parts.is_empty(),
-                    _ => false,
-                };
-                let calls = object
-                    .get("tool_calls")
-                    .and_then(Value::as_array)
-                    .is_some_and(|calls| !calls.is_empty());
-                if empty && !calls {
-                    if incomplete(message) {
-                        object.insert(
-                            "content".into(),
-                            json!("[An earlier response or tool result was not fully recorded.]"),
+    let mut projected = Vec::with_capacity(messages.len());
+    let mut index = 0;
+    while index < messages.len() {
+        let message = &messages[index];
+        if compact.is_some()
+            && let Some((count, evidence)) = answered_history::evidence_run(&messages[index..])
+        {
+            projected.push(evidence);
+            index += count;
+            continue;
+        }
+        let mut public = message.clone();
+        if long.contains(&index)
+            && let Some(text) = message["content"].as_str()
+        {
+            public["content"] = json!(format!("[Reply {index}] {text}"));
+        }
+        if let Some(object) = public.as_object_mut() {
+            object.remove(answered_history::COMPLETED_FOR);
+            object.remove(answered_history::ANSWERED);
+            object.remove(astra_turn_types::RUN_USER_INPUT_PROVENANCE_FIELD);
+        }
+        if let Some(object) = public.as_object_mut()
+            && object.get("role").and_then(Value::as_str) == Some("assistant")
+        {
+            object.remove(astra_core::model_wire::responses::CONTINUATION_KEY);
+            object.remove(astra_core::model_wire::anthropic::REPLAY_BLOCKS_KEY);
+            object.remove("reasoning_content");
+            object.remove("reasoning_signature");
+            object.remove(astra_turn_types::MODEL_REPLAY_ORIGIN_FIELD);
+            object.remove(FOREIGN_GROUP);
+            if let Some(calls) = object.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                for call in calls {
+                    if let Some(call) = call.as_object_mut() {
+                        call.remove(
+                            astra_turn_core::tool::args::shape::PROVIDER_TOOL_CALL_ID_FIELD,
                         );
-                    } else {
-                        return None;
                     }
                 }
             }
-            Some(public)
-        })
-        .collect();
-    super::client::validate_append_only_openai_history(&public)?;
-    Ok(public)
+            let empty = match object.get("content") {
+                None | Some(Value::Null) => true,
+                Some(Value::String(text)) => text.is_empty(),
+                Some(Value::Array(parts)) => parts.is_empty(),
+                _ => false,
+            };
+            let calls = object
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .is_some_and(|calls| !calls.is_empty());
+            if empty && !calls {
+                if incomplete(message) {
+                    object.insert(
+                        "content".into(),
+                        json!("[An earlier response or tool result was not fully recorded.]"),
+                    );
+                } else {
+                    index += 1;
+                    continue;
+                }
+            }
+        }
+        projected.push(public);
+        index += 1;
+    }
+    super::client::validate_append_only_openai_history(&projected)?;
+    Ok(projected)
 }
 
 fn incomplete(message: &Value) -> bool {
