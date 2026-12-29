@@ -39021,6 +39021,7 @@ mod tests {
             },
             model_used: "gpt-4".to_string(),
             finish_reason: Some("stop".to_string()),
+            discarded_tool_calls: false,
             effective_finish_reason: None,
         };
 

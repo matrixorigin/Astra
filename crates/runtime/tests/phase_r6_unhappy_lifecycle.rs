@@ -9,6 +9,10 @@ use astra_runtime::server::tool_transport::{
     ExecutionBindingSnapshot, ExecutorBinding, WorkspaceBinding,
 };
 use astra_runtime::turn::agentic_loop::finalization::run_agentic_loop_with_host;
+use astra_services::models::{
+    PromptCacheCapabilityData, PromptCacheProtocolData, PromptCacheVolatileDeliveryData,
+    PromptCacheVolatilePlacementData,
+};
 use serde_json::{Value, json};
 
 const RECOVERY: &str = "The request could not be executed; no changes were made.";
@@ -22,7 +26,7 @@ async fn recover_from_call(
         "role":"assistant", "content":preliminary_text,
         "tool_calls":[{"id":"call-unhappy","type":"function","function":{"name":name,"arguments":arguments}}]
     });
-    let (messages, records, text, interruption) = run_recovery(message, RECOVERY).await;
+    let (messages, records, text, interruption) = run_recovery(message, RECOVERY, None).await;
     assert_eq!(text, RECOVERY);
     assert!(interruption.is_none());
     (messages, records)
@@ -31,6 +35,7 @@ async fn recover_from_call(
 async fn run_recovery(
     message: Value,
     recovery_content: &str,
+    cache: Option<PromptCacheCapabilityData>,
 ) -> (
     Vec<Value>,
     Vec<Value>,
@@ -88,7 +93,7 @@ async fn run_recovery(
         &session,
         "openai",
         "provider-fixture-model",
-        None,
+        cache,
     )
     .with_static_tool_catalog_admissible(true)
     .with_execution_binding_snapshot(ExecutionBindingSnapshot::inferred(
@@ -122,6 +127,13 @@ async fn run_recovery(
     gateway.assert_complete();
     let requests = gateway.requests.lock().await;
     assert_eq!(requests.len(), 2);
+    if message.get("tool_calls").is_none() {
+        let uncached = cache.is_some_and(|cap| cap.protocol == PromptCacheProtocolData::None);
+        assert_eq!(
+            requests[1].body["tool_choice"],
+            if uncached { "none" } else { "auto" }
+        );
+    }
     let messages = requests[1].body["messages"].as_array().unwrap().clone();
     let records = state
         .stall
@@ -220,22 +232,38 @@ async fn unhappy_degraded_tool_call_to_unknown_tool_name_uses_bounded_recovery_a
 
     for payload in degraded_payloads {
         let (messages, records, final_text, interruption) =
-            run_recovery(message(payload), RECOVERY).await;
+            run_recovery(message(payload), RECOVERY, None).await;
         assert_eq!(final_text, RECOVERY, "payload={payload}");
         assert!(interruption.is_none(), "payload={payload}");
         assert_textless_settlement(&messages, &records);
     }
 
-    // When the one bounded text-only settlement also produces no text, the
-    // loop owns exhaustion and records EmptyCompletion cleanly.
-    for reply in ["", degraded_payloads[0]] {
-        let (messages, records, final_text, interruption) =
-            run_recovery(message(degraded_payloads[0]), reply).await;
-        assert_textless_settlement(&messages, &records);
-        assert!(final_text.is_empty());
-        assert_eq!(
-            interruption,
-            Some(astra_turn_core::interruption::InterruptionKind::EmptyCompletion)
-        );
+    // Cache-preserving recovery keeps the tool surface. With caching disabled
+    // the same settlement uses tool_choice=none. Neither can expose a call.
+    let no_cache = PromptCacheCapabilityData {
+        protocol: PromptCacheProtocolData::None,
+        volatile_placement: PromptCacheVolatilePlacementData::Free,
+        volatile_delivery: PromptCacheVolatileDeliveryData::All,
+        reuse_scope: None,
+    };
+    let mixed = format!("{RECOVERY}\n{}", degraded_payloads[0]);
+    for cache in [None, Some(no_cache)] {
+        for (reply, expected) in [
+            ("", ""),
+            (degraded_payloads[0], ""),
+            (&mixed, RECOVERY),
+            (RECOVERY, RECOVERY),
+        ] {
+            let (messages, records, final_text, interruption) =
+                run_recovery(message(degraded_payloads[0]), reply, cache).await;
+            assert_textless_settlement(&messages, &records);
+            assert_eq!(final_text.trim(), expected);
+            assert_eq!(
+                interruption,
+                expected
+                    .is_empty()
+                    .then_some(astra_turn_core::interruption::InterruptionKind::EmptyCompletion)
+            );
+        }
     }
 }

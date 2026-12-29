@@ -1447,6 +1447,9 @@ pub(crate) struct LlmCallResult {
     pub anthropic_replay_blocks:
         Option<Vec<astra_core::model_wire::anthropic::AnthropicReplayBlock>>,
     pub tool_calls: Vec<Value>,
+    /// True when wire admission removed provider calls. Private structured
+    /// consumers must reject mixed replies even if the remaining text parses.
+    pub discarded_tool_calls: bool,
     pub usage: Map<String, Value>,
     /// Provider fields observed before token usage is normalized into
     /// zero-filled accounting buckets.
@@ -7896,18 +7899,8 @@ struct ToolCallRecovery {
 
 /// Pick the provider's native calls before applying admission. A rejected
 /// native call must never promote an example from the message body.
-fn recover_tool_calls(
-    text: &mut String,
-    calls: &mut Vec<Value>,
-    text_only: bool,
-) -> ToolCallRecovery {
+fn recover_tool_calls(text: &mut String, calls: &mut Vec<Value>) -> ToolCallRecovery {
     let degraded = astra_turn_core::xml_tool_call_fallback::analyze_degraded_tool_calls(text);
-    // The private summary adapter needs the original invalid output for bounded repair.
-    if text_only && !degraded.calls.is_empty() {
-        return ToolCallRecovery {
-            malformed_protocol_markup: false,
-        };
-    }
     *text = degraded.stripped_text;
     if calls.is_empty() && !degraded.calls.is_empty() {
         astra_core::agent_warn!(
@@ -7922,12 +7915,14 @@ fn recover_tool_calls(
     }
 }
 
-fn retain_admitted_calls(calls: &mut Vec<Value>, authorized: &HashSet<String>) {
+fn discard_unadmitted_calls(calls: &mut Vec<Value>, authorized: &HashSet<String>) -> bool {
+    let reported = calls.len();
     calls.retain(|call| {
         tool_call_name(call)
             .and_then(canonical_valid_tool_name)
             .is_some_and(|name| authorized.contains(name))
     });
+    calls.len() < reported
 }
 
 /// Fail closed when a tool-only reply cannot become a usable answer (malformed
@@ -8092,6 +8087,7 @@ async fn collect_llm_stream_with_usage_observer(
             model_used: model_name.to_string(),
 
             finish_reason: finish_reason.clone(),
+            discarded_tool_calls: false,
             effective_finish_reason: None,
         }
     };
@@ -8527,11 +8523,14 @@ async fn collect_llm_stream_with_usage_observer(
         .into_iter()
         .map(|(_, v)| Value::Object(v))
         .collect();
-    let text_only = authorized_tool_names.is_some_and(HashSet::is_empty);
-    let recovery = recover_tool_calls(&mut full_text, &mut tool_calls, text_only);
-    if let Some(authorized) = authorized_tool_names.filter(|names| !names.is_empty()) {
-        retain_admitted_calls(&mut tool_calls, authorized);
-    }
+    // A native request despite tool_choice=none belongs to the caller's
+    // rejection/repair path. Never synthesize such a request from prose.
+    let native_on_text_only =
+        !tool_calls.is_empty() && authorized_tool_names.is_some_and(HashSet::is_empty);
+    let recovery = recover_tool_calls(&mut full_text, &mut tool_calls);
+    let discarded_tool_calls = !native_on_text_only
+        && authorized_tool_names
+            .is_some_and(|authorized| discard_unadmitted_calls(&mut tool_calls, authorized));
     reasoning = astra_turn_core::xml_tool_call_fallback::filter_dsml_tool_call_markup_for_display(
         &reasoning,
     );
@@ -8571,6 +8570,7 @@ async fn collect_llm_stream_with_usage_observer(
         model_used: model_name.to_string(),
 
         finish_reason,
+        discarded_tool_calls,
         effective_finish_reason: None,
     })
 }
@@ -8868,6 +8868,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
             model_used: model_name.to_string(),
 
             finish_reason: finish_reason.clone(),
+            discarded_tool_calls: false,
             effective_finish_reason: None,
         }
     };
@@ -9614,6 +9615,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
         model_used: model_name.to_string(),
 
         finish_reason,
+        discarded_tool_calls: false,
         effective_finish_reason: None,
     })
 }
@@ -10254,7 +10256,8 @@ async fn call_llm_nonstream_attempts(
             .filter_map(canonical_valid_tool_name)
             .map(str::to_string)
             .collect::<HashSet<_>>();
-        retain_admitted_calls(&mut result.tool_calls, &authorized_tool_names);
+        result.discarded_tool_calls =
+            discard_unadmitted_calls(&mut result.tool_calls, &authorized_tool_names);
         if let Err(error) = validate_tool_reply(true, &result.tool_calls, &result.full_text) {
             finish_observed_provider_error(attempt_observer, observed_attempt, &error)
                 .await
@@ -10371,6 +10374,7 @@ fn parse_bedrock_nonstream_response(v: &Value, model_name: &str) -> LlmCallResul
             .get("stopReason")
             .and_then(Value::as_str)
             .map(map_bedrock_finish_reason),
+        discarded_tool_calls: false,
         effective_finish_reason: None,
     }
 }
@@ -10423,7 +10427,7 @@ fn parse_openai_compatible_nonstream_response_with_call_evidence(
         .and_then(Value::as_str)
         .map(String::from);
 
-    let recovery = recover_tool_calls(&mut full_text, &mut tool_calls, false);
+    let recovery = recover_tool_calls(&mut full_text, &mut tool_calls);
     reasoning = astra_turn_core::xml_tool_call_fallback::filter_dsml_tool_call_markup_for_display(
         &reasoning,
     );
@@ -10444,6 +10448,7 @@ fn parse_openai_compatible_nonstream_response_with_call_evidence(
             model_used: model_name.to_string(),
 
             finish_reason,
+            discarded_tool_calls: false,
             effective_finish_reason: None,
         },
         recovery,
@@ -10569,6 +10574,7 @@ fn parse_anthropic_nonstream_response(
         model_used: model_name.to_string(),
 
         finish_reason: stop_reason.map(String::from),
+        discarded_tool_calls: false,
         effective_finish_reason: None,
     })
 }
@@ -18751,11 +18757,8 @@ mod tests {
         .await
         .expect("collect with an explicitly empty surface");
         assert!(result.tool_calls.is_empty());
-        assert!(
-            astra_turn_core::xml_tool_call_fallback::parse_degraded_tool_calls(&result.full_text)
-                .is_some(),
-            "a private no-tool caller must receive typed-invalid content for its bounded repair path"
-        );
+        assert!(result.discarded_tool_calls);
+        assert!(result.full_text.is_empty());
     }
 
     #[tokio::test]
@@ -31024,8 +31027,22 @@ mod tests {
             let filtered = collect(delta.clone(), &["bash"])
                 .await
                 .expect("filtered valid call yields intermediate empty result for loop recovery");
+            assert!(filtered.discarded_tool_calls);
             assert!(filtered.tool_calls.is_empty());
             assert!(filtered.full_text.trim().is_empty());
+            let text_only = collect(delta.clone(), &[]).await.unwrap();
+            assert!(text_only.full_text.trim().is_empty());
+            if delta.get("tool_calls").is_some() {
+                assert_eq!(
+                    text_only.tool_calls.len(),
+                    1,
+                    "preserve native rejection evidence"
+                );
+                assert!(!text_only.discarded_tool_calls);
+            } else {
+                assert!(text_only.tool_calls.is_empty());
+                assert!(text_only.discarded_tool_calls);
+            }
             let admitted = collect(delta, &["read_file"]).await.unwrap();
             assert_eq!(admitted.tool_calls.len(), 1);
             assert_eq!(admitted.tool_calls[0]["function"]["name"], "read_file");
@@ -31068,10 +31085,6 @@ mod tests {
             );
         assert!(rejected.tool_calls.is_empty());
         assert!(rejected.full_text.trim().is_empty());
-
-        let text_only = collect(json!({"content":unadmitted}), &[]).await.unwrap();
-        assert!(text_only.tool_calls.is_empty());
-        assert_eq!(text_only.full_text, unadmitted);
     }
 
     #[test]
