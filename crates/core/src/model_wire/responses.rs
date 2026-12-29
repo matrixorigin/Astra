@@ -1933,7 +1933,7 @@ mod tests {
         let body = request("model", &messages, None, &new_scope, false, None).unwrap();
         let input = body["input"].as_array().unwrap();
         assert_eq!(input.len(), 2002);
-        for (index, pair) in input[1..2001].as_chunks::<2>().0.iter().enumerate() {
+        for (index, pair) in input[1..2001].chunks_exact(2).enumerate() {
             let id = format!("call-{index}");
             assert_eq!(pair[0]["type"], "function_call");
             assert_eq!(pair[0]["call_id"], id);
