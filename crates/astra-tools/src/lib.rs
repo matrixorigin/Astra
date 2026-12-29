@@ -85,6 +85,36 @@ pub struct ToolResult {
     pub exit_semantics: Option<exit_semantics::ExitSemantics>,
 }
 
+/// Metadata field through which an execution capture owner supplies a stable
+/// SHA-256 observation digest computed over the rendered outcome BEFORE
+/// attaching a presentation-only retrieval handle (such as a `bg-shell`
+/// `task_id` notice). Consumed at the runtime boundary and removed before
+/// forwarding metadata to the model.
+pub const STABLE_OBSERVATION_DIGEST_FIELD: &str = "stable_observation_digest";
+
+#[must_use]
+pub fn compute_stable_observation_digest(rendered_without_handle: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"astra.stable_observation_digest.v1\0");
+    hash.update(rendered_without_handle.as_bytes());
+    format!("sha256:{:x}", hash.finalize())
+}
+
+#[must_use]
+pub fn stable_observation_digest(
+    metadata: Option<&serde_json::Map<String, Value>>,
+) -> Option<&str> {
+    metadata
+        .and_then(|fields| fields.get(STABLE_OBSERVATION_DIGEST_FIELD))
+        .and_then(Value::as_str)
+        .filter(|digest| {
+            digest
+                .strip_prefix("sha256:")
+                .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+}
+
 /// Metadata field through which a tool producer declares how its output may
 /// cross the next model boundary.  This is runtime-owned structured metadata;
 /// output text can never opt itself into a presentation policy.

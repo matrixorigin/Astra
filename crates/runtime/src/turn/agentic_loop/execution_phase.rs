@@ -17498,6 +17498,72 @@ mod tests {
                 .consecutive_pre_turn_summaries_without_progress,
             0
         );
+
+        // 5. Retained shell previews with rotating bg-shell UUID handles and
+        //    identical pre-handle content (`runtime_stable_observation_digest`)
+        //    must converge and stop instead of resetting no_progress, while
+        //    genuinely changed output resets no_progress.
+        let mut shell_state = make_state();
+        shell_state.max_turn_input_tokens = 100_000;
+        let pre_handle_body =
+            "[Preview truncated. Capture complete.]\nexit_code=0\n\nsteady test output";
+        let stable_same = astra_tools::compute_stable_observation_digest(pre_handle_body);
+        for idx in 1..=5 {
+            let rendered = format!(
+                "[Captured output: task_output(task_id=\"bg-shell-00000000-0000-0000-0000-00000000000{idx}\") while retained. Use pattern for one literal with context or offset=0 to page. Select task_output if deferred.]\n{pre_handle_body}"
+            );
+            let start = shell_state.stall.tool_call_records.len();
+            shell_state.stall.tool_call_records.push(ToolCallRecord {
+                name: "bash".into(),
+                ok: true,
+                disposition: Some(ToolCallDisposition::Executed),
+                args_full: Some(r#"{"command":"cargo test --quiet"}"#.into()),
+                result_full: Some(rendered.clone()),
+                runtime_model_result_full: Some(rendered),
+                runtime_stable_observation_digest: Some(stable_same.clone()),
+                ..Default::default()
+            });
+            observe_settled_tool_round(&mut shell_state, start);
+            record_context_compactions(&mut host, &mut shell_state, &summary_obs(40 + idx));
+        }
+        assert_eq!(
+            shell_state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            4,
+            "rotating bg-shell handles with identical pre-handle evidence must reach no_progress=4"
+        );
+        assert!(matches!(
+            shell_state.compaction_effectiveness.convergence_action(),
+            crate::turn::compaction_replay::CompactionConvergenceAction::Stop { .. }
+        ));
+
+        let changed_body =
+            "[Preview truncated. Capture complete.]\nexit_code=0\n\nnew failing test output";
+        let changed_rendered = format!(
+            "[Captured output: task_output(task_id=\"bg-shell-00000000-0000-0000-0000-000000000006\") while retained. Use pattern for one literal with context or offset=0 to page. Select task_output if deferred.]\n{changed_body}"
+        );
+        let changed_start = shell_state.stall.tool_call_records.len();
+        shell_state.stall.tool_call_records.push(ToolCallRecord {
+            name: "bash".into(),
+            ok: true,
+            disposition: Some(ToolCallDisposition::Executed),
+            args_full: Some(r#"{"command":"cargo test --quiet"}"#.into()),
+            result_full: Some(changed_rendered.clone()),
+            runtime_model_result_full: Some(changed_rendered),
+            runtime_stable_observation_digest: Some(
+                astra_tools::compute_stable_observation_digest(changed_body),
+            ),
+            ..Default::default()
+        });
+        observe_settled_tool_round(&mut shell_state, changed_start);
+        assert_eq!(
+            shell_state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            0,
+            "changed captured shell output must reset no_progress"
+        );
     }
 
     #[tokio::test]

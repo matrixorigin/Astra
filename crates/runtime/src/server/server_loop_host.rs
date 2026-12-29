@@ -19940,6 +19940,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 let mut durable_record = record.clone();
                 durable_record.runtime_args_full = None;
                 durable_record.runtime_model_result_full = None;
+                durable_record.runtime_stable_observation_digest = None;
                 durable_record.execution_completion = None;
                 HistoricalToolCallContinuation {
                     record: durable_record,

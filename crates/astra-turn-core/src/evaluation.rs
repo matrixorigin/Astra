@@ -3115,7 +3115,18 @@ pub fn settled_progress_evidence(
     }
     let execution_result = if opaque_execution(record) {
         let text = delivered_model_result(record).filter(|text| !text.is_empty())?;
-        Some(EvaluationIdentity::new(b"execution_result", text))
+        if let Some(stable) = record
+            .runtime_stable_observation_digest
+            .as_deref()
+            .filter(|digest| !digest.is_empty())
+        {
+            Some(EvaluationIdentity::new(
+                b"execution_stable_observation",
+                stable,
+            ))
+        } else {
+            Some(EvaluationIdentity::new(b"execution_result", text))
+        }
     } else if astra_turn_types::agent_tool_contract::is_agent_runtime_tool(&record.name) {
         delivered_model_result(record).and_then(child_report_identity)
     } else {

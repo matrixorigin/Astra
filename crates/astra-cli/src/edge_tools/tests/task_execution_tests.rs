@@ -4114,3 +4114,67 @@ async fn full_background_history_keeps_new_foreground_output_recoverable() {
     assert!(output_chunk(&page).starts_with("start"));
     assert!(!registry.all_tasks().any(|task| task.id == id));
 }
+
+#[tokio::test]
+async fn retained_shell_capture_emits_stable_observation_digest_independent_of_task_id() {
+    let (_workspace, executor) = fixture();
+
+    let first = call(
+        &executor,
+        "bash",
+        json!({"command": "printf 'same-start%100000ssame-end'"}),
+    )
+    .await;
+    let second = call(
+        &executor,
+        "bash",
+        json!({"command": "printf 'same-start%100000ssame-end'"}),
+    )
+    .await;
+    let changed = call(
+        &executor,
+        "bash",
+        json!({"command": "printf 'diff-start%100000sdiff-end'"}),
+    )
+    .await;
+    assert!(!first.is_error && !second.is_error && !changed.is_error);
+
+    let first_fields = first.tool_result_fields.as_ref().unwrap();
+    let second_fields = second.tool_result_fields.as_ref().unwrap();
+    let changed_fields = changed.tool_result_fields.as_ref().unwrap();
+
+    let first_id = first_fields["task_id"].as_str().unwrap();
+    let second_id = second_fields["task_id"].as_str().unwrap();
+    assert_ne!(
+        first_id, second_id,
+        "each retained capture must keep its own unique retrieval handle"
+    );
+    assert!(first.output.contains(first_id));
+    assert!(second.output.contains(second_id));
+
+    let first_digest = astra_tools::stable_observation_digest(Some(first_fields))
+        .expect("retained shell outcome must carry stable_observation_digest");
+    let second_digest = astra_tools::stable_observation_digest(Some(second_fields))
+        .expect("retained shell outcome must carry stable_observation_digest");
+    let changed_digest = astra_tools::stable_observation_digest(Some(changed_fields))
+        .expect("retained shell outcome must carry stable_observation_digest");
+
+    assert_eq!(
+        first_digest, second_digest,
+        "rotating bg-shell UUID handles with identical preview and terminal facts must yield the same observation digest"
+    );
+    assert_ne!(
+        first_digest, changed_digest,
+        "changed command output must yield a different observation digest"
+    );
+
+    // Retrieval via the real handle remains intact.
+    let page = call(
+        &executor,
+        "task_output",
+        json!({"task_id": second_id, "offset": 0}),
+    )
+    .await;
+    assert!(!page.is_error, "{}", page.output);
+    assert!(output_chunk(&page).starts_with("same-start"));
+}
