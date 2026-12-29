@@ -7892,14 +7892,26 @@ async fn collect_llm_stream(
     .await
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ToolCallRecovery {
+    /// Provider emitted malformed/unparseable native protocol markup (e.g.
+    /// truncated Kimi/Moonshot tokens) with no syntactically valid calls.
+    malformed_protocol_markup: bool,
+}
+
 /// Pick the provider's native calls before applying admission. A rejected
 /// native call must never promote an example from the message body.
-/// Returns whether decoding saw any calls or leaked native markup.
-fn recover_tool_calls(text: &mut String, calls: &mut Vec<Value>, text_only: bool) -> bool {
+fn recover_tool_calls(
+    text: &mut String,
+    calls: &mut Vec<Value>,
+    text_only: bool,
+) -> ToolCallRecovery {
     let degraded = astra_turn_core::xml_tool_call_fallback::analyze_degraded_tool_calls(text);
     // The private summary adapter needs the original invalid output for bounded repair.
     if text_only && !degraded.calls.is_empty() {
-        return true;
+        return ToolCallRecovery {
+            malformed_protocol_markup: false,
+        };
     }
     *text = degraded.stripped_text;
     if calls.is_empty() && !degraded.calls.is_empty() {
@@ -7910,7 +7922,9 @@ fn recover_tool_calls(text: &mut String, calls: &mut Vec<Value>, text_only: bool
         );
         *calls = degraded.calls;
     }
-    !calls.is_empty() || degraded.has_kimi_markup
+    ToolCallRecovery {
+        malformed_protocol_markup: calls.is_empty() && degraded.has_unparseable_kimi_markup,
+    }
 }
 
 fn retain_admitted_calls(calls: &mut Vec<Value>, authorized: &HashSet<String>) {
@@ -7921,13 +7935,15 @@ fn retain_admitted_calls(calls: &mut Vec<Value>, authorized: &HashSet<String>) {
     });
 }
 
-/// A tool-only reply cannot become a successful empty answer during decoding or admission.
+/// Fail closed when a tool-only reply cannot become a usable answer (malformed
+/// protocol markup on streaming/non-streaming paths, or a standalone non-stream
+/// reply whose calls were all discarded by admission).
 fn validate_tool_reply(
-    had_calls: bool,
+    require_usable_output: bool,
     calls: &[Value],
     text: &str,
 ) -> Result<(), astra_core::ClassifiedError> {
-    if had_calls && calls.is_empty() && text.trim().is_empty() {
+    if require_usable_output && calls.is_empty() && text.trim().is_empty() {
         return Err(astra_core::ClassifiedError::new(
             astra_core::ErrorKind::ProviderFailure,
             "Provider emitted tool calls without usable text or admitted tool calls",
@@ -8517,7 +8533,7 @@ async fn collect_llm_stream_with_usage_observer(
         .map(|(_, v)| Value::Object(v))
         .collect();
     let text_only = authorized_tool_names.is_some_and(HashSet::is_empty);
-    let had_calls = recover_tool_calls(&mut full_text, &mut tool_calls, text_only);
+    let recovery = recover_tool_calls(&mut full_text, &mut tool_calls, text_only);
     if let Some(authorized) = authorized_tool_names.filter(|names| !names.is_empty()) {
         retain_admitted_calls(&mut tool_calls, authorized);
     }
@@ -8536,7 +8552,12 @@ async fn collect_llm_stream_with_usage_observer(
         }
     }
 
-    if let Err(error) = validate_tool_reply(had_calls, &tool_calls, &full_text) {
+    // Malformed protocol markup with no usable output fails closed here. Valid
+    // calls filtered out by the wire allowlist leave an empty collector result
+    // so the agentic loop owns bounded final-answer recovery and exhaustion.
+    if let Err(error) =
+        validate_tool_reply(recovery.malformed_protocol_markup, &tool_calls, &full_text)
+    {
         return Err(StreamCollectError::Provider {
             error,
             partial: partial_result(
@@ -10377,7 +10398,7 @@ fn parse_openai_compatible_nonstream_response(v: &Value, model_name: &str) -> Ll
 fn parse_openai_compatible_nonstream_response_with_call_evidence(
     v: &Value,
     model_name: &str,
-) -> (LlmCallResult, bool) {
+) -> (LlmCallResult, ToolCallRecovery) {
     let mut full_text = String::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
@@ -10417,7 +10438,7 @@ fn parse_openai_compatible_nonstream_response_with_call_evidence(
         .and_then(Value::as_str)
         .map(String::from);
 
-    let had_calls = recover_tool_calls(&mut full_text, &mut tool_calls, false);
+    let recovery = recover_tool_calls(&mut full_text, &mut tool_calls, false);
     reasoning = astra_turn_core::xml_tool_call_fallback::filter_dsml_tool_call_markup_for_display(
         &reasoning,
     );
@@ -10447,7 +10468,7 @@ fn parse_openai_compatible_nonstream_response_with_call_evidence(
             finish_reason,
             effective_finish_reason: None,
         },
-        had_calls,
+        recovery,
     )
 }
 
@@ -10642,9 +10663,13 @@ fn parse_nonstream_response_for_provider(
         LlmProviderProtocol::BedrockConverse => Ok(parse_bedrock_nonstream_response(v, model_name)),
         LlmProviderProtocol::AnthropicMessages => parse_anthropic_nonstream_response(v, model_name),
         LlmProviderProtocol::OpenAiCompatible | LlmProviderProtocol::TypeSafeSystemOne => {
-            let (result, had_calls) =
+            let (result, recovery) =
                 parse_openai_compatible_nonstream_response_with_call_evidence(v, model_name);
-            validate_tool_reply(had_calls, &result.tool_calls, &result.full_text)?;
+            validate_tool_reply(
+                recovery.malformed_protocol_markup,
+                &result.tool_calls,
+                &result.full_text,
+            )?;
             Ok(result)
         }
     }
@@ -30935,7 +30960,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn streamed_tool_admission_preserves_only_usable_outcomes() {
+    async fn streamed_tool_admission_distinguishes_filtered_calls_from_malformed_markup() {
         async fn collect(
             delta: Value,
             names: &[&str],
@@ -30959,22 +30984,41 @@ mod tests {
             .await
         }
         let unadmitted = r#"<|tool_calls_section_begin|><|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"c"}<|tool_call_end|><|tool_calls_section_end|>"#;
+        let moonshot = r#"<|open|>tools<|sep|><|open|>call tool="read_file"<|sep|>{"path":"c"}<|close|>call<|sep|><|close|>tools<|sep|>"#;
         let native = json!({"index":0,"id":"a","type":"function","function":{"name":"read_file","arguments":"{}"}});
+        // Valid-but-unadvertised calls across native and every degraded encoding
+        // are stripped/discarded without aborting the stream so the agentic loop
+        // owns bounded text-only recovery and exhaustion.
         for delta in [
             json!({"tool_calls":[native]}),
             json!({"content":unadmitted}),
+            json!({"content":moonshot}),
             json!({"content":r#"<invoke name="read_file"><parameter name="path">z</parameter></invoke>"#}),
             json!({"content":r#"<tool_call>read_file {"path":"t"}</tool_call>"#}),
             json!({"content":r#"<｜DSML｜ calls><｜DSML｜ invoke name="read_file"><｜DSML｜ parameter name="path" string="true">b</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"#}),
         ] {
-            let err = collect(delta.clone(), &["bash"])
+            let filtered = collect(delta.clone(), &["bash"])
                 .await
-                .expect_err("blank after admission");
+                .expect("filtered valid call yields intermediate empty result for loop recovery");
+            assert!(filtered.tool_calls.is_empty());
+            assert!(filtered.full_text.trim().is_empty());
+            let admitted = collect(delta, &["read_file"]).await.unwrap();
+            assert_eq!(admitted.tool_calls.len(), 1);
+            assert_eq!(admitted.tool_calls[0]["function"]["name"], "read_file");
+        }
+        // Malformed/unparseable native protocol markup with no usable text still
+        // fails closed as ProviderFailure.
+        for malformed in [
+            r#"<|tool_calls_section_begin|><|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"#,
+            r#"<|tool_calls_section_begin|><|tool_calls_section_end|>"#,
+            r#"<|open|>tools<|sep|><|open|>call tool="read_file"<|sep|>{"path":"#,
+        ] {
+            let err = collect(json!({"content":malformed}), &["bash"])
+                .await
+                .expect_err("malformed protocol markup must fail closed");
             assert!(
                 matches!(err, StreamCollectError::Provider {error,..} if error.kind == astra_core::ErrorKind::ProviderFailure)
             );
-            let admitted = collect(delta, &["read_file"]).await.unwrap();
-            assert_eq!(admitted.tool_calls.len(), 1);
         }
         let residual = collect(
             json!({"content":format!("Useful text.\n{unadmitted}")}),
@@ -30990,9 +31034,16 @@ mod tests {
             .unwrap();
         assert_eq!(mixed.tool_calls.len(), 1);
         assert_eq!(mixed.tool_calls[0]["function"]["name"], "bash");
+        // Native calls take precedence before admission: an unadvertised native
+        // call must never promote a degraded example from content into dispatch.
         let example = unadmitted.replace("read_file", "bash");
-        let rejected = collect(json!({"tool_calls":[native],"content":example}), &["bash"]).await;
-        assert!(matches!(rejected, Err(StreamCollectError::Provider { .. })));
+        let rejected = collect(json!({"tool_calls":[native],"content":example}), &["bash"])
+            .await
+            .expect(
+                "rejected native call yields empty intermediate result without promoting example",
+            );
+        assert!(rejected.tool_calls.is_empty());
+        assert!(rejected.full_text.trim().is_empty());
 
         let text_only = collect(json!({"content":unadmitted}), &[]).await.unwrap();
         assert!(text_only.tool_calls.is_empty());

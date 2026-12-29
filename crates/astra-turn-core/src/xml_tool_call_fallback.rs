@@ -2928,4 +2928,173 @@ Done."#;
         out3.push_str(&f3.finish());
         assert_eq!(out3, expected);
     }
+
+    #[test]
+    fn markdown_escaped_native_openers_and_sections_stay_literal_across_every_two_part_split() {
+        fn assert_all_two_part_splits(input: &str, expected_visible: &str) {
+            for split in 0..=input.len() {
+                if !input.is_char_boundary(split) {
+                    continue;
+                }
+                let (left, right) = input.split_at(split);
+                let mut filter = DsmlToolCallStreamFilter::default();
+                let mut visible = filter.push(left);
+                visible.push_str(&filter.push(right));
+                visible.push_str(&filter.finish());
+                assert_eq!(
+                    visible, expected_visible,
+                    "2-part split={split} diverged for input={input:?}"
+                );
+            }
+        }
+
+        // 1. Standalone escaped K2 and Moonshot examples (plus inline-code controls).
+        let escaped_k2 = r#"Example: \<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"c"}<|tool_call_end|>"#;
+        let escaped_moonshot =
+            r#"Example: \<|open|>call tool="read_file"<|sep|>{"path":"a"}<|close|>call"#;
+        let escaped_moonshot_bare =
+            r#"\<|open|>call tool="read_file"<|sep|>{"path":"a"}<|close|>call"#;
+        let inline_k2 = r#"Use `<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"c"}<|tool_call_end|>` literally."#;
+        let inline_escaped_k2 = r#"Use `\<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"c"}<|tool_call_end|>` literally."#;
+        let inline_moonshot =
+            r#"Use `<|open|>call tool="read_file"<|sep|>{"path":"a"}<|close|>call` literally."#;
+
+        for literal_case in [
+            escaped_k2,
+            escaped_moonshot,
+            escaped_moonshot_bare,
+            inline_k2,
+            inline_escaped_k2,
+            inline_moonshot,
+        ] {
+            let analysis = analyze_degraded_tool_calls(literal_case);
+            assert!(
+                analysis.calls.is_empty(),
+                "literal case must not recover calls: {literal_case:?}"
+            );
+            assert!(!analysis.has_kimi_markup, "{literal_case:?}");
+            assert!(!analysis.has_unparseable_kimi_markup, "{literal_case:?}");
+            assert_eq!(analysis.stripped_text, literal_case);
+            assert_all_two_part_splits(literal_case, literal_case);
+        }
+
+        // 2. Escaped K2 and Moonshot sections keep inner unescaped calls literal.
+        let escaped_k2_section = concat!(
+            r#"Example: \<|tool_calls_section_begin|>"#,
+            r#"<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"c"}<|tool_call_end|>"#,
+            r#"<|tool_calls_section_end|>"#
+        );
+        let escaped_moonshot_section = concat!(
+            r#"Example: \<|open|>tools<|sep|>"#,
+            r#"<|open|>call tool="read_file"<|sep|>{"path":"a"}<|close|>call<|sep|>"#,
+            r#"<|close|>tools<|sep|>"#
+        );
+        let escaped_moonshot_section_bare_close = concat!(
+            r#"Example: \<|open|>tools<|sep|>"#,
+            r#"<|open|>call tool="read_file"<|sep|>{"path":"a"}<|close|>call"#,
+            r#"<|close|>tools"#
+        );
+        for literal_section in [
+            escaped_k2_section,
+            escaped_moonshot_section,
+            escaped_moonshot_section_bare_close,
+        ] {
+            let analysis = analyze_degraded_tool_calls(literal_section);
+            assert!(
+                analysis.calls.is_empty(),
+                "escaped section must keep inner calls literal: {literal_section:?}"
+            );
+            assert!(!analysis.has_kimi_markup, "{literal_section:?}");
+            assert_eq!(analysis.stripped_text, literal_section);
+            assert_all_two_part_splits(literal_section, literal_section);
+        }
+
+        // 3. Appending one genuine call after each escaped example or section
+        //    recovers the genuine call exactly once while keeping the example visible.
+        let real_k2 = r#"<|tool_call_begin|>functions.read_file:1<|tool_call_argument_begin|>{"path":"real"}<|tool_call_end|>"#;
+        let real_moonshot =
+            r#"<|open|>call tool="read_file"<|sep|>{"path":"real"}<|close|>call<|sep|>"#;
+        let real_moonshot_backtick =
+            r#"<|open|>call tool="read_file"<|sep|>{"path":"`real`"}<|close|>call<|sep|>"#;
+
+        for (prefix, genuine, expected_path) in [
+            (escaped_k2, real_k2, "real"),
+            (escaped_moonshot, real_moonshot, "real"),
+            (escaped_k2_section, real_k2, "real"),
+            (escaped_moonshot_section, real_moonshot, "real"),
+            (
+                escaped_moonshot_section_bare_close,
+                real_moonshot_backtick,
+                "`real`",
+            ),
+        ] {
+            let combined = format!("{prefix}\n{genuine}");
+            let expected_visible = format!("{prefix}\n");
+            let analysis = analyze_degraded_tool_calls(&combined);
+            assert_eq!(
+                analysis.calls.len(),
+                1,
+                "expected exactly one genuine call for {combined:?}"
+            );
+            assert_eq!(analysis.calls[0]["function"]["name"], "read_file");
+            let args: Value =
+                serde_json::from_str(analysis.calls[0]["function"]["arguments"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(args["path"], expected_path);
+            assert_eq!(analysis.stripped_text, expected_visible);
+            assert_all_two_part_splits(&combined, &expected_visible);
+        }
+
+        // Also verify immediate adjacency after bare `<|close|>tools` (no newline, no `<|sep|>`).
+        let adjacent_moonshot =
+            format!("{escaped_moonshot_section_bare_close}{real_moonshot_backtick}");
+        let adjacent_analysis = analyze_degraded_tool_calls(&adjacent_moonshot);
+        assert_eq!(adjacent_analysis.calls.len(), 1);
+        assert_eq!(
+            adjacent_analysis.stripped_text,
+            escaped_moonshot_section_bare_close
+        );
+        assert_all_two_part_splits(&adjacent_moonshot, escaped_moonshot_section_bare_close);
+
+        // 4. Backslash escape parity across chunk boundaries:
+        //    even backslashes leave `<|` unescaped (real call); odd backslashes escape `<|`.
+        let even_k2 = format!(r#"Prefix \\{real_k2}"#);
+        let even_analysis = analyze_degraded_tool_calls(&even_k2);
+        assert_eq!(even_analysis.calls.len(), 1);
+        assert_eq!(even_analysis.stripped_text, r#"Prefix \\"#);
+        assert_all_two_part_splits(&even_k2, r#"Prefix \\"#);
+
+        let odd_k2 = format!(r#"Prefix \\\{real_k2}"#);
+        let odd_analysis = analyze_degraded_tool_calls(&odd_k2);
+        assert!(odd_analysis.calls.is_empty());
+        assert!(!odd_analysis.has_kimi_markup);
+        assert_eq!(odd_analysis.stripped_text, odd_k2);
+        assert_all_two_part_splits(&odd_k2, &odd_k2);
+
+        let even_section = concat!(
+            r#"Prefix \\<|tool_calls_section_begin|>"#,
+            r#"<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"c"}<|tool_call_end|>"#,
+            r#"<|tool_calls_section_end|>"#
+        );
+        let even_section_analysis = analyze_degraded_tool_calls(even_section);
+        assert_eq!(even_section_analysis.calls.len(), 1);
+        assert_eq!(even_section_analysis.stripped_text, r#"Prefix \\"#);
+        assert_all_two_part_splits(even_section, r#"Prefix \\"#);
+
+        // 5. Unclosed escaped section ends at a blank-line paragraph boundary so
+        //    a later genuine call (even with backticks in JSON) still recovers once.
+        let unclosed_then_real = concat!(
+            r#"Example: \<|tool_calls_section_begin|><|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"c"}<|tool_call_end|>"#,
+            "\n\n",
+            r#"<|tool_call_begin|>functions.read_file:1<|tool_call_argument_begin|>{"path":"`real`"}<|tool_call_end|>"#
+        );
+        let unclosed_expected_visible = concat!(
+            r#"Example: \<|tool_calls_section_begin|><|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"c"}<|tool_call_end|>"#,
+            "\n\n"
+        );
+        let unclosed_analysis = analyze_degraded_tool_calls(unclosed_then_real);
+        assert_eq!(unclosed_analysis.calls.len(), 1);
+        assert_eq!(unclosed_analysis.stripped_text, unclosed_expected_visible);
+        assert_all_two_part_splits(unclosed_then_real, unclosed_expected_visible);
+    }
 }

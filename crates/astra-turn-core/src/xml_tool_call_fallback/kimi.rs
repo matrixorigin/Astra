@@ -91,6 +91,29 @@ const OUTER_OPENERS: &[KimiToken] = &[
     KimiToken::OpenCallPrefix,
 ];
 
+const ESCAPED_K2_SECTION_CLOSERS: &[KimiToken] = &[KimiToken::SectionEnd];
+
+const ESCAPED_OPEN_TOOLS_CLOSERS: &[KimiToken] = &[KimiToken::CloseToolsBare];
+
+/// Split tokens used while inside an escaped native section so both its
+/// matching closer and any genuine opener following an unclosed paragraph break
+/// are separated before `outer_lexer` can inspect call argument payloads.
+const ESCAPED_K2_SPLIT_TOKENS: &[KimiToken] = &[
+    KimiToken::SectionEnd,
+    KimiToken::SectionBegin,
+    KimiToken::CallBegin,
+    KimiToken::OpenTools,
+    KimiToken::OpenCallPrefix,
+];
+
+const ESCAPED_OPEN_TOOLS_SPLIT_TOKENS: &[KimiToken] = &[
+    KimiToken::CloseToolsBare,
+    KimiToken::SectionBegin,
+    KimiToken::CallBegin,
+    KimiToken::OpenTools,
+    KimiToken::OpenCallPrefix,
+];
+
 const K2_GAP_TOKENS: &[KimiToken] = &[
     KimiToken::CallBegin,
     KimiToken::SectionEnd,
@@ -592,6 +615,7 @@ struct SectionGapState {
     pending: String,
     emitted_offset: usize,
     pending_offset: usize,
+    escaped_lt_offsets: Vec<usize>,
 }
 
 impl SectionGapState {
@@ -601,7 +625,26 @@ impl SectionGapState {
             pending: String::new(),
             emitted_offset: start_offset,
             pending_offset: start_offset,
+            escaped_lt_offsets: Vec::new(),
         }
+    }
+
+    fn take_escaped_lt(&mut self, offset: usize) -> bool {
+        if let Some(idx) = self
+            .escaped_lt_offsets
+            .iter()
+            .position(|&pos| pos == offset)
+        {
+            self.escaped_lt_offsets.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn prune_escaped_lt(&mut self) {
+        let floor = self.pending_offset;
+        self.escaped_lt_offsets.retain(|&pos| pos >= floor);
     }
 }
 
@@ -670,6 +713,35 @@ enum HiddenStepResult {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EscapedSection {
+    K2Section { paragraph_epoch: usize },
+    OpenTools { paragraph_epoch: usize },
+}
+
+impl EscapedSection {
+    const fn paragraph_epoch(self) -> usize {
+        match self {
+            Self::K2Section { paragraph_epoch } | Self::OpenTools { paragraph_epoch } => {
+                paragraph_epoch
+            }
+        }
+    }
+}
+
+fn push_coalesced_range(ranges: &mut Vec<Range<usize>>, range: Range<usize>) {
+    if range.is_empty() {
+        return;
+    }
+    if let Some(last) = ranges.last_mut()
+        && last.end == range.start
+    {
+        last.end = range.end;
+    } else {
+        ranges.push(range);
+    }
+}
+
 /// Unified iterative O(n) Kimi + DSML engine shared by
 /// `DsmlToolCallStreamFilter` (streaming) and `kimi::decode` (complete
 /// recovery, stripping, validation).
@@ -680,6 +752,9 @@ pub(super) struct KimiStreamEngine {
     outer_pending: String,
     outer_emitted_offset: usize,
     outer_pending_offset: usize,
+    outer_escaped_lt_offsets: Vec<usize>,
+    escaped_section: Option<EscapedSection>,
+    last_paragraph_epoch: usize,
     hidden: Option<HiddenEnvelope>,
     decoded: KimiDecoded,
 }
@@ -692,6 +767,9 @@ impl KimiStreamEngine {
             outer_pending: String::new(),
             outer_emitted_offset: 0,
             outer_pending_offset: 0,
+            outer_escaped_lt_offsets: Vec::new(),
+            escaped_section: None,
+            last_paragraph_epoch: 0,
             hidden: None,
             decoded: KimiDecoded::default(),
         }
@@ -704,9 +782,30 @@ impl KimiStreamEngine {
             outer_pending: String::new(),
             outer_emitted_offset: 0,
             outer_pending_offset: 0,
+            outer_escaped_lt_offsets: Vec::new(),
+            escaped_section: None,
+            last_paragraph_epoch: 0,
             hidden: None,
             decoded: KimiDecoded::default(),
         }
+    }
+
+    fn take_outer_escaped_lt(&mut self, offset: usize) -> bool {
+        if let Some(idx) = self
+            .outer_escaped_lt_offsets
+            .iter()
+            .position(|&pos| pos == offset)
+        {
+            self.outer_escaped_lt_offsets.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn prune_outer_escaped_lt(&mut self) {
+        let floor = self.outer_pending_offset;
+        self.outer_escaped_lt_offsets.retain(|&pos| pos >= floor);
     }
 
     pub(super) fn push(&mut self, chunk: &str, finish: bool) -> String {
@@ -806,10 +905,66 @@ impl KimiStreamEngine {
                 }
             }
 
+            // Resolve a pending `<|close|>tools` optional `<|sep|>` boundary for
+            // an escaped Moonshot section before `outer_lexer` sees a following
+            // genuine call opener.
+            if matches!(self.escaped_section, Some(EscapedSection::OpenTools { .. }))
+                && let Some(prefix) = self.outer_pending.strip_prefix(CLOSE_TOOLS_BARE)
+                && let Some(needed) = SEP.strip_prefix(prefix)
+                && !needed.is_empty()
+            {
+                let next_slice = if using_owned {
+                    let (buf, pos) = owned_stack.last().unwrap();
+                    &buf[*pos..]
+                } else {
+                    &chunk[chunk_pos..]
+                };
+                if !next_slice.is_empty()
+                    && !next_slice.starts_with(needed)
+                    && (is_final_segment || !needed.starts_with(next_slice))
+                {
+                    let closer = self.outer_pending[..CLOSE_TOOLS_BARE.len()].to_owned();
+                    self.emit_visible(&closer, true, visible_out);
+                    self.outer_pending.drain(..CLOSE_TOOLS_BARE.len());
+                    self.outer_pending_offset += CLOSE_TOOLS_BARE.len();
+                    self.prune_outer_escaped_lt();
+                    self.escaped_section = None;
+                    continue;
+                }
+                if next_slice.starts_with(needed) {
+                    let deferred = if using_owned {
+                        let (buf, pos) = owned_stack.pop().unwrap();
+                        let head_end = pos + needed.len();
+                        let deferred =
+                            self.feed_outer_lexer(&buf[pos..head_end], false, visible_out);
+                        if head_end < buf.len() {
+                            owned_stack.push((buf, head_end));
+                        }
+                        deferred
+                    } else {
+                        let head = &chunk[chunk_pos..chunk_pos + needed.len()];
+                        chunk_pos += needed.len();
+                        self.feed_outer_lexer(head, false, visible_out)
+                    };
+                    if let Some((span_end, rem)) = deferred {
+                        self.outer_emitted_offset = span_end;
+                        if !rem.is_empty() {
+                            owned_stack.push((rem, 0));
+                        }
+                    }
+                    continue;
+                }
+            }
+
             // Outer prose mode: always check Kimi opener boundaries (even when
             // currently inside hidden DSML) so a DSML close followed by a Kimi
             // opener in the same chunk resumes Kimi boundary splitting before
             // the outer lexer can retain bytes belonging to the Kimi envelope.
+            let split_tokens = match self.escaped_section {
+                None => OUTER_OPENERS,
+                Some(EscapedSection::K2Section { .. }) => ESCAPED_K2_SPLIT_TOKENS,
+                Some(EscapedSection::OpenTools { .. }) => ESCAPED_OPEN_TOOLS_SPLIT_TOKENS,
+            };
             let split = if using_owned {
                 let (buf, pos) = owned_stack.last().unwrap();
                 let slice = &buf[*pos..];
@@ -817,7 +972,7 @@ impl KimiStreamEngine {
                     &self.outer_pending,
                     self.outer_lexer.buffered_tail(),
                     slice,
-                    OUTER_OPENERS,
+                    split_tokens,
                 )
             } else {
                 let slice = &chunk[chunk_pos..];
@@ -825,7 +980,7 @@ impl KimiStreamEngine {
                     &self.outer_pending,
                     self.outer_lexer.buffered_tail(),
                     slice,
-                    OUTER_OPENERS,
+                    split_tokens,
                 )
             };
 
@@ -885,15 +1040,18 @@ impl KimiStreamEngine {
         finish: bool,
         visible_out: &mut String,
     ) -> Option<(usize, String)> {
+        let dsml_tags_before = self.decoded.dsml_tags.len();
         let capture = self
             .collect_calls
             .then_some((&mut self.decoded.dsml_tags, self.outer_emitted_offset));
         let pieces = self.outer_lexer.push_pieces(chunk, finish, capture);
         let mut deferred_after_hidden: Option<(usize, String)> = None;
+        let mut escaped_section_ranges: Vec<Range<usize>> = Vec::new();
 
         for piece in pieces {
             let piece_start = self.outer_emitted_offset;
             self.outer_emitted_offset += piece.text.len();
+            self.last_paragraph_epoch = piece.paragraph_epoch;
 
             if let Some((_, buf)) = deferred_after_hidden.as_mut() {
                 buf.push_str(&piece.text);
@@ -914,24 +1072,69 @@ impl KimiStreamEngine {
                 continue;
             }
 
+            if let Some(section) = self.escaped_section
+                && piece.paragraph_epoch != section.paragraph_epoch()
+            {
+                self.drain_outer_pending(true, section.paragraph_epoch(), visible_out);
+                self.escaped_section = None;
+                self.outer_escaped_lt_offsets.clear();
+            }
+
             if !piece.visible {
-                let flushed = std::mem::take(&mut self.outer_pending);
-                self.emit_visible(&flushed, false, visible_out);
+                self.drain_outer_pending(true, piece.paragraph_epoch, visible_out);
+                self.outer_escaped_lt_offsets.clear();
+                if self.escaped_section.is_some() {
+                    self.emit_visible(&piece.text, true, visible_out);
+                    push_coalesced_range(
+                        &mut escaped_section_ranges,
+                        piece_start..piece_start + piece.text.len(),
+                    );
+                }
                 continue;
             }
 
             if piece.literal {
-                let flushed = std::mem::take(&mut self.outer_pending);
-                self.emit_visible(&flushed, false, visible_out);
+                self.drain_outer_pending(true, piece.paragraph_epoch, visible_out);
+                self.outer_escaped_lt_offsets.clear();
                 self.emit_visible(&piece.text, true, visible_out);
+                if self.escaped_section.is_some() {
+                    push_coalesced_range(
+                        &mut escaped_section_ranges,
+                        piece_start..piece_start + piece.text.len(),
+                    );
+                }
                 continue;
             }
 
             if self.outer_pending.is_empty() {
                 self.outer_pending_offset = piece_start;
             }
+            if piece.escaped_start && piece.text.starts_with('<') {
+                self.outer_escaped_lt_offsets.push(piece_start);
+            }
+            let was_escaped_section = self.escaped_section.is_some();
             self.outer_pending.push_str(&piece.text);
-            self.drain_outer_pending(false, visible_out);
+            self.drain_outer_pending(false, piece.paragraph_epoch, visible_out);
+            if was_escaped_section {
+                push_coalesced_range(
+                    &mut escaped_section_ranges,
+                    piece_start..piece_start + piece.text.len(),
+                );
+            }
+        }
+
+        if !escaped_section_ranges.is_empty() {
+            let mut idx = dsml_tags_before;
+            while idx < self.decoded.dsml_tags.len() {
+                if super::in_literal(
+                    &escaped_section_ranges,
+                    self.decoded.dsml_tags[idx].span.start,
+                ) {
+                    self.decoded.dsml_tags.remove(idx);
+                } else {
+                    idx += 1;
+                }
+            }
         }
 
         if let Some(deferred) = deferred_after_hidden {
@@ -949,13 +1152,18 @@ impl KimiStreamEngine {
                     return Some((span_end, prefix_remainder.unwrap_or_default()));
                 }
             } else {
-                self.drain_outer_pending(true, visible_out);
+                self.drain_outer_pending(true, self.last_paragraph_epoch, visible_out);
             }
         }
         None
     }
 
-    fn drain_outer_pending(&mut self, finish: bool, visible_out: &mut String) {
+    fn drain_outer_pending(
+        &mut self,
+        finish: bool,
+        paragraph_epoch: usize,
+        visible_out: &mut String,
+    ) {
         loop {
             if self.hidden.is_some() {
                 if let HiddenStepResult::Closed {
@@ -966,21 +1174,91 @@ impl KimiStreamEngine {
                 {
                     self.outer_pending = prefix_remainder.unwrap_or_default();
                     self.outer_pending_offset = span_end;
+                    self.outer_escaped_lt_offsets.clear();
                     continue;
                 }
                 return;
             }
 
+            if let Some(section) = self.escaped_section {
+                let closers = match section {
+                    EscapedSection::K2Section { .. } => ESCAPED_K2_SECTION_CLOSERS,
+                    EscapedSection::OpenTools { .. } => ESCAPED_OPEN_TOOLS_CLOSERS,
+                };
+                match find_next_token(&self.outer_pending, 0, closers, finish) {
+                    TokenMatch::Found { pos, len, .. } => {
+                        let consumed_end = pos + len;
+                        let literal_text = self.outer_pending[..consumed_end].to_owned();
+                        self.emit_visible(&literal_text, true, visible_out);
+                        self.outer_pending.drain(..consumed_end);
+                        self.outer_pending_offset += consumed_end;
+                        self.prune_outer_escaped_lt();
+                        self.escaped_section = None;
+                        continue;
+                    }
+                    TokenMatch::WaitAt(pos) => {
+                        if pos > 0 {
+                            let prefix = self.outer_pending[..pos].to_owned();
+                            self.emit_visible(&prefix, true, visible_out);
+                            self.outer_pending.drain(..pos);
+                            self.outer_pending_offset += pos;
+                            self.prune_outer_escaped_lt();
+                        }
+                        return;
+                    }
+                    TokenMatch::None => {
+                        if finish {
+                            let flushed = std::mem::take(&mut self.outer_pending);
+                            self.emit_visible(&flushed, true, visible_out);
+                            self.outer_escaped_lt_offsets.clear();
+                            return;
+                        }
+                        let keep = max_partial_suffix_len(&self.outer_pending, closers);
+                        let flush_len = self.outer_pending.len().saturating_sub(keep);
+                        if flush_len > 0 {
+                            let prefix = self.outer_pending[..flush_len].to_owned();
+                            self.emit_visible(&prefix, true, visible_out);
+                            self.outer_pending.drain(..flush_len);
+                            self.outer_pending_offset += flush_len;
+                            self.prune_outer_escaped_lt();
+                        }
+                        return;
+                    }
+                }
+            }
+
             match find_next_token(&self.outer_pending, 0, OUTER_OPENERS, finish) {
                 TokenMatch::Found { pos, token, len } => {
+                    let envelope_start = self.outer_pending_offset + pos;
+                    if self.take_outer_escaped_lt(envelope_start) {
+                        if pos > 0 {
+                            let prefix = self.outer_pending[..pos].to_owned();
+                            self.emit_visible(&prefix, false, visible_out);
+                        }
+                        let marker = self.outer_pending[pos..pos + len].to_owned();
+                        self.emit_visible(&marker, true, visible_out);
+                        self.outer_pending.drain(..pos + len);
+                        self.outer_pending_offset += pos + len;
+                        self.prune_outer_escaped_lt();
+                        self.escaped_section = match token {
+                            KimiToken::SectionBegin => {
+                                Some(EscapedSection::K2Section { paragraph_epoch })
+                            }
+                            KimiToken::OpenTools => {
+                                Some(EscapedSection::OpenTools { paragraph_epoch })
+                            }
+                            _ => None,
+                        };
+                        continue;
+                    }
                     if pos > 0 {
                         let prefix = self.outer_pending[..pos].to_owned();
                         self.emit_visible(&prefix, false, visible_out);
                     }
-                    let envelope_start = self.outer_pending_offset + pos;
                     let after_opener_offset = envelope_start + len;
                     let tail = self.outer_pending.split_off(pos + len);
                     self.outer_pending.clear();
+                    self.outer_escaped_lt_offsets.clear();
                     self.enter_hidden(envelope_start, after_opener_offset, token, tail);
                     continue;
                 }
@@ -990,6 +1268,7 @@ impl KimiStreamEngine {
                         self.emit_visible(&prefix, false, visible_out);
                         self.outer_pending.drain(..pos);
                         self.outer_pending_offset += pos;
+                        self.prune_outer_escaped_lt();
                     }
                     return;
                 }
@@ -997,6 +1276,7 @@ impl KimiStreamEngine {
                     if finish {
                         let flushed = std::mem::take(&mut self.outer_pending);
                         self.emit_visible(&flushed, false, visible_out);
+                        self.outer_escaped_lt_offsets.clear();
                         return;
                     }
                     let keep = max_partial_suffix_len(&self.outer_pending, OUTER_OPENERS);
@@ -1006,6 +1286,7 @@ impl KimiStreamEngine {
                         self.emit_visible(&prefix, false, visible_out);
                         self.outer_pending.drain(..flush_len);
                         self.outer_pending_offset += flush_len;
+                        self.prune_outer_escaped_lt();
                     }
                     return;
                 }
@@ -1820,61 +2101,78 @@ fn step_section_gap(
 
             if piece.literal {
                 gap.pending.clear();
+                gap.escaped_lt_offsets.clear();
                 continue;
             }
 
             if gap.pending.is_empty() {
                 gap.pending_offset = piece_start;
             }
+            if piece.escaped_start && piece.text.starts_with('<') {
+                gap.escaped_lt_offsets.push(piece_start);
+            }
             gap.pending.push_str(&piece.text);
 
-            match find_next_token(&gap.pending, 0, allowed, false) {
-                TokenMatch::Found { pos, token, len } => {
-                    let tok_abs_start = gap.pending_offset + pos;
-                    let tok_abs_end = tok_abs_start + len;
-                    let mut extra_prefix = if token == call_opener || token == section_closer {
-                        gap.pending.split_off(pos + len)
-                    } else {
-                        gap.pending.split_off(pos)
-                    };
-                    gap.pending.clear();
-                    for leftover in iter {
-                        extra_prefix.push_str(&leftover.text);
-                    }
+            loop {
+                match find_next_token(&gap.pending, 0, allowed, false) {
+                    TokenMatch::Found { pos, token, len } => {
+                        let tok_abs_start = gap.pending_offset + pos;
+                        if gap.take_escaped_lt(tok_abs_start) {
+                            gap.pending.drain(..pos + len);
+                            gap.pending_offset += pos + len;
+                            gap.prune_escaped_lt();
+                            continue;
+                        }
+                        let tok_abs_end = tok_abs_start + len;
+                        let mut extra_prefix = if token == call_opener || token == section_closer {
+                            gap.pending.split_off(pos + len)
+                        } else {
+                            gap.pending.split_off(pos)
+                        };
+                        gap.pending.clear();
+                        gap.escaped_lt_offsets.clear();
+                        for leftover in iter {
+                            extra_prefix.push_str(&leftover.text);
+                        }
 
-                    if token == call_opener {
-                        return GapOutcome::StartCall {
-                            call_start: tok_abs_start,
-                            after_opener_offset: tok_abs_end,
+                        if token == call_opener {
+                            return GapOutcome::StartCall {
+                                call_start: tok_abs_start,
+                                after_opener_offset: tok_abs_end,
+                                consumed: next_pos,
+                                extra_prefix,
+                            };
+                        }
+                        if token == section_closer {
+                            return GapOutcome::CloseSection {
+                                end_offset: tok_abs_end,
+                                consumed: next_pos,
+                                extra_prefix,
+                            };
+                        }
+                        return GapOutcome::OuterOpener {
+                            boundary_offset: tok_abs_start,
                             consumed: next_pos,
                             extra_prefix,
                         };
                     }
-                    if token == section_closer {
-                        return GapOutcome::CloseSection {
-                            end_offset: tok_abs_end,
-                            consumed: next_pos,
-                            extra_prefix,
-                        };
+                    TokenMatch::WaitAt(pos) => {
+                        if pos > 0 {
+                            gap.pending.drain(..pos);
+                            gap.pending_offset += pos;
+                            gap.prune_escaped_lt();
+                        }
+                        break;
                     }
-                    return GapOutcome::OuterOpener {
-                        boundary_offset: tok_abs_start,
-                        consumed: next_pos,
-                        extra_prefix,
-                    };
-                }
-                TokenMatch::WaitAt(pos) => {
-                    if pos > 0 {
-                        gap.pending.drain(..pos);
-                        gap.pending_offset += pos;
-                    }
-                }
-                TokenMatch::None => {
-                    let keep = max_partial_suffix_len(&gap.pending, allowed);
-                    let drop_len = gap.pending.len().saturating_sub(keep);
-                    if drop_len > 0 {
-                        gap.pending.drain(..drop_len);
-                        gap.pending_offset += drop_len;
+                    TokenMatch::None => {
+                        let keep = max_partial_suffix_len(&gap.pending, allowed);
+                        let drop_len = gap.pending.len().saturating_sub(keep);
+                        if drop_len > 0 {
+                            gap.pending.drain(..drop_len);
+                            gap.pending_offset += drop_len;
+                            gap.prune_escaped_lt();
+                        }
+                        break;
                     }
                 }
             }
@@ -1883,14 +2181,21 @@ fn step_section_gap(
         raw_pos = next_pos;
         if raw_pos >= raw.len() {
             if chunk_finish {
-                if let TokenMatch::Found { pos, token, len } =
+                while let TokenMatch::Found { pos, token, len } =
                     find_next_token(&gap.pending, 0, allowed, true)
                 {
                     let tok_abs_start = gap.pending_offset + pos;
+                    if gap.take_escaped_lt(tok_abs_start) {
+                        gap.pending.drain(..pos + len);
+                        gap.pending_offset += pos + len;
+                        gap.prune_escaped_lt();
+                        continue;
+                    }
                     let tok_abs_end = tok_abs_start + len;
                     if token == call_opener {
                         let extra_prefix = gap.pending.split_off(pos + len);
                         gap.pending.clear();
+                        gap.escaped_lt_offsets.clear();
                         return GapOutcome::StartCall {
                             call_start: tok_abs_start,
                             after_opener_offset: tok_abs_end,
@@ -1901,6 +2206,7 @@ fn step_section_gap(
                     if token == section_closer {
                         let extra_prefix = gap.pending.split_off(pos + len);
                         gap.pending.clear();
+                        gap.escaped_lt_offsets.clear();
                         return GapOutcome::CloseSection {
                             end_offset: tok_abs_end,
                             consumed: raw_pos,
@@ -1909,6 +2215,7 @@ fn step_section_gap(
                     }
                     let extra_prefix = gap.pending.split_off(pos);
                     gap.pending.clear();
+                    gap.escaped_lt_offsets.clear();
                     return GapOutcome::OuterOpener {
                         boundary_offset: tok_abs_start,
                         consumed: raw_pos,
@@ -1916,6 +2223,7 @@ fn step_section_gap(
                     };
                 }
                 gap.pending.clear();
+                gap.escaped_lt_offsets.clear();
             }
             return GapOutcome::NeedMore;
         }
