@@ -8477,23 +8477,29 @@ mod tests {
     #[tokio::test]
     async fn delivered_direct_child_evidence_survives_a_provider_round() {
         let mut state = make_state();
-        state.compaction_effectiveness.record_pre_turn_summary();
-        state.compaction_effectiveness.record_pre_turn_summary();
-        state.push_volatile_payload(
-            VolatileKind::BackgroundTaskNotification,
-            serde_json::json!({
-                "schema": DIRECT_CHILD_RESULT_SCHEMA,
-                "parent_run_id": "parent-run",
-                "children": [{"agent_id": "child", "status": "completed", "result":"new findings", "result_sha256": "sha256:test"}],
-            }),
+        state.current_run_id = Some("parent-run".into());
+        for _ in 0..crate::turn::compaction_replay::PRE_TURN_SUMMARY_NO_PROGRESS_STOP_THRESHOLD {
+            state.compaction_effectiveness.record_pre_turn_summary();
+        }
+        let owner = crate::orchestration::FanoutParentAdmission::consumed_direct_child_for_test(
+            "parent-run",
+            "child",
         );
-        // The production host leases required context when assembling the
-        // provider request; the lightweight mock only does so with an owner.
-        state.volatile_pending[0].attempt_leased = true;
+        owner.set_direct_child_for_test(crate::orchestration::spawner::DirectChildCompletion {
+            agent_id: "child".into(),
+            run_id: "child-run".into(),
+            parent_agent_id: "parent".into(),
+            status: crate::orchestration::AgentStatus::Completed {
+                result: "new findings".into(),
+                finish_reason: None,
+            },
+            applied_user_intents: vec![],
+        });
         let mut read = make_edge_tool("read_file", "evidence");
         read.args = serde_json::json!({"path": "/app/evidence.txt"});
         let mut host = MockHost::new(vec![edge_tool_result(vec![read], 10, 5, Some(1))])
             .with_valid_tools(&["read_file"]);
+        host.direct_child_owner = Some(owner);
         execute_turn_and_ingest_phase(&mut host, &mut state, 0, prep(false))
             .await
             .expect("provider round");

@@ -1635,6 +1635,16 @@ pub(super) async fn enforce_compaction_convergence<H: AgenticLoopHost>(
             }
             None
         }
+        // Let an unseen report reach the provider. Only a successful
+        // delivery resets stagnation. Retry, deadline and round limits still apply.
+        CompactionConvergenceAction::Stop { .. }
+            if state
+                .volatile_pending
+                .iter()
+                .any(super::host::pending_child_report) =>
+        {
+            None
+        }
         CompactionConvergenceAction::Stop {
             no_progress_cycles,
             no_mutation_cycles,

@@ -3275,6 +3275,27 @@ pub(crate) fn is_direct_child_result(injection: &VolatileInjection) -> bool {
         && injection.payload["schema"] == DIRECT_CHILD_RESULT_SCHEMA
 }
 
+/// The stop guard and successful lease commit must agree on what the
+/// provider can learn. References and bounded replays carry no new report.
+pub(super) fn pending_child_report(injection: &VolatileInjection) -> bool {
+    is_direct_child_result(injection)
+        && injection.payload["observed_by_provider"] != true
+        && injection.payload["delivery_count"]
+            .as_u64()
+            .unwrap_or_default()
+            == 0
+        && injection.payload["children"]
+            .as_array()
+            .is_some_and(|children| {
+                children.iter().any(|child| {
+                    child["status"] == "completed"
+                        && child["result"]
+                            .as_str()
+                            .is_some_and(|s| !s.trim().is_empty())
+                })
+            })
+}
+
 impl VolatileKind {
     /// Snapshot-style kinds where only the most recent value is
     /// semantically meaningful. `push_volatile` replaces any prior
@@ -5196,18 +5217,7 @@ impl AgenticLoopState {
                     }
                     return false;
                 }
-                // Only the first successful lease delivers new evidence. The
-                // retained replay and oversized result references carry no new text.
-                if direct_child
-                    && injection.payload["observed_by_provider"] != true
-                    && let Some(children) = injection.payload["children"].as_array()
-                    && children.iter().any(|child| {
-                        child["status"] == "completed"
-                            && child["result"]
-                                .as_str()
-                                .is_some_and(|s| !s.trim().is_empty())
-                    })
-                {
+                if pending_child_report(injection) {
                     self.compaction_effectiveness
                         .record_settled_result_evidence();
                 }
@@ -16863,6 +16873,10 @@ mod parallel_execution_tests {
             );
             state.lease_volatile_pending().unwrap();
             state.restore_volatile_attempt_lease();
+            assert_eq!(
+                state.volatile_pending.iter().any(pending_child_report),
+                expected == 0
+            );
             state.compaction_effectiveness.record_pre_turn_summary();
             assert_eq!(
                 state
@@ -16872,6 +16886,7 @@ mod parallel_execution_tests {
             );
             state.lease_volatile_pending().unwrap();
             state.commit_volatile_attempt_lease();
+            assert!(!state.volatile_pending.iter().any(pending_child_report));
             assert_eq!(
                 state
                     .compaction_effectiveness
