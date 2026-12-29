@@ -13104,6 +13104,9 @@ impl AgenticRunLifecycleService {
             qualified_usage: facts.original.qualified_usage,
             last_request_usage: facts.original.last_request_usage,
             last_measured_prompt_tokens: facts.original.last_measured_prompt_tokens,
+            // A handoff retains the last attempted prefix, which may not
+            // match the sample. Use the unpaired estimate until fresh usage.
+            measured_prefix_len: None,
             prompt_measurement_current: facts.original.prompt_measurement_current,
             last_llm_context_manifest_trace: facts.original.last_request_context_estimate.map(
                 |context| {

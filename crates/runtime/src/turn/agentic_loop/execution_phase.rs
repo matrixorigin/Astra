@@ -3293,7 +3293,7 @@ pub(crate) fn apply_acknowledged_user_intents<H: AgenticLoopHost>(
         state.task_profile.mutates_workspace = false;
         state.task_profile.verification_required = false;
         state.hooks.completion_settlement = Default::default();
-        state.compaction_effectiveness.record_user_progress();
+        state.reset_compaction_convergence();
         state.stall.settled_observations.clear();
         state.turn_guard.set_task_profile(state.task_profile);
         if let Some(executor) = state.runtime_tool_executor.as_deref() {
@@ -14399,6 +14399,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_retry_preserves_unmeasured_compaction_pressure() {
+        let mut state = make_state();
+        state.remaining_turns = 3;
+        state.max_turn_input_tokens = 100_000;
+        state.messages = vec![serde_json::json!({"role":"user","content":"Inspect and report"})];
+        state.last_request_message_count = Some(state.messages.len());
+        state.record_prompt_measurement(Some(79_990));
+        state
+            .messages
+            .push(serde_json::json!({"role":"assistant","content":"the previous tool returned new evidence; continue reviewing the updated file."}));
+        let before = super::super::lifecycle::estimate_context_pressure_with_measurement(&state).1;
+        assert!(before >= 80_000);
+        let mut host = DirectErrorHost::new(
+            astra_core::ClassifiedError::new(astra_core::ErrorKind::ServerError, "provider failure")
+                .with_details_json(serde_json::json!({
+                    "source":"responses", "code":"server_error",
+                    "provider_response_observed":true, "stream_failure_reason":"provider_error_event",
+                    "stream_before_output":true
+                }).to_string()),
+        );
+        let result = execute_turn_and_ingest_phase(
+            &mut host,
+            &mut state,
+            0,
+            TurnIterationPrep {
+                quiet: true,
+                turn_start_time: Instant::now(),
+            },
+        )
+        .await;
+        assert!(matches!(result, Ok(TurnExecutionControl::ContinueLoop)));
+        assert_eq!(host.turn_count(), 1);
+        assert!(state.provider_adaptation.safe_recovery_pending);
+        let after = super::super::lifecycle::estimate_context_pressure_with_measurement(&state).1;
+        assert_eq!(state.last_request_message_count, Some(state.messages.len()));
+        assert_eq!(
+            after, before,
+            "retry must still include the unsampled suffix"
+        );
+        state.record_prompt_measurement(Some(80_100));
+        assert_eq!(
+            super::super::lifecycle::estimate_context_pressure_with_measurement(&state).1,
+            80_100,
+            "a fresh measurement already covers the suffix"
+        );
+    }
+
+    #[tokio::test]
     async fn responses_server_error_preserves_text_only_through_recovered_tool_admission() {
         for textless_first in [false, true] {
             let tool_call = serde_json::json!({
@@ -17020,6 +17068,15 @@ mod tests {
 
     #[tokio::test]
     async fn compaction_warning_survives_preparation_overflow_until_a_provider_decision() {
+        check_compaction_retry(false).await;
+    }
+
+    #[tokio::test]
+    async fn compaction_retry_discards_superseded_warning_after_guidance() {
+        check_compaction_retry(true).await;
+    }
+
+    async fn check_compaction_retry(steer: bool) {
         use super::super::lifecycle::enforce_compaction_convergence;
         use serde_json::json;
 
@@ -17060,6 +17117,25 @@ mod tests {
             .unwrap()
             .payload
             .clone();
+        let independent = json!({"remaining": 8});
+        if steer {
+            state.push_volatile_payload(
+                super::super::host::VolatileKind::BudgetAdvisory,
+                independent.clone(),
+            );
+            let applied = apply_acknowledged_user_intents(
+                &mut host,
+                &mut state,
+                &[crate::turn::run_control::QueuedUserIntent {
+                    intent_id: "new-goal".into(),
+                    delivery: astra_turn_types::UserIntentDelivery::GuideCurrentRun,
+                    status: astra_turn_types::UserIntentStatus::AcceptedRemote,
+                    event_index: 3,
+                    input: json!({"content":"change direction"}),
+                }],
+            );
+            assert!(applied);
+        }
         execute_turn_and_ingest_phase(&mut host, &mut state, 1, prep())
             .await
             .unwrap();
@@ -17069,6 +17145,23 @@ mod tests {
             .filter(|entry| entry.payload["signal"] == "compaction_convergence_escalation")
             .map(|entry| &entry.payload)
             .collect();
+        if steer {
+            assert!(
+                warnings.is_empty(),
+                "the old objective's warning was delivered"
+            );
+            assert!(
+                host.executed_volatile[0]
+                    .iter()
+                    .any(|entry| entry.payload == independent)
+            );
+            assert!(
+                enforce_compaction_convergence(&mut host, &mut state, true)
+                    .await
+                    .is_none()
+            );
+            return;
+        }
         assert_eq!(warnings, vec![&queued]);
         assert!(
             enforce_compaction_convergence(&mut host, &mut state, true)
@@ -18020,7 +18113,21 @@ mod tests {
 
     #[tokio::test]
     async fn guidance_preempts_a_stalled_inference_and_continues_the_run() {
+        check_guidance_preemption(false).await;
+    }
+
+    #[tokio::test]
+    async fn guidance_preemption_drops_a_restored_compaction_warning() {
+        check_guidance_preemption(true).await;
+    }
+
+    async fn check_guidance_preemption(with_warning: bool) {
         let mut state = make_state();
+        if with_warning {
+            for _ in 0..2 {
+                state.compaction_effectiveness.record_pre_turn_summary();
+            }
+        }
         state.current_run_id = Some("run-preempted-inference".into());
         state.current_run_owner_generation = Some(7);
         state.owner_user_id = Some("user-preempted-inference".into());
@@ -18083,6 +18190,14 @@ mod tests {
         assert!(host.admitted_tool_call_batches.is_empty());
         let resumed = serde_json::to_string(&host.executed_messages).unwrap();
         assert!(resumed.contains(guidance));
+        assert!(
+            !host
+                .executed_volatile
+                .iter()
+                .flatten()
+                .any(|item| item.payload["signal"] == "compaction_convergence_escalation"),
+            "the next provider request must target only the new objective"
+        );
         assert!(!resumed.contains("unsettled completion claim"));
         assert!(!resumed.contains("unexecuted-tool-fragment"));
         assert_eq!(state.final_text, "revised result");

@@ -1246,11 +1246,12 @@ fn build_replacement(
         &default_preview
     };
 
-    // Try to cut at a newline for cleaner preview
+    // Only trim generic previews. The task renderers already chose complete
+    // boundaries and the final line can be the XML closing tag.
     let preview = if let Some(nl_pos) = preview.rfind('\n') {
         if byte_limit.is_none()
             && preview_override.is_none()
-            && tool_name != "task_output"
+            && !matches!(tool_name, "task_output" | "task_list")
             && nl_pos > TOOL_RESULT_PREVIEW_CHARS / 2
         {
             &preview[..nl_pos]
@@ -1293,7 +1294,6 @@ pub(crate) const TASK_OUTPUT_PREVIEW_SEPARATOR: &str = "\nOutput preview:\n";
 /// complete rows so a separated clock value cannot become apparent output.
 fn task_list_preview(xml: &str, budget: usize) -> Option<String> {
     const END: &str = "\n</background_tasks>";
-    const GAP: &str = "\n<!-- tasks omitted -->";
     let (root, rows) = xml
         .trim()
         .strip_suffix("</background_tasks>")?
@@ -1301,11 +1301,63 @@ fn task_list_preview(xml: &str, budget: usize) -> Option<String> {
     if !root.starts_with("<background_tasks ") {
         return None;
     }
-    let mut remaining = budget.checked_sub(root.chars().count() + 1 + GAP.len() + END.len())?;
+    let remaining = budget.checked_sub(root.chars().count() + 1 + END.len())?;
+
+    // The CLI can append recoverable groups after ordinary rows. Keep the
+    // container intact and share the budget when both sections are large.
+    let (tasks, groups) = if let Some((tasks, groups)) = rows.split_once("<agent_fanouts ") {
+        let (attrs, entries) = groups
+            .trim_end()
+            .strip_suffix("</agent_fanouts>")?
+            .split_once('>')?;
+        let open = format!("\n<agent_fanouts {attrs}>");
+        let close = "\n</agent_fanouts>";
+        let limit = if tasks.trim().is_empty() {
+            remaining
+        } else {
+            remaining / 2
+        };
+        let entries = task_rows_preview(
+            entries,
+            limit.checked_sub(open.chars().count() + close.len())?,
+        )?;
+        (tasks, format!("{open}{entries}{close}"))
+    } else {
+        (rows, String::new())
+    };
+    let tasks = task_rows_preview(tasks, remaining.checked_sub(groups.chars().count())?)?;
+    Some(format!("{root}>{tasks}{groups}{END}"))
+}
+
+fn task_row_cost(row: &str) -> usize {
+    // Reserve maximum decimal widths so ticking clocks cannot displace a row.
+    row.chars().count()
+        + 1
+        + [" elapsed_ms=\"", " no_recent_output_ms=\""]
+            .iter()
+            .filter_map(|key| row.split_once(key)?.1.split_once('"'))
+            .map(|(digits, _)| 20usize.saturating_sub(digits.len()))
+            .sum::<usize>()
+}
+
+fn task_rows_preview(rows: &str, budget: usize) -> Option<String> {
+    use std::{borrow::Cow, sync::LazyLock};
+
+    const GAP: &str = "\n<!-- tasks omitted -->";
+    // Only strip entire display attributes, never cut inside escaped text.
+    // The same long shell command can occupy both title and command.
+    static DISPLAY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#" (?:title|description|command|instruction)="[^"]*""#).unwrap()
+    });
     let mut rows = rows.trim();
-    let mut head = format!("{root}>");
+    if rows.is_empty() {
+        return Some(String::new());
+    }
+    let mut remaining = budget.checked_sub(GAP.len())?;
+    let mut head = String::new();
     let mut tail = Vec::new();
     let mut front = true;
+    let mut opposite_blocked = false;
     while !rows.is_empty() {
         let (row, rest) = if front {
             rows.split_at(rows.find('>')? + 1)
@@ -1313,39 +1365,50 @@ fn task_list_preview(xml: &str, budget: usize) -> Option<String> {
             let (rest, row) = rows.split_at(rows.rfind('<')?);
             (row, rest)
         };
-        if !row.starts_with("<task ") || !row.ends_with(" />") {
+        if !(row.starts_with("<task ")
+            || row.starts_with("<agent_fanout ")
+            || row.starts_with("<truncated "))
+            || !row.ends_with(" />")
+        {
             return None;
         }
-        // Reserve the maximum decimal width so ticking clocks cannot
-        // displace a row when they gain another digit.
-        let cost = row.chars().count()
-            + 1
-            + [" elapsed_ms=\"", " no_recent_output_ms=\""]
-                .iter()
-                .filter_map(|key| row.split_once(key)?.1.split_once('"'))
-                .map(|(digits, _)| 20usize.saturating_sub(digits.len()))
-                .sum::<usize>();
+        let mut cost = task_row_cost(row);
+        let row = if cost > remaining {
+            let compact = DISPLAY.replace_all(row, "");
+            cost = task_row_cost(&compact);
+            compact
+        } else {
+            Cow::Borrowed(row)
+        };
         if cost > remaining {
-            break;
+            if opposite_blocked {
+                break;
+            }
+            // Leave this edge in the omitted middle. The other edge may
+            // still hold a short task with an actionable control.
+            opposite_blocked = true;
+            front = !front;
+            continue;
         }
         remaining -= cost;
         if front {
             head.push('\n');
-            head.push_str(row);
+            head.push_str(&row);
         } else {
             tail.push(row);
         }
         rows = rest.trim();
-        front = !front;
+        if !opposite_blocked {
+            front = !front;
+        }
     }
     if !rows.is_empty() {
         head.push_str(GAP);
     }
     for row in tail.into_iter().rev() {
         head.push('\n');
-        head.push_str(row);
+        head.push_str(&row);
     }
-    head.push_str(END);
     Some(head)
 }
 
@@ -2098,6 +2161,56 @@ mod tests {
                 "storage has no current reader authority; request assembly owns recovery instructions"
             );
         }
+    }
+
+    #[test]
+    fn task_list_preview_keeps_waiting_task_after_oversized_first_row() {
+        let command = "x".repeat(4096);
+        let waiting = r#"<task id="question" kind="shell" status="waiting_for_input" live_control="available" stdin="true" />"#;
+        let xml = format!(
+            r#"<background_tasks count="2"><task id="build" kind="shell" status="running" title="{command}" command="{command}" stdin="false" />{waiting}</background_tasks>"#
+        );
+        let shown = model_preview("task_list", &xml, TOOL_RESULT_PREVIEW_CHARS);
+        assert!(shown.contains(r#"id="build" kind="shell" status="running""#));
+        assert!(shown.contains(waiting));
+
+        // Even if the first row cannot fit without its display text, the
+        // other end can still contain a short actionable task.
+        let xml = format!(
+            r#"<background_tasks count="2"><task id="build" status="running" output_ref="{command}" />{waiting}</background_tasks>"#
+        );
+        let shown = model_preview("task_list", &xml, 256);
+        assert!(shown.contains(waiting));
+        assert!(shown.contains("<!-- tasks omitted -->"));
+        assert!(shown.chars().count() <= 256);
+    }
+
+    #[test]
+    fn task_list_preview_bounds_nested_groups_without_splitting_attributes() {
+        let title = "长任务 &quot; &gt;".repeat(250);
+        let mut xml =
+            String::from(r#"<background_tasks count="0"><agent_fanouts count="10" visible="8">"#);
+        for id in 1..=8 {
+            xml.push_str(&format!(
+                r#"<agent_fanout id="{id}" title="{title}" status="completed" />"#
+            ));
+        }
+        xml.push_str(r#"<truncated hidden="2" /></agent_fanouts></background_tasks>"#);
+        let shown = model_preview("task_list", &xml, 320);
+        assert!(shown.chars().count() <= 320);
+        assert!(shown.contains(r#"<agent_fanout id="1" status="completed" />"#));
+        assert!(shown.contains(r#"<truncated hidden="2" />"#));
+        assert!(shown.ends_with("</agent_fanouts>\n</background_tasks>"));
+
+        // The default artifact path must not trim the last line of a
+        // structured preview even when a long title fills most of it.
+        let dir = tempfile::tempdir().unwrap();
+        let stored =
+            persist_tool_result_with_descriptor(dir.path(), "run", "list", "task_list", &xml)
+                .unwrap();
+        let preview = &stored.replacement[stored.preview_range.unwrap()];
+        assert!(preview.contains(r#"<agent_fanout id="1""#));
+        assert!(preview.ends_with("</agent_fanouts>\n</background_tasks>"));
     }
 
     #[test]

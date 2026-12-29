@@ -1994,7 +1994,7 @@ pub(crate) fn estimate_context_pressure_with_system_prompt_tokens(
 
 /// Estimate current prompt pressure using the provider's physical token
 /// measurement for the already-sent prefix plus a local delta estimate for
-/// newly appended messages (when `last_request_message_count` is known).
+/// newly appended messages (when the measured prefix is known).
 ///
 /// When no sent prefix boundary is available, falls back to `local.max(measured)`.
 /// After any canonical history rewrite (`prompt_measurement_current == false`),
@@ -2004,7 +2004,7 @@ pub(crate) fn estimate_context_pressure_with_measurement(state: &AgenticLoopStat
         return (0.0, 0);
     }
     if let Some(measured) = state.current_prompt_measurement() {
-        let tokens = match state.last_request_message_count {
+        let tokens = match state.measured_prefix_len {
             Some(sent_count) if sent_count <= state.messages.len() => {
                 let delta =
                     crate::prompts::estimate_message_batch_tokens(&state.messages[sent_count..])

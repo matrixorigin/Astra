@@ -3281,6 +3281,7 @@ struct TaskWindow {
     revision: Option<u64>,
     total_bytes: Option<u64>,
     matching_lines: Option<u64>,
+    full_search_result: bool,
     complete: Option<bool>,
     bytes: usize,
     content: EvaluationIdentity,
@@ -3297,6 +3298,10 @@ impl Delivery {
             .map_or((text, None), |(header, output)| (header, Some(output)));
         let receipt: Value = serde_json::from_str(header).ok()?;
         let status = WorkUnitStatus::parse(receipt["status"].as_str()?)?;
+        let matching_lines = receipt["matching_lines"].as_u64();
+        let full_search_result = matching_lines.is_some()
+            && receipt["truncated"].as_bool() == Some(false)
+            && omission.is_none();
         let output = if let (Some(sample), Some(marker)) = (preview, omission) {
             let head = sample.get(..marker.start)?;
             let tail = sample.get(marker.end..)?;
@@ -3316,7 +3321,8 @@ impl Delivery {
         let window = output.map(|(bytes, content)| TaskWindow {
             revision: receipt["output_revision"].as_u64(),
             total_bytes: receipt["total_bytes"].as_u64(),
-            matching_lines: receipt["matching_lines"].as_u64(),
+            matching_lines,
+            full_search_result,
             complete: receipt["output_complete"].as_bool(),
             bytes,
             content,
@@ -3349,6 +3355,12 @@ impl Delivery {
 
 impl TaskWindow {
     fn is_narrower_view_of(&self, other: &Self) -> bool {
+        // A live search covers a rolling tail. Equal match counts without
+        // a snapshot identity do not make a shorter, complete set of
+        // matches a subset of the previous one. Compare its actual text.
+        if self.full_search_result && self.revision.is_none() && self.total_bytes.is_none() {
+            return false;
+        }
         self.bytes < other.bytes
             && self.revision == other.revision
             && self.total_bytes == other.total_bytes
@@ -3519,6 +3531,33 @@ mod tests {
             operation_identity_key(&first),
             operation_identity_key(&relabeled)
         );
+    }
+
+    #[test]
+    fn task_output_search_tracks_rolling_matches_without_counting_byte_caps() {
+        let mut seen = SettledObservations::default();
+        let mut poll = |output: &str, max_bytes: usize, truncated: bool| {
+            let args = json!({"task_id":"build","pattern":"hit","max_bytes":max_bytes});
+            let receipt = json!({
+                "task_id":"build","kind":"shell","status":"running","pattern":"hit",
+                "context_lines":0,"matching_lines":1,"truncated":truncated,"output":output
+            });
+            seen.observe(&ToolCallRecord {
+                args_full: Some(args.to_string()),
+                runtime_model_result_full: Some(receipt.to_string()),
+                disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
+                ..journal_ok_call("task_output")
+            })
+        };
+        let first = "[stdout matches only]\n1: hit from previous tail\n";
+        assert!(poll(first, 8192, false));
+        assert!(!poll(&first[..32], 32, true));
+        assert!(!poll(first, 8192, false));
+        for output in ["new result", "another", "four", "end"] {
+            let fresh = format!("[stdout matches only]\n1: hit {output}\n");
+            assert!(poll(&fresh, 8192, false), "{fresh}");
+            assert!(!poll(&fresh, 4096, false));
+        }
     }
 
     #[test]

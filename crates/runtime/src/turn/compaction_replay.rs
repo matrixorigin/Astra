@@ -215,13 +215,6 @@ impl CompactionEffectivenessTracker {
         }
     }
 
-    /// Record a newly applied user guidance/intent that changes the task direction.
-    pub fn record_user_progress(&mut self) {
-        self.consecutive_pre_turn_summaries_without_progress = 0;
-        self.consecutive_pre_turn_summaries_without_mutation = 0;
-        self.pre_turn_summary_escalation_emitted = false;
-    }
-
     /// Record an accepted `PreTurnSummary` compaction cycle and evaluate
     /// whether the run is converging or stuck in a compaction loop.
     pub fn record_pre_turn_summary(&mut self) -> CompactionConvergenceAction {

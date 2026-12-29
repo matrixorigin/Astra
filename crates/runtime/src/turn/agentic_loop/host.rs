@@ -4107,6 +4107,9 @@ pub struct AgenticLoopState {
     // ── Current context pressure and physical usage ──
     /// Provider input measured for the latest request, even after history changes.
     pub last_measured_prompt_tokens: Option<u64>,
+    /// Prefix covered by the physical sample. A retry without usage can
+    /// advance the protected request prefix without measuring that request.
+    pub(crate) measured_prefix_len: Option<usize>,
     /// Whether the latest physical sample may still floor context pressure.
     /// Canonical replacement invalidates this fact without changing paid usage.
     pub(crate) prompt_measurement_current: bool,
@@ -4395,6 +4398,7 @@ impl AgenticLoopState {
             rate_limit_cooldown: Default::default(),
             last_composite_snapshot: None,
             last_measured_prompt_tokens: None,
+            measured_prefix_len: None,
             prompt_measurement_current: false,
             last_preparation_pressure: 0.0,
             consecutive_context_window_errors: 0,
@@ -4583,6 +4587,7 @@ impl AgenticLoopState {
 
     pub(crate) fn record_prompt_measurement(&mut self, measured: Option<u64>) {
         self.last_measured_prompt_tokens = measured;
+        self.measured_prefix_len = measured.and(self.last_request_message_count);
         self.prompt_measurement_current = measured.is_some();
     }
 
@@ -5180,10 +5185,23 @@ impl AgenticLoopState {
     /// A failed provider attempt restores its lease. Only a committed
     /// decision consumes the advisory, even if the stop threshold was crossed.
     pub(super) fn has_pending_compaction_warning(&self) -> bool {
-        self.volatile_pending.iter().any(|item| {
-            item.kind == VolatileKind::BudgetAdvisory
-                && item.payload["signal"] == "compaction_convergence_escalation"
-        })
+        self.volatile_pending
+            .iter()
+            .any(Self::is_compaction_warning)
+    }
+
+    fn is_compaction_warning(item: &VolatileInjection) -> bool {
+        item.kind == VolatileKind::BudgetAdvisory
+            && item.payload["signal"] == "compaction_convergence_escalation"
+    }
+
+    /// A new objective supersedes queued warnings, including those restored
+    /// after an aborted request. Keep unrelated budget and child context.
+    pub(super) fn reset_compaction_convergence(&mut self) {
+        self.compaction_effectiveness
+            .reset_execution_convergence_state();
+        self.volatile_pending
+            .retain(|item| !Self::is_compaction_warning(item));
     }
 
     /// Recheck live correlation: two queued answers can both have been

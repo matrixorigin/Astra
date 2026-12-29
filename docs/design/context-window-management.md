@@ -34,8 +34,11 @@ History reduction uses the same message token estimator as request preparation.
 Reserve the actual system, schema, framing and retrieved memory costs once.
 For an unchanged request prefix, automatic preparation adds the local estimate
 of appended messages to the measured input, including cache reads and writes.
-Without a reliable prefix count it uses the larger of the local estimate and
-the applicable measurement. Rewriting history invalidates the pressure sample
+A failed attempt can protect more history from editing without extending
+the prefix covered by the last measurement. Retries still count the unmeasured
+suffix. A handoff without a reliable measured prefix uses the larger of the
+local estimate and the applicable measurement until fresh usage arrives.
+Rewriting history invalidates the pressure sample
 while retaining its accounting record. Run totals track cumulative usage.
 A pressure warning records an upward threshold crossing. Cache diagnostics
 compare request prefixes to distinguish cache creation from a cache break.
@@ -395,20 +398,28 @@ progress and interrupts after three with `compaction_convergence_stopped`.
 Request assembly and turn preparation can cross both thresholds between
 provider calls. In that case, the next request carries the warning and the
 loop gives the model one chance to respond before enforcing the stop.
-The warning stays pending across failed request preparation and is consumed
-only when a provider attempt produces an assistant decision. Existing
-overflow retry limits, deadlines and round limits still apply.
+The warning stays pending across failed request preparation until a provider
+attempt produces an assistant decision. Applying new user guidance clears
+the previous objective's warning and counters. Other budget advisories and
+child results remain pending. Existing overflow retry limits, deadlines and
+round limits still apply.
 
 New user guidance, confirmed workspace changes and newly delivered evidence
 can reset stagnation. A visible artifact preview counts only for its displayed
 content. A new recovery handle adds no evidence and a preview cannot establish
 a complete read. For the same task or child result and offset, changing a wait
 policy or byte limit alone adds no evidence. A narrower window of the same
-snapshot preserves the widest delivery. New output, a changed task revision,
-a task transition or a new child report can advance the investigation.
+snapshot preserves the widest delivery. A live search can return a shorter
+set of matches as its tail rolls forward. Without a snapshot identifier,
+the loop compares the delivered matches when the search was unabridged.
+New output, a changed task revision, a task transition or a new child
+report can advance the investigation.
 Poll timestamps, Bash display labels and unavailable inspections do not.
-Large task lists retain whole rows from both ends. Elapsed and inactivity
-durations do not count as evidence, but the appearance of an inactivity
+Large task lists sample both ends of the ordinary tasks and recoverable
+fanout groups separately. If a row is too large, the preview can omit
+display attributes such as the command and title to retain the task ID,
+status and output preview. Elapsed and inactivity durations do not count
+as evidence, but the appearance of an inactivity
 warning does. Task log previews compare the delivered head and tail, excluding
 only the omission marker inserted by the renderer. Identical-looking text
 inside a log remains evidence.

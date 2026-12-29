@@ -5738,6 +5738,35 @@ mod tests {
         assert!(!tool_result_storage::tool_results_dir(&session_dir).exists());
     }
 
+    async fn observe_task_list(
+        workspace: &std::path::Path,
+        seen: &mut astra_turn_core::evaluation::SettledObservations,
+        tick: usize,
+        xml: String,
+    ) -> (String, bool, bool) {
+        let mut harness = PipelineHarness::new();
+        let executor = server_executor_for_test_workspace(workspace, &harness.session_id);
+        harness.run_id = format!("list-{tick}-{}", xml.len());
+        harness.valid_tool_names.insert("task_list".into());
+        harness.tool_calls[0]["function"] = json!({"name":"task_list","arguments":"{}"});
+        let edge = &mut harness.edge_tool_round[0];
+        edge.tool = "task_list".into();
+        edge.args = json!({});
+        edge.output = xml;
+        let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
+        assert!(pipeline.run_slot_with_control(0).await);
+        let record = &pipeline.ctx.tool_call_records[0];
+
+        let shown = pipeline.ctx.messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        (
+            shown.to_owned(),
+            record.result_artifact.is_some(),
+            seen.observe(record),
+        )
+    }
+
     #[tokio::test]
     async fn task_list_progress_ignores_clocks_only_on_rendered_attributes() {
         use astra_turn_core::evaluation::SettledObservations;
@@ -5766,28 +5795,14 @@ mod tests {
                     xml.push_str(&format!("\n<task id=\"{i}\" kind=\"shell\" status=\"{status}\" elapsed_ms=\"{tick}\"{warning} title=\"{title}\" command=\"{}\" preview=\"elapsed_ms=&quot;{output}&quot;\" />","x".repeat(450)));
                 }
                 xml.push_str("\n</background_tasks>");
-                let mut harness = PipelineHarness::new();
-                let executor =
-                    server_executor_for_test_workspace(workspace.path(), &harness.session_id);
-                harness.run_id = format!("list-{rows}-{tick}");
-                harness.valid_tool_names.insert("task_list".into());
-                harness.tool_calls[0]["function"] = json!({"name":"task_list","arguments":"{}"});
-                let edge = &mut harness.edge_tool_round[0];
-                edge.tool = "task_list".into();
-                edge.args = json!({});
-                edge.output = xml;
-                let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
-                assert!(pipeline.run_slot_with_control(0).await);
-                let record = &pipeline.ctx.tool_call_records[0];
-                assert_eq!(record.result_artifact.is_some(), rows > 1);
-                let shown = pipeline.ctx.messages.last().unwrap()["content"]
-                    .as_str()
-                    .unwrap();
+                let (shown, spilled, advanced) =
+                    observe_task_list(workspace.path(), &mut seen, tick, xml).await;
+                assert_eq!(spilled, rows > 1);
                 assert!(shown.contains(output));
                 if rows > 1 {
                     assert!(!shown.contains(hidden));
                 }
-                seen.observe(record)
+                advanced
             };
             assert!(poll(1000, "running", "log1", false, "hidden-a").await);
             assert!(!poll(1001, "running", "log1", false, "hidden-b").await);
@@ -5795,6 +5810,59 @@ mod tests {
             assert!(!poll(1003, "running", "log1", true, "hidden-b").await);
             assert!(poll(1004, "running", "log2", true, "hidden-b").await);
             assert!(poll(1005, "stopping", "log2", true, "hidden-b").await);
+        }
+    }
+
+    #[tokio::test]
+    async fn task_list_progress_preserves_oversized_shell_status() {
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
+        let workspace = tempfile::tempdir().unwrap();
+        let mut seen = astra_turn_core::evaluation::SettledObservations::default();
+        let command = "echo foo; ".repeat(410);
+        for (tick, status, expected) in [
+            (1000, "running", true),
+            (1001, "running", false),
+            (1002, "stopping", true),
+        ] {
+            let xml = format!(
+                r#"<background_tasks count="1">
+<task id="build" kind="shell" status="{status}" elapsed_ms="{tick}" title="{command}" command="{command}" preview="log" />
+</background_tasks>"#
+            );
+            let (shown, spilled, advanced) =
+                observe_task_list(workspace.path(), &mut seen, tick, xml).await;
+            assert!(spilled);
+            assert!(shown.contains(r#"id="build""#));
+            assert!(shown.contains(&format!(r#"status="{status}""#)));
+            assert!(shown.contains(r#"preview="log""#));
+            assert_eq!(advanced, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn task_list_progress_with_recoverable_fanouts_ignores_only_clocks() {
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
+        let workspace = tempfile::tempdir().unwrap();
+        let mut seen = astra_turn_core::evaluation::SettledObservations::default();
+        for (tick, status, expected) in [
+            (999, "running", true),
+            (1000, "running", false),
+            (1001, "completed", true),
+        ] {
+            let mut xml = String::from(r#"<background_tasks count="32">"#);
+            for i in 0..32 {
+                xml.push_str(&format!(r#"<task id="{i}" kind="shell" status="running" elapsed_ms="{tick}" no_recent_output_ms="{tick}" title="{}" />"#, "x".repeat(200)));
+            }
+            xml.push_str(&format!(r#"<agent_fanouts count="1" visible="1"><agent_fanout id="group" status="{status}" /></agent_fanouts></background_tasks>"#));
+            let (shown, spilled, advanced) =
+                observe_task_list(workspace.path(), &mut seen, tick, xml).await;
+            assert!(spilled);
+            assert!(shown.contains(&format!(r#"elapsed_ms="{tick}""#)));
+            assert!(shown.contains(&format!(r#"id="group" status="{status}""#)));
+            assert!(shown.contains("</background_tasks>"));
+            assert_eq!(advanced, expected);
         }
     }
 
