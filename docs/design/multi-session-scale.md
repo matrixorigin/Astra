@@ -55,7 +55,7 @@ database pool or a model provider's quota.
 
 | Budget | Default | Scope and behavior |
 | --- | ---: | --- |
-| `ASTRA_RUN_CONCURRENCY_LIMIT` | 50 | Executing run loops per process. The process and owner admission checks can reject a request with HTTP 429 before the timed execution wait (30 seconds). |
+| `ASTRA_RUN_CONCURRENCY_LIMIT` | 1000 | Executing run loops per process. The process and owner admission checks can reject a request with HTTP 429 before the timed execution wait (30 seconds). |
 | `ASTRA_MAX_CONCURRENT_TOOL_EXECUTIONS` | 10 | Shared dispatch slots for parallel tool batches in a process. Serial dispatch is separate. A server batch has at most four calls in flight, including receipt lookups. Slots are reused as calls finish and results retain input order. |
 | `ASTRA_MAX_CONCURRENT_AGENTS` | 10 | Active dynamic children per agent tree, including reserved fanout slots. Clones share occupancy. Separate roots have separate limits. |
 
@@ -298,6 +298,9 @@ release the permit. There are no database reservations, gate rows, expiry
 repairs, credit transfers or per-turn accounting transactions.
 
 `ASTRA_RUN_CONCURRENCY_LIMIT` controls this process's provider slots.
+For a process with `N` slots, each authenticated user ID can hold at most
+`min(100, max(1, floor(0.8 × N)))` slots across sessions. The default is
+1000 slots per process and 100 per user.
 `ASTRA_CAPACITY_POD_COUNT` is a planning input only: adding pods does not enlarge
 a single process's capacity. Aggregate cluster capacity depends on placement
 and routing; an exact global weighted quota is no longer a product guarantee.
