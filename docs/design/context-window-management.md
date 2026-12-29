@@ -21,6 +21,13 @@ bytes and transport metadata. Opaque data has no known token conversion. The
 runtime records its byte length and leaves its token contribution to the
 provider. Request body byte limits remain independent.
 
+Loop admission, model changes and request preparation use the catalog window
+minus the resolved output, protocol and summary reserves. An explicit operator
+cap can reduce that input limit. An exhausted window fails admission. The
+configured compression threshold applies once to usable input. A warning
+starts ten percentage points earlier. A changed output allowance also
+changes the input budget, even when the model and raw window stay the same.
+
 History reduction uses the same message token estimator as request preparation.
 Reserve the actual system, schema, framing and retrieved memory costs once.
 Automatic preparation uses the larger of the local estimate and the latest
@@ -50,7 +57,9 @@ history. Its observations remain available in structured diagnostics. The CLI
 keeps those observations out of the transcript. The server reports a summary
 as such only when it installs the canonical rewrite. A CLI or TUI attached to a
 Server run shows that report, and pressure warnings, as they stream, including
-when the turn later fails or is cancelled. The Server assigns each user-facing
+when the turn later fails or is cancelled. The CLI includes confirmed root history savings and wire reductions in
+the turn's compression trace. Warnings and replayed notices add no savings.
+The Server assigns each user-facing
 notice a `compaction_id` before live delivery and persistence. On reconnect the
 CLI uses the run and that ID to skip repeats, even when only replay has a journal
 index. For older servers the CLI uses an available index. An unindexed legacy

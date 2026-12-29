@@ -360,13 +360,19 @@ a synthetic provider and an actual `astra-edge` process. It verifies the exact
 model-facing shell schema and executes a normal command; it is reported
 separately from the live-model case counts.
 
+The optional [session evidence cases](cases/session_evidence) require a
+disposable deployment, `--fresh-owner`, session capture and a Git checkout
+as the working directory. They check a repository save against the next
+turn's actual memory index and a shell failure against visible stderr.
+
 After the standard suite and Edge check, the regression job runs
 [`session_evidence_after_compaction`](cases/compaction/session_evidence.yaml)
 once in a fresh workspace. It updates only the disposable model registration
 through the admin CLI (32,768 context tokens and 8,192 output tokens). The
 provider and credentials stay in place. Using a separate step keeps the
 standard cases at their configured window. At least three pre-turn summaries,
-successful coverage of the diagnostic files and an exact handoff are required. The step has seven
+a CLI context trace confirming compression, successful coverage of the
+diagnostic files and an exact handoff are required. The step has seven
 minutes plus one minute for cancellation and publishes its own sanitized
 summary and progress under `compaction/`. Full manual runs keep their original
 model configuration.

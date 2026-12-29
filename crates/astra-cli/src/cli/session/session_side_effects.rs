@@ -129,11 +129,14 @@ pub(crate) fn append_one_shot_journal_events(
     // `self trace` / resume inspection incorrectly reports that no context was
     // assembled.
     if let Some((_, trace_json)) = &result.pending_context_assembly_trace {
-        append_events.push(session_journal::JournalEvent::context_assembly_recorded(
-            Some(session_id),
-            turn,
-            trace_json.clone(),
-        ));
+        append_events.push(
+            session_journal::JournalEvent::context_assembly_recorded(
+                Some(session_id),
+                turn,
+                trace_json.clone(),
+            )
+            .with_run_id(result.run_id.as_deref()),
+        );
     }
     let canonical_messages =
         astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics(
@@ -518,6 +521,7 @@ mod tests {
                 .unwrap(),
         );
         first.llm_rounds = Some(2);
+        first.run_id = Some("one-shot-run".into());
         first.pending_context_assembly_trace = Some((
             41,
             serde_json::json!({
@@ -608,6 +612,10 @@ mod tests {
             .collect();
         assert_eq!(traces.len(), 1);
         assert_eq!(traces[0].turn, Some(1));
+        assert_eq!(
+            traces[0].metadata.as_ref().unwrap()["run_id"],
+            "one-shot-run"
+        );
         assert_eq!(
             traces[0]
                 .context_assembly_trace

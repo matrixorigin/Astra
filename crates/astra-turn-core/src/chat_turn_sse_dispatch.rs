@@ -2624,11 +2624,18 @@ enum CompactionIdentity {
     Index(u32),
 }
 
-/// Presentation state shared by the live stream and its read-only reattachment.
+/// Root history reductions shared by live delivery and read-only reattachment.
 #[derive(Debug, Clone, Default)]
-pub struct ProjectedCompactions(std::collections::BTreeSet<(String, CompactionIdentity)>);
+pub struct ProjectedCompactions {
+    seen: std::collections::BTreeSet<(String, CompactionIdentity)>,
+    tokens_freed: u64,
+}
 
 impl ProjectedCompactions {
+    pub fn tokens_freed(&self) -> u64 {
+        self.tokens_freed
+    }
+
     /// Live frames nest counters under `data`. Replay can also flatten them.
     /// Rebuild the notice from valid typed fields before recording its identity.
     fn project(&mut self, root: Option<&str>, event: &Value) -> Option<CompactionEvent> {
@@ -2650,9 +2657,12 @@ impl ProjectedCompactions {
                 Some(CompactionIdentity::Index(index))
             });
         if let (Some(root), Some(identity)) = (root, identity)
-            && !self.0.insert((root.to_owned(), identity))
+            && !self.seen.insert((root.to_owned(), identity))
         {
             return None;
+        }
+        if compaction.kind != CompactionKind::PressureWarning {
+            self.tokens_freed = self.tokens_freed.saturating_add(compaction.tokens_freed);
         }
         Some(compaction)
     }
@@ -7165,6 +7175,7 @@ mod context_manifest_trace_sse_tests {
         );
         let summary = json!({
             "kind": "pre_turn_summary",
+            "compaction_id": "89f1ac13-fdc0-4b61-92b7-57f825ca3250",
             "layer_descriptions": ["llm_summary"],
             "max_tokens": 102_400,
             "messages_after": 38,
@@ -7185,7 +7196,11 @@ mod context_manifest_trace_sse_tests {
         }});
 
         let mut notices = Vec::new();
-        for frame in [live, Value::Object(replayed), warning] {
+        // Replay of a live notice can add a journal index. Neither that nor
+        // a pressure warning represents another history reduction.
+        let mut replay = Value::Object(replayed);
+        replay["index"] = json!(77);
+        for frame in [live, replay, warning] {
             let effects = dispatch_chat_turn_sse_event_block(
                 &format!("data: {frame}\n\n"),
                 &mut accum,
@@ -7197,8 +7212,8 @@ mod context_manifest_trace_sse_tests {
             }));
         }
 
-        assert_eq!(notices.len(), 3);
-        assert_eq!(notices[0], notices[1], "live and replayed shapes agree");
+        assert_eq!(notices.len(), 2);
+        assert_eq!(accum.projected_compactions.tokens_freed(), 29_822);
         assert_eq!(notices[0].kind, CompactionKind::PreTurnSummary);
         assert_eq!(notices[0].tokens_after, 47_625);
         assert_eq!(
@@ -7207,9 +7222,9 @@ mod context_manifest_trace_sse_tests {
                 "  ♻ pre_turn_summary: freed ~29822 tokens (77447→47625 of 102400), pressure 76% — rm 32 msgs\n    (llm_summary)"
             )
         );
-        assert_eq!(notices[2].kind, CompactionKind::PressureWarning);
+        assert_eq!(notices[1].kind, CompactionKind::PressureWarning);
         assert!(
-            notices[2]
+            notices[1]
                 .user_notice()
                 .unwrap()
                 .contains("context pressure 69%")
@@ -7270,6 +7285,7 @@ mod context_manifest_trace_sse_tests {
             );
         }
         assert!(accum.context_compactions.is_empty());
+        assert_eq!(accum.projected_compactions.tokens_freed(), 0);
     }
 
     #[test]
