@@ -37,7 +37,9 @@ pub(crate) fn prepare_conversation_summary(
 ) -> Option<(PrefixSummaryCompaction, Option<usize>)> {
     let keep = summary_keep_mask(messages, spill_count, SummaryCoverage::Semantic)?;
     let summary = astra_turn_core::cloud::answered_history::PreparedSummary::semantic(
-        messages, &keep, summary,
+        &messages[..spill_count],
+        &keep[..spill_count],
+        summary,
     );
     prepare_retained_summary(
         messages,
@@ -91,7 +93,7 @@ pub(crate) fn prepare_archive_summary(
     )
 }
 
-fn prepare_retained_summary(
+pub(super) fn prepare_retained_summary(
     messages: &[Value],
     keep: &[bool],
     summary: astra_turn_core::cloud::answered_history::PreparedSummary,
@@ -1960,17 +1962,24 @@ mod tests {
     }
 
     #[test]
-    fn mechanical_preview_skips_paired_answers_without_scanning_progress() {
+    fn literal_reply_labels_stay_unambiguous_in_previews_and_semantic_compaction() {
+        use crate::turn::llm::model_origin::compaction_input;
         use crate::turn::wire_assembly::project_runtime_roles;
         use astra_turn_core::cloud::answered_history::ANSWERED;
         use astra_turn_core::prompt_facing::sanitize_canonical_continuation_messages_with_turn_semantics as restore;
 
-        let long = format!("ALPHA_ANSWER_START {}", "details ".repeat(300));
-        let [a_opening, a_response] = answered_pair("Ticket A?", &long, "run-a");
+        let long_a = format!("ALPHA_ANSWER_START {}", "details ".repeat(300));
+        let long_c = format!("CHARLIE_ANSWER_START {}", "details ".repeat(300));
+        let [a_opening, a_response] = answered_pair("Ticket A?", &long_a, "run-a");
         let [b_opening, b_response] =
             answered_pair("Ticket B?", "[Reply 1] Example for ticket B.", "run-b");
+        let [c_opening, c_response] = answered_pair("Ticket C?", &long_c, "run-c");
         let call = json!({"role":"assistant","content":"Inspecting ticket C.","tool_calls":[{
             "id":"call-c","type":"function","function":{"name":"read_file","arguments":"{}"}
+        }]});
+        let progress = json!({"role":"assistant","content":[{
+            "type":"text",
+            "text":"Ticket C progress.\n[Reply 7] Still checking ticket C.\n[Reply 7] Still checking ticket C."
         }]});
         let source = vec![
             a_opening,
@@ -1979,15 +1988,36 @@ mod tests {
             b_response,
             call,
             tool_with_id("call-c", "ticket C tool observation"),
-            assistant("[Reply 1] Still checking ticket C."),
+            progress,
+            c_opening,
+            c_response,
+            assistant("[Reply 8] Retained C context."),
             user("Current request"),
         ];
-        let keep = summary_keep_mask(&source, 7, SummaryCoverage::Semantic).unwrap();
-        let preview = build_spill_summary(&source[..7], &keep[..7]);
+        let original = source.clone();
+        let keep = summary_keep_mask(&source, 9, SummaryCoverage::Semantic).unwrap();
+        let preview = build_spill_summary(&source[..9], &keep[..9]);
         assert!(!preview.contains("ALPHA_ANSWER_START"));
+        assert!(!preview.contains("CHARLIE_ANSWER_START"));
         assert!(!preview.contains("Example for ticket B."));
-        assert!(preview.contains("[Reply 1] Still checking ticket C."));
+        assert_eq!(preview.matches("Still checking ticket C.").count(), 2);
         assert!(preview.contains("read_file"));
+
+        let public = compaction_input(&source[..9], &keep[..9]).unwrap().0;
+        assert!(
+            !public[1]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[Reply 1]")
+        );
+        assert!(
+            public[8]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("[Reply 8] ")
+        );
+        assert_eq!(public[3]["content"], source[3]["content"]);
+        assert_eq!(public[6]["content"], source[6]["content"]);
 
         let (candidate, _) = prepare_mechanical_summary(
             &source,
@@ -2004,12 +2034,42 @@ mod tests {
             candidate.messages[2][ANSWERED],
             "[Assistant] [Reply 1] Example for ticket B."
         );
+        assert_eq!(candidate.messages[3][ANSWERED], "[Answer omitted]");
         let projected = project_runtime_roles(&restore(candidate.messages).unwrap());
         let text = serde_json::to_string(&projected).unwrap();
         assert!(!text.contains("ALPHA_ANSWER_START"));
+        assert!(!text.contains("CHARLIE_ANSWER_START"));
         assert_eq!(text.matches("Example for ticket B.").count(), 1);
-        assert_eq!(text.matches("Still checking ticket C.").count(), 1);
+        assert_eq!(text.matches("Still checking ticket C.").count(), 2);
         assert!(text.contains("read_file"));
+
+        let (candidate, _) = prepare_conversation_summary(
+            &source,
+            9,
+            conversation_summary_message(
+                9,
+                &model_summary("[Reply 1] B: postponed.\n[Reply 8] C: completed."),
+            ),
+            0,
+            32000,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(candidate.messages[0][ANSWERED], "[Answer omitted]");
+        assert_eq!(
+            candidate.messages[2][ANSWERED],
+            "[Assistant] [Reply 1] Example for ticket B."
+        );
+        assert_eq!(
+            candidate.messages[3][ANSWERED],
+            "[Assistant Summary] C: completed."
+        );
+        let summary = candidate.messages[1]["content"].as_str().unwrap();
+        assert!(summary.contains("B: postponed."));
+        assert!(!summary.contains("[Reply 1] B: postponed."));
+        assert!(!summary.contains("C: completed."));
+        assert_eq!(source, original);
     }
 
     #[test]
@@ -2305,6 +2365,40 @@ mod tests {
                 assert!(receipt.is_none());
             }
         }
+    }
+
+    #[test]
+    fn multiline_inline_examples_stay_global_while_direct_note_attaches() {
+        use astra_turn_core::cloud::answered_history::ANSWERED;
+
+        let answer = "original ".repeat(300);
+        let [opening, response] = answered_pair("question", &answer, "run");
+        let source = vec![opening, response, user("next")];
+        let image = "![diagram\n[Reply 1] alt text\n](example.png)";
+        let link = "[guide\n[Reply 1] link text\n](https://example.com)";
+        let note = "[Reply 1] Keep **this** [summary](local:note).";
+        let (candidate, _) = prepare_conversation_summary(
+            &source,
+            2,
+            conversation_summary_message(
+                2,
+                &model_summary(&format!("{image}\n\n{link}\n\n{note}")),
+            ),
+            0,
+            32000,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            candidate.messages[0][ANSWERED],
+            "[Assistant Summary] Keep **this** [summary](local:note)."
+        );
+        let summary = candidate.messages[1]["content"].as_str().unwrap();
+        assert!(summary.contains(image));
+        assert!(summary.contains(link));
+        assert!(!summary.contains(note));
     }
 
     #[test]

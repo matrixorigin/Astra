@@ -9,8 +9,8 @@
 use serde_json::{Value, json};
 
 use super::compaction::{
-    CompactBoundary, CompactResult, CompactTrigger, compact_tiered_impl,
-    prepare_conversation_summary, summary_spill_count,
+    CompactBoundary, CompactResult, CompactTrigger, compact_tiered_impl, prepare_retained_summary,
+    summary_spill_count,
 };
 use crate::prompts::{CompactConfig, CompactionTier};
 use astra_turn_core::cloud::compact_prompt::REQUIRED_SUMMARY_HEADINGS;
@@ -977,10 +977,14 @@ async fn compact_history(
             )
             .await
         && crate::prompts::estimate_str_tokens(&summary) <= cfg.summary_token_budget
-        && let Some((candidate, _)) = prepare_conversation_summary(
+        && let Some((candidate, _)) = prepare_retained_summary(
             history,
-            count,
-            history_summary_message(summary.clone()),
+            &reply_keep,
+            astra_turn_core::cloud::answered_history::PreparedSummary::semantic(
+                history,
+                &reply_keep,
+                history_summary_message(summary.clone()),
+            ),
             0,
             budget_tokens as u64,
             None,

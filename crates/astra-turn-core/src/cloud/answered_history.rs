@@ -76,7 +76,7 @@ pub fn long_replies_from_pairs<'a>(
     source: &'a [Value],
     paired: &'a [Option<usize>],
 ) -> impl Iterator<Item = usize> + 'a {
-    paired
+    let mut candidates = paired
         .iter()
         .rev()
         .filter_map(|answer| {
@@ -85,6 +85,47 @@ pub fn long_replies_from_pairs<'a>(
             (prefix_within_tokens(text, ANSWER_TOKENS).len() < text.len()).then_some(index)
         })
         .take(MAX_QUOTES)
+        .collect::<Vec<_>>();
+    for message in source {
+        if candidates.is_empty() {
+            break;
+        }
+        if message["role"] != "assistant" {
+            continue;
+        }
+        match &message["content"] {
+            Value::String(text) => remove_reply_label_collisions(text, &mut candidates),
+            Value::Array(parts) => {
+                for part in parts {
+                    if matches!(part["type"].as_str(), Some("text" | "output_text"))
+                        && let Some(text) = part
+                            .get("text")
+                            .or_else(|| part.get("content"))
+                            .and_then(Value::as_str)
+                    {
+                        remove_reply_label_collisions(text, &mut candidates);
+                        if candidates.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    candidates.into_iter()
+}
+
+fn remove_reply_label_collisions(text: &str, candidates: &mut Vec<usize>) {
+    for line in text.lines() {
+        let Some((id, _)) = answer_line(line.trim_start()) else {
+            continue;
+        };
+        candidates.retain(|candidate| *candidate != id);
+        if candidates.is_empty() {
+            break;
+        }
+    }
 }
 
 /// Reuse the existing summary inference for the same pairable prefix answers
@@ -126,15 +167,15 @@ impl PreparedSummary {
     }
 }
 
-/// Consume only physical note lines from paragraphs in Current State. Markdown
-/// containers keep code, quotations, lists and inline-code examples inert.
-/// Unrequested notes remain anonymous global-summary text: their conclusion is
-/// useful, but an internal source index must never escape into the handoff.
+/// Consume only direct physical note lines from top-level paragraphs in Current
+/// State. Nested block and inline containers keep examples inert. Unrequested
+/// notes remain anonymous global-summary text: their conclusion is useful, but
+/// an internal source index must never escape into the handoff.
 fn split_notes(
     summary: &mut Value,
     requested: &[usize],
 ) -> std::collections::HashMap<usize, String> {
-    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+    use pulldown_cmark::{Event, Parser, Tag};
 
     let mut notes = std::collections::HashMap::new();
     let Some(text) = summary["content"]
@@ -146,19 +187,29 @@ fn split_notes(
     let mut body = String::with_capacity(text.len());
     let mut last_end = 0;
     let mut current_state = false;
-    let mut excluded = 0usize;
+    let mut paragraph = false;
+    let mut nesting = 0usize;
     for (event, range) in Parser::new(text).into_offset_iter() {
         match event {
-            Event::Start(Tag::BlockQuote(_) | Tag::CodeBlock(_) | Tag::List(_)) => {
-                excluded += 1;
+            Event::Start(tag) => {
+                if nesting == 0 {
+                    match tag {
+                        Tag::Heading { .. } => {
+                            current_state = text[range].trim() == "### Current State";
+                        }
+                        Tag::Paragraph => paragraph = current_state,
+                        _ => {}
+                    }
+                }
+                nesting += 1;
             }
-            Event::End(TagEnd::BlockQuote(_) | TagEnd::CodeBlock | TagEnd::List(_)) => {
-                excluded = excluded.saturating_sub(1);
+            Event::End(_) => {
+                nesting = nesting.saturating_sub(1);
+                if nesting == 0 {
+                    paragraph = false;
+                }
             }
-            Event::Start(Tag::Heading { .. }) if excluded == 0 => {
-                current_state = text[range].trim() == "### Current State";
-            }
-            Event::Text(_) if current_state && excluded == 0 => {
+            Event::Text(_) if current_state && paragraph && nesting == 1 => {
                 let start = range.start;
                 if start < last_end
                     || (start != 0 && text.as_bytes()[start - 1] != b'\n')

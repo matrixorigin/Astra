@@ -172,8 +172,10 @@ without completion evidence do not acquire an inferred answer.
 Short answers use `[Assistant]`. The existing summary inference can supply
 a one-line `[Assistant Summary]` for a pairable long reply in the spill prefix.
 Reply labels and attachment use the same retention mask and run-pairing rules.
-Only the model summary can supply notes. They must be plain `[Reply N]` lines
-under `Current State`. Code samples, quotations, lists and examples in other
+A literal assistant label in the summary input suppresses only the colliding
+generated label. Only the model summary can supply notes. They must be direct
+`[Reply N]` lines in top-level `Current State` paragraphs, so nested inline examples stay in
+the global summary. Code samples, quotations, lists and examples in other
 sections do not supply notes. Mechanical archive previews skip terminal
 answers that already appear in the history block. They still include unpaired
 progress updates and tool observations. A missing, ambiguous or oversized
