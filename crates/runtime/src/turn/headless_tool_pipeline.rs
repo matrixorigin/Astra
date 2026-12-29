@@ -5738,6 +5738,61 @@ mod tests {
         assert!(!tool_result_storage::tool_results_dir(&session_dir).exists());
     }
 
+    #[tokio::test]
+    async fn agent_list_progress_tracks_visible_children_across_artifact_previews() {
+        use crate::orchestration::spawner::tests::{bind_durable_child_identity, durable_run};
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
+        let workspace = tempfile::tempdir().unwrap();
+        let mut context =
+            crate::server::runtime_tool_executor::tests::test_agent_tool_context(workspace.path());
+        context.agent_id = "root".into();
+        context.run_id = "root-run".into();
+        context.fanout_admission = context.spawner.fanout_parent(&context.run_id);
+        let child = |i: usize| {
+            let mut run = durable_run(&format!("child-run-{i}"), 1, astra_core::STATUS_FAILED);
+            bind_durable_child_identity(&mut run, format!("review-child-{i}"));
+            run.created_at = format!("2026-07-13T00:00:{i:02}Z");
+            run.agent_binding_name =
+                Some("Check the latest test output and explain the failure. ".repeat(3));
+            run
+        };
+        let initial: Vec<_> = (0..24).map(child).collect();
+        context.spawner.restore_durable_agent_runs(&initial).await;
+        let mut executor = server_executor_for_test_workspace(workspace.path(), "test-session");
+        executor.set_agent_tool_context(context.clone());
+        let mut seen = astra_turn_core::evaluation::SettledObservations::default();
+        for (poll, newest) in [24, 24, 25, 26, 27, 28].into_iter().enumerate() {
+            if poll != 1 {
+                context
+                    .spawner
+                    .restore_durable_agent_runs(&[child(newest)])
+                    .await;
+            }
+            let mut h = PipelineHarness::new();
+            h.run_id = context.run_id.clone();
+            h.edge_tool_round.clear();
+            h.valid_tool_names.insert("agent".into());
+            h.tool_calls = vec![json!({
+                "id":format!("child-list-{poll}"), "type":"function",
+                "function":{"name":"agent","arguments":json!({"action":"list"}).to_string()}
+            })];
+            agent_delivery_round(&mut h, Some(&executor), 100_000).await;
+            let record = &h.tool_call_records[0];
+            let shown = h.messages.last().unwrap()["content"].as_str().unwrap();
+            assert!(record.result_artifact.is_some());
+            let preview = &shown[record.runtime_progress_range.clone().unwrap()];
+            let receipt: Value = serde_json::from_str(preview).unwrap();
+            assert_eq!(receipt["truncated"], true);
+            assert_eq!(
+                receipt["agents"][0]["agent_id"],
+                format!("review-child-{newest}")
+            );
+            assert_eq!(receipt["agents"][0]["status"], "failed");
+            assert_eq!(seen.observe(record), poll != 1, "poll {poll}");
+        }
+    }
+
     async fn observe_task_list(
         workspace: &std::path::Path,
         seen: &mut astra_turn_core::evaluation::SettledObservations,

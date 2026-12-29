@@ -4931,7 +4931,7 @@ pub(crate) async fn execute_turn_and_ingest_phase<H: AgenticLoopHost>(
                 }
                 match outcome {
                     super::super::compaction_replay::CompactionReplayOutcome::Compacted(result) => {
-                        state.prompt_measurement_current = false;
+                        state.prompt_pressure_sample = None;
                         if let Some(permit) = rewrite_permit {
                             state.finish_canonical_rewrite(Some(permit));
                         }
@@ -17499,6 +17499,35 @@ mod tests {
     }
 
     #[test]
+    fn compaction_does_not_stop_on_shorter_live_hits_with_omitted_context() {
+        use crate::turn::compaction_replay::CompactionConvergenceAction as Action;
+
+        let mut state = make_state();
+        for hit in ["previous tail", "new result", "another", "four", "end"] {
+            let mut record = executed_record(
+                "task_output",
+                true,
+                Some(r#"{"task_id":"build","pattern":"hit"}"#),
+            );
+            record.runtime_model_result_full = Some(
+                serde_json::json!({
+                    "ok":true, "kind":"shell", "task_id":"build", "status":"running",
+                    "pattern":"hit", "context_lines":3, "truncated":true, "matching_lines":1,
+                    "output":format!("[stdout context near line 2]\n2: hit {hit}\n")
+                })
+                .to_string(),
+            );
+            let start = state.stall.tool_call_records.len();
+            state.stall.tool_call_records.push(record);
+            observe_settled_tool_round(&mut state, start);
+            assert!(!matches!(
+                state.compaction_effectiveness.record_pre_turn_summary(),
+                Action::Stop { .. }
+            ));
+        }
+    }
+
+    #[test]
     fn task_list_only_resets_compaction_stagnation_on_new_observations() {
         use crate::turn::compaction_replay::CompactionConvergenceAction as Action;
 
@@ -17847,8 +17876,7 @@ mod tests {
             serde_json::json!({"role": "user", "content": "old task"}),
             serde_json::json!({"role": "assistant", "content": "working"}),
         ];
-        guided_state.last_measured_prompt_tokens = Some(85_000);
-        guided_state.prompt_measurement_current = true;
+        guided_state.record_prompt_measurement(Some(85_000));
         guided_state
             .compaction_effectiveness
             .consecutive_pre_turn_summaries_without_progress = 2;
@@ -17913,8 +17941,7 @@ mod tests {
             serde_json::json!({"role": "user", "content": "stuck task"}),
             serde_json::json!({"role": "assistant", "content": "repeating"}),
         ];
-        stopped_state.last_measured_prompt_tokens = Some(85_000);
-        stopped_state.prompt_measurement_current = true;
+        stopped_state.record_prompt_measurement(Some(85_000));
         stopped_state
             .compaction_effectiveness
             .consecutive_pre_turn_summaries_without_progress = 2;
@@ -18262,7 +18289,7 @@ mod tests {
             },
         ])));
         state.record_prompt_measurement(Some(90_000));
-        state.prompt_measurement_current = false;
+        state.prompt_pressure_sample = None;
         let usage = astra_turn_types::RequestTokenUsage::try_new(20_000, 70_000, 0, 8).unwrap();
         state.last_request_usage = Some(usage);
         let mut host = MockHost::new(Vec::new());
@@ -20078,7 +20105,7 @@ pub(super) async fn spill_old_messages_to_artifact(
     let freed = candidate.tokens_freed();
     let removed = candidate.messages_removed;
     state.messages = candidate.messages;
-    state.prompt_measurement_current = false;
+    state.prompt_pressure_sample = None;
     state.last_request_message_count = sent_prefix;
     state.finish_canonical_rewrite(Some(rewrite_permit));
     Some((freed, removed))

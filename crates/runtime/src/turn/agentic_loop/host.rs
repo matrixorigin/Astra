@@ -3019,7 +3019,9 @@ impl OriginalLoopExecutionFacts {
             qualified_usage: state.qualified_usage,
             last_request_usage: state.last_request_usage,
             last_measured_prompt_tokens: state.last_measured_prompt_tokens,
-            prompt_measurement_current: state.prompt_measurement_current,
+            // Never associate an older pressure sample with the latest request.
+            prompt_measurement_current: state.prompt_pressure_sample.is_some()
+                && state.last_measured_prompt_tokens.is_some(),
             last_request_context_estimate: state.last_request_context_estimate(),
             agentic_turn_budget: state.agentic_turn_budget,
             budget_is_explicit: state.budget_is_explicit,
@@ -3892,6 +3894,14 @@ impl ToolLedgerReceiptAccumulator {
     }
 }
 
+/// Last usable provider measurement for compaction only. A failed request
+/// can move the protected history boundary without measuring its input.
+#[derive(Clone, Copy)]
+pub(crate) struct PromptPressureSample {
+    pub(crate) tokens: u64,
+    pub(crate) prefix_len: Option<usize>,
+}
+
 pub struct AgenticLoopState {
     pub(crate) pending_provider_continuation: Option<Value>,
     pub(crate) pending_anthropic_replay_blocks:
@@ -4107,12 +4117,8 @@ pub struct AgenticLoopState {
     // ── Current context pressure and physical usage ──
     /// Provider input measured for the latest request, even after history changes.
     pub last_measured_prompt_tokens: Option<u64>,
-    /// Prefix covered by the physical sample. A retry without usage can
-    /// advance the protected request prefix without measuring that request.
-    pub(crate) measured_prefix_len: Option<usize>,
-    /// Whether the latest physical sample may still floor context pressure.
-    /// Canonical replacement invalidates this fact without changing paid usage.
-    pub(crate) prompt_measurement_current: bool,
+    /// Independent of request accounting. Cleared on history or model changes.
+    pub(crate) prompt_pressure_sample: Option<PromptPressureSample>,
     /// Only upward threshold crossings emit a new pressure warning.
     pub(crate) last_preparation_pressure: f64,
     /// Consecutive fatal ingests whose error matched context-window / PTL patterns.
@@ -4398,8 +4404,7 @@ impl AgenticLoopState {
             rate_limit_cooldown: Default::default(),
             last_composite_snapshot: None,
             last_measured_prompt_tokens: None,
-            measured_prefix_len: None,
-            prompt_measurement_current: false,
+            prompt_pressure_sample: None,
             last_preparation_pressure: 0.0,
             consecutive_context_window_errors: 0,
             manual_compaction_requested: false,
@@ -4543,8 +4548,7 @@ impl AgenticLoopState {
     }
 
     pub(crate) fn current_prompt_measurement(&self) -> Option<u64> {
-        self.last_measured_prompt_tokens
-            .filter(|_| self.prompt_measurement_current)
+        self.prompt_pressure_sample.map(|sample| sample.tokens)
     }
 
     fn last_request_context_estimate(&self) -> Option<astra_turn_types::TerminalRequestContext> {
@@ -4587,8 +4591,14 @@ impl AgenticLoopState {
 
     pub(crate) fn record_prompt_measurement(&mut self, measured: Option<u64>) {
         self.last_measured_prompt_tokens = measured;
-        self.measured_prefix_len = measured.and(self.last_request_message_count);
-        self.prompt_measurement_current = measured.is_some();
+        // A new request starts with unknown usage. Do not erase the previous
+        // sample or advance its prefix until a provider measures the new input.
+        if let Some(tokens) = measured {
+            self.prompt_pressure_sample = Some(PromptPressureSample {
+                tokens,
+                prefix_len: self.last_request_message_count,
+            });
+        }
     }
 
     pub(crate) fn initialize_canonical_rewrite_proof(
@@ -10418,7 +10428,7 @@ pub(crate) mod tests {
             let mut state = make_state();
             state.max_turn_input_tokens = 100_000;
             state.record_prompt_measurement(Some(10_000));
-            state.prompt_measurement_current = false;
+            state.prompt_pressure_sample = None;
             state.messages.clear();
             state
                 .messages

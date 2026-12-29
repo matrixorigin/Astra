@@ -1349,6 +1349,15 @@ fn task_rows_preview(rows: &str, budget: usize) -> Option<String> {
     static DISPLAY: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r#" (?:title|description|command|instruction)="[^"]*""#).unwrap()
     });
+    fn edge(rows: &str, front: bool) -> Option<(&str, &str)> {
+        if front {
+            Some(rows.split_at(rows.find('>')? + 1))
+        } else {
+            let (rest, row) = rows.split_at(rows.rfind('<')?);
+            Some((row, rest))
+        }
+    }
+
     let mut rows = rows.trim();
     if rows.is_empty() {
         return Some(String::new());
@@ -1359,12 +1368,8 @@ fn task_rows_preview(rows: &str, budget: usize) -> Option<String> {
     let mut front = true;
     let mut opposite_blocked = false;
     while !rows.is_empty() {
-        let (row, rest) = if front {
-            rows.split_at(rows.find('>')? + 1)
-        } else {
-            let (rest, row) = rows.split_at(rows.rfind('<')?);
-            (row, rest)
-        };
+        let (row, rest) = edge(rows, front)?;
+        let rest = rest.trim();
         if !(row.starts_with("<task ")
             || row.starts_with("<agent_fanout ")
             || row.starts_with("<truncated "))
@@ -1373,13 +1378,23 @@ fn task_rows_preview(rows: &str, budget: usize) -> Option<String> {
             return None;
         }
         let mut cost = task_row_cost(row);
-        let row = if cost > remaining {
-            let compact = DISPLAY.replace_all(row, "");
-            cost = task_row_cost(&compact);
-            compact
+        // Give both ends a chance to show their controls before spending
+        // space on display text. A just-fitting title can hide the other end.
+        let reserve = if cost <= remaining && !opposite_blocked && !rest.is_empty() {
+            let (opposite, _) = edge(rest, !front)?;
+            task_row_cost(&DISPLAY.replace_all(opposite, ""))
         } else {
-            Cow::Borrowed(row)
+            0
         };
+        let mut displayed = Cow::Borrowed(row);
+        if cost > remaining.saturating_sub(reserve) {
+            let compact = DISPLAY.replace_all(row, "");
+            let compact_cost = task_row_cost(&compact);
+            if cost > remaining || compact_cost.saturating_add(reserve) <= remaining {
+                cost = compact_cost;
+                displayed = compact;
+            }
+        }
         if cost > remaining {
             if opposite_blocked {
                 break;
@@ -1393,11 +1408,11 @@ fn task_rows_preview(rows: &str, budget: usize) -> Option<String> {
         remaining -= cost;
         if front {
             head.push('\n');
-            head.push_str(&row);
+            head.push_str(&displayed);
         } else {
-            tail.push(row);
+            tail.push(displayed);
         }
-        rows = rest.trim();
+        rows = rest;
         if !opposite_blocked {
             front = !front;
         }
@@ -1461,6 +1476,53 @@ pub(super) fn task_output_preview(
     }
 }
 
+/// Keep complete child controls in producer order. The full list remains
+/// in the artifact. Do not let the poll clock shift the last visible row.
+pub(super) fn agent_list_preview(content: &str, budget: usize) -> Option<String> {
+    use crate::orchestration::agent_result_wire::{
+        AgentControlReceipt, DecodedAgentToolResult, decode_agent_tool_result,
+    };
+
+    let mut receipt: Value = serde_json::from_str(content).ok()?;
+    let DecodedAgentToolResult::ControlReceipt(AgentControlReceipt::List) =
+        decode_agent_tool_result(&receipt)?
+    else {
+        return None;
+    };
+    let Value::Array(agents) = receipt["agents"].take() else {
+        return None;
+    };
+    receipt.as_object_mut()?.remove("observed_at_ms");
+    receipt["truncated"] = Value::Bool(true);
+    receipt["agents"] = Value::Array(Vec::new());
+    let mut remaining = budget.checked_sub(receipt.to_string().chars().count())?;
+    let visible = receipt["agents"].as_array_mut()?;
+    for mut row in agents {
+        row.as_object_mut()?.retain(|field, _| {
+            matches!(
+                field.as_str(),
+                "agent_id"
+                    | "run_id"
+                    | "status"
+                    | "revision"
+                    | "terminal"
+                    | "tool_calls"
+                    | "result_available"
+            )
+        });
+        let cost = row.to_string().chars().count() + usize::from(!visible.is_empty());
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        visible.push(row);
+    }
+    if visible.is_empty() {
+        return None;
+    }
+    Some(receipt.to_string())
+}
+
 /// Produce a useful first view of a persisted result without loading the
 /// complete artifact into the next model request. Structured content results
 /// put their most useful navigation links after a large page-content field;
@@ -1468,6 +1530,12 @@ pub(super) fn task_output_preview(
 /// avoidable extra `introspect` round. Keep this projection structural and
 /// bounded: it does not inspect user prose or infer a task-specific answer.
 pub(super) fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
+    if tool_name == "agent"
+        && persisted.chars().count() > budget
+        && let Some(preview) = agent_list_preview(persisted, budget)
+    {
+        return preview;
+    }
     if tool_name == "task_list"
         && persisted.chars().count() > budget
         && let Some(preview) = task_list_preview(persisted, budget)
@@ -2183,6 +2251,39 @@ mod tests {
         assert!(shown.contains(waiting));
         assert!(shown.contains("<!-- tasks omitted -->"));
         assert!(shown.chars().count() <= 256);
+    }
+
+    #[test]
+    fn task_list_preview_reserves_both_edges_before_spending_on_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        for size in [3000, 3200, 3260, 3300, 4096] {
+            let command = format!("printf %s &quot;{}&quot;", "x".repeat(size));
+            let mut xml = String::from(r#"<background_tasks count="6">"#);
+            for (id, title) in [
+                ("build", command.as_str()),
+                ("a", "a"),
+                ("b", "b"),
+                ("c", "c"),
+                ("d", "d"),
+            ] {
+                xml.push_str(&format!(
+                    r#"<task id="{id}" kind="shell" status="running" live_control="available" elapsed_ms="50" title="{title}" stdin="false" command="{title}" outcome_unknown="false" cleanup_unconfirmed="false" />"#));
+            }
+            xml.push_str(r#"<task id="question" kind="shell" status="waiting_for_input" live_control="available" stdin="true" /></background_tasks>"#);
+            let stored = persist_tool_result_with_descriptor(
+                dir.path(),
+                "run",
+                &format!("list-{size}"),
+                "task_list",
+                &xml,
+            )
+            .unwrap();
+            let shown = &stored.replacement[stored.preview_range.unwrap()];
+            assert!(shown.contains(r#"id="build" kind="shell" status="running""#));
+            assert!(shown.contains(r#"id="question" kind="shell" status="waiting_for_input" live_control="available" stdin="true""#), "{size}");
+            assert!(shown.ends_with("</background_tasks>"));
+            assert!(shown.chars().count() <= TOOL_RESULT_PREVIEW_CHARS);
+        }
     }
 
     #[test]

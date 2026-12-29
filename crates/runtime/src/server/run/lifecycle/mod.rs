@@ -13106,8 +13106,16 @@ impl AgenticRunLifecycleService {
             last_measured_prompt_tokens: facts.original.last_measured_prompt_tokens,
             // A handoff retains the last attempted prefix, which may not
             // match the sample. Use the unpaired estimate until fresh usage.
-            measured_prefix_len: None,
-            prompt_measurement_current: facts.original.prompt_measurement_current,
+            prompt_pressure_sample: facts
+                .original
+                .last_measured_prompt_tokens
+                .filter(|_| facts.original.prompt_measurement_current)
+                .map(
+                    |tokens| crate::turn::agentic_loop::host::PromptPressureSample {
+                        tokens,
+                        prefix_len: None,
+                    },
+                ),
             last_llm_context_manifest_trace: facts.original.last_request_context_estimate.map(
                 |context| {
                     json!({

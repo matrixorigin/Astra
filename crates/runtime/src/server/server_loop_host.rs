@@ -18097,7 +18097,7 @@ impl ServerAgenticLoopHost {
         let messages_removed = candidate.messages_removed;
         state.last_request_message_count = sent_prefix;
         state.messages = candidate.messages;
-        state.prompt_measurement_current = false;
+        state.prompt_pressure_sample = None;
         state.finish_canonical_rewrite(Some(rewrite_permit));
         state.compact_tier_applied = CompactionTier::CompactHistory;
         state.context_compression_triggered = true;
@@ -18606,7 +18606,7 @@ impl ServerAgenticLoopHost {
                 boundary.messages_after = result.messages.len();
             }
             state.messages = candidate;
-            state.prompt_measurement_current = false;
+            state.prompt_pressure_sample = None;
             // execute_turn_and_ingest_phase captured this prefix before
             // request preparation. Rebase its microcompact protection count
             // onto the accepted history, leaving later tool results eligible.
@@ -21989,6 +21989,10 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             // providers, durably staged the execution deadline.  Keep this
             // exact vector immutable through provider dispatch; only the
             // timeout is sampled at the dispatch boundary.
+            // Assembly and in-round retries can append required history
+            // after the outer loop protected its initial prefix. Only a
+            // measurement of this attempt may cover those additional frames.
+            state.last_request_message_count = Some(state.messages.len());
             let attempt_llm_messages_owned = attempt_provider_view.take()
                 .unwrap_or_else(|| llm_messages.clone());
             let attempt_llm_messages = attempt_llm_messages_owned.as_slice();
@@ -52302,13 +52306,119 @@ mod tests {
         provider.assert_complete();
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
-    async fn responses_reasoning_work_retry_keeps_opaque_state_without_false_compaction() {
+    fn responses_retry_execution(
+        provider: &ProviderGateway,
+        scope: String,
+        window: u32,
+    ) -> AdmittedModelExecution {
         use astra_services::models::{
             PromptCacheCapabilityData, PromptCacheProtocolData, PromptCacheReuseScopeData,
             PromptCacheVolatileDeliveryData, PromptCacheVolatilePlacementData,
         };
+        let mut execution = test_gateway_execution("unused", Some(3_000));
+        execution.inference_protocol =
+            Some(astra_core::model_wire::LlmProviderProtocol::OpenAiResponses);
+        execution.response_scope = Some(scope);
+        execution.thinking_protocol =
+            Some(astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning);
+        execution.context_window = Some(window);
+        execution.max_completion_tokens = Some(1_024);
+        execution.base_url = format!("{}/v1", provider.base_url);
+        execution.completions_url_override = None;
+        execution.api_key = "fixture-key".into();
+        execution.cache_capability = Some(PromptCacheCapabilityData {
+            protocol: PromptCacheProtocolData::OpenAiAutoPrefix,
+            volatile_placement: PromptCacheVolatilePlacementData::AppendOnlyUserTail,
+            volatile_delivery: PromptCacheVolatileDeliveryData::RequiredOnly,
+            reuse_scope: Some(PromptCacheReuseScopeData::ConversationTurns),
+        });
+        execution
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
+    async fn responses_retry_keeps_compaction_pressure_without_borrowing_usage() {
+        use crate::turn::agentic_loop::{
+            execution_phase::{TurnExecutionControl, execute_turn_and_ingest_phase},
+            lifecycle::{TurnIterationPrep, estimate_context_pressure_with_measurement},
+        };
+        let session_id = "session-pressure-retry";
+        let event = json!({"type":"error","code":"server_error","message":"simulated failure"});
+        let provider = ProviderGateway::start(vec![ProviderScript::new(
+            "failed Responses request before output or usage",
+            |request| request.path == "/v1/responses",
+            vec![ProviderResponse::Stream {
+                content_type: "text/event-stream",
+                chunks: vec![format!("data: {event}\n\n").into_bytes()],
+                release_before_chunk: None,
+            }],
+        )])
+        .await;
+        let execution =
+            responses_retry_execution(&provider, format!("sha256:{}", "a".repeat(64)), 104_000);
+        let observations =
+            crate::server::provider_test_support::ProviderObservationsFixture::default();
+        let mut host = test_host_builder("user-pressure-retry", session_id.to_string())
+            .with_capabilities(crate::capabilities::lifecycle_server_capabilities(
+                true, false,
+            ))
+            .with_provider_observations(observations.clone())
+            .with_admitted_model_execution(Some(execution))
+            .build();
+        let mut state = create_durable_execution_test_state(session_id);
+        state.message = "Inspect and report".into();
+        state.user_intent = state.message.clone();
+        state.thinking = ThinkingConfig::ModelDefault;
+        state.remaining_turns = 3;
+        state.max_turn_input_tokens = 100_000;
+        state.messages = vec![json!({"role":"user","content":state.message})];
+        state.last_request_message_count = Some(state.messages.len());
+        state.record_prompt_measurement(Some(79_990));
+        state.messages.push(json!({
+            "role": "assistant",
+            "content": "The tool returned new evidence. Continue reviewing the updated file."
+        }));
+        let original = state.messages.clone();
+        let before = estimate_context_pressure_with_measurement(&state).1;
+        assert!(before >= 80_000);
+        let result = execute_turn_and_ingest_phase(
+            &mut host,
+            &mut state,
+            0,
+            TurnIterationPrep {
+                quiet: true,
+                turn_start_time: Instant::now(),
+            },
+        )
+        .await;
+        assert!(matches!(result, Ok(TurnExecutionControl::ContinueLoop)));
+        assert!(state.provider_adaptation.safe_recovery_pending);
+        provider.assert_complete();
+        assert_eq!(state.last_measured_prompt_tokens, None);
+        assert_eq!(state.last_request_usage, None);
+        // The failed request includes append-only runtime context that
+        // was absent from the previous measurement. Count it once, along
+        // with the assistant message, until a fresh measurement arrives.
+        assert!(state.messages.starts_with(&original));
+        let appended = &state.messages[original.len()..];
+        assert!(!appended.is_empty());
+        assert!(appended.iter().all(|frame| {
+            astra_turn_types::runtime_message_delivery(frame)
+                == Some(astra_turn_types::RuntimeMessageDelivery::AppendOnlyRequiredContext)
+        }));
+        assert_eq!(state.last_request_message_count, Some(state.messages.len()));
+        let delta = crate::prompts::estimate_message_batch_tokens(&state.messages[1..]) as u64;
+        assert_eq!(
+            estimate_context_pressure_with_measurement(&state).1,
+            79_990 + delta
+        );
+        state.record_prompt_measurement(Some(80_100));
+        assert_eq!(estimate_context_pressure_with_measurement(&state).1, 80_100);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
+    async fn responses_reasoning_work_retry_keeps_opaque_state_without_false_compaction() {
         let session_id = "session-responses-work-retry";
         let scope = format!("sha256:{}", "a".repeat(64));
         let ciphertext = "opaque-ciphertext-".repeat(3_000);
@@ -52341,23 +52451,7 @@ mod tests {
             ],
         )])
         .await;
-        let mut execution = test_gateway_execution("unused", Some(3_000));
-        execution.inference_protocol =
-            Some(astra_core::model_wire::LlmProviderProtocol::OpenAiResponses);
-        execution.response_scope = Some(scope.clone());
-        execution.thinking_protocol =
-            Some(astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning);
-        execution.context_window = Some(24_000);
-        execution.max_completion_tokens = Some(1_024);
-        execution.base_url = format!("{}/v1", provider.base_url);
-        execution.completions_url_override = None;
-        execution.api_key = "fixture-key".into();
-        execution.cache_capability = Some(PromptCacheCapabilityData {
-            protocol: PromptCacheProtocolData::OpenAiAutoPrefix,
-            volatile_placement: PromptCacheVolatilePlacementData::AppendOnlyUserTail,
-            volatile_delivery: PromptCacheVolatileDeliveryData::RequiredOnly,
-            reuse_scope: Some(PromptCacheReuseScopeData::ConversationTurns),
-        });
+        let execution = responses_retry_execution(&provider, scope.clone(), 24_000);
         let observations =
             crate::server::provider_test_support::ProviderObservationsFixture::default();
         let mut host = test_host_builder("user-responses-work-retry", session_id.to_string())

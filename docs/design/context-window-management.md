@@ -36,7 +36,9 @@ For an unchanged request prefix, automatic preparation adds the local estimate
 of appended messages to the measured input, including cache reads and writes.
 A failed attempt can protect more history from editing without extending
 the prefix covered by the last measurement. Retries still count the unmeasured
-suffix. A handoff without a reliable measured prefix uses the larger of the
+suffix. A request with unknown usage keeps the pressure sample for unchanged
+history but does not inherit the previous request's accounting or terminal
+usage. A handoff without a reliable measured prefix uses the larger of the
 local estimate and the applicable measurement until fresh usage arrives.
 Rewriting history invalidates the pressure sample
 while retaining its accounting record. Run totals track cumulative usage.
@@ -411,16 +413,21 @@ a complete read. For the same task or child result and offset, changing a wait
 policy or byte limit alone adds no evidence. A narrower window of the same
 snapshot preserves the widest delivery. A live search can return a shorter
 set of matches as its tail rolls forward. Without a snapshot identifier,
-the loop compares the delivered matches when the search was unabridged.
+the loop compares the delivered matches at the same effective byte limit,
+even when a neighboring context line was omitted. Reducing that limit alone
+does not make a clipped subset new evidence.
 New output, a changed task revision, a task transition or a new child
 report can advance the investigation.
 Poll timestamps, Bash display labels and unavailable inspections do not.
+Oversized child lists keep a bounded JSON preview of complete control rows.
+Only the displayed children contribute evidence. The original list, including
+descriptions and activity, remains available through the result artifact.
 Large task lists sample both ends of the ordinary tasks and recoverable
-fanout groups separately. If a row is too large, the preview can omit
-display attributes such as the command and title to retain the task ID,
-status and output preview. Elapsed and inactivity durations do not count
-as evidence, but the appearance of an inactivity
-warning does. Task log previews compare the delivered head and tail, excluding
+fanout groups separately. When the controls at both ends fit, they take
+priority over display attributes such as the command and title. This keeps
+task IDs, status and output previews available even for long commands.
+Elapsed and inactivity durations do not count as evidence, but the appearance
+of an inactivity warning does. Task log previews compare the delivered head and tail, excluding
 only the omission marker inserted by the renderer. Identical-looking text
 inside a log remains evidence.
 Five summaries without a workspace change can prompt a reminder but never

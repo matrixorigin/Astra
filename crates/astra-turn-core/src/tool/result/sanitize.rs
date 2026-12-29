@@ -142,6 +142,15 @@ fn truncate_tool_result(tool_name: &str, content: &str, max_chars: usize) -> Str
         return content.to_string();
     }
 
+    if tool_name == "agent"
+        && let Some(preview) = super::storage::agent_list_preview(
+            content,
+            max_chars.min(super::storage::TOOL_RESULT_PREVIEW_CHARS),
+        )
+    {
+        return preview;
+    }
+
     // Project the task receipt before generic JSON compression can discard
     // terminal state and wait controls. Use the same budget as recovery.
     if matches!(tool_name, "task_output" | "task_list") {

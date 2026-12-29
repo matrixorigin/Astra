@@ -1997,14 +1997,14 @@ pub(crate) fn estimate_context_pressure_with_system_prompt_tokens(
 /// newly appended messages (when the measured prefix is known).
 ///
 /// When no sent prefix boundary is available, falls back to `local.max(measured)`.
-/// After any canonical history rewrite (`prompt_measurement_current == false`),
-/// uses the fresh local estimate.
+/// After a canonical history rewrite, uses the fresh local estimate.
 pub(crate) fn estimate_context_pressure_with_measurement(state: &AgenticLoopState) -> (f64, u64) {
     if state.max_turn_input_tokens == 0 {
         return (0.0, 0);
     }
-    if let Some(measured) = state.current_prompt_measurement() {
-        let tokens = match state.measured_prefix_len {
+    if let Some(sample) = state.prompt_pressure_sample {
+        let measured = sample.tokens;
+        let tokens = match sample.prefix_len {
             Some(sent_count) if sent_count <= state.messages.len() => {
                 let delta =
                     crate::prompts::estimate_message_batch_tokens(&state.messages[sent_count..])
@@ -2111,7 +2111,7 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
     let mut outcome = if let Some(permit) = rewrite_permit {
         let outcome = pipeline.compress_if_needed(&mut state.messages, &budget);
         if outcome.total_tokens_freed > 0 {
-            state.prompt_measurement_current = false;
+            state.prompt_pressure_sample = None;
             state.finish_canonical_rewrite(Some(permit));
         }
         outcome
@@ -2137,7 +2137,7 @@ async fn run_proactive_compaction<H: AgenticLoopHost>(
             .await
         {
             Ok(Some(event)) => {
-                state.prompt_measurement_current = false;
+                state.prompt_pressure_sample = None;
                 summary_freed = event.tokens_freed;
                 if summary_kind == CompactionKind::PreTurnSummary {
                     let _ = state.compaction_effectiveness.record_pre_turn_summary();
@@ -2737,10 +2737,9 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
         if requested || pressure >= trigger_threshold {
             let kind = if requested {
                 CompactionKind::Manual
-            } else if state.prompt_measurement_current
-                && state
-                    .last_measured_prompt_tokens
-                    .is_some_and(|n| n > state.max_turn_input_tokens)
+            } else if state
+                .current_prompt_measurement()
+                .is_some_and(|n| n > state.max_turn_input_tokens)
             {
                 CompactionKind::ReactiveBudget
             } else if turn_index == 0 {
@@ -2787,8 +2786,7 @@ pub(crate) async fn prepare_turn_iteration<H: AgenticLoopHost>(
         // physical measurement can arm the existing graceful wind-down rail.
         if !state.budget_wrapup_injected
             && state.max_turn_input_tokens > 0
-            && state.prompt_measurement_current
-            && let Some(measured) = state.last_measured_prompt_tokens
+            && let Some(measured) = state.current_prompt_measurement()
             && measured > state.max_turn_input_tokens
         {
             state.budget_wrapup_injected = true;
@@ -2843,8 +2841,7 @@ mod tests {
         state.max_turn_input_tokens = 100_000;
         let high = (CompactionTier::pre_turn_warning(None) * 100_000.0) as u64 + 100;
         for (measured, expected) in [(high, 1), (high + 1, 1), (100, 1), (high, 2)] {
-            state.last_measured_prompt_tokens = Some(measured);
-            state.prompt_measurement_current = true;
+            state.record_prompt_measurement(Some(measured));
             prepare_turn_iteration(&mut host, &mut state, 1)
                 .await
                 .unwrap();
@@ -2878,15 +2875,14 @@ mod tests {
         // reaching it the original history must remain cacheable.
         state.compression_threshold = Some(0.8);
         state.max_turn_input_tokens = 100_000;
-        state.prompt_measurement_current = true;
-        state.last_measured_prompt_tokens = Some(79_999);
+        state.record_prompt_measurement(Some(79_999));
         let original = state.messages.clone();
         prepare_turn_iteration(&mut host, &mut state, 0)
             .await
             .unwrap();
         assert_eq!(state.messages, original);
         assert!(!state.context_compression_triggered);
-        state.last_measured_prompt_tokens = Some(80_000);
+        state.record_prompt_measurement(Some(80_000));
         prepare_turn_iteration(&mut host, &mut state, 0)
             .await
             .unwrap();
@@ -6718,6 +6714,14 @@ mod tests {
             astra_turn_types::ContextWindowUsage::provider_reported(195_000, 200_000)
         );
         assert_eq!(state.last_request_usage, Some(usage));
+
+        // A request without usage cannot revive a sample from before the rewrite.
+        state.begin_prepared_request_context(json!({}));
+        assert_eq!(state.current_prompt_measurement(), None);
+        assert_eq!(
+            estimate_context_pressure_with_measurement(&state),
+            estimate_context_pressure_for_state(&state)
+        );
     }
 
     #[tokio::test]
@@ -6809,8 +6813,7 @@ mod tests {
         ];
 
         // 78% is above legacy 0.75 but below the admitted 0.85 threshold -> no compaction.
-        state.last_measured_prompt_tokens = Some(78_000);
-        state.prompt_measurement_current = true;
+        state.record_prompt_measurement(Some(78_000));
         prepare_turn_iteration(&mut host, &mut state, 1)
             .await
             .unwrap();
@@ -6822,8 +6825,7 @@ mod tests {
         );
 
         // 86% exceeds 0.85 -> triggers pre-turn summary.
-        state.last_measured_prompt_tokens = Some(86_000);
-        state.prompt_measurement_current = true;
+        state.record_prompt_measurement(Some(86_000));
         prepare_turn_iteration(&mut host, &mut state, 2)
             .await
             .unwrap();
@@ -6910,8 +6912,7 @@ mod tests {
         let _tracing_guard = tracing::dispatcher::set_default(&dispatch);
 
         // Cycle 1: below escalation threshold -> continues.
-        state.last_measured_prompt_tokens = Some(85_000);
-        state.prompt_measurement_current = true;
+        state.record_prompt_measurement(Some(85_000));
         assert!(matches!(
             prepare_turn_iteration(&mut host, &mut state, 1)
                 .await
@@ -6926,8 +6927,7 @@ mod tests {
         assert!(state.interruption.is_none());
 
         // Cycle 2: escalates with factual advisory and loop_guard log carrying run/session IDs.
-        state.last_measured_prompt_tokens = Some(85_000);
-        state.prompt_measurement_current = true;
+        state.record_prompt_measurement(Some(85_000));
         assert!(matches!(
             prepare_turn_iteration(&mut host, &mut state, 2)
                 .await
@@ -6954,8 +6954,7 @@ mod tests {
         state.commit_volatile_attempt_lease();
 
         // Cycle 3: post-input convergence check stops the run with explicit terminal reason.
-        state.last_measured_prompt_tokens = Some(85_000);
-        state.prompt_measurement_current = true;
+        state.record_prompt_measurement(Some(85_000));
         assert!(matches!(
             prepare_turn_iteration(&mut host, &mut state, 3)
                 .await
@@ -7149,8 +7148,7 @@ mod tests {
                 });
                 observe_settled_tool_round(&mut state, start);
 
-                state.last_measured_prompt_tokens = Some(18_000);
-                state.prompt_measurement_current = true;
+                state.record_prompt_measurement(Some(18_000));
                 let prep = prepare_turn_iteration(&mut host, &mut state, cycle)
                     .await
                     .unwrap();

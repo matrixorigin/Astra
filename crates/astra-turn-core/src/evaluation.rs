@@ -3259,7 +3259,7 @@ impl SettledObservations {
                 true
             }
             Entry::Occupied(mut entry) => {
-                if !delivery.advances(entry.get()) {
+                if !delivery.advances(entry.get_mut()) {
                     return false;
                 }
                 entry.insert(delivery);
@@ -3281,6 +3281,10 @@ struct TaskWindow {
     revision: Option<u64>,
     total_bytes: Option<u64>,
     matching_lines: Option<u64>,
+    search_limit: Option<usize>,
+    // Keep one comparison point for clipped polls without replacing the
+    // widest result or retaining a history of every requested limit.
+    narrower_poll: Option<(usize, EvaluationIdentity)>,
     full_search_result: bool,
     complete: Option<bool>,
     bytes: usize,
@@ -3288,9 +3292,11 @@ struct TaskWindow {
 }
 
 impl Delivery {
-    fn task(text: &str, omission: Option<std::ops::Range<usize>>) -> Option<Self> {
+    fn task(text: &str, record: &ToolCallRecord) -> Option<Self> {
         use crate::tool::result::storage::TASK_OUTPUT_PREVIEW_SEPARATOR;
         use astra_core::work_unit::WorkUnitStatus;
+
+        let omission = record.runtime_task_output_omission.clone();
 
         // A bounded preview carries the same receipt ahead of the delivered log.
         let (header, preview) = text
@@ -3299,6 +3305,14 @@ impl Delivery {
         let receipt: Value = serde_json::from_str(header).ok()?;
         let status = WorkUnitStatus::parse(receipt["status"].as_str()?)?;
         let matching_lines = receipt["matching_lines"].as_u64();
+        // A live search has no snapshot ID. Keep the effective limit out of
+        // query identity, but use it to distinguish a narrower request.
+        let search_limit = if matching_lines.is_some() {
+            let args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
+            Some(astra_tools::tool_engine::task_output_window_bytes(&args))
+        } else {
+            None
+        };
         let full_search_result = matching_lines.is_some()
             && receipt["truncated"].as_bool() == Some(false)
             && omission.is_none();
@@ -3322,6 +3336,8 @@ impl Delivery {
             revision: receipt["output_revision"].as_u64(),
             total_bytes: receipt["total_bytes"].as_u64(),
             matching_lines,
+            search_limit,
+            narrower_poll: None,
             full_search_result,
             complete: receipt["output_complete"].as_bool(),
             bytes,
@@ -3330,8 +3346,8 @@ impl Delivery {
         Some(Self::Task(status, window))
     }
 
-    fn advances(&self, previous: &Self) -> bool {
-        match (self, previous) {
+    fn advances(&self, previous: &mut Self) -> bool {
+        match (self, &mut *previous) {
             // A newly completed child can add evidence even when a smaller
             // page budget reduces the total number of bytes delivered.
             (Self::ChildPage(_, new), Self::ChildPage(_, old))
@@ -3343,10 +3359,8 @@ impl Delivery {
             (Self::Task(status, None), Self::Task(prior, _)) => status != prior,
             // Keep the widest delivery of a stable snapshot. A wait can
             // intentionally omit old output, even when the task still has it.
-            (Self::Task(status, Some(new)), Self::Task(prior, Some(old)))
-                if status == prior && new.is_narrower_view_of(old) =>
-            {
-                false
+            (Self::Task(status, Some(new)), Self::Task(prior, Some(old))) if status == prior => {
+                new.advances(old)
             }
             _ => self != previous,
         }
@@ -3354,18 +3368,34 @@ impl Delivery {
 }
 
 impl TaskWindow {
-    fn is_narrower_view_of(&self, other: &Self) -> bool {
-        // A live search covers a rolling tail. Equal match counts without
-        // a snapshot identity do not make a shorter, complete set of
-        // matches a subset of the previous one. Compare its actual text.
-        if self.full_search_result && self.revision.is_none() && self.total_bytes.is_none() {
-            return false;
+    fn advances(&self, other: &mut Self) -> bool {
+        if self.revision != other.revision
+            || self.total_bytes != other.total_bytes
+            || self.matching_lines != other.matching_lines
+            || self.complete != other.complete
+        {
+            return true;
         }
-        self.bytes < other.bytes
-            && self.revision == other.revision
-            && self.total_bytes == other.total_bytes
-            && self.matching_lines == other.matching_lines
-            && self.complete == other.complete
+        if self.revision.is_none()
+            && self.total_bytes.is_none()
+            && let Some(limit) = self.search_limit
+        {
+            // A search can omit a neighboring line yet deliver every hit.
+            // Only discount a shorter, clipped result when the cap shrank.
+            if self.search_limit < other.search_limit {
+                let prior = other.narrower_poll.replace((limit, self.content));
+                if let Some((cap, content)) = prior
+                    && cap == limit
+                {
+                    return self.content != content;
+                }
+                if !self.full_search_result && self.bytes < other.bytes {
+                    return false;
+                }
+            }
+            return self.content != other.content;
+        }
+        self.bytes >= other.bytes && self.content != other.content
     }
 }
 
@@ -3394,7 +3424,7 @@ fn settled_progress_evidence(record: &ToolCallRecord) -> Option<(EvaluationIdent
     } else if invalidates_workspace_evidence(record) {
         return None;
     } else if record.name == "task_output" {
-        Delivery::task(text, record.runtime_task_output_omission.clone())?
+        Delivery::task(text, record)?
     } else {
         let (request, result) = observation_evidence_identities(record, Some(text));
         let (request, result) = request.zip(result)?;
@@ -3561,6 +3591,43 @@ mod tests {
     }
 
     #[test]
+    fn task_output_omitted_context_does_not_hide_new_live_matches() {
+        let mut seen = SettledObservations::default();
+        let mut poll = |hit: &str, limit: Option<usize>| {
+            let mut args = json!({"task_id":"build","pattern":"hit"});
+            if let Some(limit) = limit {
+                args["max_bytes"] = json!(limit);
+            }
+            // The CLI omitted a long neighboring line, not the hit itself.
+            let receipt = json!({
+                "task_id":"build", "kind":"shell", "status":"running",
+                "pattern":"hit", "context_lines":3, "matching_lines":1,
+                "truncated":true, "output":format!("[stdout context near line 2]\n2: hit {hit}\n")
+            });
+            seen.observe(&ToolCallRecord {
+                args_full: Some(args.to_string()),
+                runtime_model_result_full: Some(receipt.to_string()),
+                disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
+                ..journal_ok_call("task_output")
+            })
+        };
+        assert!(poll("previous tail", None));
+        assert!(!poll("previous tail", Some(8192)));
+        assert!(!poll("prev", Some(43)));
+        assert!(!poll("previous tail", None));
+        // Shrinking a request is not progress, but later polls at the
+        // smaller limit must still see the next rolling hit.
+        assert!(!poll("prev", Some(43)));
+        assert!(!poll("prev", Some(43)));
+        assert!(poll("new", Some(43)));
+        assert!(!poll("new", Some(43)));
+        for hit in ["new result", "next", "end"] {
+            assert!(poll(hit, Some(8192)), "{hit}");
+            assert!(!poll(hit, None));
+        }
+    }
+
+    #[test]
     fn task_output_progress_preserves_queries_and_exact_retry_keys() {
         let record = |args: Value| ToolCallRecord {
             args_full: Some(args.to_string()),
@@ -3689,6 +3756,62 @@ mod tests {
         assert!(observe(64, &[&finished, &narrow]));
         assert!(!observe(64, &[&finished, &narrow]));
         assert!(observe(256, &[&finished, &wide]));
+    }
+
+    #[test]
+    fn agent_list_counts_only_changes_in_visible_child_rows() {
+        use astra_turn_types::agent_tool_contract::AgentControlOutcome;
+        let dir = tempfile::tempdir().unwrap();
+        let mut seen = SettledObservations::default();
+        let mut poll = |clock: u64, revision: u64, status: &str, hidden: &str| {
+            let mut agents: Vec<_> = (0..64)
+                .map(|i| {
+                    json!({
+                        "agent_id":format!("worker-{i:04}"),"run_id":format!("run-{i:04}"),
+                        "status":"running","revision":1,"result_available":false,
+                        "description":"check the files in this worktree",
+                        "tool_calls":0,"terminal":false
+                    })
+                })
+                .collect();
+            agents[0]["revision"] = json!(revision);
+            agents[0]["status"] = json!(status);
+            agents.last_mut().unwrap()["agent_id"] = json!(hidden);
+            let value = json!({
+                "result_family":"control_receipt","action":"list","success":true,
+                "status":AgentControlOutcome::ListObserved,"parent_run_id":"parent",
+                "observed_at_ms":clock,"agents":agents
+            });
+            let stored = crate::tool_result_storage::persist_tool_result_with_descriptor(
+                dir.path(),
+                "parent",
+                &format!("poll-{clock}"),
+                "agent",
+                &value.to_string(),
+            )
+            .unwrap();
+            let range = stored.preview_range.unwrap();
+            let visible = &stored.replacement[range.clone()];
+            assert!(visible.contains("worker-0000"));
+            assert!(!visible.contains(hidden));
+            assert!(
+                visible.chars().count() <= crate::tool_result_storage::TOOL_RESULT_PREVIEW_CHARS
+            );
+            seen.observe(&ToolCallRecord {
+                args_full: Some(json!({"action":"list"}).to_string()),
+                disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
+                runtime_progress_range: Some(range),
+                result_full: Some(stored.replacement),
+                name: "agent".into(),
+                ok: true,
+                ..Default::default()
+            })
+        };
+        assert!(poll(9, 1, "running", "hidden-a"));
+        assert!(!poll(10, 1, "running", "hidden-a"));
+        assert!(!poll(11, 1, "running", "hidden-b"));
+        assert!(poll(12, 2, "running", "hidden-b"));
+        assert!(poll(13, 2, "waiting", "hidden-b"));
     }
 
     fn journal_ok_call(name: &str) -> ToolCallRecord {
