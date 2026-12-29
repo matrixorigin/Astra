@@ -1183,6 +1183,20 @@ pub fn resolve_session_tool_result_artifact_request(
     ))
 }
 
+/// History, tool-result and Explain artifact readers put the byte interval
+/// on the last header line. Only accept a complete frame. Never search the
+/// document body for a header or use this observation as proof of a read.
+pub(crate) fn delivered_artifact_range(text: &str) -> Option<std::ops::Range<usize>> {
+    let (header, body) = text.split_once("\n\n")?;
+    let line = header.lines().next_back()?.strip_prefix("Bytes: [")?;
+    let (span, total) = line.split_once(") of ")?;
+    let (start, end) = span.split_once("..")?;
+    let start = start.parse::<usize>().ok()?;
+    let end = end.parse::<usize>().ok()?;
+    let rest = body.get(end.checked_sub(start)?..)?;
+    (end <= total.parse().ok()? && rest.starts_with("\n\n")).then_some(start..end)
+}
+
 /// Return the storage directory for tool results under a session.
 pub fn tool_results_dir(session_dir: &Path) -> PathBuf {
     session_dir.join(astra_services::session_artifact_store::LOCAL_SESSION_TOOL_RESULTS_DIR)
@@ -1545,6 +1559,12 @@ pub(crate) struct ChildReportPreview {
     run_id: Option<String>,
     status: AgentToolResultStatusKind,
     #[serde(skip_serializing_if = "Option::is_none")]
+    finish_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cancelled_by_user: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     instruction: Option<String>,
@@ -1563,6 +1583,9 @@ impl ChildReportPreview {
             agent_id: value["agent_id"].as_str()?.to_owned(),
             run_id: value["run_id"].as_str().map(str::to_owned),
             status,
+            finish_reason: None,
+            error: None,
+            reason: None,
             cancelled_by_user,
             instruction: (cancelled_by_user == Some(true))
                 .then(|| "Do NOT respawn or retry.".into()),
@@ -1572,6 +1595,26 @@ impl ChildReportPreview {
         };
         let mut limit =
             budget.checked_sub(serde_json::to_string(&preview).ok()?.chars().count())?;
+        // Keep the stop explanation beside the retained findings. Charge
+        // escaped JSON and leave room for text even on a request-only refit.
+        for (key, field) in [
+            ("finish_reason", &mut preview.finish_reason),
+            ("error", &mut preview.error),
+            ("reason", &mut preview.reason),
+        ] {
+            let Some(detail) = value[key].as_str().filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let sample = astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
+                detail,
+                160.min(limit / 2),
+            );
+            let cost = key.len() + 4 + serde_json::to_string(&sample).ok()?.chars().count();
+            if cost <= limit / 2 {
+                *field = Some(sample);
+                limit -= cost;
+            }
+        }
         // JSON escaping can expand both slices. Refit the sanitized text,
         // never clip an escape or mistake a user-written notice for our gap.
         while limit > 0 {
@@ -2242,6 +2285,51 @@ mod tests {
             replay(b"other"),
             Err(ImmutableWriteError::IdentityConflict)
         ));
+    }
+
+    #[test]
+    fn child_preview_preserves_why_work_stopped_within_the_request_budget() {
+        use crate::orchestration::agent_result_wire::project_wait_for_agent_status;
+        use crate::orchestration_types::AgentStatus;
+
+        let partial = "work retained\n".repeat(1000);
+        let statuses = [
+            AgentStatus::Interrupted {
+                partial_result: partial.clone(),
+                finish_reason: "budget_exhausted".into(),
+            },
+            AgentStatus::Failed {
+                partial_result: partial.clone(),
+                finish_reason: Some("provider_error".into()),
+                error: "Upstream unavailable".into(),
+            },
+            AgentStatus::Cancelled {
+                partial_result: partial,
+                by_user: true,
+                reason: "User cancelled".into(),
+            },
+        ];
+        for status in statuses {
+            let mut raw = project_wait_for_agent_status("worker", &status, None);
+            raw["result_family"] = serde_json::json!("child_result");
+            let rendered = AgentPreview::parse(&raw.to_string())
+                .unwrap()
+                .render(512)
+                .unwrap();
+            assert!(rendered.chars().count() <= 512);
+            assert!(ChildReportPreview::has_visible_report(&rendered));
+            let preview: Value = serde_json::from_str(&rendered).unwrap();
+            for key in [
+                "status",
+                "finish_reason",
+                "error",
+                "reason",
+                "cancelled_by_user",
+            ] {
+                assert_eq!(preview[key], raw[key], "{key}");
+            }
+            assert!(preview.get("result").is_none());
+        }
     }
 
     #[test]

@@ -6839,6 +6839,12 @@ mod tests {
 
     #[tokio::test]
     async fn repeated_pre_turn_summaries_without_progress_escalate_stop_and_log_ids() {
+        use super::super::execution_phase::observe_settled_tool_round;
+        use astra_services::session_journal::ToolCallDisposition;
+        use astra_turn_core::tool_result_storage::{
+            persist_tool_result_with_descriptor, resolve_session_tool_result_artifact_request,
+            session_tool_result_artifact_uri_for_descriptor,
+        };
         use std::collections::BTreeMap;
         use std::sync::Mutex;
 
@@ -6911,58 +6917,64 @@ mod tests {
 
         let _tracing_guard = tracing::dispatcher::set_default(&dispatch);
 
-        // Cycle 1: below escalation threshold -> continues.
-        state.record_prompt_measurement(Some(85_000));
-        assert!(matches!(
-            prepare_turn_iteration(&mut host, &mut state, 1)
-                .await
-                .unwrap(),
-            PreparedTurnIteration::Ready(_)
-        ));
-        assert!(
-            enforce_compaction_convergence(&mut host, &mut state, true)
-                .await
-                .is_none()
-        );
-        assert!(state.interruption.is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let stored = persist_tool_result_with_descriptor(
+            dir.path(),
+            "run",
+            "source",
+            "bash",
+            &"a".repeat(12_000),
+        )
+        .unwrap();
+        let artifact = session_tool_result_artifact_uri_for_descriptor(&stored.descriptor);
 
-        // Cycle 2: escalates with factual advisory and loop_guard log carrying run/session IDs.
-        state.record_prompt_measurement(Some(85_000));
-        assert!(matches!(
-            prepare_turn_iteration(&mut host, &mut state, 2)
-                .await
-                .unwrap(),
-            PreparedTurnIteration::Ready(_)
-        ));
-        assert!(
-            enforce_compaction_convergence(&mut host, &mut state, true)
-                .await
-                .is_none()
-        );
-        assert!(state.interruption.is_none());
-        assert!(
-            state
-                .volatile_pending
-                .iter()
-                .any(|v| v.kind == VolatileKind::BudgetAdvisory
-                    && v.payload["signal"] == "compaction_convergence_escalation"),
-            "second non-converging pre-turn summary must emit escalation advisory"
-        );
-
-        // The second round delivered the advisory before the next boundary.
-        state.lease_volatile_pending().unwrap();
-        state.commit_volatile_attempt_lease();
-
-        // Cycle 3: post-input convergence check stops the run with explicit terminal reason.
-        state.record_prompt_measurement(Some(85_000));
-        assert!(matches!(
-            prepare_turn_iteration(&mut host, &mut state, 3)
-                .await
-                .unwrap(),
-            PreparedTurnIteration::Ready(_)
-        ));
-        let outcome = enforce_compaction_convergence(&mut host, &mut state, true).await;
-        assert!(matches!(outcome, Some(AgenticLoopOutcome::Completed)));
+        // Every request has different arguments. Only the first cycle delivers
+        // new evidence. Vary the shell wait and reread the same final bytes.
+        for cycle in 0..=3 {
+            let read = json!({"artifact":artifact, "offset":11_500, "max_bytes":1024 << cycle});
+            let page = resolve_session_tool_result_artifact_request(dir.path(), &read)
+                .unwrap()
+                .unwrap();
+            let command = json!({"command":"git status --short", "timeout":30 + cycle});
+            for (name, args, output) in [
+                ("bash", command, " M src/lib.rs".to_owned()),
+                ("introspect", read, page),
+            ] {
+                let start = state.stall.tool_call_records.len();
+                state.stall.tool_call_records.push(ToolCallRecord {
+                    name: name.into(),
+                    ok: true,
+                    disposition: Some(ToolCallDisposition::Executed),
+                    args_full: Some(args.to_string()),
+                    runtime_model_result_full: Some(output),
+                    workspace_mutation_observed: Some(false),
+                    ..Default::default()
+                });
+                observe_settled_tool_round(&mut state, start);
+            }
+            state.record_prompt_measurement(Some(85_000));
+            assert!(matches!(
+                prepare_turn_iteration(&mut host, &mut state, cycle + 1)
+                    .await
+                    .unwrap(),
+                PreparedTurnIteration::Ready(_)
+            ));
+            assert_eq!(
+                state
+                    .compaction_effectiveness
+                    .consecutive_pre_turn_summaries_without_progress,
+                cycle as u32
+            );
+            let outcome = enforce_compaction_convergence(&mut host, &mut state, true).await;
+            if cycle == 3 {
+                assert!(matches!(outcome, Some(AgenticLoopOutcome::Completed)));
+                break;
+            }
+            assert!(outcome.is_none() && state.interruption.is_none());
+            assert_eq!(state.has_pending_compaction_warning(), cycle == 2);
+            state.lease_volatile_pending().unwrap();
+            state.commit_volatile_attempt_lease();
+        }
         drop(_tracing_guard);
 
         let interruption = state

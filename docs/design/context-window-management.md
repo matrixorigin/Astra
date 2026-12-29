@@ -409,22 +409,30 @@ round limits still apply.
 New user guidance, confirmed workspace changes and newly delivered evidence
 can reset stagnation. A visible artifact preview counts only for its displayed
 content. A new recovery handle adds no evidence and a preview cannot establish
-a complete read. For the same task or child result and offset, changing a wait
-policy or byte limit alone adds no evidence. A narrower window of the same
-snapshot preserves the widest delivery. A live search can return a shorter
+a complete read. For an immutable artifact, the loop tracks the bytes delivered
+at each cursor and literal search. Extending a page in either direction adds
+evidence. Repeating a miss or changing the continuation hint does not.
+For the same task or child result and offset, changing a wait policy or byte
+limit alone adds no evidence. A narrower window preserves the widest delivery,
+even when a partial child report shrinks to whitespace. A live search can return a shorter
 set of matches as its tail rolls forward. Without a snapshot identifier,
 the loop compares the delivered matches at the same effective byte limit,
 even when a neighboring context line was omitted. Reducing that limit alone
 does not make a clipped subset new evidence.
 New output, a changed task revision, a task transition or a new child
 report can advance the investigation.
-Poll timestamps, Bash display labels and unavailable inspections do not.
+Poll timestamps and unavailable inspections do not. For an unchanged Bash
+result the display label, timeout, yield time and cache bypass flag do not
+reset stagnation. The command, working directory and other inputs still
+distinguish observations. Retry decisions keep the exact arguments.
 An interrupted, failed or cancelled child can leave useful findings. A
 successful read of new findings counts as progress while the child outcome
 stays incomplete. A first notification with only a retrieval reference gets
 one chance to reach the model. The reference and its replay add no progress.
 For a long direct child report, the displayed child identity, outcome and
-sanitized beginning and end of the report count. A change confined to
+sanitized beginning and end of the report count. The preview keeps a bounded
+stop reason and error detail when they fit alongside the report and any
+user cancellation instruction. A change confined to
 the omitted middle, the duration or the status fingerprint adds no evidence.
 The preview cannot acknowledge collection or satisfy a complete read.
 Oversized child lists keep a bounded JSON preview of complete control rows.

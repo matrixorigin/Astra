@@ -3106,7 +3106,7 @@ struct ChildWindow {
 /// display guidance or lifecycle acknowledgements as new work.
 fn agent_delivery(output: &str) -> Option<(EvaluationIdentity, Option<ChildWindow>)> {
     use crate::orchestration::agent_result_wire::{
-        AgentControlReceipt, DecodedAgentToolResult, agent_control_result_value, agent_tool_report,
+        AgentControlReceipt, DecodedAgentToolResult, agent_control_result_value,
         decode_agent_tool_result,
     };
     use sha2::{Digest, Sha256};
@@ -3150,41 +3150,48 @@ fn agent_delivery(output: &str) -> Option<(EvaluationIdentity, Option<ChildWindo
         ));
     }
     let slots = value["results"].as_array().map_or(&[][..], Vec::as_slice);
-    let mut reports = std::iter::once(&value)
-        .chain(slots.iter().filter_map(|slot| slot.get("result")))
-        .filter_map(|child| {
-            let (status, text) = agent_tool_report(child)?;
-            Some((child["agent_id"].as_str()?, status.as_str(), text))
-        })
-        .peekable();
-    reports.peek()?;
     let mut hash = Sha256::new();
     hash.update(b"astra.child_reports.v1");
     let mut reporters = (!slots.is_empty()).then(Sha256::new);
     let mut bytes = 0;
-    for (agent, status, text) in reports {
+    for child in std::iter::once(&value).chain(slots.iter().filter_map(|slot| slot.get("result"))) {
+        let Some(DecodedAgentToolResult::ChildResult(status)) = decode_agent_tool_result(child)
+        else {
+            continue;
+        };
+        if !status.is_terminal() {
+            continue;
+        }
+        let agent = child["agent_id"].as_str()?;
+        // Shrinking a partial report to indentation alone hides its text,
+        // but the terminal child still belongs to the same group snapshot.
         if let Some(ids) = &mut reporters {
             ids.update((agent.len() as u64).to_be_bytes());
             ids.update(agent.as_bytes());
-            ids.update(status.as_bytes());
-            bytes += text.len();
+            ids.update(status.as_str().as_bytes());
         }
-        for field in [agent, status, text] {
+        let Some(text) = status.report_text(child) else {
+            continue;
+        };
+        bytes += text.len();
+        for field in [agent, status.as_str(), text] {
             hash.update((field.len() as u64).to_be_bytes());
             hash.update(field.as_bytes());
         }
     }
-    Some((
-        EvaluationIdentity {
-            digest: hash.finalize().into(),
-        },
-        reporters.map(|ids| ChildWindow {
-            reporters: Some(EvaluationIdentity {
-                digest: ids.finalize().into(),
+    (bytes > 0).then(|| {
+        (
+            EvaluationIdentity {
+                digest: hash.finalize().into(),
+            },
+            reporters.map(|ids| ChildWindow {
+                reporters: Some(EvaluationIdentity {
+                    digest: ids.finalize().into(),
+                }),
+                bytes,
             }),
-            bytes,
-        }),
-    ))
+        )
+    })
 }
 
 /// Ignore display and polling preferences only for compaction. Retry
@@ -3198,7 +3205,9 @@ fn progress_request_identity(record: &ToolCallRecord) -> Option<EvaluationIdenti
         fields.get("action").and_then(Value::as_str),
     ) {
         ("bash", _) => {
-            fields.remove("description");
+            for key in ["description", "timeout", "yield_time_ms", "force"] {
+                fields.remove(key);
+            }
         }
         ("task_output", _) => {
             for key in [
@@ -3252,7 +3261,7 @@ impl SettledObservations {
     pub fn observe(&mut self, record: &ToolCallRecord) -> bool {
         use std::collections::btree_map::Entry;
 
-        let Some((query, delivery)) = settled_progress_evidence(record) else {
+        let Some((query, mut delivery)) = settled_progress_evidence(record) else {
             return false;
         };
         match self.0.entry(query) {
@@ -3273,6 +3282,7 @@ impl SettledObservations {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Delivery {
+    Artifact(std::ops::Range<usize>),
     ChildPage(EvaluationIdentity, ChildWindow),
     Result(EvaluationIdentity, Option<Vec<String>>),
     Task(astra_core::work_unit::WorkUnitStatus, Option<TaskWindow>),
@@ -3294,6 +3304,24 @@ struct TaskWindow {
 }
 
 impl Delivery {
+    /// A verified artifact is immutable. Compare the bytes that reached the
+    /// model, including lookbehind around a hit, without counting page hints.
+    fn artifact(record: &ToolCallRecord, text: &str) -> Option<(EvaluationIdentity, Self)> {
+        let args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
+        let handle = args.get("artifact")?.as_str()?;
+        let (offset, _) =
+            astra_services::session_artifact_store::artifact_window_arguments(&args).ok()?;
+        let find = crate::tool_result_storage::artifact_find(&args).ok()?;
+        let key = serde_json::to_string(&(handle, offset, find)).ok()?;
+        let delivery = match crate::tool_result_storage::delivered_artifact_range(text) {
+            Some(range) => Self::Artifact(range),
+            // A literal miss has no page. Repeated identical replies still
+            // represent one observation, independent of the requested cap.
+            None => Self::Result(EvaluationIdentity::new(b"artifact_result", text), None),
+        };
+        Some((EvaluationIdentity::new(b"artifact_window", &key), delivery))
+    }
+
     fn task(text: &str, record: &ToolCallRecord) -> Option<Self> {
         use crate::tool::result::storage::TASK_OUTPUT_PREVIEW_SEPARATOR;
         use astra_core::work_unit::WorkUnitStatus;
@@ -3348,14 +3376,19 @@ impl Delivery {
         Some(Self::Task(status, window))
     }
 
-    fn advances(&self, previous: &mut Self) -> bool {
-        match (self, &mut *previous) {
+    fn advances(&mut self, previous: &mut Self) -> bool {
+        match (&mut *self, &mut *previous) {
+            // Sequential pages share a start. Search pages for this cursor
+            // overlap at the same hit and can extend on either side.
+            (Self::Artifact(new), Self::Artifact(old)) => {
+                new.start = new.start.min(old.start);
+                new.end = new.end.max(old.end);
+                new != old
+            }
             // A newly completed child can add evidence even when a smaller
             // page budget reduces the total number of bytes delivered.
-            (Self::ChildPage(_, new), Self::ChildPage(_, old))
-                if new.reporters == old.reporters && new.bytes < old.bytes =>
-            {
-                false
+            (Self::ChildPage(result, new), Self::ChildPage(prior, old)) => {
+                result != prior && (new.reporters != old.reporters || new.bytes >= old.bytes)
             }
             // Unsampled waits report at most a lifecycle transition.
             (Self::Task(status, None), Self::Task(prior, _)) => status != prior,
@@ -3434,6 +3467,10 @@ fn settled_progress_evidence(record: &ToolCallRecord) -> Option<(EvaluationIdent
         return None;
     } else if record.name == "task_output" {
         Delivery::task(text, record)?
+    } else if record.name == "introspect"
+        && let Some(evidence) = Delivery::artifact(record, text)
+    {
+        return Some(evidence);
     } else {
         let (request, result) = observation_evidence_identities(record, Some(text));
         let (request, result) = request.zip(result)?;
@@ -3553,7 +3590,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn bash_progress_ignores_only_the_display_label() {
+    fn bash_progress_distinguishes_the_command_from_delivery_options() {
         let record = |args: Value| ToolCallRecord {
             args_full: Some(args.to_string()),
             result_full: Some("same output".to_owned()),
@@ -3561,7 +3598,8 @@ mod tests {
             ..journal_ok_call("bash")
         };
         let first = record(json!({"command":"pwd"}));
-        let relabeled = record(json!({"description":"Check directory","command":"pwd"}));
+        let relabeled = record(json!({"description":"Check directory","command":"pwd",
+            "timeout":90,"yield_time_ms":5000,"force":true}));
         let moved = record(json!({"command":"pwd","workdir":"src"}));
         let progress = settled_progress_evidence(&first).unwrap();
         assert_eq!(progress, settled_progress_evidence(&relabeled).unwrap());
@@ -3570,6 +3608,51 @@ mod tests {
             operation_identity_key(&first),
             operation_identity_key(&relabeled)
         );
+    }
+
+    #[test]
+    fn artifact_progress_tracks_delivered_bytes_and_literal_misses() {
+        use crate::tool_result_storage::{
+            persist_tool_result_with_descriptor, resolve_session_tool_result_artifact_request,
+            session_tool_result_artifact_uri_for_descriptor,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let stored = persist_tool_result_with_descriptor(
+            dir.path(),
+            "run",
+            "call",
+            "bash",
+            &format!("{}end", "📄".repeat(500)),
+        )
+        .unwrap();
+        let handle = session_tool_result_artifact_uri_for_descriptor(&stored.descriptor);
+        let mut seen = SettledObservations::default();
+        let mut read = |mut args: Value| {
+            args["artifact"] = json!(handle);
+            let page = resolve_session_tool_result_artifact_request(dir.path(), &args)
+                .unwrap()
+                .unwrap();
+            seen.observe(&ToolCallRecord {
+                args_full: Some(args.to_string()),
+                runtime_model_result_full: Some(page),
+                disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
+                ..journal_ok_call("introspect")
+            })
+        };
+        assert!(read(json!({"max_bytes":512})));
+        // Extra bytes that cannot fit another UTF-8 scalar only change the continuation.
+        assert!(!read(json!({"offset":0,"max_bytes":513})));
+        assert!(!read(json!({"max_bytes":128})));
+        assert!(!read(json!({"max_bytes":512})));
+        assert!(read(json!({"max_bytes":1024})));
+        assert!(read(json!({"offset":2000,"max_bytes":128})));
+        assert!(!read(json!({"offset":2000,"max_bytes":256})));
+        assert!(read(json!({"find":"missing","max_bytes":128})));
+        assert!(!read(json!({"find":"missing","max_bytes":256})));
+        assert!(read(json!({"find":"end","max_bytes":128})));
+        assert!(read(json!({"find":"end","max_bytes":256})));
+        assert!(!read(json!({"find":"end","max_bytes":128})));
     }
 
     #[test]
@@ -3761,7 +3844,8 @@ mod tests {
             child["incomplete"] = json!(true);
             child
         };
-        let wide = interrupted(256);
+        let mut wide = interrupted(256);
+        wide["result"] = json!(format!("    {}", "x".repeat(252)));
         let narrow = interrupted(64);
         assert!(!observe(256, &[&pending]));
         assert!(observe(256, &[&pending, &wide]));
@@ -3771,6 +3855,10 @@ mod tests {
         assert!(observe(64, &[&finished, &narrow]));
         assert!(!observe(64, &[&finished, &narrow]));
         assert!(observe(256, &[&finished, &wide]));
+        let mut indent = interrupted(4);
+        indent["result"] = json!("    ");
+        assert!(!observe(4, &[&finished, &indent]));
+        assert!(!observe(256, &[&finished, &wide]));
         // Completion is visible even if the final report repeats the partial text.
         let completed = report("b", &"x".repeat(64));
         assert!(observe(64, &[&finished, &completed]));

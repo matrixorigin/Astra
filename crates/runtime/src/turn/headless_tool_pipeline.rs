@@ -5816,6 +5816,9 @@ mod tests {
                 let visible: Value = serde_json::from_str(report).unwrap();
                 assert_eq!(visible["agent_id"], id);
                 assert_eq!(visible["status"], expected);
+                if interrupted {
+                    assert_eq!(visible["finish_reason"], "budget_exhausted");
+                }
                 assert!(report.contains(&format!("END-{i}")));
                 if lines > 1 || interrupted {
                     assert_eq!(visible["incomplete"], true);
