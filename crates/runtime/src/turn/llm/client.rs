@@ -10290,13 +10290,17 @@ async fn call_llm_nonstream_attempts(
     let declared_tool_names = tool_schema_names(tools);
     result.discarded_tool_calls |=
         discard_undeclared_calls(&mut result.tool_calls, &declared_tool_names);
-    if !result.discarded_tool_calls && !result.tool_calls.is_empty() {
-        if let Err(error) = validate_tool_reply(true, &result.tool_calls, &result.full_text) {
-            finish_observed_provider_error(attempt_observer, observed_attempt, &error)
-                .await
-                .map_err(with_response_evidence)?;
-            return Err(with_response_evidence(error));
-        }
+    // Standalone calls have no agent loop to repair a discarded tool-only reply.
+    // Text-only settlement owns its separate, bounded repair path.
+    if let Err(error) = validate_tool_reply(
+        matches!(tool_choice, RuntimeToolChoice::Auto) && result.discarded_tool_calls,
+        &result.tool_calls,
+        &result.full_text,
+    ) {
+        finish_observed_provider_error(attempt_observer, observed_attempt, &error)
+            .await
+            .map_err(with_response_evidence)?;
+        return Err(with_response_evidence(error));
     }
     reconcile_missing_output_cap_finish_reason(&mut result, wire_output_limit);
     if result.response_id.is_none() {
@@ -31524,19 +31528,19 @@ mod tests {
             r#"{"path":"demo"}"#,
             "<|tool_call_end|><|tool_calls_section_end|>"
         );
+        let reply = std::sync::Arc::new(std::sync::Mutex::new(json!(null)));
+        let fixture = reply.clone();
         let app = axum::Router::new().route(
             "/v1/chat/completions",
             axum::routing::post(move || async move {
+                let message = fixture.lock().unwrap().clone();
                 (
                     StatusCode::OK,
                     axum::Json(json!({
                         "id": "chatcmpl-kimi-1",
                         "choices": [{
                             "index": 0,
-                            "message": {
-                                "role": "assistant",
-                                "content": content
-                            },
+                            "message": message,
                             "finish_reason": "stop"
                         }]
                     })),
@@ -31579,12 +31583,43 @@ mod tests {
                 }
             })
         };
-        for (tools, allowed) in [
-            (vec![], false),
-            (vec![schema("other")], false),
-            (vec![schema("read_file")], true),
-            (vec![schema("other"), schema("read_file")], true),
+        let recovered = json!({"role":"assistant", "content":content});
+        let native = |name: &str| {
+            json!({
+                "id":format!("call_{name}"), "type":"function",
+                "function":{"name":name, "arguments":"{}"}
+            })
+        };
+        for (message, tools, expected) in [
+            (recovered.clone(), vec![], None),
+            (recovered.clone(), vec![schema("other")], None),
+            (
+                recovered.clone(),
+                vec![schema("read_file")],
+                Some(("", true, false)),
+            ),
+            (
+                recovered,
+                vec![schema("other"), schema("read_file")],
+                Some(("", true, false)),
+            ),
+            (
+                json!({"role":"assistant","tool_calls":[native("other")]}),
+                vec![],
+                None,
+            ),
+            (
+                json!({"role":"assistant","content":"answer","tool_calls":[native("other")]}),
+                vec![],
+                Some(("answer", false, true)),
+            ),
+            (
+                json!({"role":"assistant","tool_calls":[native("other"), native("read_file")]}),
+                vec![schema("read_file")],
+                Some(("", true, true)),
+            ),
         ] {
+            *reply.lock().unwrap() = message;
             let result = call_llm_nonstream(
                 global_llm_client(),
                 LlmCall {
@@ -31600,10 +31635,23 @@ mod tests {
                 std::time::Duration::from_secs(10),
             )
             .await;
-            if allowed {
+            if let Some((text, admitted, discarded)) = expected {
                 let result = result.unwrap();
-                assert_eq!(result.tool_calls.len(), 1);
-                assert_eq!(result.tool_calls[0]["function"]["name"], "read_file");
+                assert_eq!(result.full_text, text);
+                assert_eq!(result.discarded_tool_calls, discarded);
+                let names = result
+                    .tool_calls
+                    .iter()
+                    .map(|call| call["function"]["name"].as_str())
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    names,
+                    if admitted {
+                        vec![Some("read_file")]
+                    } else {
+                        vec![]
+                    }
+                );
             } else {
                 assert_eq!(
                     result.unwrap_err().kind,

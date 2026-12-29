@@ -694,6 +694,48 @@ mod tests {
     }
 
     #[test]
+    fn trailing_cr_defers_only_the_ambiguous_line_ending() {
+        let mut filter = DsmlToolCallStreamFilter::default();
+        assert_eq!(filter.push("first line\r"), "first line");
+        assert_eq!(filter.push("\nsecond line\r"), "\r\nsecond line");
+        assert_eq!(filter.push("\nthird line\r"), "\r\nthird line");
+        assert_eq!(filter.finish(), "\r");
+    }
+
+    #[test]
+    fn kimi_call_after_a_whitespace_terminated_fence_is_recovered() {
+        let payload = r#"<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"evidence.txt"}<|tool_call_end|>"#;
+        for end in ["\n", "\r\n", "\r"] {
+            for padding in ["  ", "\t"] {
+                let example = format!("~~~{end}example{end}~~~{padding}{end}");
+                let text = format!("{example}{payload}");
+                let calls = parse_degraded_tool_calls(&text).expect("call after the example");
+                assert_eq!(
+                    calls
+                        .iter()
+                        .map(|call| call["function"]["name"].as_str())
+                        .collect::<Vec<_>>(),
+                    [Some("read_file")]
+                );
+                assert_eq!(
+                    strip_degraded_tool_calls(&text).trim_end(),
+                    example.trim_end()
+                );
+                for split in 0..=text.len() {
+                    let mut filter = DsmlToolCallStreamFilter::default();
+                    let visible = format!(
+                        "{}{}{}",
+                        filter.push(&text[..split]),
+                        filter.push(&text[split..]),
+                        filter.finish()
+                    );
+                    assert_eq!(visible, example, "ending={end:?}, split={split}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn kimi_examples_keep_all_markdown_line_endings_literal() {
         let payload = r#"<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"evidence.txt"}<|tool_call_end|>"#;
         for newline in ["\n", "\r\n", "\r"] {

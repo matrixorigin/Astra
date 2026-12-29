@@ -458,11 +458,14 @@ impl Lexer {
 
     fn push(&mut self, chunk: &str, finish: bool) -> Vec<Fragment> {
         self.pending.push_str(chunk);
+        // A CR might start a split CRLF. Keep it out of every lookahead
+        // and whitespace scan, but publish the unambiguous prefix now.
+        let defer_cr = !finish && self.pending.ends_with('\r');
+        if defer_cr {
+            self.pending.pop();
+        }
         let mut fragments = Vec::new();
         loop {
-            if !finish && self.remaining().ends_with('\r') {
-                break;
-            }
             if self.inline.is_some()
                 && (self.literal.is_none() || (finish && self.remaining().is_empty()))
             {
@@ -688,11 +691,11 @@ impl Lexer {
             if self.fence_close_candidate {
                 if matches!(first, '\n' | '\r') {
                     self.literal = None;
-                } else if matches!(first, ' ' | '\t' | '\r') {
+                } else if matches!(first, ' ' | '\t') {
                     let end = self
                         .remaining()
                         .bytes()
-                        .take_while(|ch| matches!(ch, b' ' | b'\t' | b'\r'))
+                        .take_while(|ch| matches!(ch, b' ' | b'\t'))
                         .count();
                     let text = self.projection_text(self.cursor, self.cursor + end);
                     self.consume(end);
@@ -988,6 +991,9 @@ impl Lexer {
             if let Some(inline) = &mut self.inline {
                 inline.start -= consumed;
             }
+        }
+        if defer_cr {
+            self.pending.push('\r');
         }
         fragments
     }

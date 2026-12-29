@@ -390,21 +390,15 @@ impl RunDeviceInference {
                     "device_response_invalid",
                 )
             })?;
-        let mut result = collect_custody_response(
+        collect_prepared_custody_response(
             response,
-            prepared.route,
+            prepared,
             started,
-            &prepared.authorized_tool_names,
-            prepared.wire_output_limit,
             callback,
             preview,
             Some((observer, index)),
         )
-        .await;
-        if let Ok(result) = &mut result {
-            result.judgment_provenance = prepared.judgment_provenance;
-        }
-        result
+        .await
     }
 }
 
@@ -569,12 +563,45 @@ impl DevicePreview {
     }
 }
 
+async fn collect_prepared_custody_response(
+    response: astra_turn_types::runner_inference::RunnerInferenceResponse,
+    prepared: PreparedStreamingCall<'_>,
+    started: Instant,
+    callback: Option<&mut LlmStreamCallback<'_>>,
+    preview: Option<DevicePreview>,
+    usage_observer: Option<(&dyn ProviderAttemptObserver, u32)>,
+) -> Result<LlmCallResult, astra_core::ClassifiedError> {
+    // Responses validates the advertised schema even during text-only
+    // settlement. Decoding a declared call does not authorize its execution.
+    let decode_names =
+        if prepared.route.inference_protocol == Some(LlmProviderProtocol::OpenAiResponses) {
+            &prepared.declared_tool_names
+        } else {
+            &prepared.authorized_tool_names
+        };
+    let mut result = collect_custody_response(
+        response,
+        prepared.route,
+        started,
+        decode_names,
+        prepared.wire_output_limit,
+        callback,
+        preview,
+        usage_observer,
+    )
+    .await;
+    if let Ok(result) = &mut result {
+        result.judgment_provenance = prepared.judgment_provenance;
+    }
+    result
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn collect_custody_response(
     response: astra_turn_types::runner_inference::RunnerInferenceResponse,
     route: LlmExecutionRoute<'_>,
     started: Instant,
-    authorized_tool_names: &HashSet<String>,
+    decode_names: &HashSet<String>,
     wire_output_limit: Option<usize>,
     callback: Option<&mut LlmStreamCallback<'_>>,
     preview: Option<DevicePreview>,
@@ -587,7 +614,7 @@ async fn collect_custody_response(
             response,
             route,
             started,
-            authorized_tool_names,
+            decode_names,
             wire_output_limit,
             callback,
             usage_observer,
@@ -635,7 +662,7 @@ async fn collect_custody_response(
         response,
         route,
         started,
-        authorized_tool_names,
+        decode_names,
         wire_output_limit,
         Some(&mut reconcile),
         usage_observer,
@@ -842,7 +869,7 @@ pub(super) async fn collect_response(
     response: astra_turn_types::runner_inference::RunnerInferenceResponse,
     route: LlmExecutionRoute<'_>,
     _started: Instant,
-    authorized_tool_names: &HashSet<String>,
+    decode_names: &HashSet<String>,
     wire_output_limit: Option<usize>,
     stream_callback: Option<&mut LlmStreamCallback<'_>>,
     usage_observer: Option<(&dyn ProviderAttemptObserver, u32)>,
@@ -919,7 +946,7 @@ pub(super) async fn collect_response(
                 None,
                 &route,
                 responses::StreamSource::RunnerEvents,
-                authorized_tool_names,
+                decode_names,
                 LlmCancel::None,
                 stream_callback,
                 decode_started,
@@ -937,7 +964,7 @@ pub(super) async fn collect_response(
                 LlmCancel::None,
                 std::time::Duration::from_secs(30),
                 std::time::Duration::from_secs(30),
-                authorized_tool_names,
+                decode_names,
                 stream_callback,
                 usage_observer,
             )
@@ -2265,6 +2292,85 @@ mod tests {
         assert_eq!(output.usage_presence.measured_input_tokens, Some(12));
         assert_eq!(usage.output_tokens, 3);
     }
+    #[tokio::test]
+    async fn responses_settlement_decodes_declared_calls_without_authorizing_them() {
+        let messages = [json!({"role":"user","content":"finish"})];
+        let tools = [json!({"type":"function","function":{
+            "name":"lookup","description":"Lookup","parameters":{"type":"object","properties":{}}
+        }})];
+        let prepare = || {
+            prepare_streaming_call(
+                LlmCall {
+                    purpose: astra_turn_types::InferencePurpose::PrimaryAgent,
+                    messages: &messages,
+                    tools: &tools,
+                    cache_capability: None,
+                    route: route(),
+                    max_output_tokens: Some(100),
+                    temperature: None,
+                    thinking: &ThinkingConfig::ModelDefault,
+                },
+                RuntimeToolChoice::None,
+            )
+            .unwrap()
+        };
+        let prepared = prepare();
+        assert!(prepared.authorized_tool_names.is_empty());
+        let output = |name: &str| {
+            terminal(json!([
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]},
+                {"type":"function_call","id":"item","call_id":"call","name":name,"arguments":"{}"}
+            ]))
+        };
+        let RunnerInferenceProviderEvent::Json(event) = output("lookup") else {
+            unreachable!()
+        };
+        let http = responses::collect_stream(
+            futures_util::stream::iter([Ok(Bytes::from(format!("data: {event}\n\n")))]),
+            None,
+            &prepared.route,
+            responses::StreamSource::Http,
+            &prepared.declared_tool_names,
+            LlmCancel::None,
+            None,
+            Instant::now(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(http.full_text, "done");
+        assert_eq!(http.tool_calls[0]["function"]["name"], "lookup");
+        for name in ["lookup", "undeclared"] {
+            let replay = collect_prepared_custody_response(
+                response(
+                    vec![output(name), RunnerInferenceProviderEvent::Eof],
+                    RunnerInferenceTransportStatus::Complete,
+                ),
+                prepare(),
+                Instant::now(),
+                None,
+                None,
+                None,
+            )
+            .await;
+            if name == "lookup" {
+                let replay = replay.unwrap();
+                assert_eq!(replay.full_text, http.full_text);
+                assert_eq!(replay.tool_calls, http.tool_calls);
+            } else {
+                assert!(
+                    replay
+                        .unwrap_err()
+                        .details_json
+                        .unwrap()
+                        .contains("tool_not_admitted")
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn framing_completion_never_authorizes_an_unadvertised_tool() {
         let input = response(
