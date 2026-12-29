@@ -224,7 +224,9 @@ profiles cannot replace that binding. A different credential gets a separate
 local history. Start a new terminal when the authorization expires.
 
 The CLI skips Edge registration and workspace preparation for these turns.
-The terminal binding does not authorize cloud preferences or outbox delivery.
+The terminal binding does not authorize cloud preferences, outbox delivery,
+or remote skill discovery. The CLI keeps local and bundled skill discovery
+and skips the remote catalog for this binding.
 The CLI keeps the local journal and leaves pending records untouched without
 prompting the user to sign in for cloud sync.
 Astra revalidates the credential through MOI for model discovery, session
