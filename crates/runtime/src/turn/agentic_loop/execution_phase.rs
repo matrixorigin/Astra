@@ -17050,6 +17050,48 @@ mod tests {
     }
 
     #[test]
+    fn compaction_counts_delivered_child_pages_but_not_repeated_polls() {
+        use crate::turn::compaction_replay::CompactionConvergenceAction as Action;
+        use serde_json::json;
+
+        for name in ["agent", "agent_fanout"] {
+            let mut state = make_state();
+            let mut settle = |page: usize, report: &str, elapsed: usize| {
+                let child = json!({
+                    "result_family":"child_result", "agent_id":"worker", "status":"completed",
+                    "result": report, "elapsed_ms": elapsed
+                });
+                let (args, output) = if name == "agent" {
+                    (json!({"action":"get_result","agent_id":"worker"}), child)
+                } else {
+                    (
+                        json!({"action":"get_results","group_id":"g","slot_index":0,"offset":page}),
+                        json!({"group_id":"g","results":[{"slot_index":0,"result":child}]}),
+                    )
+                };
+                let mut record = executed_record(name, true, Some(&args.to_string()));
+                record.runtime_model_result_full = Some(output.to_string());
+                let start = state.stall.tool_call_records.len();
+                state.stall.tool_call_records.push(record);
+                observe_settled_tool_round(&mut state, start);
+                state.compaction_effectiveness.record_pre_turn_summary()
+            };
+            for (page, body) in ["first", "second", "third"].into_iter().enumerate() {
+                assert_eq!(settle(page, body, page), Action::Continue);
+            }
+            settle(2, "third", 3);
+            settle(3, "", 4);
+            assert!(matches!(
+                settle(2, "third", 5),
+                Action::Stop {
+                    no_progress_cycles: 3,
+                    no_mutation_cycles: 6
+                }
+            ));
+        }
+    }
+
+    #[test]
     fn compaction_tracks_distinct_execution_results_without_granting_workspace_proof() {
         use crate::turn::compaction_replay::CompactionConvergenceAction as Action;
         for name in ["bash", "run_script", "mcp_report"] {

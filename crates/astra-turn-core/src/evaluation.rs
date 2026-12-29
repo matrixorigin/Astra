@@ -3075,6 +3075,36 @@ fn opaque_execution(record: &ToolCallRecord) -> bool {
         || record.name.starts_with("mcp_")
 }
 
+/// Consuming a child report changes inbox state, not necessarily the workspace.
+/// Ignore control receipts and volatile envelope fields such as elapsed time.
+fn child_report_identity(output: &str) -> Option<EvaluationIdentity> {
+    use crate::orchestration::agent_result_wire::{
+        agent_control_result_value, agent_tool_normal_result_available,
+    };
+    use sha2::{Digest, Sha256};
+
+    let value = agent_control_result_value(output)?;
+    let slots = value["results"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut reports = std::iter::once(&value)
+        .chain(slots.iter().filter_map(|slot| slot.get("result")))
+        .filter(|child| agent_tool_normal_result_available(child))
+        .filter_map(|child| Some((child["agent_id"].as_str()?, child["result"].as_str()?)))
+        .filter(|(_, text)| !text.is_empty())
+        .peekable();
+    reports.peek()?;
+    let mut hash = Sha256::new();
+    hash.update(b"astra.child_reports.v1");
+    for (agent, text) in reports {
+        for field in [agent, text] {
+            hash.update((field.len() as u64).to_be_bytes());
+            hash.update(field.as_bytes());
+        }
+    }
+    Some(EvaluationIdentity {
+        digest: hash.finalize().into(),
+    })
+}
+
 /// Equality of model-visible deliveries for compaction only. An execution
 /// can advance a task without attesting to an unchanged workspace.
 pub fn settled_progress_evidence(
@@ -3083,11 +3113,18 @@ pub fn settled_progress_evidence(
     if !record.was_executed() || !record.ok || record.outcome_is_unknown() {
         return None;
     }
-    if opaque_execution(record) {
-        let result = delivered_model_result(record).filter(|text| !text.is_empty())?;
+    let execution_result = if opaque_execution(record) {
+        let text = delivered_model_result(record).filter(|text| !text.is_empty())?;
+        Some(EvaluationIdentity::new(b"execution_result", text))
+    } else if astra_turn_types::agent_tool_contract::is_agent_runtime_tool(&record.name) {
+        delivered_model_result(record).and_then(child_report_identity)
+    } else {
+        None
+    };
+    if let Some(result) = execution_result {
         return Some((
             EvaluationIdentity::new(b"operation", &operation_identity_key(record)?),
-            EvaluationIdentity::new(b"execution_result", result),
+            result,
             None,
         ));
     }
@@ -3208,6 +3245,25 @@ pub fn turn_diagnostics_from_terminal(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_delivered_reports_contribute_to_fanout_progress() {
+        let pending = json!({"result_family":"child_result","agent_id":"a",
+            "status":"still_running","result":"waiting"});
+        let done = json!({"result_family":"child_result","agent_id":"b",
+            "status":"completed","result":"findings"});
+        let page = |children: &[&Value]| {
+            let slots = children
+                .iter()
+                .map(|child| json!({"result":child}))
+                .collect::<Vec<_>>();
+            child_report_identity(&json!({"group_id":"g","results":slots}).to_string())
+        };
+        assert!(page(&[&pending]).is_none());
+        let report = page(&[&done]).unwrap();
+        assert_eq!(page(&[&pending, &done]), Some(report));
+        assert_ne!(page(&[&done, &done]), Some(report));
+    }
 
     fn journal_ok_call(name: &str) -> ToolCallRecord {
         ToolCallRecord {
