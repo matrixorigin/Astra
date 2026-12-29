@@ -1683,13 +1683,13 @@ pub(crate) fn introspect_token_pressure(state: &AgenticLoopState) -> f64 {
 }
 
 pub(crate) fn introspect_estimated_input_tokens(state: &AgenticLoopState) -> u64 {
-    crate::prompts::estimate_tokens(
+    crate::prompts::estimate_tokens_for_input_budget(
         &state.messages,
         state.pinned_tool_schema_tokens as usize,
         crate::prompts::measured_prompt_tokens_from_manifest(
             state.last_llm_context_manifest_trace.as_ref(),
-        )
-        .unwrap_or(0),
+        ),
+        state.max_turn_input_tokens,
     ) as u64
 }
 

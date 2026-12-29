@@ -31,10 +31,27 @@ pub fn estimate_tokens(
     schema_token_total: usize,
     system_prompt_tokens: usize,
 ) -> usize {
-    let sys_tokens = if system_prompt_tokens > 0 {
-        system_prompt_tokens
-    } else {
-        DEFAULT_SYSTEM_PROMPT_TOKENS
+    estimate_tokens_for_input_budget(
+        messages,
+        schema_token_total,
+        (system_prompt_tokens > 0).then_some(system_prompt_tokens),
+        0,
+    )
+}
+
+/// Before the first assembly, leave at least half of the usable input for
+/// history and tools. An unknown system lane alone must not put a small
+/// window under pressure. Actual prompt and schema costs are never capped.
+pub(crate) fn estimate_tokens_for_input_budget(
+    messages: &[serde_json::Value],
+    schema_token_total: usize,
+    system_prompt_tokens: Option<usize>,
+    usable_input: u64,
+) -> usize {
+    let sys_tokens = match (system_prompt_tokens, usable_input) {
+        (Some(measured), _) => measured,
+        (None, 0) => DEFAULT_SYSTEM_PROMPT_TOKENS,
+        (None, limit) => (limit / 2).min(DEFAULT_SYSTEM_PROMPT_TOKENS as u64) as usize,
     };
 
     estimate_message_batch_tokens(messages) + sys_tokens + schema_token_total + MODEL_FRAMING_TOKENS

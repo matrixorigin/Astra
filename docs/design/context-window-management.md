@@ -194,6 +194,13 @@ existing durable context-history artifact owner replace history; request-time
 and final-wire fallback preserve unique evidence when those owners cannot make
 a useful replacement.
 
+Before assembly, the fallback system prompt estimate is bounded by half the
+usable input budget when that budget is known. This keeps a fixed allowance
+for optional catalogs from forcing a summary on short histories. Tool selection,
+pre-turn pressure and introspection use the same estimate. Measured prompt
+cost, schema cost and history are counted in full. The final request still
+has to fit the provider's input budget.
+
 ### Recovery after a semantic summary
 
 Manual, pre-turn and request-time summaries use the same session history reader.

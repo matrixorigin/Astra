@@ -17,7 +17,8 @@ pub use context::{
 };
 pub(crate) use context::{
     MODEL_FRAMING_TOKENS, PER_MESSAGE_OVERHEAD, budget_for_model_with_metadata_and_threshold,
-    estimate_message_batch_tokens, estimate_single_message_tokens, estimate_wire_input_tokens,
+    estimate_message_batch_tokens, estimate_single_message_tokens,
+    estimate_tokens_for_input_budget, estimate_wire_input_tokens,
     measured_prompt_tokens_from_manifest, resolved_turn_input_budget,
 };
 #[cfg(test)]

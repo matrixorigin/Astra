@@ -1869,10 +1869,11 @@ pub(crate) fn estimate_context_pressure_with_system_prompt_tokens(
     if max_turn_input_tokens == 0 {
         return (0.0, 0);
     }
-    let tokens = crate::prompts::estimate_tokens(
+    let tokens = crate::prompts::estimate_tokens_for_input_budget(
         messages,
         pinned_tool_schema_tokens,
-        system_prompt_tokens.unwrap_or(0),
+        system_prompt_tokens,
+        max_turn_input_tokens,
     ) as u64;
     (tokens as f64 / max_turn_input_tokens as f64, tokens)
 }
@@ -5877,6 +5878,42 @@ mod tests {
     }
 
     #[test]
+    fn preassembly_pressure_distinguishes_unknown_overhead_from_real_input() {
+        for limit in [12_000, 18_000, 24_000, 100_000] {
+            let mut state = make_state();
+            state.max_turn_input_tokens = limit;
+            state.messages = vec![
+                json!({"role":"user","content":"Explain the change."}),
+                json!({"role":"assistant","content":"The change is local."}),
+                json!({"role":"user","content":"Continue."}),
+            ];
+            state.pinned_tool_schema_tokens = 600;
+            let (pressure, tokens) = estimate_context_pressure_for_state(&state);
+            assert!(
+                pressure < state.pre_turn_compaction_warning(),
+                "{limit}: {pressure}"
+            );
+            assert_eq!(
+                tokens,
+                super::super::host::introspect_estimated_input_tokens(&state)
+            );
+
+            state.last_llm_context_manifest_trace = Some(json!({
+                "wire": {"budget": {"estimated_system_tokens":limit}},
+            }));
+            assert!(estimate_context_pressure_for_state(&state).0 > 1.0);
+            state.last_llm_context_manifest_trace = None;
+            state.pinned_tool_schema_tokens = limit;
+            assert!(estimate_context_pressure_for_state(&state).0 > 1.0);
+            state.pinned_tool_schema_tokens = 0;
+            state
+                .messages
+                .push(json!({"role":"user","content":"内容".repeat(limit as usize)}));
+            assert!(estimate_context_pressure_for_state(&state).0 > 1.0);
+        }
+    }
+
+    #[test]
     fn estimate_context_pressure_for_state_reuses_last_assembly_measurement() {
         let mut state = make_state();
         state.max_turn_input_tokens = 100_000;
@@ -6593,22 +6630,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prepare_turn_with_low_pressure_skips_compaction() {
-        let mut host = MockHost::new(Vec::new());
-        let mut state = make_state();
-        state.max_turn_input_tokens = 200_000; // large window
-        state.messages = (0..5)
-            .map(|i| json!({"role": "user", "content": format!("msg {}", i)}))
-            .collect();
-
-        let result = prepare_turn_iteration(&mut host, &mut state, 1).await;
-        assert!(result.is_ok());
-
-        // Low pressure should leave all 5 messages intact.
-        assert_eq!(
-            state.messages.len(),
-            5,
-            "low-pressure messages must not be compacted"
-        );
+    async fn prepare_turn_preserves_short_history_even_at_the_warning_boundary() {
+        for (limit, warnings) in [(12_000, 1), (18_000, 0), (200_000, 0)] {
+            let mut host = MockHost::new(Vec::new());
+            let mut state = make_state();
+            state.max_turn_input_tokens = limit;
+            state.pinned_tool_schema_tokens = 1_500;
+            state.messages = (0..5)
+                .map(|i| {
+                    let role = if i % 2 == 0 { "user" } else { "assistant" };
+                    json!({"role":role, "content": format!("msg {i}")})
+                })
+                .collect();
+            let original = state.messages.clone();
+            super::super::host::tests::admit_history_recovery(&mut host, &mut state);
+            prepare_turn_iteration(&mut host, &mut state, 0)
+                .await
+                .unwrap();
+            assert_eq!(host.compaction_events.len(), warnings, "budget {limit}");
+            assert!(host.compaction_events.iter().all(|event| {
+                event.kind == CompactionKind::PressureWarning && event.tokens_freed == 0
+            }));
+            assert_eq!(state.messages, original);
+        }
     }
 }

@@ -16,9 +16,12 @@ fn budget_pressure_for_chat_turn(
     model: Option<&str>,
     always_load_schema_tokens: usize,
 ) -> f64 {
-    let estimated = prompts::estimate_tokens(messages, always_load_schema_tokens, 0);
     let budget = prompts::budget_for_model(model);
-    budget_pressure_for_estimate(estimated, &budget)
+    budget_pressure_for_chat_turn_with_input_budget(
+        messages,
+        always_load_schema_tokens,
+        budget.effective_input_limit() as u64,
+    )
 }
 
 #[must_use]
@@ -27,7 +30,12 @@ pub fn budget_pressure_for_chat_turn_with_input_budget(
     always_load_schema_tokens: usize,
     effective_input_budget_tokens: u64,
 ) -> f64 {
-    let estimated = prompts::estimate_tokens(messages, always_load_schema_tokens, 0);
+    let estimated = prompts::estimate_tokens_for_input_budget(
+        messages,
+        always_load_schema_tokens,
+        None,
+        effective_input_budget_tokens,
+    );
     budget_pressure_for_input_estimate(estimated as u64, effective_input_budget_tokens)
 }
 
@@ -54,8 +62,13 @@ pub fn budget_pressure_for_chat_turn_with_context_window(
     always_load_schema_tokens: usize,
     context_window_tokens: u32,
 ) -> f64 {
-    let estimated = prompts::estimate_tokens(messages, always_load_schema_tokens, 0);
     let budget = prompts::budget_for_model_with_override(None, Some(context_window_tokens));
+    let estimated = prompts::estimate_tokens_for_input_budget(
+        messages,
+        always_load_schema_tokens,
+        None,
+        budget.effective_input_limit() as u64,
+    );
     budget_pressure_for_estimate(estimated, &budget)
 }
 
@@ -83,9 +96,18 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn budget_pressure_is_finite_for_minimal_messages() {
-        let p = budget_pressure_for_chat_turn(&[json!({"role":"user","content":"hi"})], None, 0);
-        assert!(p.is_finite());
+    fn tool_selection_reacts_to_schema_cost_without_penalizing_short_histories() {
+        let history = [json!({"role":"user","content":"hi"})];
+        for limit in [12_000, 18_000, 24_000, 100_000] {
+            assert_eq!(
+                budget_pressure_for_chat_turn_with_input_budget(&history, 600, limit),
+                0.0
+            );
+            assert!(
+                budget_pressure_for_chat_turn_with_input_budget(&history, limit as usize, limit)
+                    > 0.0
+            );
+        }
     }
 
     /// Regression: without schema tokens, CJK-heavy conversations were
