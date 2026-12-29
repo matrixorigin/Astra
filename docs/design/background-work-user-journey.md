@@ -263,10 +263,16 @@ live children and a bounded recent-terminal cache for the same parent agent,
 including across its turns in the same session. It does not enumerate peers'
 children, all descendants, durable Work, or complete historical runs. Its
 `coverage: "in_memory"` and observation timestamp describe that limited view.
-An absent or evicted entry yields no matching child; it remains unknown, not
-completed or cancelled. Status inspection neither stops a child nor consumes
-its result. `get_result` and fanout `get_results` read snapshots without
-waiting for running children. Durable reconciliation may still require I/O.
+When a list is too large to display, the preview marks `truncated: true`
+and keeps whole child status records in snapshot order. `agents_omitted` counts
+hidden rows. A zero count means all child statuses fit, though the preview
+can still omit descriptions and the observation time. The full snapshot uses
+the existing tool-result recovery permissions. An absent, evicted or omitted
+child has unknown status. Keep any earlier terminal notices.
+
+Status inspection neither stops a child nor consumes its result. `get_result`
+and fanout `get_results` read snapshots without waiting for running children.
+Durable reconciliation may still require I/O.
 A live slot has no collection receipt and does not count as a terminal failure.
 Use `agent.wait` when no independent work remains.
 

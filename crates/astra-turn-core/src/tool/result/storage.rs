@@ -423,7 +423,7 @@ pub fn project_tool_result_for_request(
     session_dir: &Path,
     message: &Value,
     tool_name: &str,
-    preview: &str,
+    preview_chars: usize,
 ) -> Option<PersistedToolResult> {
     let content = message.get("content")?.as_str()?;
     let descriptor = if message.get(TOOL_RESULT_ARTIFACT_DESCRIPTOR_FIELD).is_some() {
@@ -444,7 +444,18 @@ pub fn project_tool_result_for_request(
         )
         .ok()?
     };
-    persist_document(session_dir, descriptor, tool_name, content, Some(preview)).ok()
+    let preview = if tool_name == "agent"
+        && let Some(receipt) = agent_list_receipt(content)
+    {
+        // Keep the original message if the selected scope cannot fit.
+        render_agent_list_preview(receipt, preview_chars)?
+    } else {
+        astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
+            content,
+            preview_chars,
+        )
+    };
+    persist_document(session_dir, descriptor, tool_name, content, Some(&preview)).ok()
 }
 
 fn persist_document(
@@ -1479,23 +1490,41 @@ pub(super) fn task_output_preview(
 /// Keep complete child controls in producer order. The full list remains
 /// in the artifact. Do not let the poll clock shift the last visible row.
 pub(super) fn agent_list_preview(content: &str, budget: usize) -> Option<String> {
+    render_agent_list_preview(agent_list_receipt(content)?, budget)
+}
+
+fn agent_list_receipt(content: &str) -> Option<Value> {
     use crate::orchestration::agent_result_wire::{
         AgentControlReceipt, DecodedAgentToolResult, decode_agent_tool_result,
     };
 
-    let mut receipt: Value = serde_json::from_str(content).ok()?;
+    let receipt: Value = serde_json::from_str(content).ok()?;
     let DecodedAgentToolResult::ControlReceipt(AgentControlReceipt::List) =
         decode_agent_tool_result(&receipt)?
     else {
         return None;
     };
-    let Value::Array(agents) = receipt["agents"].take() else {
-        return None;
-    };
+    Some(receipt)
+}
+
+fn render_agent_list_preview(mut receipt: Value, budget: usize) -> Option<String> {
+    let agents = std::mem::take(receipt["agents"].as_array_mut()?);
     receipt.as_object_mut()?.remove("observed_at_ms");
     receipt["truncated"] = Value::Bool(true);
-    receipt["agents"] = Value::Array(Vec::new());
-    let mut remaining = budget.checked_sub(receipt.to_string().chars().count())?;
+    // Reserve the widest count and charge each escaped row just once. A
+    // request-only refit can have less space than the full guidance alone.
+    let total = receipt
+        .get("agents_omitted")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .checked_add(agents.len() as u64)?;
+    receipt["agents_omitted"] = total.into();
+    let mut header = receipt.to_string().chars().count();
+    if header > budget {
+        receipt["instruction"] = "Missing means unknown.".into();
+        header = receipt.to_string().chars().count();
+    }
+    let mut remaining = budget.checked_sub(header)?;
     let visible = receipt["agents"].as_array_mut()?;
     for mut row in agents {
         row.as_object_mut()?.retain(|field, _| {
@@ -1511,15 +1540,12 @@ pub(super) fn agent_list_preview(content: &str, budget: usize) -> Option<String>
             )
         });
         let cost = row.to_string().chars().count() + usize::from(!visible.is_empty());
-        if cost > remaining {
-            break;
+        if cost <= remaining {
+            remaining -= cost;
+            visible.push(row);
         }
-        remaining -= cost;
-        visible.push(row);
     }
-    if visible.is_empty() {
-        return None;
-    }
+    receipt["agents_omitted"] = (total - visible.len() as u64).into();
     Some(receipt.to_string())
 }
 
@@ -2125,13 +2151,71 @@ mod tests {
     }
 
     #[test]
+    fn request_projection_keeps_complete_agent_status_and_recovers_hidden_children() {
+        use crate::orchestration::agent_result_wire::{
+            AgentControlReceipt, DecodedAgentToolResult, decode_agent_tool_result,
+        };
+        use serde_json::json;
+
+        let parent = "00000000-0000-4000-8000-000000000001";
+        let agents: Vec<_> = (0..12)
+            .map(|i| {
+                let run = format!("00000000-0000-4000-8000-{i:012}");
+                json!({
+                    "agent_id": format!("worker_{parent}@{run}"), "run_id": run,
+                    "parent_run_id": parent, "status": "failed", "terminal": true,
+                    "description": "审阅\n\"📄\"".repeat(12), "revision": 2,
+                    "tool_calls": 0, "result_available": true
+                })
+            })
+            .collect();
+        let source = json!({
+            "result_family":"control_receipt", "action":"list", "success":true, "status":"ok",
+            "parent_run_id":parent, "coverage":"in_memory", "agent_id":null, "observed_at_ms":42,
+            "agents":agents, "instruction":"Keep prior terminal notices. ".repeat(15)
+        })
+        .to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let mut message = json!({"role":"tool", "tool_call_id":"list", "content":source});
+        mark_tool_result_run_id(&mut message, Some("run")).unwrap();
+        assert!(project_tool_result_for_request(dir.path(), &message, "agent", 64).is_none());
+        assert!(!tool_results_dir(dir.path()).exists());
+        let stored = project_tool_result_for_request(dir.path(), &message, "agent", 512).unwrap();
+        let preview = &stored.replacement[stored.preview_range.unwrap()];
+        assert!(preview.chars().count() <= 512);
+        let shown: Value = serde_json::from_str(preview).unwrap();
+        assert!(matches!(
+            decode_agent_tool_result(&shown),
+            Some(DecodedAgentToolResult::ControlReceipt(
+                AgentControlReceipt::List
+            ))
+        ));
+        assert_eq!(shown["agents"][0]["agent_id"], agents[0]["agent_id"]);
+        assert_eq!(shown["agents"][0]["run_id"], agents[0]["run_id"]);
+        assert_eq!(shown["agents"][0]["status"], "failed");
+        assert_eq!(
+            shown["agents_omitted"],
+            agents.len() - shown["agents"].as_array().unwrap().len()
+        );
+        let narrower: Value =
+            serde_json::from_str(&agent_list_preview(preview, 320).unwrap()).unwrap();
+        assert_eq!(narrower["agents"], json!([]));
+        assert_eq!(narrower["agents_omitted"], agents.len());
+        assert_eq!(
+            read_verified_persisted_result(dir.path(), &stored.descriptor, source.len() as u64)
+                .unwrap(),
+            source
+        );
+    }
+
+    #[test]
     fn request_projection_reuses_only_exact_recoverable_descriptors() {
         let dir = tempfile::tempdir().unwrap();
         let mut message =
             serde_json::json!({"role":"tool", "tool_call_id":"call", "content":"evidence"});
         mark_tool_result_run_id(&mut message, Some("run")).unwrap();
         let project = |message: &Value| {
-            project_tool_result_for_request(dir.path(), message, "read_file", "preview")
+            project_tool_result_for_request(dir.path(), message, "read_file", 512)
         };
         let stored = project(&message).unwrap();
         mark_tool_result_artifact_descriptor(&mut message, Some(&stored.descriptor)).unwrap();
@@ -2146,7 +2230,7 @@ mod tests {
             let mut invalid = message.clone();
             invalid[field] = Value::from(value);
             assert!(
-                project_tool_result_for_request(unused.path(), &invalid, "read_file", "preview")
+                project_tool_result_for_request(unused.path(), &invalid, "read_file", 512)
                     .is_none()
             );
         }

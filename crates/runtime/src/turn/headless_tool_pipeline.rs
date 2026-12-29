@@ -5785,6 +5785,10 @@ mod tests {
             let receipt: Value = serde_json::from_str(preview).unwrap();
             assert_eq!(receipt["truncated"], true);
             assert_eq!(
+                receipt["agents_omitted"],
+                newest + 1 - receipt["agents"].as_array().unwrap().len()
+            );
+            assert_eq!(
                 receipt["agents"][0]["agent_id"],
                 format!("review-child-{newest}")
             );
