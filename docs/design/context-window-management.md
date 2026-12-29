@@ -399,9 +399,12 @@ After two consecutive pre-turn summaries without progress, the loop warns
 the model. After three it interrupts with `compaction_convergence_stopped`.
 New user guidance, confirmed workspace changes and newly delivered evidence
 can reset stagnation. Agent list snapshots, child reports and retained tool
-pages count when their evidence changes. Poll timestamps, Bash display labels
-and unavailable inspections do not reset the counter. Five summaries without a workspace change can prompt a
-reminder but never stop a productive read-only investigation on their own.
+pages count when their evidence changes. For the same task and output query,
+changing the wait policy or byte limit alone does not count. A changed output
+revision or newly delivered bytes do. Poll timestamps, Bash display labels
+and unavailable inspections do not reset the counter. Five summaries without
+a workspace change can prompt a reminder but never stop a productive read-only
+investigation on their own.
 
 ## Budget zones
 

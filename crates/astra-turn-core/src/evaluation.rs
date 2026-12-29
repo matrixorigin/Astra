@@ -3148,20 +3148,34 @@ fn agent_delivery_identity(output: &str) -> Option<EvaluationIdentity> {
     })
 }
 
-/// A Bash label describes the invocation to the user. It has no effect on
-/// execution. Keep the exact operation identity for retry reconciliation.
+/// Ignore display and polling preferences only for compaction. Retry
+/// reconciliation still compares exact operations. A larger output window or
+/// a wait that yields new evidence is reflected in the delivered result.
 fn progress_request_identity(record: &ToolCallRecord) -> Option<EvaluationIdentity> {
-    if record.name == "bash" {
-        let mut args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
-        args.as_object_mut()?.remove("description");
-        return Some(EvaluationIdentity::new(
-            b"operation",
-            &operation_args_identity("bash", &args.to_string()),
-        ));
+    let ignored: &[&str] = match record.name.as_str() {
+        "bash" => &["description"],
+        "task_output" => &[
+            "block",
+            "timeout_ms",
+            "wake_on_output",
+            "after_output_revision",
+            "max_bytes",
+        ],
+        _ => {
+            return Some(EvaluationIdentity::new(
+                b"operation",
+                &operation_identity_key(record)?,
+            ));
+        }
+    };
+    let mut args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
+    let fields = args.as_object_mut()?;
+    for &key in ignored {
+        fields.remove(key);
     }
     Some(EvaluationIdentity::new(
         b"operation",
-        &operation_identity_key(record)?,
+        &operation_args_identity(&record.name, &args.to_string()),
     ))
 }
 
@@ -3190,6 +3204,14 @@ pub fn settled_progress_evidence(
     }
     if invalidates_workspace_evidence(record) {
         return None;
+    }
+    if record.name == "task_output" {
+        let text = delivered_model_result(record).filter(|text| !text.is_empty())?;
+        return Some((
+            progress_request_identity(record)?,
+            EvaluationIdentity::new(b"observation_result", text),
+            None,
+        ));
     }
     let (request, result) = observation_evidence_identities(record);
     let (request, result) = request.zip(result)?;
@@ -3324,6 +3346,43 @@ mod tests {
             operation_identity_key(&first),
             operation_identity_key(&relabeled)
         );
+    }
+
+    #[test]
+    fn task_output_progress_preserves_queries_and_exact_retry_keys() {
+        let record = |args: Value| ToolCallRecord {
+            args_full: Some(args.to_string()),
+            result_full: Some("same output".to_owned()),
+            disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
+            ..journal_ok_call("task_output")
+        };
+        let first = record(json!({"task_id":"build"}));
+        let progress = settled_progress_evidence(&first).unwrap();
+        let waiting = record(json!({"task_id":"build","block":true,"timeout_ms":1000,
+            "wake_on_output":true,"after_output_revision":1,"max_bytes":64}));
+        assert_eq!(progress, settled_progress_evidence(&waiting).unwrap());
+        assert_ne!(
+            operation_identity_key(&first),
+            operation_identity_key(&waiting)
+        );
+
+        let mut expanded = waiting;
+        expanded.runtime_model_result_full = Some("same output plus new bytes".into());
+        assert_ne!(progress, settled_progress_evidence(&expanded).unwrap());
+
+        let mut previous = progress;
+        for args in [
+            json!({"task_id":"test"}),
+            json!({"task_id":"test","offset":0}),
+            json!({"task_id":"test","offset":4}),
+            json!({"task_id":"test","pattern":"error"}),
+            json!({"task_id":"test","pattern":"warning"}),
+            json!({"task_id":"test","pattern":"warning","context_lines":1}),
+        ] {
+            let next = settled_progress_evidence(&record(args)).unwrap();
+            assert_ne!(previous, next);
+            previous = next;
+        }
     }
 
     #[test]

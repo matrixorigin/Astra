@@ -6876,6 +6876,10 @@ mod tests {
             fn exit(&self, _span: &tracing::span::Id) {}
         }
 
+        // Another test can register the loop guard callsites without a
+        // subscriber. Keep two dispatchers alive so tracing rechecks interest
+        // against the current thread instead of caching that first decision.
+        let _other_dispatch = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let captured = Arc::new(Mutex::new(Vec::new()));
         let subscriber = LoopGuardCapture {
             records: captured.clone(),

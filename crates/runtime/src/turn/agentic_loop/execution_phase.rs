@@ -17299,6 +17299,56 @@ mod tests {
     }
 
     #[test]
+    fn task_output_compaction_tracks_deliveries_not_poll_backoff() {
+        use crate::turn::compaction_replay::CompactionConvergenceAction as Action;
+        use serde_json::json;
+
+        for (backoff, grow_window, new_revision) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let mut state = make_state();
+            for round in 0..4 {
+                let args = json!({
+                    "task_id": "build",
+                    "timeout_ms": if backoff { 1000 << round } else { 1000 },
+                    "max_bytes": if grow_window { 64 << round } else { 64 },
+                });
+                let mut record = executed_record("task_output", true, Some(&args.to_string()));
+                record.runtime_model_result_full = Some(
+                    json!({
+                        "task_id": "build", "status": "running", "output": "same",
+                        "output_revision": if new_revision { 1 + round } else { 1 },
+                        "timed_out": true,
+                    })
+                    .to_string(),
+                );
+                let start = state.stall.tool_call_records.len();
+                state.stall.tool_call_records.push(record);
+                observe_settled_tool_round(&mut state, start);
+                let action = state.compaction_effectiveness.record_pre_turn_summary();
+                if new_revision {
+                    assert_eq!(action, Action::Continue);
+                } else if round == 3 {
+                    assert!(
+                        matches!(
+                            action,
+                            Action::Stop {
+                                no_progress_cycles: 3,
+                                ..
+                            }
+                        ),
+                        "{args}: {action:?}"
+                    );
+                } else {
+                    assert!(!matches!(action, Action::Stop { .. }));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn task_list_only_resets_compaction_stagnation_on_new_observations() {
         use crate::turn::compaction_replay::CompactionConvergenceAction as Action;
 
