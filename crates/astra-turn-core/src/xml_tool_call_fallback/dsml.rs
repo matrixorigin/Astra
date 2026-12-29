@@ -44,7 +44,7 @@ impl ParameterEncoding {
 }
 
 #[derive(Debug)]
-struct Tag {
+pub(super) struct Tag {
     kind: Kind,
     family: Family,
     recoverable: bool,
@@ -323,25 +323,49 @@ impl Lexer {
         self.remaining()
     }
 
-    pub(super) fn push_pieces(&mut self, chunk: &str, finish: bool) -> Vec<LexedPiece> {
+    pub(super) fn push_pieces(
+        &mut self,
+        chunk: &str,
+        finish: bool,
+        mut capture: Option<(&mut Vec<Tag>, usize)>,
+    ) -> Vec<LexedPiece> {
         self.push(chunk, finish)
             .into_iter()
-            .filter_map(|fragment| match fragment {
-                Fragment::Text {
-                    text,
-                    visible,
-                    literal,
-                } => Some(LexedPiece {
-                    text,
-                    visible,
-                    literal,
-                }),
-                Fragment::Tag(tag) => Some(LexedPiece {
-                    text: tag.raw,
-                    visible: tag.visible,
-                    literal: tag.literal,
-                }),
-                Fragment::Incomplete => None,
+            .filter_map(|fragment| {
+                let piece = match fragment {
+                    Fragment::Text {
+                        text,
+                        visible,
+                        literal,
+                    } => LexedPiece {
+                        text,
+                        visible,
+                        literal,
+                    },
+                    Fragment::Tag(mut tag) => {
+                        let (visible, literal) = (tag.visible, tag.literal);
+                        let text = if let Some((tags, offset)) = &mut capture {
+                            // The outer lexer never consumes Kimi payloads. Rebase
+                            // its tags onto the original provider byte offsets.
+                            tag.span = *offset..*offset + tag.raw.len();
+                            let text = tag.raw.clone();
+                            tags.push(tag);
+                            text
+                        } else {
+                            tag.raw
+                        };
+                        LexedPiece {
+                            text,
+                            visible,
+                            literal,
+                        }
+                    }
+                    Fragment::Incomplete => return None,
+                };
+                if let Some((_, offset)) = &mut capture {
+                    *offset += piece.text.len();
+                }
+                Some(piece)
             })
             .collect()
     }
@@ -1078,6 +1102,10 @@ pub(super) fn decode(text: &str) -> Decoded {
             }
         })
         .collect::<Vec<_>>();
+    decode_tags(text, &tags)
+}
+
+pub(super) fn decode_tags(text: &str, tags: &[Tag]) -> Decoded {
     let mut decoded = Decoded::default();
     let mut index = 0;
     while index < tags.len() {

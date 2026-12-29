@@ -180,6 +180,7 @@ const OPEN_AFTER_ARGS_SINGLE_TOKENS: &[KimiToken] = &[
 #[derive(Debug, Default)]
 pub(super) struct KimiDecoded {
     pub calls: Vec<ParsedDegradedCall>,
+    pub dsml_tags: Vec<super::dsml::Tag>,
     pub strip_ranges: Vec<Range<usize>>,
     pub has_unparseable_leak: bool,
     pub visible_text: String,
@@ -334,38 +335,38 @@ fn earliest_split_for_lexer(
         let seam_prefix_len = seam.len();
         seam.push_str(head_slice_max_bytes(chunk, MAX_SEAM_HALF));
 
-        if let TokenMatch::Found { pos, token, len } = find_next_token(&seam, 0, allowed, false) {
-            let mut end_in_seam = pos + len;
-            if token == KimiToken::OpenCallPrefix {
-                if seam[end_in_seam..].starts_with(SEP) {
-                    end_in_seam += SEP.len();
-                } else if let Some(ch) = seam[end_in_seam..].chars().next() {
-                    end_in_seam += ch.len_utf8();
-                }
-            }
-            if end_in_seam > seam_prefix_len {
-                let split = end_in_seam - seam_prefix_len;
-                if split > 0 && split <= chunk.len() && chunk.is_char_boundary(split) {
-                    return Some(split);
-                }
-            }
+        if let Some(end) = lexer_boundary(&seam, allowed)
+            && end > seam_prefix_len
+        {
+            return Some(end - seam_prefix_len);
         }
     }
+    lexer_boundary(chunk, allowed)
+}
 
-    // 2. Scan `chunk` in-place (zero allocation, stops at the first match).
-    if let TokenMatch::Found { pos, token, len } = find_next_token(chunk, 0, allowed, false) {
-        let mut end = pos + len;
-        if token == KimiToken::OpenCallPrefix {
-            if chunk[end..].starts_with(SEP) {
-                end += SEP.len();
-            } else if let Some(ch) = chunk[end..].chars().next() {
-                end += ch.len_utf8();
-            }
+/// Split *before* optional lookahead so the Markdown lexer cannot consume
+/// bytes belonging to the next frame or to visible prose.
+fn lexer_boundary(text: &str, allowed: &[KimiToken]) -> Option<usize> {
+    match find_next_token(text, 0, allowed, false) {
+        TokenMatch::Found {
+            pos,
+            token: KimiToken::OpenCallPrefix,
+            len,
+        } => {
+            let after = &text[pos + len..];
+            let extra = if after.starts_with(SEP) {
+                SEP.len()
+            } else {
+                after.chars().next()?.len_utf8()
+            };
+            Some(pos + len + extra)
         }
-        return (end > 0 && end <= chunk.len()).then_some(end);
+        TokenMatch::WaitAt(pos) if text[pos..].starts_with(CLOSE_TOOLS_BARE) => {
+            Some(pos + CLOSE_TOOLS_BARE.len())
+        }
+        TokenMatch::Found { pos, len, .. } => Some(pos + len),
+        _ => None,
     }
-
-    None
 }
 
 fn normalize_kimi_tool_name(raw: &str) -> Option<String> {
@@ -482,15 +483,14 @@ enum JsonArgState {
 }
 
 impl JsonArgState {
-    /// Advance across `s`, returning the byte offset immediately after the
-    /// opaque JSON value finishes (or immediately if the first non-whitespace
-    /// byte is not `{` or `[`), or `None` if more bytes are needed.
-    fn advance(&mut self, s: &str) -> Option<usize> {
+    /// Consume JSON up to its end or a protocol closer outside a string.
+    /// Leave a split closer in the input until its identity is known.
+    fn advance(&mut self, s: &str, closers: &[&str]) -> usize {
         let bytes = s.as_bytes();
         let mut idx = 0;
         while idx < bytes.len() {
             match *self {
-                Self::Done => return Some(idx),
+                Self::Done => return idx,
                 Self::AwaitingStart => {
                     let b = bytes[idx];
                     if b.is_ascii_whitespace() {
@@ -504,7 +504,7 @@ impl JsonArgState {
                         idx += 1;
                     } else {
                         *self = Self::Done;
-                        return Some(idx);
+                        return idx;
                     }
                 }
                 Self::InJson {
@@ -525,12 +525,24 @@ impl JsonArgState {
                     } else {
                         match b {
                             b'"' => in_string = true,
+                            b'<' => {
+                                let tail = &s[idx - 1..];
+                                for closer in closers {
+                                    if tail.starts_with(closer) {
+                                        *self = Self::Done;
+                                        return idx - 1;
+                                    }
+                                    if closer.starts_with(tail) {
+                                        return idx - 1;
+                                    }
+                                }
+                            }
                             b'{' | b'[' => depth += 1,
                             b'}' | b']' => {
                                 depth -= 1;
                                 if depth == 0 {
                                     *self = Self::Done;
-                                    return Some(idx);
+                                    return idx;
                                 }
                             }
                             _ => {}
@@ -544,7 +556,7 @@ impl JsonArgState {
                 }
             }
         }
-        None
+        idx
     }
 }
 
@@ -873,7 +885,10 @@ impl KimiStreamEngine {
         finish: bool,
         visible_out: &mut String,
     ) -> Option<(usize, String)> {
-        let pieces = self.outer_lexer.push_pieces(chunk, finish);
+        let capture = self
+            .collect_calls
+            .then_some((&mut self.decoded.dsml_tags, self.outer_emitted_offset));
+        let pieces = self.outer_lexer.push_pieces(chunk, finish, capture);
         let mut deferred_after_hidden: Option<(usize, String)> = None;
 
         for piece in pieces {
@@ -1762,28 +1777,29 @@ fn step_section_gap(
     loop {
         let remaining = &raw[raw_pos..];
 
-        // If `gap.pending` is waiting on a bare `<|close|>tools` and the next
-        // raw byte cannot begin `<|sep|>`, finalize the bare close immediately
-        // before feeding trailing Markdown/HTML (e.g. `` `code` ``) into `gap.lexer`.
+        // Only a confirmed, non-literal close reaches this boundary. Keep
+        // at most a separator prefix across pushes and replay it on mismatch.
         if section_closer == KimiToken::CloseToolsBare
-            && !remaining.is_empty()
-            && gap.lexer.buffered_tail().is_empty()
-            && gap.pending.ends_with(CLOSE_TOOLS_BARE)
-            && !remaining.starts_with('<')
+            && let Some(prefix) = gap.pending.strip_prefix(CLOSE_TOOLS_BARE)
+            && let Some(needed) = SEP.strip_prefix(prefix)
         {
-            if let TokenMatch::Found { pos, token, len } =
-                find_next_token(&gap.pending, 0, allowed, true)
-                && token == section_closer
-            {
-                let end_offset = gap.pending_offset + pos + len;
-                let extra_prefix = gap.pending.split_off(pos + len);
-                gap.pending.clear();
+            let bare_end = gap.pending_offset + CLOSE_TOOLS_BARE.len();
+            if remaining.starts_with(needed) {
                 return GapOutcome::CloseSection {
-                    end_offset,
-                    consumed: raw_pos,
-                    extra_prefix,
+                    end_offset: bare_end + SEP.len(),
+                    consumed: raw_pos + needed.len(),
+                    extra_prefix: String::new(),
                 };
             }
+            if !finish && needed.starts_with(remaining) {
+                gap.pending.push_str(remaining);
+                return GapOutcome::NeedMore;
+            }
+            return GapOutcome::CloseSection {
+                end_offset: bare_end,
+                consumed: raw_pos,
+                extra_prefix: prefix.to_owned(),
+            };
         }
 
         let (head, next_pos, chunk_finish) = if !remaining.is_empty()
@@ -1798,7 +1814,7 @@ fn step_section_gap(
             (remaining, raw.len(), finish)
         };
 
-        let pieces = gap.lexer.push_pieces(head, chunk_finish);
+        let pieces = gap.lexer.push_pieces(head, chunk_finish, None);
         let mut iter = pieces.into_iter();
         while let Some(piece) = iter.next() {
             let piece_start = gap.emitted_offset;
@@ -1908,6 +1924,26 @@ fn step_section_gap(
     }
 }
 
+fn consume_arguments(
+    call: &mut ActiveCall,
+    mut json: JsonArgState,
+    rest: &str,
+    closers: &[&str],
+    collect: bool,
+) -> (usize, bool) {
+    let consumed = json.advance(rest, closers);
+    if collect {
+        call.args_buf.push_str(&rest[..consumed]);
+    }
+    let complete = matches!(json, JsonArgState::Done);
+    call.phase = if complete {
+        CallPhase::AfterArgs
+    } else {
+        CallPhase::Args(json)
+    };
+    (consumed, complete)
+}
+
 /// Borrowed-slice stepper for a K2 call. Returns `(outcome, consumed_bytes, keep_tail)`
 /// where `keep_tail` (only set on `NeedMore` when `!finish`) is the tiny
 /// incomplete boundary suffix to retain in `call_pending`.
@@ -2015,22 +2051,23 @@ fn step_k2_call_slice<'a>(
                     }
                 }
             }
-            CallPhase::Args(mut json) => {
-                if let Some(consumed) = json.advance(rest) {
-                    if collect_calls {
-                        call.args_buf.push_str(&rest[..consumed]);
-                    }
-                    pos += consumed;
-                    *cursor_offset += consumed;
-                    call.phase = CallPhase::AfterArgs;
-                    continue;
+            CallPhase::Args(json) => {
+                let closers: &[&str] = if in_section {
+                    &[CALL_END, SECTION_END]
+                } else {
+                    &[CALL_END]
+                };
+                let (consumed, complete) =
+                    consume_arguments(call, json, rest, closers, collect_calls);
+                pos += consumed;
+                *cursor_offset += consumed;
+                if !complete {
+                    return (
+                        CallOutcome::NeedMore,
+                        slice.len(),
+                        (pos < slice.len()).then_some(&slice[pos..]),
+                    );
                 }
-                if collect_calls {
-                    call.args_buf.push_str(rest);
-                }
-                *cursor_offset += rest.len();
-                call.phase = CallPhase::Args(json);
-                return (CallOutcome::NeedMore, slice.len(), None);
             }
             CallPhase::AfterArgs => {
                 let allowed = if in_section {
@@ -2231,22 +2268,23 @@ fn step_open_call_slice<'a>(
                     }
                 }
             }
-            CallPhase::Args(mut json) => {
-                if let Some(consumed) = json.advance(rest) {
-                    if collect_calls {
-                        call.args_buf.push_str(&rest[..consumed]);
-                    }
-                    pos += consumed;
-                    *cursor_offset += consumed;
-                    call.phase = CallPhase::AfterArgs;
-                    continue;
+            CallPhase::Args(json) => {
+                let closers: &[&str] = if in_tools {
+                    &[CLOSE_CALL_BARE, CLOSE_TOOLS_BARE]
+                } else {
+                    &[CLOSE_CALL_BARE]
+                };
+                let (consumed, complete) =
+                    consume_arguments(call, json, rest, closers, collect_calls);
+                pos += consumed;
+                *cursor_offset += consumed;
+                if !complete {
+                    return (
+                        CallOutcome::NeedMore,
+                        slice.len(),
+                        (pos < slice.len()).then_some(&slice[pos..]),
+                    );
                 }
-                if collect_calls {
-                    call.args_buf.push_str(rest);
-                }
-                *cursor_offset += rest.len();
-                call.phase = CallPhase::Args(json);
-                return (CallOutcome::NeedMore, slice.len(), None);
             }
             CallPhase::AfterArgs => {
                 let allowed = if in_tools {

@@ -348,7 +348,7 @@ fn parse_degraded_response(text: &str) -> ParsedDegradedResponse {
     let has_unparseable_kimi_markup =
         kimi_decoded.has_unparseable_leak && kimi_decoded.calls.is_empty();
 
-    let candidates: Vec<ParsedDegradedCall> = dsml::decode(text)
+    let candidates: Vec<ParsedDegradedCall> = dsml::decode_tags(text, &kimi_decoded.dsml_tags)
         .calls
         .into_iter()
         .filter(|candidate| !in_literal(&kimi_decoded.strip_ranges, candidate.span.start))
@@ -2512,6 +2512,79 @@ Done."#;
                     "fenced section closer leaked on split={split}"
                 );
             }
+        }
+    }
+
+    fn check_recovery(text: &str, expected: &str, names: &[&str]) {
+        let analysis = analyze_degraded_tool_calls(text);
+        assert_eq!(analysis.stripped_text, expected);
+        assert_eq!(
+            analysis
+                .calls
+                .iter()
+                .map(|call| call["function"]["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            names
+        );
+        for (split, _) in text.char_indices() {
+            let mut filter = DsmlToolCallStreamFilter::default();
+            let visible =
+                filter.push(&text[..split]) + &filter.push(&text[split..]) + &filter.finish();
+            assert_eq!(visible, expected, "split={split}");
+        }
+    }
+
+    #[test]
+    fn moonshot_optional_separator_preserves_the_next_frame() {
+        let section = r#"<|open|>tools<|sep|><|open|>call tool="read_file"<|sep|>{"path":"a"}<|close|>call<|close|>tools"#;
+        for sep in ["", "<|sep|>"] {
+            for gap in ["", "<code>ok</code> tail", "<!--note-->"] {
+                check_recovery(
+                    &format!("before {section}{sep}{gap}{section} after"),
+                    &format!("before {gap} after"),
+                    &["read_file", "read_file"],
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn kimi_arguments_never_change_later_dsml_lexing() {
+        let dsml = r#"<｜DSML｜ calls><｜DSML｜ invoke name="read_file"><｜DSML｜ parameter name="path" string="true">other.txt</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"#;
+        for snippet in ["<code>", "<!--", "<invoke>", "中文<|tool_call_end|>"] {
+            let args = json!({"path":"snippet.txt","content":snippet});
+            let text = format!(
+                "start <|tool_call_begin|>functions.write_file:0<|tool_call_argument_begin|>{args}<|tool_call_end|> middle {dsml} tail"
+            );
+            check_recovery(&text, "start  middle  tail", &["write_file", "read_file"]);
+            let analysis = analyze_degraded_tool_calls(&text);
+            assert_eq!(
+                analysis.calls[1]["function"]["arguments"],
+                r#"{"path":"other.txt"}"#
+            );
+        }
+    }
+
+    #[test]
+    fn unfinished_json_stops_only_at_unquoted_closers() {
+        for (start, end) in [
+            (
+                "<|tool_calls_section_begin|><|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>",
+                "<|tool_call_end|><|tool_calls_section_end|>",
+            ),
+            (
+                r#"<|open|>tools<|sep|><|open|>call tool="read_file"<|sep|>"#,
+                "<|close|>call<|sep|><|close|>tools<|sep|>",
+            ),
+        ] {
+            let text = format!(
+                r#"before {start}{{"path":"bad{end}"{end}important {start}{{"path":"good"}}{end}done"#
+            );
+            check_recovery(&text, "before important done", &["read_file"]);
+            assert_eq!(
+                analyze_degraded_tool_calls(&text).calls[0]["function"]["arguments"],
+                r#"{"path":"good"}"#
+            );
         }
     }
 
