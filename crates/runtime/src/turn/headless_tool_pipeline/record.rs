@@ -362,6 +362,7 @@ fn emit_tool_display_feedback(
 #[derive(Debug)]
 struct PersistedRecordResult {
     content: String,
+    preview_range: Option<std::ops::Range<usize>>,
     artifact: Option<astra_services::session_journal::ToolResultArtifactDescriptor>,
     delivery_unavailable: bool,
 }
@@ -443,6 +444,7 @@ fn persist_tool_document_for_record_with_authority(
         }
         // Runtime guidance is separate from the provider's execution result.
         return Ok(PersistedRecordResult {
+            preview_range: None,
             content: inline_model_result_str,
             artifact: None,
             delivery_unavailable: true,
@@ -453,6 +455,7 @@ fn persist_tool_document_for_record_with_authority(
     // document here, and final round budgeting can still retain a fitting page.
     if full_model_result_str == inline_model_result_str {
         return Ok(PersistedRecordResult {
+            preview_range: None,
             content: inline_model_result_str,
             artifact: None,
             delivery_unavailable: false,
@@ -461,6 +464,7 @@ fn persist_tool_document_for_record_with_authority(
     // Without a durable handle the journal's own bound still applies to the
     // sanitized execution evidence. Only guidance falls back to a preview.
     let unavailable = || PersistedRecordResult {
+        preview_range: None,
         delivery_unavailable: true,
         content: if kind.is_result() {
             full_model_result_str.to_owned()
@@ -491,6 +495,7 @@ fn persist_tool_document_for_record_with_authority(
             }),
     ) {
         Ok(persisted) => Ok(PersistedRecordResult {
+            preview_range: persisted.preview_range,
             delivery_unavailable: false,
             content: persisted.replacement,
             artifact: Some(persisted.descriptor),
@@ -1564,6 +1569,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                     error_kind = error_kind.or(Some(astra_core::ErrorKind::ContractViolation));
                     (
                         PersistedRecordResult {
+                            preview_range: None,
                             delivery_unavailable: false,
                             content: failure,
                             artifact: None,
@@ -2005,19 +2011,27 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             };
             record.runtime_model_result_full =
                 (complete && !model_result_str.is_empty()).then(|| model_result_str.clone());
-            record.runtime_capture_notice_len = if execution.name == "bash" && !post_tool_modified {
-                record
-                    .runtime_model_result_full
-                    .as_deref()
-                    .and_then(|text| {
-                        astra_tools::shell_ops::capture_notice_len(
-                            text,
-                            execution.tool_result_fields.as_ref(),
-                        )
-                    })
-            } else {
-                None
-            };
+            // A visible preview can advance a read without proving it complete.
+            // Its offsets are valid only if both projections kept the envelope.
+            record.runtime_progress_range = journal_result.preview_range.clone().filter(|_| {
+                !complete && !is_err && record.result_full.as_deref() == Some(&model_result_str)
+            });
+            if execution.name == "bash"
+                && !post_tool_modified
+                && let Some(mut range) = record.runtime_progress_range.clone().or_else(|| {
+                    record
+                        .runtime_model_result_full
+                        .as_ref()
+                        .map(|text| 0..text.len())
+                })
+                && let Some(len) = astra_tools::shell_ops::capture_notice_len(
+                    &model_result_str[range.clone()],
+                    execution.tool_result_fields.as_ref(),
+                )
+            {
+                range.start += len;
+                record.runtime_progress_range = Some(range);
+            }
             // `work_precondition_error` marks `execution_started: false` with
             // `result_class: "execution_error"`, which maps to
             // `ToolCallDisposition::Rejected`. Preserve its typed receipt while

@@ -117,6 +117,8 @@ impl PersistedToolResultWindow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedToolResult {
     pub replacement: String,
+    /// Byte range of the rendered sample, excluding the rotating recovery envelope.
+    pub preview_range: Option<std::ops::Range<usize>>,
     pub descriptor: astra_services::session_journal::ToolResultArtifactDescriptor,
 }
 
@@ -454,14 +456,16 @@ fn persist_document(
 ) -> Result<PersistedToolResult, ToolResultPersistenceError> {
     publish_document(session_dir, &descriptor, content)?;
     let artifact_uri = session_tool_result_artifact_uri_for_descriptor(&descriptor);
+    let (replacement, preview_range) = build_replacement(
+        &descriptor.call_id,
+        tool_name,
+        content,
+        &artifact_uri,
+        model_preview,
+    );
     Ok(PersistedToolResult {
-        replacement: build_replacement(
-            &descriptor.call_id,
-            tool_name,
-            content,
-            &artifact_uri,
-            model_preview,
-        ),
+        replacement,
+        preview_range: Some(preview_range),
         descriptor,
     })
 }
@@ -505,6 +509,7 @@ pub fn prepare_tool_result_for_compaction(
     )?;
     let artifact_uri = session_tool_result_artifact_uri_for_descriptor(&descriptor);
     Ok(PersistedToolResult {
+        preview_range: None,
         replacement: build_compact_replacement(tool_call_id, tool_name, &artifact_uri),
         descriptor,
     })
@@ -1215,7 +1220,7 @@ fn build_replacement(
     persisted_content: &str,
     artifact_uri: &str,
     preview_override: Option<&str>,
-) -> String {
+) -> (String, std::ops::Range<usize>) {
     let total_chars = persisted_content.chars().count();
     let byte_limit = super::sanitize::model_result_byte_budget(tool_name);
     // A call ID is also retained in the typed descriptor. An unusually long
@@ -1255,7 +1260,8 @@ fn build_replacement(
     } else {
         preview
     };
-    format!(
+    const FOOTER: &str = "\n...[truncated — full output is available through the session tool-result artifact, not workspace filesystem tools]\n";
+    let replacement = format!(
         "{PERSISTED_TAG_OPEN}\n\
          Tool `{tool_name}` produced {total_chars} chars of output.\n\
          Tool result id: {tool_call_id}\n\
@@ -1264,11 +1270,11 @@ fn build_replacement(
          Reading retained output requires an authorized artifact reader; the handle does not grant access. Do not search, copy, or read physical local session paths.\n\
          \n\
          Preview (~{prev_len} chars; structured head/tail when available):\n\
-         {preview}\n\
-         ...[truncated — full output is available through the session tool-result artifact, not workspace filesystem tools]\n\
-         {PERSISTED_TAG_CLOSE}",
+         {preview}{FOOTER}{PERSISTED_TAG_CLOSE}",
         prev_len = preview.chars().count(),
-    )
+    );
+    let end = replacement.len() - FOOTER.len() - PERSISTED_TAG_CLOSE.len();
+    (replacement, end - preview.len()..end)
 }
 
 fn build_compact_replacement(tool_call_id: &str, tool_name: &str, artifact_uri: &str) -> String {

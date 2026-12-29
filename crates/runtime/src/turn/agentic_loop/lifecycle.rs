@@ -1583,62 +1583,67 @@ pub(super) async fn enforce_compaction_convergence<H: AgenticLoopHost>(
     state: &mut AgenticLoopState,
     quiet: bool,
 ) -> Option<AgenticLoopOutcome> {
-    use super::super::compaction_replay::CompactionConvergenceAction;
+    use super::super::compaction_replay::{
+        CompactionConvergenceAction as Action, PRE_TURN_SUMMARY_NO_PROGRESS_ESCALATE_THRESHOLD,
+    };
     use astra_turn_core::interruption::{
         InterruptionKind, InterruptionReason, InterruptionRecord, ResumeAction,
     };
 
+    // A wire summary after one provider check and a proactive summary
+    // before the next can cross both thresholds. Allow one warned attempt.
+    let warned = state
+        .compaction_effectiveness
+        .pre_turn_summary_escalation_emitted;
     match state.compaction_effectiveness.convergence_action() {
-        CompactionConvergenceAction::Continue => None,
-        CompactionConvergenceAction::Escalate {
+        Action::Continue => None,
+        Action::Escalate {
             no_progress_cycles,
             no_mutation_cycles,
-        } => {
-            if !state
+        }
+        | Action::Stop {
+            no_progress_cycles,
+            no_mutation_cycles,
+        } if !warned => {
+            state
                 .compaction_effectiveness
-                .pre_turn_summary_escalation_emitted
-            {
-                state
-                    .compaction_effectiveness
-                    .pre_turn_summary_escalation_emitted = true;
-                tracing::warn!(
-                    target: "astra::loop_guard",
-                    tier = "compaction_convergence_escalation",
-                    run_id = state.current_run_id.as_deref().unwrap_or(""),
-                    session_id = state.current_session_id.as_deref().unwrap_or(""),
-                    round = state.llm_rounds_completed,
-                    no_progress_cycles,
-                    no_mutation_cycles,
-                    "pre-turn summary advisory threshold reached"
-                );
-                let fact = if no_progress_cycles + 1
-                    == super::super::compaction_replay::PRE_TURN_SUMMARY_NO_PROGRESS_STOP_THRESHOLD
-                {
-                    format!(
-                        "Conversation history has been summarized {no_progress_cycles} consecutive time(s) without forward progress ({no_mutation_cycles} without workspace mutation). Another non-converging summary cycle will stop the run."
-                    )
-                } else {
-                    format!(
-                        "Conversation history has been summarized {no_mutation_cycles} consecutive time(s) without workspace mutation. Consolidate findings before repeating similar read-only probes."
-                    )
-                };
-                state.push_volatile_payload(
-                    super::host::VolatileKind::BudgetAdvisory,
-                    serde_json::json!({
-                        "signal": "compaction_convergence_escalation",
-                        "round": state.llm_rounds_completed,
-                        "no_progress_summaries": no_progress_cycles,
-                        "no_mutation_summaries": no_mutation_cycles,
-                        "fact": fact,
-                    }),
-                );
-            }
+                .pre_turn_summary_escalation_emitted = true;
+            tracing::warn!(
+                target: "astra::loop_guard",
+                tier = "compaction_convergence_escalation",
+                run_id = state.current_run_id.as_deref().unwrap_or(""),
+                session_id = state.current_session_id.as_deref().unwrap_or(""),
+                round = state.llm_rounds_completed,
+                no_progress_cycles,
+                no_mutation_cycles,
+                "pre-turn summary advisory threshold reached"
+            );
+            let fact = if no_progress_cycles >= PRE_TURN_SUMMARY_NO_PROGRESS_ESCALATE_THRESHOLD {
+                format!(
+                    "Conversation history has been summarized {no_progress_cycles} consecutive time(s) without forward progress ({no_mutation_cycles} without workspace mutation). The run will stop if this continues. Use new evidence or finish now."
+                )
+            } else {
+                format!(
+                    "Conversation history has been summarized {no_mutation_cycles} consecutive time(s) without workspace mutation. Consolidate findings before repeating similar read-only probes."
+                )
+            };
+            state.push_volatile_payload(
+                super::host::VolatileKind::BudgetAdvisory,
+                serde_json::json!({
+                    "signal": "compaction_convergence_escalation",
+                    "round": state.llm_rounds_completed,
+                    "no_progress_summaries": no_progress_cycles,
+                    "no_mutation_summaries": no_mutation_cycles,
+                    "fact": fact,
+                }),
+            );
             None
         }
+        Action::Escalate { .. } => None,
         // Let an unseen report reach the provider. Only a successful
         // delivery resets stagnation. Retry, deadline and round limits still apply.
-        CompactionConvergenceAction::Stop { .. } if state.has_pending_report() => None,
-        CompactionConvergenceAction::Stop {
+        Action::Stop { .. } if state.has_pending_report() => None,
+        Action::Stop {
             no_progress_cycles,
             no_mutation_cycles,
         } => {

@@ -867,7 +867,7 @@ impl ToolEvaluationFact {
         let (observation_request_identity, observation_result_identity) = if workspace_mutated {
             (None, None)
         } else {
-            observation_evidence_identities(record)
+            observation_evidence_identities(record, delivered_model_result(record))
         };
         let observation_coverage = observation_coverage(record);
         let observation_scope = observation_scope(record);
@@ -980,6 +980,7 @@ impl ToolEvaluationFact {
 /// the delivered bytes exactly.
 fn observation_evidence_identities(
     record: &ToolCallRecord,
+    result: Option<&str>,
 ) -> (Option<EvaluationIdentity>, Option<EvaluationIdentity>) {
     if !record.ok
         || !matches!(
@@ -1008,12 +1009,15 @@ fn observation_evidence_identities(
     let Some(request_key) = observation_request_key(record, args_value.as_ref()) else {
         return (None, None);
     };
-    let Some(result) = delivered_model_result(record).filter(|value| !value.is_empty()) else {
+    let Some(result) = result.filter(|value| !value.is_empty()) else {
         return (None, None);
     };
     let request = EvaluationIdentity::new(b"observation_request", &request_key);
     if record.name == "agent" {
-        return (Some(request), agent_delivery_identity(result));
+        return (
+            Some(request),
+            agent_delivery(result).map(|(identity, _)| identity),
+        );
     }
     let result_key = match record.name.as_str() {
         "introspect" if args_value.as_ref().is_some_and(is_live_snapshot_request) => {
@@ -3090,9 +3094,17 @@ fn opaque_execution(record: &ToolCallRecord) -> bool {
         || record.name.starts_with("mcp_")
 }
 
+/// For an exact child outcome the request already selects one immutable
+/// report. For a group, compare widths only across the same reporting children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChildWindow {
+    reporters: Option<EvaluationIdentity>,
+    bytes: usize,
+}
+
 /// Compare delivered observations and reports without treating polling clocks,
 /// display guidance or lifecycle acknowledgements as new work.
-fn agent_delivery_identity(output: &str) -> Option<EvaluationIdentity> {
+fn agent_delivery(output: &str) -> Option<(EvaluationIdentity, Option<ChildWindow>)> {
     use crate::orchestration::agent_result_wire::{
         AgentControlReceipt, DecodedAgentToolResult, agent_control_result_value,
         agent_tool_normal_result_available, decode_agent_tool_result,
@@ -3102,8 +3114,8 @@ fn agent_delivery_identity(output: &str) -> Option<EvaluationIdentity> {
     let mut value = agent_control_result_value(output)?;
     if let Some(DecodedAgentToolResult::ControlReceipt(receipt)) = decode_agent_tool_result(&value)
     {
-        let (domain, rows) = match receipt {
-            AgentControlReceipt::List => ("agents", &value["agents"]),
+        let (domain, rows, page_bytes) = match receipt {
+            AgentControlReceipt::List => ("agents", &value["agents"], None),
             AgentControlReceipt::ToolOutcomesObserved => {
                 let rows = value.get_mut("tool_outcomes")?.get_mut("observations")?;
                 let observations = rows.as_array_mut()?;
@@ -3112,10 +3124,14 @@ fn agent_delivery_identity(output: &str) -> Option<EvaluationIdentity> {
                 }
                 // Single-page reads are rendered afresh on each poll. Ignore
                 // only the renderer clock, never timestamps inside the result.
-                for observation in observations {
+                for observation in observations.iter_mut() {
                     observation.as_object_mut()?.remove("observed_at");
                 }
-                ("child_tool_outcomes", &*rows)
+                let page_bytes = match observations.as_slice() {
+                    [row] => row["result"]["output"].as_str().map(str::len),
+                    _ => None,
+                };
+                ("child_tool_outcomes", &*rows, page_bytes)
             }
             _ => return None,
         };
@@ -3123,9 +3139,15 @@ fn agent_delivery_identity(output: &str) -> Option<EvaluationIdentity> {
         hash.update(domain.as_bytes());
         let encoded = serde_json::to_vec(rows).ok()?;
         hash.update(encoded);
-        return Some(EvaluationIdentity {
-            digest: hash.finalize().into(),
-        });
+        return Some((
+            EvaluationIdentity {
+                digest: hash.finalize().into(),
+            },
+            page_bytes.map(|bytes| ChildWindow {
+                reporters: None,
+                bytes,
+            }),
+        ));
     }
     let slots = value["results"].as_array().map_or(&[][..], Vec::as_slice);
     let mut reports = std::iter::once(&value)
@@ -3137,46 +3159,81 @@ fn agent_delivery_identity(output: &str) -> Option<EvaluationIdentity> {
     reports.peek()?;
     let mut hash = Sha256::new();
     hash.update(b"astra.child_reports.v1");
+    let mut reporters = (!slots.is_empty()).then(Sha256::new);
+    let mut bytes = 0;
     for (agent, text) in reports {
+        if let Some(ids) = &mut reporters {
+            ids.update((agent.len() as u64).to_be_bytes());
+            ids.update(agent.as_bytes());
+            bytes += text.len();
+        }
         for field in [agent, text] {
             hash.update((field.len() as u64).to_be_bytes());
             hash.update(field.as_bytes());
         }
     }
-    Some(EvaluationIdentity {
-        digest: hash.finalize().into(),
-    })
+    Some((
+        EvaluationIdentity {
+            digest: hash.finalize().into(),
+        },
+        reporters.map(|ids| ChildWindow {
+            reporters: Some(EvaluationIdentity {
+                digest: ids.finalize().into(),
+            }),
+            bytes,
+        }),
+    ))
 }
 
 /// Ignore display and polling preferences only for compaction. Retry
 /// reconciliation still compares exact operations. A larger output window or
 /// a wait that yields new evidence is reflected in the delivered result.
 fn progress_request_identity(record: &ToolCallRecord) -> Option<EvaluationIdentity> {
-    let ignored: &[&str] = match record.name.as_str() {
-        "bash" => &["description"],
-        "task_output" => &[
-            "block",
-            "timeout_ms",
-            "wake_on_output",
-            "after_output_revision",
-            "max_bytes",
-        ],
-        _ => {
-            return Some(EvaluationIdentity::new(
-                b"operation",
-                &operation_identity_key(record)?,
-            ));
-        }
-    };
     let mut args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
     let fields = args.as_object_mut()?;
-    for &key in ignored {
-        fields.remove(key);
+    match (
+        record.name.as_str(),
+        fields.get("action").and_then(Value::as_str),
+    ) {
+        ("bash", _) => {
+            fields.remove("description");
+        }
+        ("task_output", _) => {
+            for key in [
+                "block",
+                "timeout_ms",
+                "wake_on_output",
+                "after_output_revision",
+                "max_bytes",
+            ] {
+                fields.remove(key);
+            }
+        }
+        ("agent", Some("get_result")) => {
+            if let Some(page) = fields
+                .get_mut("tool_outcomes")
+                .and_then(Value::as_object_mut)
+                && page.contains_key("exact")
+            {
+                normalize_child_page(page);
+            }
+        }
+        ("agent_fanout", Some("get_results")) => normalize_child_page(fields),
+        _ => {}
     }
     Some(EvaluationIdentity::new(
         record.name.as_bytes(),
         &args.to_string(),
     ))
+}
+
+// Child readers default to offset zero. A task_output read without an offset
+// requests the tail, so the same normalization would change the query there.
+fn normalize_child_page(fields: &mut serde_json::Map<String, Value>) {
+    fields.remove("max_bytes");
+    if fields.get("offset").and_then(Value::as_u64) == Some(0) {
+        fields.remove("offset");
+    }
 }
 
 /// The most informative delivery per query in the current observation window.
@@ -3214,6 +3271,7 @@ impl SettledObservations {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Delivery {
+    ChildPage(EvaluationIdentity, ChildWindow),
     Result(EvaluationIdentity, Option<Vec<String>>),
     Task(astra_core::work_unit::WorkUnitStatus, Option<TaskWindow>),
 }
@@ -3255,6 +3313,13 @@ impl Delivery {
 
     fn advances(&self, previous: &Self) -> bool {
         match (self, previous) {
+            // A newly completed child can add evidence even when a smaller
+            // page budget reduces the total number of bytes delivered.
+            (Self::ChildPage(_, new), Self::ChildPage(_, old))
+                if new.reporters == old.reporters && new.bytes < old.bytes =>
+            {
+                false
+            }
             // Unsampled waits report at most a lifecycle transition.
             (Self::Task(status, None), Self::Task(prior, _)) => status != prior,
             // Keep the widest delivery of a stable snapshot. A wait can
@@ -3283,24 +3348,30 @@ fn settled_progress_evidence(record: &ToolCallRecord) -> Option<(EvaluationIdent
     if !record.was_executed() || !record.ok || record.outcome_is_unknown() {
         return None;
     }
+    let text = match record.runtime_progress_range.clone() {
+        Some(range) => record
+            .runtime_model_result_full
+            .as_deref()
+            .or(record.result_full.as_deref())?
+            .get(range)?,
+        None => delivered_model_result(record)?,
+    };
+    if text.is_empty() {
+        return None;
+    }
     let delivery = if opaque_execution(record) {
-        let text = delivered_model_result(record).filter(|text| !text.is_empty())?;
-        let text = record
-            .runtime_capture_notice_len
-            .and_then(|len| text.get(len..))
-            .unwrap_or(text);
         Delivery::Result(EvaluationIdentity::new(b"execution_result", text), None)
     } else if astra_turn_types::agent_tool_contract::is_agent_runtime_tool(&record.name) {
-        Delivery::Result(
-            agent_delivery_identity(delivered_model_result(record)?)?,
-            None,
-        )
+        match agent_delivery(text)? {
+            (identity, Some(window)) => Delivery::ChildPage(identity, window),
+            (identity, None) => Delivery::Result(identity, None),
+        }
     } else if invalidates_workspace_evidence(record) {
         return None;
     } else if record.name == "task_output" {
-        Delivery::task(delivered_model_result(record)?)?
+        Delivery::task(text)?
     } else {
-        let (request, result) = observation_evidence_identities(record);
+        let (request, result) = observation_evidence_identities(record, Some(text));
         let (request, result) = request.zip(result)?;
         let coverage = observation_coverage(record);
         if coverage.is_none() && observation_scope(record).is_some() {
@@ -3475,33 +3546,6 @@ mod tests {
             assert_eq!(seen.observe(&waiting), advances, "{result}");
         }
 
-        // Wait controls take space away from a bounded log preview. Alternating
-        // between the two must not make the same bytes look new again.
-        let mut preview = record(json!({"task_id":"long"}));
-        let mut receipt = json!({
-            "status":"running", "output_revision":1,
-            "output":"x".repeat(astra_core::runtime_limits::DEFAULT_TOOL_RESULT_INLINE_CHARS)
-        });
-        for (waiting, revision, advances) in [
-            (false, 1, true),
-            (true, 1, false),
-            (false, 1, false),
-            (false, 2, true),
-        ] {
-            receipt["output_revision"] = json!(revision);
-            if waiting {
-                receipt["wait_result"] = json!("timeout");
-            } else {
-                receipt.as_object_mut().unwrap().remove("wait_result");
-            }
-            let raw = receipt.to_string();
-            let text =
-                crate::tool::result::sanitize::truncate_tool_result_for_model("task_output", &raw);
-            assert!(text.len() < raw.len());
-            preview.runtime_model_result_full = Some(text);
-            assert_eq!(seen.observe(&preview), advances);
-        }
-
         for args in [
             json!({"task_id":"test"}),
             json!({"task_id":"test","offset":0}),
@@ -3517,22 +3561,82 @@ mod tests {
     }
 
     #[test]
+    fn child_page_identity_preserves_the_selector_and_exact_retry_arguments() {
+        for (name, args, path) in [
+            (
+                "agent",
+                json!({"action":"get_result","agent_id":"worker","tool_outcomes":{
+                "exact":{"turn_chain_id":"chain","request_id":"req"}}}),
+                "/tool_outcomes",
+            ),
+            (
+                "agent_fanout",
+                json!({"action":"get_results","group_id":"g","slot_index":0}),
+                "",
+            ),
+        ] {
+            let record = |args: &Value| ToolCallRecord {
+                args_full: Some(args.to_string()),
+                ..journal_ok_call(name)
+            };
+            let first = record(&args);
+            let mut resized = args;
+            let page = resized.pointer_mut(path).unwrap();
+            page["max_bytes"] = json!(256);
+            page["offset"] = json!(0);
+            let query = progress_request_identity(&first).unwrap();
+            assert_eq!(progress_request_identity(&record(&resized)), Some(query));
+            assert_ne!(
+                operation_identity_key(&first),
+                operation_identity_key(&record(&resized))
+            );
+            let mut next = resized.clone();
+            next.pointer_mut(path).unwrap()["offset"] = json!(256);
+            assert_ne!(progress_request_identity(&record(&next)).unwrap(), query);
+            if name == "agent" {
+                resized["tool_outcomes"]["exact"]["request_id"] = json!("other");
+            } else {
+                resized["slot_index"] = json!(1);
+            }
+            assert_ne!(progress_request_identity(&record(&resized)).unwrap(), query);
+        }
+    }
+
+    #[test]
     fn only_delivered_reports_contribute_to_fanout_progress() {
         let pending = json!({"result_family":"child_result","agent_id":"a",
             "status":"still_running","result":"waiting"});
-        let done = json!({"result_family":"child_result","agent_id":"b",
-            "status":"completed","result":"findings"});
-        let page = |children: &[&Value]| {
+        let report = |agent: &str, text: &str| {
+            json!({"result_family":"child_result",
+            "agent_id":agent,"status":"completed","result":text})
+        };
+        let mut seen = SettledObservations::default();
+        let mut observe = |cap: usize, children: &[&Value]| {
             let slots = children
                 .iter()
-                .map(|child| json!({"result":child}))
+                .enumerate()
+                .map(|(index, child)| json!({"slot_index":index,"result":child}))
                 .collect::<Vec<_>>();
-            agent_delivery_identity(&json!({"group_id":"g","results":slots}).to_string())
+            let args = json!({"action":"get_results","group_id":"g","max_bytes":cap});
+            seen.observe(&ToolCallRecord {
+                args_full: Some(args.to_string()),
+                runtime_model_result_full: Some(
+                    json!({"group_id":"g","results":slots}).to_string(),
+                ),
+                disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
+                ..journal_ok_call("agent_fanout")
+            })
         };
-        assert!(page(&[&pending]).is_none());
-        let report = page(&[&done]).unwrap();
-        assert_eq!(page(&[&pending, &done]), Some(report));
-        assert_ne!(page(&[&done, &done]), Some(report));
+        let wide = report("b", &"x".repeat(256));
+        let narrow = report("b", &"x".repeat(64));
+        assert!(!observe(256, &[&pending]));
+        assert!(observe(256, &[&pending, &wide]));
+        assert!(!observe(64, &[&pending, &narrow]));
+        assert!(!observe(256, &[&pending, &wide]));
+        let finished = report("a", "done");
+        assert!(observe(64, &[&finished, &narrow]));
+        assert!(!observe(64, &[&finished, &narrow]));
+        assert!(observe(256, &[&finished, &wide]));
     }
 
     fn journal_ok_call(name: &str) -> ToolCallRecord {

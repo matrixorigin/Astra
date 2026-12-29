@@ -253,14 +253,15 @@ has to fit the provider's input budget.
 
 Manual, pre-turn and request-time summaries use the same session history reader.
 The model supplies the topic guide, including decision rationale, corrections,
-temporary exceptions, confirmed actions and pending work. The runtime supplies
-the link. It reuses the admitted immutable manifest when it covers the removed
-prefix. Otherwise, with a current reader, it can save one bounded public snapshot
-after checking that the linked replacement still saves tokens. This optional
-write has a two-second timeout within the execution deadline. Ordinary turns
-perform no archive queries or additional inference.
+temporary exceptions, confirmed actions and pending work. The runtime reuses
+an admitted immutable manifest when it covers the removed prefix. Otherwise,
+if the session store is available and the replacement fits, the runtime can
+save one bounded public snapshot with a two-second timeout within the
+execution deadline. A new recovery link requires an admitted reader and
+room in the summary. Saving the snapshot alone grants no read access.
+Ordinary turns perform no archive queries or additional inference.
 
-The source includes the preceding summary. A successful archive replaces the
+The source includes the preceding summary. A linked summary replaces the
 old reference list with the latest source and, when the budget allows, one
 shortcut to the earliest linked snapshot. The shortcut comes from an earlier
 summary footer and needs no separate archive read or write. Use it for early
@@ -389,18 +390,23 @@ projection. Provider requests still strip this internal bookkeeping.
 
 ## Repeated pre-turn summaries
 
-After two consecutive pre-turn summaries without progress, the loop warns
-the model. After three it interrupts with `compaction_convergence_stopped`.
+The loop warns the model after two consecutive pre-turn summaries without
+progress and interrupts after three with `compaction_convergence_stopped`.
+Request assembly and turn preparation can cross both thresholds between
+provider calls. In that case, the next request carries the warning and the
+loop gives the model one chance to respond before enforcing the stop.
+Existing deadlines and round limits still apply.
+
 New user guidance, confirmed workspace changes and newly delivered evidence
-can reset stagnation. Agent list snapshots, child reports and retained tool
-pages count when their evidence changes. For the same task and output query,
-changing the wait policy or byte limit alone does not count. A status-only
-wait, an empty delta or a narrower view of the same snapshot preserves the
-last delivered window. A task transition, changed output revision or newly
-delivered bytes count as progress. Poll timestamps, Bash display labels
-and unavailable inspections do not reset the counter. Five summaries without
-a workspace change can prompt a reminder but never stop a productive read-only
-investigation on their own.
+can reset stagnation. A visible artifact preview counts only for its displayed
+content. A new recovery handle adds no evidence and a preview cannot establish
+a complete read. For the same task or child result and offset, changing a wait
+policy or byte limit alone adds no evidence. A narrower window of the same
+snapshot preserves the widest delivery. New output, a changed task revision,
+a task transition or a new child report can advance the investigation.
+Poll timestamps, Bash display labels and unavailable inspections do not.
+Five summaries without a workspace change can prompt a reminder but never
+stop a productive read-only investigation on their own.
 
 ## Budget zones
 

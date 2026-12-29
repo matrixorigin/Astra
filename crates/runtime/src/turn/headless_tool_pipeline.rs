@@ -5739,6 +5739,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_output_progress_tracks_visible_pages_not_artifact_handles() {
+        use astra_turn_core::evaluation::{SettledObservations, ToolEvaluationFact};
+
+        const PAGE: usize = 32 * 1024;
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
+        let workspace = tempfile::tempdir().unwrap();
+        // Equal byte counts. Escaping the TSV exceeds the inline JSON budget.
+        for (row, spilled) in [("a b c ", false), ("a\tb\tc\n", true)] {
+            let mut seen = SettledObservations::default();
+            let mut call = 0;
+            let mut read = async |page: usize, output: &str, waiting: bool, revision: u64| {
+                call += 1;
+                let mut harness = PipelineHarness::new();
+                let id = format!("read-{spilled}-{call}");
+                let executor =
+                    server_executor_for_test_workspace(workspace.path(), &harness.session_id);
+                let offset = page * PAGE;
+                let args =
+                    json!({"task_id":"build","offset":offset,"max_bytes":PAGE, "block":waiting});
+                harness.valid_tool_names.insert("task_output".into());
+                harness.tool_calls[0]["id"] = json!(id);
+                harness.tool_calls[0]["function"] =
+                    json!({"name":"task_output","arguments":args.to_string()});
+                let edge = &mut harness.edge_tool_round[0];
+                edge.request_id = id;
+                edge.tool = "task_output".into();
+                edge.args = args;
+                let mut receipt = json!({
+                    "ok":true, "task_id":"build","kind":"shell","status":"running",
+                    "offset":offset,"next_offset":offset+PAGE,"output_revision":revision,
+                    "total_bytes":5*PAGE,"more_output":true,"output":output
+                });
+                if waiting {
+                    receipt["wait_result"] = json!("timeout");
+                }
+                edge.output = receipt.to_string();
+                let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
+                assert!(pipeline.run_slot_with_control(0).await);
+                let shown = pipeline.ctx.messages.last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                let record = &pipeline.ctx.tool_call_records[0];
+                assert!(shown.contains(&output[..6]));
+                assert_eq!(record.result_artifact.is_some(), spilled);
+                assert_eq!(record.runtime_model_result_full.is_none(), spilled);
+                if spilled {
+                    assert!(
+                        ToolEvaluationFact::from_record(record)
+                            .observation_evidence_identity()
+                            .is_none()
+                    );
+                    let range = record.runtime_progress_range.clone().unwrap();
+                    assert!(shown[range].contains(&output[..6]));
+                }
+                seen.observe(record)
+            };
+            let mut output = row.repeat(PAGE.div_ceil(row.len()));
+            output.truncate(PAGE);
+            for page in 0..4 {
+                output.replace_range(..6, &format!("page-{page}"));
+                assert!(read(page, &output, false, 1).await);
+            }
+            // A new handle and a slightly smaller preview on wait add no evidence.
+            assert!(!read(3, &output, false, 1).await);
+            assert!(!read(3, &output, true, 1).await);
+            assert!(!read(3, &output, false, 1).await);
+            // Only the inline page exposes the middle. Both expose the head and revision.
+            output.replace_range(PAGE / 2..PAGE / 2 + 1, "Z");
+            assert_eq!(read(3, &output, false, 1).await, !spilled);
+            output.replace_range(..6, "update");
+            assert!(read(3, &output, false, 1).await);
+            assert!(read(3, &output, false, 2).await);
+        }
+    }
+
+    #[tokio::test]
     async fn task_output_delivers_requested_window_and_cursor_together() {
         for max_bytes in [8192, 65536] {
             let mut harness = PipelineHarness::new();

@@ -1077,9 +1077,11 @@ pub struct ToolCallRecord {
     /// feedback.
     #[serde(skip)]
     pub runtime_model_result_full: Option<String>,
-    /// Verified retrieval notice length in the live model projection only.
+    /// Producer-verified content for compaction only. Indexes the live result
+    /// or, for an artifact preview, its identical journal projection. Never
+    /// upgrades a partial delivery into a complete observation.
     #[serde(skip)]
-    pub runtime_capture_notice_len: Option<usize>,
+    pub runtime_progress_range: Option<std::ops::Range<usize>>,
     /// Semantic `start_work` outcome captured before artifact presentation.
     /// This is live reconciliation authority, not journal data or model
     /// context; the exact call identity and executed disposition are checked

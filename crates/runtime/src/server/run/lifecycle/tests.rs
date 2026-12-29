@@ -44291,6 +44291,7 @@ pub(crate) fn rendered_child_outcome(
     output: &str,
     metadata_time: &str,
     offset: usize,
+    max_bytes: usize,
 ) -> serde_json::Value {
     use astra_text_utils::credential_redaction::SafeOutputProjection;
     use serde_json::json;
@@ -44303,5 +44304,5 @@ pub(crate) fn rendered_child_outcome(
         }),
         output: Some(SafeOutputProjection::new(output.to_owned())),
     };
-    tool_outcome_cache::response(vec![view.page(offset, 64).unwrap()], None)
+    tool_outcome_cache::response(vec![view.page(offset, max_bytes).unwrap()], None)
 }
