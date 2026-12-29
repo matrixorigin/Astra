@@ -8477,12 +8477,14 @@ mod tests {
     #[tokio::test]
     async fn delivered_direct_child_evidence_survives_a_provider_round() {
         let mut state = make_state();
+        state.compaction_effectiveness.record_pre_turn_summary();
+        state.compaction_effectiveness.record_pre_turn_summary();
         state.push_volatile_payload(
             VolatileKind::BackgroundTaskNotification,
             serde_json::json!({
                 "schema": DIRECT_CHILD_RESULT_SCHEMA,
                 "parent_run_id": "parent-run",
-                "children": [{"agent_id": "child", "status": "completed", "result_sha256": "sha256:test"}],
+                "children": [{"agent_id": "child", "status": "completed", "result":"new findings", "result_sha256": "sha256:test"}],
             }),
         );
         // The production host leases required context when assembling the
@@ -8509,6 +8511,14 @@ mod tests {
             "pending={:?}",
             state.volatile_pending
         );
+        assert_eq!(
+            state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            0
+        );
+        state.compaction_effectiveness.record_pre_turn_summary();
+        state.compaction_effectiveness.record_pre_turn_summary();
         // The lightweight mock only leases automatically when it owns a real
         // child barrier; explicitly model the next provider boundary here.
         state
@@ -8518,6 +8528,12 @@ mod tests {
         execute_turn_and_ingest_phase(&mut next, &mut state, 1, prep(false))
             .await
             .expect("next provider round");
+        assert_eq!(
+            state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            1
+        );
         assert!(next.executed_volatile[0].iter().any(|entry| {
             entry.payload["schema"] == DIRECT_CHILD_RESULT_SCHEMA
                 && entry.payload["observed_by_provider"] == true

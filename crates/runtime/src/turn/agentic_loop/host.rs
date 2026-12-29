@@ -5168,13 +5168,14 @@ impl AgenticLoopState {
             {
                 replies.observe_typed_response(run_id, request_id, &sender);
             }
-            if is_retained_mailbox_context(injection) || is_direct_child_result(injection) {
+            let direct_child = is_direct_child_result(injection);
+            if direct_child || is_retained_mailbox_context(injection) {
                 let delivery_count = injection.payload["delivery_count"]
                     .as_u64()
                     .unwrap_or_default()
                     .saturating_add(1);
                 if delivery_count >= 2 {
-                    if is_direct_child_result(injection) {
+                    if direct_child {
                         if let Some(children) = injection.payload["children"].as_array_mut() {
                             for child in children {
                                 *child = serde_json::json!({
@@ -5194,6 +5195,21 @@ impl AgenticLoopState {
                         return true;
                     }
                     return false;
+                }
+                // Only the first successful lease delivers new evidence. The
+                // retained replay and oversized result references carry no new text.
+                if direct_child
+                    && injection.payload["observed_by_provider"] != true
+                    && let Some(children) = injection.payload["children"].as_array()
+                    && children.iter().any(|child| {
+                        child["status"] == "completed"
+                            && child["result"]
+                                .as_str()
+                                .is_some_and(|s| !s.trim().is_empty())
+                    })
+                {
+                    self.compaction_effectiveness
+                        .record_settled_result_evidence();
                 }
                 injection.payload["delivery_count"] = Value::from(delivery_count);
                 injection.payload["observed_by_provider"] = Value::Bool(true);
@@ -16827,6 +16843,48 @@ mod parallel_execution_tests {
             state.volatile_pending.is_empty(),
             "mailbox context is retained through one intervening decision, then retired"
         );
+    }
+
+    #[test]
+    fn child_lease_only_counts_new_completed_text_as_progress() {
+        for (status, text, expected) in [
+            ("completed", "report", 0),
+            ("completed", "", 2),
+            ("interrupted", "partial", 2),
+        ] {
+            let mut state = make_state();
+            state.compaction_effectiveness.record_pre_turn_summary();
+            state.push_volatile_payload(
+                VolatileKind::BackgroundTaskNotification,
+                serde_json::json!({
+                    "schema": DIRECT_CHILD_RESULT_SCHEMA,
+                    "children": [{"agent_id":"a","status":status,"result":text}],
+                }),
+            );
+            state.lease_volatile_pending().unwrap();
+            state.restore_volatile_attempt_lease();
+            state.compaction_effectiveness.record_pre_turn_summary();
+            assert_eq!(
+                state
+                    .compaction_effectiveness
+                    .consecutive_pre_turn_summaries_without_progress,
+                2
+            );
+            state.lease_volatile_pending().unwrap();
+            state.commit_volatile_attempt_lease();
+            assert_eq!(
+                state
+                    .compaction_effectiveness
+                    .consecutive_pre_turn_summaries_without_progress,
+                expected
+            );
+            assert_eq!(
+                state
+                    .compaction_effectiveness
+                    .consecutive_pre_turn_summaries_without_mutation,
+                2
+            );
+        }
     }
 
     #[test]
