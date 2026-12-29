@@ -28,8 +28,10 @@ use std::time::Instant;
 
 use super::HistoryCell;
 use super::truncate_by_width;
-use crate::cli::cli_config::cli_formatting::friendly_tool_display_name;
-use crate::cli::cli_config::cli_formatting::{RTK_DESCRIPTION_PREFIX, extract_cli_diff_block};
+use crate::cli::cli_config::cli_formatting::{
+    DiffLineKind, DiffSource, RTK_DESCRIPTION_PREFIX, diff_lines, extract_cli_diff_block,
+    friendly_tool_display_name,
+};
 use crate::cli::tool_result_status::tool_result_status_is_success;
 use crate::tui::render::line_utils::sanitize_terminal_text;
 use crate::tui::turn_event::{ToolStatus as PersistStatus, TurnEvent};
@@ -271,10 +273,11 @@ impl ToolCell {
             return None;
         }
 
-        let diff = self
+        let (diff, source) = self
             .output
             .as_deref()
             .and_then(extract_cli_diff_block)
+            .map(|diff| (diff, DiffSource::SingleFileEdit))
             .or_else(|| {
                 self.preview_text().and_then(|text| {
                     let has_diff = text.lines().any(|line| {
@@ -284,23 +287,28 @@ impl ToolCell {
                             || line.starts_with('+')
                             || line.starts_with('-')
                     });
-                    has_diff.then_some(text)
+                    has_diff.then_some((text, DiffSource::Preview))
                 })
             })?;
 
-        let additions = diff
-            .lines()
-            .filter(|line| line.starts_with('+') && !line.starts_with("+++ "))
-            .count();
-        let deletions = diff
-            .lines()
-            .filter(|line| line.starts_with('-') && !line.starts_with("--- "))
-            .count();
-        let files: Vec<&str> = diff
-            .lines()
-            .filter_map(|line| line.strip_prefix("+++ b/"))
-            .filter(|path| !path.is_empty() && *path != "/dev/null")
-            .collect();
+        let mut additions = 0;
+        let mut deletions = 0;
+        let mut files = Vec::new();
+        for (line, kind) in diff_lines(&diff, source) {
+            match kind {
+                DiffLineKind::Addition => additions += 1,
+                DiffLineKind::Deletion => deletions += 1,
+                DiffLineKind::FileHeader => {
+                    if let Some(path) = line.strip_prefix("+++ b/")
+                        && !path.is_empty()
+                        && path != "/dev/null"
+                    {
+                        files.push(path);
+                    }
+                }
+                DiffLineKind::Hunk(..) | DiffLineKind::Other => {}
+            }
+        }
         let label = if files.len() == 1 {
             files[0].to_string()
         } else if files.len() > 1 {
@@ -315,6 +323,7 @@ impl ToolCell {
             label,
             additions,
             deletions,
+            source,
             diff,
         })
     }
@@ -712,7 +721,11 @@ impl ToolCell {
             } else {
                 12
             };
-            let diff_lines = crate::tui::diff_render::render_diff_lines(&edited.diff, diff_limit);
+            let diff_lines = crate::tui::diff_render::render_diff_lines_from(
+                &edited.diff,
+                diff_limit,
+                edited.source,
+            );
             for (i, dl) in diff_lines.into_iter().enumerate() {
                 let prefix = if i == 0 { "  └ " } else { "    " };
                 let prefixed = prefix_tool_output_line(prefix, dl, dim);
@@ -1017,22 +1030,20 @@ fn looks_like_unified_diff_preview(text: &str) -> bool {
     let mut saw_change = false;
     let mut saw_inline_headers_only = true;
 
-    for line in text.lines() {
+    for (line, kind) in diff_lines(text, DiffSource::Preview) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if line.starts_with("@@") {
+        if matches!(kind, DiffLineKind::Hunk(..)) {
             saw_hunk = true;
             continue;
         }
-        if line.starts_with("--- ") || line.starts_with("+++ ") {
+        if kind == DiffLineKind::FileHeader {
             saw_file_headers = true;
             continue;
         }
-        if (line.starts_with('+') && !line.starts_with("+++ "))
-            || (line.starts_with('-') && !line.starts_with("--- "))
-        {
+        if matches!(kind, DiffLineKind::Addition | DiffLineKind::Deletion) {
             saw_change = true;
             continue;
         }
@@ -1189,6 +1200,7 @@ struct EditedDiffPreview<'a> {
     label: String,
     additions: usize,
     deletions: usize,
+    source: DiffSource,
     diff: Cow<'a, str>,
 }
 
@@ -1980,6 +1992,112 @@ mod tests {
         assert!(!out.contains("Ran Write file"), "{out}");
         assert_diff_row(&out, 1, '-', "fn old_name() {}");
         assert_diff_row(&out, 2, '+', "fn helper() {}");
+    }
+
+    #[test]
+    fn header_like_edits_render_in_full_and_compact_tool_cards() {
+        use crate::cli::cli_config::cli_formatting::compact_unified_diff_preview;
+
+        let raw =
+            "--- a/notes.txt\n+++ b/notes.txt\n@@ -41,2 +99,2 @@\n--- a/old\n+++ b/new\n same\n";
+        let mut edit = ok_tool("write_file", "notes.txt", 7);
+        edit.output = Some(serde_json::json!({"success":true,"_cli_unified_diff":raw}).to_string());
+        let full = render(&edit, 100, 12);
+        assert!(full.contains("Edited notes.txt · +1 -1"), "{full}");
+        assert!(full.contains("42  100 │   same"), "{full}");
+
+        let mut bash = ok_tool("bash", "git diff", 7);
+        bash.output_summary = Some(compact_unified_diff_preview(raw, 5));
+        for out in [full, render(&bash, 100, 12)] {
+            assert_diff_row(&out, 41, '-', "-- a/old");
+            assert_diff_row(&out, 99, '+', "++ b/new");
+        }
+    }
+
+    #[test]
+    fn compact_edit_card_counts_real_files_and_header_like_changes() {
+        use crate::cli::cli_config::cli_formatting::compact_unified_diff_preview;
+
+        let raw = concat!(
+            "--- a/one\n+++ b/one\n@@ -1,3 +1,3 @@\n before\n-old\n+new\n after\n",
+            "--- a/two\n+++ b/two\n@@ -5 +7 @@\n--- a/old\n+++ b/new\n",
+        );
+        let mut edit = ok_tool("multi_edit", "two paths", 7);
+        edit.output_summary = Some(compact_unified_diff_preview(raw, 5));
+        let out = render(&edit, 100, 14);
+        assert!(out.contains("Edited 2 files · +2 -2"), "{out}");
+        assert_diff_row(&out, 5, '-', "-- a/old");
+        assert_diff_row(&out, 7, '+', "++ b/new");
+    }
+
+    #[test]
+    fn compact_card_keeps_coordinates_across_skipped_context() {
+        use crate::cli::cli_config::cli_formatting::compact_unified_diff_preview;
+
+        let raw = concat!(
+            "--- a/one\n+++ b/one\n@@ -1,4 +6,4 @@ method - name\n",
+            " before\n--- a/old\n+++ b/new\n between\n-x\n+y\n",
+        );
+        let mut edit = ok_tool("str_replace", "one", 7);
+        let summary = compact_unified_diff_preview(raw, 5);
+        assert!(summary.contains("@@ -2 +7 @@ method - name"), "{summary}");
+        assert!(summary.contains("@@ -4 +9 @@ method - name"), "{summary}");
+        edit.output_summary = Some(summary);
+        let out = render(&edit, 100, 14);
+        assert_diff_row(&out, 2, '-', "-- a/old");
+        assert_diff_row(&out, 7, '+', "++ b/new");
+        assert_diff_row(&out, 4, '-', "x");
+        assert_diff_row(&out, 9, '+', "y");
+    }
+
+    #[test]
+    fn compact_card_does_not_turn_changes_before_context_into_another_file() {
+        use crate::cli::cli_config::cli_formatting::compact_unified_diff_preview;
+
+        let raw =
+            "--- a/one\n+++ b/one\n@@ -1,4 +1,3 @@\n-gone\n--- a/old\n+++ b/new\n same\n-x\n+y\n";
+        let mut edit = ok_tool("str_replace", "one", 7);
+        edit.output_summary = Some(compact_unified_diff_preview(raw, 5));
+        let out = render(&edit, 100, 14);
+        assert!(out.contains("Edited one · +2 -3"), "{out}");
+        assert_diff_row(&out, 2, '-', "-- a/old");
+        assert_diff_row(&out, 1, '+', "++ b/new");
+        assert_diff_row(&out, 4, '-', "x");
+        assert_diff_row(&out, 3, '+', "y");
+    }
+
+    #[test]
+    fn single_file_receipt_preserves_header_like_changes_before_another_hunk() {
+        let raw = concat!(
+            "--- a/one\n+++ b/one\n@@ -1,3 +1,2 @@\n same\n-gone\n--- a/old\n+++ b/new\n",
+            "@@ -8 +7 @@\n-x\n+y\n",
+        );
+        let mut edit = ok_tool("str_replace", "one", 7);
+        edit.output = Some(format!(
+            "<<<ASTRA_UNIFIED_DIFF>>>\n{raw}<<<END_ASTRA_UNIFIED_DIFF>>>"
+        ));
+        let out = render(&edit, 100, 14);
+        assert!(out.contains("Edited one · +2 -3"), "{out}");
+        assert_diff_row(&out, 3, '-', "-- a/old");
+        assert_diff_row(&out, 2, '+', "++ b/new");
+    }
+
+    #[test]
+    fn bash_capture_needs_a_real_hunk_to_reclassify_file_headers() {
+        let mut bash = ok_tool("bash", "git diff", 7);
+        bash.output_summary = Some("3 lines captured".into());
+        bash.output = Some("@@ -2 +4 @@\n--- old\n+++ new".into());
+        let out = render(&bash, 100, 8);
+        assert_diff_row(&out, 2, '-', "-- old");
+        assert_diff_row(&out, 4, '+', "++ new");
+
+        bash.output = Some("@@ notes\n--- old\n+++ new".into());
+        let plain = render(&bash, 100, 8);
+        assert!(
+            plain.contains("--- old") && plain.contains("+++ new"),
+            "{plain}"
+        );
+        assert!(!plain.contains("│ - -- old"), "{plain}");
     }
 
     #[test]

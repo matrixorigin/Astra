@@ -8,7 +8,7 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::diff_utils::parse_hunk_header;
+use crate::cli::cli_config::cli_formatting::{DiffLineKind, DiffSource, diff_lines};
 
 use super::color::is_light;
 use super::render::highlight::highlight_code_to_lines;
@@ -57,47 +57,36 @@ const HEADER_INDENT: &str = "            ";
 /// - Lines like `3+ 0-` — summary (dim)
 /// - File headers like `--- a/file` / `+++ b/file`
 pub fn render_diff_lines(diff_text: &str, max_lines: usize) -> Vec<Line<'static>> {
+    render_diff_lines_from(diff_text, max_lines, DiffSource::Preview)
+}
+
+pub(crate) fn render_diff_lines_from(
+    diff_text: &str,
+    max_lines: usize,
+    source: DiffSource,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut line_num_add: u32 = 0;
     let mut line_num_del: u32 = 0;
-    let mut in_hunk = false;
-    let git_diff = diff_text.starts_with("diff --git ");
     let mut current_lang: Option<String> = None;
 
-    let mut input = diff_text.lines();
-    while lines.len() < max_lines
-        && let Some(raw) = input.next()
-    {
+    for (raw, kind) in diff_lines(diff_text, source).take(max_lines) {
         if raw.starts_with("@@") {
             // Hunk header
-            in_hunk = true;
             let hunk_style = theme::current().diff_hunk_style();
             lines.push(Line::from(Span::styled(
                 format!("{HEADER_INDENT}{raw}"),
                 hunk_style,
             )));
             // Try to parse line numbers from @@ -N,M +N,M @@
-            if let Some(nums) = parse_hunk_header(raw) {
-                line_num_del = nums.0;
-                line_num_add = nums.1;
+            if let DiffLineKind::Hunk(old, new) = kind {
+                line_num_del = old;
+                line_num_add = new;
             }
             continue;
         }
 
-        // Compact previews omit `diff --git` and context lines, so the hunk
-        // counts cannot tell us where the next file starts.
-        if raw.starts_with("diff --git ") {
-            in_hunk = false;
-        } else if in_hunk && !git_diff && raw.starts_with("--- ") {
-            let mut next = input.clone();
-            if next.next().is_some_and(|line| line.starts_with("+++ "))
-                && next.next().is_some_and(|line| line.starts_with("@@ "))
-            {
-                in_hunk = false;
-            }
-        }
-
-        if !in_hunk && (raw.starts_with("--- ") || raw.starts_with("+++ ")) {
+        if kind == DiffLineKind::FileHeader {
             current_lang = diff_header_language(raw);
             // Style file headers with path: directory dim, filename bright.
             let (prefix, path) = if let Some(path) = raw.strip_prefix("--- a/") {
@@ -317,10 +306,11 @@ mod tests {
 
     #[test]
     fn header_like_changes_keep_their_gutters_and_styles_inside_a_hunk() {
-        let lines = render_diff_lines(
+        let diff = concat!(
             "--- a/notes.txt\n+++ b/notes.txt\n@@ -41,2 +99,2 @@\n--- a/old\n+++ b/new\n same\n",
-            20,
+            "--- a/next.txt\n+++ b/next.txt\n@@ -1 +1 @@\n-old\n+new\n",
         );
+        let lines = render_diff_lines(diff, 8);
 
         assert_eq!(lines[3].to_string(), "  41      │ - -- a/old");
         assert_eq!(lines[4].to_string(), "       99 │ + ++ b/new");
@@ -328,6 +318,10 @@ mod tests {
         let theme = crate::tui::theme::current();
         assert_eq!(lines[3].style.bg, Some(theme.diff_del_bg));
         assert_eq!(lines[4].style.bg, Some(theme.diff_add_bg));
+        assert_eq!(lines.len(), 9);
+        assert_eq!(lines[6].to_string(), "            --- a/next.txt");
+        assert_eq!(lines[7].to_string(), "            +++ b/next.txt");
+        assert!(lines[8].to_string().contains("… +3 more lines"));
     }
 
     #[test]
