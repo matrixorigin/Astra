@@ -1155,6 +1155,38 @@ mod tests {
     }
 
     #[test]
+    fn native_markers_inside_xml_belong_to_the_outer_scope() {
+        for call in [
+            r#"<|tool_calls_section_begin|><|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"a"}<|tool_call_end|><|tool_calls_section_end|>"#,
+            r#"<|open|>tools<|sep|><|open|>call tool="read_file"<|sep|>{"path":"a"}<|close|>call<|close|>tools"#,
+        ] {
+            for example in [
+                format!(r#"<parameter name="example">{call}</parameter>"#),
+                format!(
+                    r#"<invoke name="">{}</invoke>"#,
+                    serde_json::json!({"text":call})
+                ),
+                format!(r#"<invoke name="">{call}</invoke>"#),
+                format!(
+                    r#"<invoke name="write_file"><parameter name="content">{call}</parameter></invoke> is an example."#
+                ),
+            ] {
+                let text = format!("{example}{call}");
+                let result = analyze_degraded_tool_calls(&text);
+                assert_eq!(result.calls.len(), 1, "{text}");
+                assert_eq!(result.stripped_text, example);
+                let mut stream = DsmlToolCallStreamFilter::default();
+                let mut visible = String::new();
+                for ch in text.chars() {
+                    visible.push_str(&stream.push(&ch.to_string()));
+                }
+                visible.push_str(&stream.finish());
+                assert_eq!(visible, example);
+            }
+        }
+    }
+
+    #[test]
     fn degraded_invocations_keep_their_own_opening_attributes() {
         let inner =
             r#"<|DSML|invoke name="bash"><parameter name="command">pwd</parameter></|DSML|invoke>"#;

@@ -675,12 +675,11 @@ impl Lexer {
             if json != 0 {
                 let text = self.projection_text(self.cursor, self.cursor + json);
                 let visible = self.open.visible();
-                let literal = self.open.literal();
                 self.consume(json);
                 fragments.push(Fragment::Text {
                     text,
                     visible,
-                    literal,
+                    literal: true,
                 });
                 continue;
             }
@@ -877,10 +876,12 @@ impl Lexer {
                 .inline
                 .is_none()
                 .then(|| self.projection_text(self.cursor, self.cursor + end));
+            // Bare XML bodies remain visible, but belong to their enclosing
+            // element. Native markers there are data, even if the owner is invalid.
             let literal = self.literal.is_some()
                 || self.indented
                 || self.html.active()
-                || self.open.literal();
+                || !self.open.is_empty();
             self.consume(end);
             if let Some(text) = text {
                 fragments.push(Fragment::Text {
