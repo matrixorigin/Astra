@@ -409,9 +409,12 @@ round limits still apply.
 New user guidance, confirmed workspace changes and newly delivered evidence
 can reset stagnation. A visible artifact preview counts only for its displayed
 content. A new recovery handle adds no evidence and a preview cannot establish
-a complete read. For an immutable artifact, the loop tracks the bytes delivered
-at each cursor and literal search. Extending a page in either direction adds
-evidence. Repeating a miss or changing the continuation hint does not.
+a complete read. For each immutable artifact and literal search, the loop
+tracks the byte intervals delivered across cursors. Extending a page or
+filling a gap adds evidence. Moving the search start to return the same hit
+or searching a suffix already known to have no match does not. When a retry
+produces the same bytes in the same run for the same operation, its new handle
+shares that coverage. Each read still requires its own verified handle.
 For the same task or child result and offset, changing a wait policy or byte
 limit alone adds no evidence. A narrower window preserves the widest delivery,
 even when a partial child report shrinks to whitespace. A live search can return a shorter
@@ -443,9 +446,11 @@ fanout groups separately. When the controls at both ends fit, they take
 priority over display attributes such as the command and title. This keeps
 task IDs, status and output previews available even for long commands.
 Elapsed and inactivity durations do not count as evidence, but the appearance
-of an inactivity warning does. Task log previews compare the delivered head and tail, excluding
-only the omission marker inserted by the renderer. Identical-looking text
-inside a log remains evidence.
+of an inactivity warning does. For a stable task snapshot the loop tracks
+the visible slices of the sanitized log. A larger request can switch from
+an inline result to a shorter preview and still expose a new tail. The
+omitted middle remains unseen. Only the renderer's omission marker is
+excluded from comparison. Identical-looking text inside a log remains evidence.
 Five summaries without a workspace change can prompt a reminder but never
 stop a productive read-only investigation on their own.
 

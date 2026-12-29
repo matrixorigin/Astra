@@ -10,7 +10,9 @@ use astra_services::session_journal::{JournalEvent, ToolCallRecord};
 use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 
 pub const LLM_ROUND_CHURN_THRESHOLD: usize = 8;
@@ -589,8 +591,6 @@ fn is_diff_like_tool_call(name: &str, args: &str) -> bool {
 fn exploration_streak(
     rounds: impl Iterator<Item = (u32, Option<ExplorationFamily>)>,
 ) -> Option<(&'static str, usize)> {
-    use std::collections::BTreeMap;
-
     #[derive(Clone, Copy, Default)]
     struct RoundState {
         family: Option<ExplorationFamily>,
@@ -3198,12 +3198,13 @@ fn agent_delivery(output: &str) -> Option<(EvaluationIdentity, Option<ChildWindo
 /// reconciliation still compares exact operations. A larger output window or
 /// a wait that yields new evidence is reflected in the delivered result.
 fn progress_request_identity(record: &ToolCallRecord) -> Option<EvaluationIdentity> {
-    let mut args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
+    let args = serde_json::from_str(record.authoritative_args_full()?).ok()?;
+    progress_query(&record.name, args)
+}
+
+fn progress_query(tool: &str, mut args: Value) -> Option<EvaluationIdentity> {
     let fields = args.as_object_mut()?;
-    match (
-        record.name.as_str(),
-        fields.get("action").and_then(Value::as_str),
-    ) {
+    match (tool, fields.get("action").and_then(Value::as_str)) {
         ("bash", _) => {
             for key in ["description", "timeout", "yield_time_ms", "force"] {
                 fields.remove(key);
@@ -3232,10 +3233,7 @@ fn progress_request_identity(record: &ToolCallRecord) -> Option<EvaluationIdenti
         ("agent_fanout", Some("get_results")) => normalize_child_page(fields),
         _ => {}
     }
-    Some(EvaluationIdentity::new(
-        record.name.as_bytes(),
-        &args.to_string(),
-    ))
+    Some(EvaluationIdentity::new(tool.as_bytes(), &args.to_string()))
 }
 
 // Child readers default to offset zero. A task_output read without an offset
@@ -3250,42 +3248,93 @@ fn normalize_child_page(fields: &mut serde_json::Map<String, Value>) {
 /// The most informative delivery per query in the current observation window.
 /// This is transient compaction evidence. It never authorizes reuse or a retry.
 #[derive(Default)]
-pub struct SettledObservations(std::collections::BTreeMap<EvaluationIdentity, Delivery>);
+pub struct SettledObservations {
+    queries: BTreeMap<EvaluationIdentity, Observation>,
+    artifact_sources: BTreeMap<String, EvaluationIdentity>,
+}
+
+struct Observation {
+    last: Delivery,
+    covered: DeliveredBytes,
+}
 
 impl SettledObservations {
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.queries.clear();
+        self.artifact_sources.clear();
     }
 
     /// Record every settled call, even when another call already advanced the round.
     pub fn observe(&mut self, record: &ToolCallRecord) -> bool {
         use std::collections::btree_map::Entry;
 
-        let Some((query, mut delivery)) = settled_progress_evidence(record) else {
+        let Some((query, delivery)) = settled_progress_evidence(record, &self.artifact_sources)
+        else {
             return false;
         };
-        match self.0.entry(query) {
-            Entry::Vacant(entry) => {
-                entry.insert(delivery);
-                true
-            }
-            Entry::Occupied(mut entry) => {
-                if !delivery.advances(entry.get_mut()) {
-                    return false;
-                }
-                entry.insert(delivery);
-                true
-            }
+        // A retry can issue a different recovery handle for the same bytes.
+        // Only associate results from the same run and normalized operation.
+        if let Some(doc) = &record.result_artifact
+            && doc.document_kind.is_result()
+        {
+            let handle =
+                crate::tool_result_storage::session_tool_result_artifact_uri_for_descriptor(doc);
+            let source = EvaluationIdentity::new(
+                &query.digest,
+                &format!("{}:{}", doc.run_id, doc.content_sha256),
+            );
+            self.artifact_sources.insert(handle, source);
         }
+        match self.queries.entry(query) {
+            Entry::Vacant(entry) => {
+                entry.insert(Observation::new(delivery));
+                true
+            }
+            Entry::Occupied(mut entry) => entry.get_mut().observe(delivery),
+        }
+    }
+}
+
+/// Sorted, disjoint byte intervals. Contiguous pages coalesce, while a
+/// skipped middle remains available to advance a later observation.
+#[derive(Default)]
+struct DeliveredBytes(Vec<Range<usize>>);
+
+impl DeliveredBytes {
+    fn include(&mut self, mut page: Range<usize>) -> bool {
+        if page.is_empty() {
+            return false;
+        }
+        let first = self.0.partition_point(|seen| seen.end < page.start);
+        if let Some(seen) = self.0.get(first)
+            && seen.start <= page.start
+            && page.end <= seen.end
+        {
+            return false;
+        }
+        let mut end = first;
+        while let Some(seen) = self.0.get(end)
+            && seen.start <= page.end
+        {
+            page.start = page.start.min(seen.start);
+            page.end = page.end.max(seen.end);
+            end += 1;
+        }
+        self.0.splice(first..end, [page]);
+        true
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Delivery {
-    Artifact(std::ops::Range<usize>),
+    Artifact(Range<usize>),
+    LiteralMiss(usize),
     ChildPage(EvaluationIdentity, ChildWindow),
     Result(EvaluationIdentity, Option<Vec<String>>),
-    Task(astra_core::work_unit::WorkUnitStatus, Option<TaskWindow>),
+    Task(
+        astra_core::work_unit::WorkUnitStatus,
+        Option<Box<TaskWindow>>,
+    ),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3299,34 +3348,85 @@ struct TaskWindow {
     narrower_poll: Option<(usize, EvaluationIdentity)>,
     full_search_result: bool,
     complete: Option<bool>,
+    page: LogPage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LogPage {
     bytes: usize,
+    gap: Option<Range<usize>>,
     content: EvaluationIdentity,
+}
+
+impl LogPage {
+    fn observe(&mut self, page: &Self, covered: &mut DeliveredBytes) -> bool {
+        // Empty wait deltas must not evict the last comparison point.
+        if page.bytes == 0 {
+            return false;
+        }
+        let extended = page.record(covered);
+        let same_window = self.bytes == page.bytes && self.gap == page.gap;
+        let changed = self.content != page.content;
+        // A covered subset cannot replace a more informative comparison
+        // point. The next wide read may have changed at the same positions.
+        if changed && !extended && !same_window {
+            return false;
+        }
+        self.clone_from(page);
+        changed
+    }
+
+    fn record(&self, covered: &mut DeliveredBytes) -> bool {
+        if let Some(gap) = &self.gap {
+            let end = self.bytes + gap.len();
+            // Record both slices even if the first already extended coverage.
+            covered.include(0..gap.start) | covered.include(gap.end..end)
+        } else {
+            covered.include(0..self.bytes)
+        }
+    }
 }
 
 impl Delivery {
     /// A verified artifact is immutable. Compare the bytes that reached the
     /// model, including lookbehind around a hit, without counting page hints.
-    fn artifact(record: &ToolCallRecord, text: &str) -> Option<(EvaluationIdentity, Self)> {
+    fn artifact(
+        record: &ToolCallRecord,
+        text: &str,
+        sources: &BTreeMap<String, EvaluationIdentity>,
+    ) -> Option<(EvaluationIdentity, Self)> {
         let args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
         let handle = args.get("artifact")?.as_str()?;
         let (offset, _) =
             astra_services::session_artifact_store::artifact_window_arguments(&args).ok()?;
         let find = crate::tool_result_storage::artifact_find(&args).ok()?;
-        let key = serde_json::to_string(&(handle, offset, find)).ok()?;
-        let delivery = match crate::tool_result_storage::delivered_artifact_range(text) {
-            Some(range) => Self::Artifact(range),
-            // A literal miss has no page. Repeated identical replies still
-            // represent one observation, independent of the requested cap.
-            None => Self::Result(EvaluationIdentity::new(b"artifact_result", text), None),
-        };
-        Some((EvaluationIdentity::new(b"artifact_window", &key), delivery))
+        let source = sources
+            .get(handle)
+            .copied()
+            .unwrap_or_else(|| EvaluationIdentity::new(b"artifact_handle", handle));
+        let key = serde_json::to_string(&(source, find)).ok()?;
+        if let Some(range) = crate::tool_result_storage::delivered_artifact_range(text) {
+            return Some((
+                EvaluationIdentity::new(b"artifact_window", &key),
+                Self::Artifact(range),
+            ));
+        }
+        // The native literal readers return a page or a miss. Only a complete
+        // reply can rule out matches in the suffix starting at this cursor.
+        if find.is_some() && record.runtime_progress_range.is_none() {
+            return Some((
+                EvaluationIdentity::new(b"artifact_miss", &key),
+                Self::LiteralMiss(offset),
+            ));
+        }
+        None
     }
 
-    fn task(text: &str, record: &ToolCallRecord) -> Option<Self> {
+    fn task(text: &str, record: &ToolCallRecord) -> Option<(EvaluationIdentity, Self)> {
         use crate::tool::result::storage::TASK_OUTPUT_PREVIEW_SEPARATOR;
         use astra_core::work_unit::WorkUnitStatus;
 
-        let omission = record.runtime_task_output_omission.clone();
+        let omission = record.runtime_task_output_omission.as_ref();
 
         // A bounded preview carries the same receipt ahead of the delivered log.
         let (header, preview) = text
@@ -3337,80 +3437,107 @@ impl Delivery {
         let matching_lines = receipt["matching_lines"].as_u64();
         // A live search has no snapshot ID. Keep the effective limit out of
         // query identity, but use it to distinguish a narrower request.
-        let search_limit = if matching_lines.is_some() {
-            let args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
-            Some(astra_tools::tool_engine::task_output_window_bytes(&args))
-        } else {
-            None
-        };
+        let args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
+        let search_limit =
+            matching_lines.map(|_| astra_tools::tool_engine::task_output_window_bytes(&args));
         let full_search_result = matching_lines.is_some()
             && receipt["truncated"].as_bool() == Some(false)
             && omission.is_none();
-        let output = if let (Some(sample), Some(marker)) = (preview, omission) {
-            let head = sample.get(..marker.start)?;
-            let tail = sample.get(marker.end..)?;
-            // Frame the two slices so their boundary cannot collide with a
-            // different split or with an unabridged user log.
+        let output = if let (Some(sample), Some(omission)) = (preview, omission) {
+            let head = sample.get(..omission.marker.start)?;
+            let tail = sample.get(omission.marker.end..)?;
+            let bytes = head.len() + tail.len();
+            let hidden = omission.output_bytes.checked_sub(bytes)?;
+            // An offset-free shell read is anchored at the end. Measure its
+            // slices backwards so growing the tail preserves prior coverage.
+            let from_tail = receipt["kind"] == "shell" && !args["offset"].is_u64();
+            let first = if from_tail { tail.len() } else { head.len() };
             let sampled = format!("{}:{head}{tail}", head.len());
-            Some((
-                head.len() + tail.len(),
-                EvaluationIdentity::new(b"task_output_sample", &sampled),
-            ))
+            Some(LogPage {
+                bytes,
+                gap: Some(first..first + hidden),
+                content: EvaluationIdentity::new(b"task_output_sample", &sampled),
+            })
         } else {
-            receipt["output"]
-                .as_str()
-                .or(preview)
-                .map(|text| (text.len(), EvaluationIdentity::new(b"task_output", text)))
+            receipt["output"].as_str().or(preview).map(|text| LogPage {
+                bytes: text.len(),
+                gap: None,
+                content: EvaluationIdentity::new(b"task_output", text),
+            })
         };
-        let window = output.map(|(bytes, content)| TaskWindow {
-            revision: receipt["output_revision"].as_u64(),
-            total_bytes: receipt["total_bytes"].as_u64(),
-            matching_lines,
-            search_limit,
-            narrower_poll: None,
-            full_search_result,
-            complete: receipt["output_complete"].as_bool(),
-            bytes,
-            content,
+        let window = output.map(|page| {
+            Box::new(TaskWindow {
+                revision: receipt["output_revision"].as_u64(),
+                total_bytes: receipt["total_bytes"].as_u64(),
+                matching_lines,
+                search_limit,
+                narrower_poll: None,
+                full_search_result,
+                complete: receipt["output_complete"].as_bool(),
+                page,
+            })
         });
-        Some(Self::Task(status, window))
+        Some((
+            progress_query(&record.name, args)?,
+            Self::Task(status, window),
+        ))
+    }
+}
+
+impl Observation {
+    fn new(last: Delivery) -> Self {
+        let mut covered = DeliveredBytes::default();
+        match &last {
+            Delivery::Artifact(range) => {
+                covered.include(range.clone());
+            }
+            Delivery::Task(_, Some(window)) if window.search_limit.is_none() => {
+                window.page.record(&mut covered);
+            }
+            _ => {}
+        }
+        Self { last, covered }
     }
 
-    fn advances(&mut self, previous: &mut Self) -> bool {
-        match (&mut *self, &mut *previous) {
-            // Sequential pages share a start. Search pages for this cursor
-            // overlap at the same hit and can extend on either side.
-            (Self::Artifact(new), Self::Artifact(old)) => {
-                new.start = new.start.min(old.start);
-                new.end = new.end.max(old.end);
-                new != old
-            }
+    fn observe(&mut self, incoming: Delivery) -> bool {
+        use Delivery::*;
+        let advanced = match (&mut self.last, &incoming) {
+            (Artifact(_), Artifact(range)) => return self.covered.include(range.clone()),
+            (LiteralMiss(earliest), LiteralMiss(start)) => start < earliest,
             // A newly completed child can add evidence even when a smaller
             // page budget reduces the total number of bytes delivered.
-            (Self::ChildPage(result, new), Self::ChildPage(prior, old)) => {
+            (ChildPage(prior, old), ChildPage(result, new)) => {
                 result != prior && (new.reporters != old.reporters || new.bytes >= old.bytes)
             }
             // Unsampled waits report at most a lifecycle transition.
-            (Self::Task(status, None), Self::Task(prior, _)) => status != prior,
-            // Keep the widest delivery of a stable snapshot. A wait can
-            // intentionally omit old output, even when the task still has it.
-            (Self::Task(status, Some(new)), Self::Task(prior, Some(old))) if status == prior => {
-                new.advances(old)
+            (Task(prior, _), Task(status, None)) => status != prior,
+            (Task(prior, Some(old)), Task(status, Some(new)))
+                if status == prior && new.same_snapshot(old) =>
+            {
+                if new.search_limit.is_some() {
+                    new.search_advances(old)
+                } else {
+                    return old.page.observe(&new.page, &mut self.covered);
+                }
             }
-            _ => self != previous,
+            _ => self.last != incoming,
+        };
+        if advanced {
+            *self = Self::new(incoming);
         }
+        advanced
     }
 }
 
 impl TaskWindow {
-    fn advances(&self, other: &mut Self) -> bool {
-        if self.revision != other.revision
-            || self.total_bytes != other.total_bytes
-            || self.matching_lines != other.matching_lines
-            || self.complete != other.complete
-        {
-            return true;
-        }
+    fn same_snapshot(&self, other: &Self) -> bool {
+        self.revision == other.revision
+            && self.total_bytes == other.total_bytes
+            && self.matching_lines == other.matching_lines
+            && self.complete == other.complete
+    }
+
+    fn search_advances(&self, other: &mut Self) -> bool {
         if self.revision.is_none()
             && self.total_bytes.is_none()
             && let Some(limit) = self.search_limit
@@ -3418,23 +3545,26 @@ impl TaskWindow {
             // A search can omit a neighboring line yet deliver every hit.
             // Only discount a shorter, clipped result when the cap shrank.
             if self.search_limit < other.search_limit {
-                let prior = other.narrower_poll.replace((limit, self.content));
+                let prior = other.narrower_poll.replace((limit, self.page.content));
                 if let Some((cap, content)) = prior
                     && cap == limit
                 {
-                    return self.content != content;
+                    return self.page.content != content;
                 }
-                if !self.full_search_result && self.bytes < other.bytes {
+                if !self.full_search_result && self.page.bytes < other.page.bytes {
                     return false;
                 }
             }
-            return self.content != other.content;
+            return self.page.content != other.page.content;
         }
-        self.bytes >= other.bytes && self.content != other.content
+        self.page.bytes >= other.page.bytes && self.page.content != other.page.content
     }
 }
 
-fn settled_progress_evidence(record: &ToolCallRecord) -> Option<(EvaluationIdentity, Delivery)> {
+fn settled_progress_evidence(
+    record: &ToolCallRecord,
+    sources: &BTreeMap<String, EvaluationIdentity>,
+) -> Option<(EvaluationIdentity, Delivery)> {
     if !record.was_executed() || !record.ok || record.outcome_is_unknown() {
         return None;
     }
@@ -3466,9 +3596,9 @@ fn settled_progress_evidence(record: &ToolCallRecord) -> Option<(EvaluationIdent
     } else if invalidates_workspace_evidence(record) {
         return None;
     } else if record.name == "task_output" {
-        Delivery::task(text, record)?
+        return Delivery::task(text, record);
     } else if record.name == "introspect"
-        && let Some(evidence) = Delivery::artifact(record, text)
+        && let Some(evidence) = Delivery::artifact(record, text, sources)
     {
         return Some(evidence);
     } else {
@@ -3601,9 +3731,10 @@ mod tests {
         let relabeled = record(json!({"description":"Check directory","command":"pwd",
             "timeout":90,"yield_time_ms":5000,"force":true}));
         let moved = record(json!({"command":"pwd","workdir":"src"}));
-        let progress = settled_progress_evidence(&first).unwrap();
-        assert_eq!(progress, settled_progress_evidence(&relabeled).unwrap());
-        assert_ne!(progress, settled_progress_evidence(&moved).unwrap());
+        let mut seen = SettledObservations::default();
+        assert!(seen.observe(&first));
+        assert!(!seen.observe(&relabeled));
+        assert!(seen.observe(&moved));
         assert_ne!(
             operation_identity_key(&first),
             operation_identity_key(&relabeled)
@@ -3623,7 +3754,7 @@ mod tests {
             "run",
             "call",
             "bash",
-            &format!("{}end", "📄".repeat(500)),
+            &format!("{}end{}end", "📄".repeat(500), "x".repeat(1000)),
         )
         .unwrap();
         let handle = session_tool_result_artifact_uri_for_descriptor(&stored.descriptor);
@@ -3646,13 +3777,70 @@ mod tests {
         assert!(!read(json!({"max_bytes":128})));
         assert!(!read(json!({"max_bytes":512})));
         assert!(read(json!({"max_bytes":1024})));
-        assert!(read(json!({"offset":2000,"max_bytes":128})));
-        assert!(!read(json!({"offset":2000,"max_bytes":256})));
+        assert!(read(json!({"offset":3003,"max_bytes":128})));
+        assert!(!read(json!({"offset":3003,"max_bytes":256})));
+        assert!(read(json!({"find":"missing","offset":256})));
+        assert!(!read(json!({"find":"missing","offset":512})));
         assert!(read(json!({"find":"missing","max_bytes":128})));
         assert!(!read(json!({"find":"missing","max_bytes":256})));
         assert!(read(json!({"find":"end","max_bytes":128})));
+        for offset in [1, 512, 1024, 1500] {
+            assert!(!read(json!({"find":"end","offset":offset,"max_bytes":128})));
+        }
+        // The second hit leaves a gap. Extending the first page into it
+        // must still count even after both ends have been seen.
+        assert!(read(json!({"find":"end","offset":2003,"max_bytes":128})));
         assert!(read(json!({"find":"end","max_bytes":256})));
         assert!(!read(json!({"find":"end","max_bytes":128})));
+        assert!(!read(json!({"find":"end","offset":2700,"max_bytes":128})));
+        assert!(read(json!({"offset":1600,"max_bytes":500})));
+        assert!(!read(json!({"offset":1640,"max_bytes":40})));
+        assert!(read(json!({"offset":1024,"max_bytes":576})));
+        assert!(!read(json!({"offset":1000,"max_bytes":1050})));
+    }
+
+    #[test]
+    fn artifact_progress_follows_identical_retries_only_within_the_same_operation() {
+        use crate::tool_result_storage::{
+            persist_tool_result_with_descriptor, resolve_session_tool_result_artifact_request,
+            session_tool_result_artifact_uri_for_descriptor,
+        };
+        use astra_services::session_journal::ToolCallDisposition::Executed;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut seen = SettledObservations::default();
+        let mut read = |run, call, command, data: &str, offset| {
+            let stored =
+                persist_tool_result_with_descriptor(dir.path(), run, call, "bash", data).unwrap();
+            let handle = session_tool_result_artifact_uri_for_descriptor(&stored.descriptor);
+            seen.observe(&ToolCallRecord {
+                disposition: Some(Executed),
+                args_full: Some(json!({"command":command,"description":call}).to_string()),
+                result_full: Some(stored.replacement),
+                runtime_progress_range: stored.preview_range,
+                result_artifact: Some(stored.descriptor),
+                ..journal_ok_call("bash")
+            });
+            let args = json!({"artifact":handle,"offset":offset,"max_bytes":128});
+            let page = resolve_session_tool_result_artifact_request(dir.path(), &args)
+                .unwrap()
+                .unwrap();
+            seen.observe(&ToolCallRecord {
+                disposition: Some(Executed),
+                args_full: Some(args.to_string()),
+                runtime_model_result_full: Some(page),
+                ..journal_ok_call("introspect")
+            })
+        };
+        let log = "row\n".repeat(4096);
+        assert!(read("run", "one", "cat log", &log, 8192));
+        assert!(!read("run", "two", "cat log", &log, 8192));
+        assert!(read("run", "three", "cat log", &log, 8320));
+        assert!(read("run", "four", "cat other", &log, 8192));
+        assert!(read("other", "five", "cat log", &log, 8192));
+        let mut updated = log;
+        updated.replace_range(8192..8195, "new");
+        assert!(read("run", "six", "cat log", &updated, 8192));
     }
 
     #[test]
@@ -3748,6 +3936,7 @@ mod tests {
             (json!({"status":"running","output":"more same"}), true),
             (json!({"status":"running","output":"same"}), false),
             (json!({"status":"running","output":"more same"}), false),
+            (json!({"status":"running","output":"same"}), false),
             (json!({"status":"running","output":"more data"}), true),
             (json!({"wait_result":"timeout"}), false),
             (json!({"status":"stopping","wait_result":"timeout"}), true),

@@ -103,9 +103,14 @@ pub fn truncate_tool_result_for_model(tool_name: &str, sanitized_content: &str) 
     )
 }
 
-/// Preserve the exact notice span for the recorder without making it infer
-/// the projection budget or parse renderer-authored text.
-pub fn task_output_for_model(content: &str) -> (String, Option<std::ops::Range<usize>>) {
+/// Preserve the sanitized output length and exact marker span. The recorder
+/// can locate both visible slices without parsing the omission notice.
+pub fn task_output_for_model(
+    content: &str,
+) -> (
+    String,
+    Option<astra_services::session_journal::TaskOutputOmission>,
+) {
     let budget = model_result_char_budget("task_output");
     if content.chars().count() <= budget {
         return (content.to_owned(), None);

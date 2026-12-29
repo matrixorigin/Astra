@@ -6051,6 +6051,76 @@ mod tests {
         }
     }
 
+    async fn read_completed_log(
+        workspace: &Path,
+        index: usize,
+        output: &str,
+    ) -> (ToolCallRecord, String) {
+        let mut harness = PipelineHarness::new();
+        let executor = server_executor_for_test_workspace(workspace, &harness.session_id);
+        harness.run_id = format!("log-{index}");
+        let args = json!({"task_id":"build","offset":0,"max_bytes":output.len()});
+        harness.valid_tool_names.insert("task_output".into());
+        harness.tool_calls[0]["function"] =
+            json!({"name":"task_output","arguments":args.to_string()});
+        let edge = &mut harness.edge_tool_round[0];
+        edge.tool = "task_output".into();
+        edge.args = args;
+        edge.output = json!({"task_id":"build","kind":"shell","status":"completed",
+            "total_bytes":131072,"offset":0,"next_offset":output.len(),"output":output})
+        .to_string();
+        let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
+        assert!(pipeline.run_slot_with_control(0).await);
+        let shown = pipeline.ctx.messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        let record = &pipeline.ctx.tool_call_records[0];
+        assert!(record.ok && record.was_executed());
+        (record.clone(), shown.to_owned())
+    }
+
+    #[tokio::test]
+    async fn task_output_progress_tracks_inline_and_sampled_ranges_across_summaries() {
+        use crate::turn::compaction_replay::{
+            CompactionConvergenceAction, CompactionEffectivenessTracker,
+        };
+        use astra_turn_core::evaluation::SettledObservations;
+
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
+        let workspace = tempfile::tempdir().unwrap();
+        let mut seen = SettledObservations::default();
+        let mut convergence = CompactionEffectivenessTracker::default();
+        // JSON escaping makes the larger pages spill. Their visible tail
+        // advances even though the two slices together are shorter than 8 KiB.
+        let mut log = "a\tb\n".repeat(32768);
+        let marker = |end| format!("row-ending-{end}.");
+        for end in [4096, 8192, 24576, 32768, 49152] {
+            let label = marker(end);
+            log.replace_range(end - label.len()..end, &label);
+        }
+        for (index, end) in [8192, 24576, 32768, 49152, 8192, 24576, 4096]
+            .into_iter()
+            .enumerate()
+        {
+            let (record, shown) = read_completed_log(workspace.path(), index, &log[..end]).await;
+            assert!(shown.contains(&marker(end)));
+            assert_eq!(record.runtime_task_output_omission.is_some(), end > 8192);
+            let progress = seen.observe(&record);
+            assert_eq!(progress, index < 4, "read {index}");
+            if progress {
+                convergence.record_settled_result_evidence();
+            }
+            assert_eq!(
+                matches!(
+                    convergence.record_pre_turn_summary(),
+                    CompactionConvergenceAction::Stop { .. }
+                ),
+                index == 6
+            );
+        }
+    }
+
     #[tokio::test]
     async fn task_output_progress_excludes_only_renderer_inserted_omissions() {
         use astra_turn_core::evaluation::SettledObservations;
@@ -6062,17 +6132,6 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            let mut harness = PipelineHarness::new();
-            let executor =
-                server_executor_for_test_workspace(workspace.path(), &harness.session_id);
-            harness.run_id = format!("log-{index}");
-            let args = json!({"task_id":"build","offset":0,"max_bytes":cap});
-            harness.valid_tool_names.insert("task_output".into());
-            harness.tool_calls[0]["function"] =
-                json!({"name":"task_output","arguments":args.to_string()});
-            let edge = &mut harness.edge_tool_round[0];
-            edge.tool = "task_output".into();
-            edge.args = args;
             let marker = if index < 4 { 123 } else { 456 };
             let mut output = "a\tb\n".repeat(cap / 4);
             let log = format!("日志\n\n[… truncated {marker} characters …]\n\n");
@@ -6080,19 +6139,11 @@ mod tests {
             if index == 5 {
                 output.replace_range(cap - 1.., "Z");
             }
-            edge.output = json!({"task_id":"build","kind":"shell","status":"completed",
-                "total_bytes":131072,"output_revision":1,"next_offset":cap,"output":output})
-            .to_string();
-            let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
-            assert!(pipeline.run_slot_with_control(0).await);
-            let record = &pipeline.ctx.tool_call_records[0];
+            let (record, shown) = read_completed_log(workspace.path(), index, &output).await;
             assert!(record.result_artifact.is_some());
-            let shown = pipeline.ctx.messages.last().unwrap()["content"]
-                .as_str()
-                .unwrap();
             assert!(shown.contains(&log));
             assert_eq!(
-                seen.observe(record),
+                seen.observe(&record),
                 index == 0 || index >= 4,
                 "read {index}"
             );

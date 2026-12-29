@@ -971,6 +971,14 @@ pub enum RuntimeWorkEstablishmentReceipt {
     },
 }
 
+/// Coordinates in a sanitized task log and its rendered preview. Neither
+/// is an offset into the original, potentially redacted file.
+#[derive(Clone, Debug)]
+pub struct TaskOutputOmission {
+    pub marker: std::ops::Range<usize>,
+    pub output_bytes: usize,
+}
+
 /// Per-tool-call audit record, embedded in turn events for granular tracking.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ToolCallRecord {
@@ -1082,10 +1090,9 @@ pub struct ToolCallRecord {
     /// upgrades a partial delivery into a complete observation.
     #[serde(skip)]
     pub runtime_progress_range: Option<std::ops::Range<usize>>,
-    /// Renderer-inserted notice relative to the delivered task log sample.
-    /// Never interpreted as an offset into the full retained output.
+    /// Renderer-supplied boundaries for observing the two visible log slices.
     #[serde(skip)]
-    pub runtime_task_output_omission: Option<std::ops::Range<usize>>,
+    pub runtime_task_output_omission: Option<TaskOutputOmission>,
     /// Semantic `start_work` outcome captured before artifact presentation.
     /// This is live reconciliation authority, not journal data or model
     /// context; the exact call identity and executed disposition are checked

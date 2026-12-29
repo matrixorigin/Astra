@@ -16,7 +16,9 @@ use std::{
 };
 
 use astra_services::session_artifact_store::SESSION_TOOL_RESULT_ARTIFACT_URI_PREFIX;
-use astra_services::session_journal::{ToolResultArtifactDescriptor, ToolResultDocumentKind};
+use astra_services::session_journal::{
+    TaskOutputOmission, ToolResultArtifactDescriptor, ToolResultDocumentKind,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1474,7 +1476,7 @@ fn task_rows_preview(rows: &str, budget: usize) -> Option<(String, usize)> {
 pub(super) fn task_output_preview(
     persisted: &str,
     budget: usize,
-) -> (String, Option<std::ops::Range<usize>>) {
+) -> (String, Option<TaskOutputOmission>) {
     let Ok(Value::Object(mut object)) = serde_json::from_str::<Value>(persisted) else {
         return (
             astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
@@ -1512,7 +1514,11 @@ pub(super) fn task_output_preview(
             remaining.saturating_sub(64),
         );
     if remaining > 0 && sample.chars().count() <= remaining {
-        (format!("{header}{sample}"), marker)
+        let omission = marker.map(|marker| TaskOutputOmission {
+            marker,
+            output_bytes: output.len(),
+        });
+        (format!("{header}{sample}"), omission)
     } else {
         (truncate_preview(&controls, budget), None)
     }
