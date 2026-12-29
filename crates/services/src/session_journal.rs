@@ -3525,6 +3525,11 @@ impl TurnEventBuffer {
         self.early_events.is_empty() && self.events.is_empty()
     }
 
+    /// Skip constructing call records when the Run has no active sink.
+    pub fn trace_ingestion_bound(&self) -> bool {
+        self.trace_ingestion.is_some() && !self.scope_rejected
+    }
+
     /// Model invocations wait here until a trace sink is bound.
     pub fn has_pending_model_invocations(&self) -> bool {
         !self.pending_model_invocations.is_empty()

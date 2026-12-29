@@ -325,6 +325,21 @@ fallback_available
 failed_at
 ```
 
+### Server call capture scope
+
+The Server records calls for admitted MOI workspace Runs and for explicit
+`explain` Runs. A workspace is identified by the same authenticated provider
+owner and canonical workspace UUID used to assign the Trace tenant. Resume
+uses the durable opening and children use their inherited provider owner.
+The database still checks session and Run ownership before writing events.
+
+Ordinary native chat and service-only scopes leave call capture off by
+default. They incur no call-detail or receipt writes. Enabling body capture
+alone never selects additional Runs. An embedding that explicitly sets
+`IngestionConfig.trace_all_runs` can record calls outside this default
+scope. This does not grant body access, change tenant ownership or enable
+explain spans. The capacity probe uses this option for its synthetic owner.
+
 ### Server tool call terminals and `agent_tool_call_details`
 
 A successfully ingested Server tool call has one terminal row in `agent_events`
@@ -334,8 +349,8 @@ A successfully ingested Server tool call has one terminal row in `agent_events`
 buffer enqueues them when the tool round is recorded. Later interruption or
 eviction from the bounded turn window leaves the queued calls intact.
 Queue rejection or a write failure can leave a gap. Check the Run delivery
-receipt before treating a trace as complete. Tool calls are recorded
-independently of `explain`, which still controls trace spans.
+receipt before treating a trace as complete. Workspace call capture does not require
+`explain`. Only explain Runs also persist trace spans.
 
 The terminal `event_id` is derived from the session and the canonical
 `tool_call_id`, which is already scoped to user, session, Run, turn chain and
@@ -429,7 +444,7 @@ GROUP BY d.failure_stage;
 
 ### Server model invocations, `agent_model_call_details` and `agent_model_attempts`
 
-Every logical Server model request leaves one `model_invocation` row in
+Each successfully ingested logical request leaves one `model_invocation` row in
 `agent_events`, one `agent_model_call_details` row with the same
 `(user_id, event_id)`, and one `agent_model_attempts` row per physical
 provider request keyed by `(user_id, invocation_event_id, attempt_index)`.

@@ -2464,6 +2464,15 @@ impl DurableRunOpening {
         &self.events
     }
 
+    /// Read the opening identity used for provider scope admission and resume.
+    pub fn provider_run_owner(&self) -> Result<Option<ProviderRunOwner>, serde_json::Error> {
+        self.events
+            .first()
+            .and_then(|event| event.pointer("/data/provider_run_owner"))
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+    }
+
     fn encode(&self) -> Result<EncodedRunOpening, String> {
         self.validate()?;
         let events = serde_json::to_value(&self.events).map_err(|error| error.to_string())?;
@@ -16620,11 +16629,10 @@ impl DatabaseRunStateStore {
         let provider_owner = record
             .opening
             .loaded()?
-            .and_then(|opening| opening.events().first())
-            .and_then(|event| event.pointer("/data/provider_run_owner"))
-            .map(|value| serde_json::from_value::<ProviderRunOwner>(value.clone()))
+            .map(DurableRunOpening::provider_run_owner)
             .transpose()
-            .map_err(|error| RunAdmissionError::Persistence(error.to_string()))?;
+            .map_err(|error| RunAdmissionError::Persistence(error.to_string()))?
+            .flatten();
         let requirement =
             crate::session_fork_coordinator::ProviderSessionScopeRequirement::ExistingConversation;
         let tenant_id = provider_scope

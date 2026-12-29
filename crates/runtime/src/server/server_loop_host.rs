@@ -22440,7 +22440,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             // A Step terminal describes this invocation only. The outer error
             // projection may also include earlier logical continuations.
             let r = r.map_err(|error| attach_qualified_error_usage(error, qualified_invocation_usage));
-            if state.turn_event_buffer.is_some() {
+            if state.turn_event_buffer.as_ref().is_some_and(|buffer| {
+                buffer.trace_ingestion_bound() || state.telemetry.trace_ingestion.is_some()
+            }) {
                 let mut invocation = model_invocation_record(
                     state,
                     &llm_cfg.model_name,

@@ -138,9 +138,12 @@ pub struct IngestionConfig {
     /// instead of the raw text. Default: `true` so cloud ingestion is
     /// privacy-safe unless a caller explicitly opts out.
     pub redact_content: bool,
+    /// Include ordinary non-workspace Runs in call capture. This does not
+    /// grant body access or change which events have a tenant.
+    pub trace_all_runs: bool,
     /// When true, tool call terminals carry the governed arguments, result
     /// and error message in `agent_tool_call_details`. Default: `false`;
-    /// execution facts are always recorded. Independent of `redact_content`,
+    /// execution facts are independent of body capture. Independent of `redact_content`,
     /// which only governs the `content` column.
     pub trace_bodies: bool,
 }
@@ -193,6 +196,7 @@ impl Default for IngestionConfig {
             db_attempt_timeout_secs: DEFAULT_INGESTION_DB_ATTEMPT_TIMEOUT_SECS,
             redact_content: true,
             trace_bodies: false,
+            trace_all_runs: false,
         }
     }
 }
@@ -1575,6 +1579,7 @@ pub struct IngestionSender {
     redact_content: bool,
     /// The worker's [`IngestionConfig::trace_bodies`] switch.
     trace_bodies: bool,
+    trace_all_runs: bool,
 }
 
 struct PendingDeferralGuard {
@@ -1608,6 +1613,23 @@ impl IngestionSender {
         self.redact_content
     }
 
+    /// Select the call sink once after Run admission. The runtime supplies
+    /// the admitted owner, never an event payload or client-supplied tenant.
+    /// The writer still validates the actual session and Run under lock.
+    pub fn for_admitted_run(
+        &self,
+        user: &str,
+        owner: Option<&crate::runs::ProviderRunOwner>,
+        explain: bool,
+    ) -> Option<Self> {
+        (self.trace_all_runs
+            || explain
+            || owner
+                .and_then(|o| crate::auth::session::trace_tenant_id(user, o))
+                .is_some())
+        .then(|| self.clone())
+    }
+
     /// Whether tool call terminals sent here may carry their bodies.
     pub fn trace_bodies(&self) -> bool {
         self.trace_bodies
@@ -1634,6 +1656,7 @@ impl IngestionSender {
             scheduler_notify: Arc::new(tokio::sync::Notify::new()),
             redact_content: config.redact_content,
             trace_bodies: config.trace_bodies,
+            trace_all_runs: config.trace_all_runs,
         }
     }
 
@@ -1663,6 +1686,7 @@ impl IngestionSender {
                 scheduler_notify: Arc::new(tokio::sync::Notify::new()),
                 redact_content: config.redact_content,
                 trace_bodies: config.trace_bodies,
+                trace_all_runs: config.trace_all_runs,
             },
             rx,
         )
@@ -2949,6 +2973,7 @@ impl EventIngestionWorker {
 
         let redact_content = config.redact_content;
         let trace_bodies = config.trace_bodies;
+        let trace_all_runs = config.trace_all_runs;
         let worker = Self {
             rx,
             flush_rx,
@@ -2978,6 +3003,7 @@ impl EventIngestionWorker {
             scheduler_notify,
             redact_content,
             trace_bodies,
+            trace_all_runs,
         };
         (sender, shutdown_handle, stats_clone, handle)
     }
@@ -3820,6 +3846,31 @@ mod tests {
     }
 
     #[test]
+    fn call_trace_selection_requires_workspace_scope_or_explicit_capture() {
+        use crate::runs::ProviderRunOwner;
+        let mut sender = IngestionSender::disconnected();
+        let user = "provider_authorized:moi:chat";
+        let mut owner = ProviderRunOwner {
+            provider_id: "moi".into(),
+            provider_scope_id: uuid::Uuid::new_v4().to_string(),
+        };
+        assert!(sender.for_admitted_run(user, Some(&owner), false).is_some());
+        assert!(
+            sender
+                .for_admitted_run("native", Some(&owner), false)
+                .is_none()
+        );
+        assert!(sender.for_admitted_run(user, None, false).is_none());
+        owner.provider_scope_id = "service".into();
+        assert!(sender.for_admitted_run(user, Some(&owner), false).is_none());
+        assert!(sender.for_admitted_run("native", None, true).is_some());
+        sender.trace_bodies = true;
+        assert!(sender.for_admitted_run("native", None, false).is_none());
+        sender.trace_all_runs = true;
+        assert!(sender.for_admitted_run("native", None, false).is_some());
+    }
+
+    #[test]
     fn trace_bodies_switch_is_off_unless_explicitly_enabled() {
         assert!(!IngestionConfig::default().trace_bodies);
         assert!(!trace_bodies_switch(None));
@@ -4099,6 +4150,7 @@ mod tests {
             scheduler_notify: Arc::new(tokio::sync::Notify::new()),
             redact_content: true,
             trace_bodies: false,
+            trace_all_runs: false,
         }
     }
 
@@ -4859,6 +4911,7 @@ mod tests {
             scheduler_notify: Arc::new(tokio::sync::Notify::new()),
             redact_content: true,
             trace_bodies: false,
+            trace_all_runs: false,
         };
 
         let mut oversized = test_event("oversized", "session", "turn");
@@ -6510,6 +6563,7 @@ mod tests {
             scheduler_notify,
             redact_content: true,
             trace_bodies: false,
+            trace_all_runs: false,
         };
 
         sender.enqueue(test_event("e1", "s1", "turn"));

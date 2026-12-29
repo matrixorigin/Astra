@@ -14757,7 +14757,8 @@ impl AgenticRunLifecycleService {
         let bg_workspace_provider_guard = self.selected_server_workspace_provider.clone();
         let bg_workspace_record_store = self.workspace_record_store.clone();
         let bg_shared_pool = self.shared_pool.clone();
-        let bg_trace_ingestion = self.trace_ingestion.clone();
+        // A late flush must use the same admission decision as the turn.
+        let bg_trace_ingestion = state.telemetry.trace_ingestion.clone();
         let bg_explain = explain;
         let missing_lifecycle_spawner = descendant_spawner;
         let bg_metrics_registry = self.metrics_registry.clone();
@@ -17363,7 +17364,9 @@ impl AgenticRunLifecycleService {
                 &mut state,
                 &user_id,
                 &session_id,
-                self.trace_ingestion.clone(),
+                self.trace_ingestion.as_ref().and_then(|sender| {
+                    sender.for_admitted_run(&user_id, request.provider_run_owner.as_ref(), request.explain)
+                }),
                 request.explain,
             )
             .await;
@@ -26983,13 +26986,17 @@ impl ServerSubRunExecutor {
             }
         }
 
+        let trace_owner = inherited_provider_run_owner(&config.context)?;
+        let trace_ingestion = self.trace_ingestion.as_ref().and_then(|sender| {
+            sender.for_admitted_run(&config.user_id, trace_owner.as_ref(), false)
+        });
         configure_runtime_controllers(
             &self.matrixone,
             None,
             &mut loop_state,
             &config.user_id,
             &config.session_id,
-            self.trace_ingestion.clone(),
+            trace_ingestion.clone(),
             false,
         )
         .await;
@@ -27453,7 +27460,7 @@ impl ServerSubRunExecutor {
         }
         flush_turn_observability(&mut loop_state, &config.user_id, &config.session_id,
             control_authority == Some(DurableSubrunControlAuthority::Cancelled),
-            self.trace_ingestion.as_ref(), execution_owner_generation);
+            trace_ingestion.as_ref(), execution_owner_generation);
 
         if let Some(pool) = self.shared_pool.as_ref()
             && let Err(error) = materialize_server_run_transcript_evidence(

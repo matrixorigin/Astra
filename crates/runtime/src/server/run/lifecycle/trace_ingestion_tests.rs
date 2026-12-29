@@ -839,6 +839,7 @@ async fn db_call_capture_capacity() {
         let (sender, shutdown, _, worker) = EventIngestionWorker::spawn(
             pool.get().clone(),
             IngestionConfig {
+                trace_all_runs: tier != "off",
                 trace_bodies: tier == "full",
                 ..Default::default()
             },

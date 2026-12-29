@@ -16742,7 +16742,10 @@ async fn server_subrun_initializes_descendant_admission_identity_from_owned_run(
     let (sender, shutdown, _, worker) =
         astra_services::event_ingestion::EventIngestionWorker::spawn(
             pool.get().clone(),
-            Default::default(),
+            astra_services::event_ingestion::IngestionConfig {
+                trace_all_runs: true,
+                ..Default::default()
+            },
         );
     let svc = db_backed_test_service(&pool, "nested-admission-owner")
         .with_trace_ingestion(Some(sender.clone()))
