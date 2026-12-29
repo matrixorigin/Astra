@@ -327,13 +327,12 @@ enum Context {
     Blank(Prefix),
 }
 
-/// Match the existing parser's LF/CRLF physical-line grammar without rewriting
-/// source bytes. A trailing CR needs one byte of lookahead across deltas.
+/// Recognize physical line endings without rewriting source bytes.
 fn blank_line_start(bytes: &[u8], finish: bool) -> Option<bool> {
     match bytes {
         [] => finish.then_some(true),
         [b'\r'] if !finish => None,
-        [b'\n', ..] | [b'\r', b'\n', ..] => Some(true),
+        [b'\n', ..] | [b'\r', ..] => Some(true),
         _ => Some(false),
     }
 }
@@ -488,9 +487,14 @@ pub(super) fn backtick_fence_prefix(
     let start = (*checked).max(run);
     if let Some(index) = text[start..]
         .bytes()
-        .position(|byte| matches!(byte, b'\n' | b'`'))
+        .position(|byte| matches!(byte, b'\n' | b'\r' | b'`'))
     {
-        Some(start + index + 1)
+        let end = start + index + 1;
+        if text.as_bytes()[start + index] == b'\r' && text.as_bytes().get(end) == Some(&b'\n') {
+            Some(end + 1)
+        } else {
+            Some(end)
+        }
     } else if finish {
         Some(text.len())
     } else {
@@ -602,9 +606,14 @@ impl LineProbe {
         let checked = self.checked.max(*tag_end);
         let end = if let Some((index, ch)) = text[checked..]
             .char_indices()
-            .find(|(_, ch)| *ch == '\n' || !ch.is_whitespace())
+            .find(|(_, ch)| matches!(*ch, '\n' | '\r') || !ch.is_whitespace())
         {
-            checked + index + ch.len_utf8()
+            let end = checked + index + ch.len_utf8();
+            if ch == '\r' && text.as_bytes().get(end) == Some(&b'\n') {
+                end + 1
+            } else {
+                end
+            }
         } else if finish {
             text.len()
         } else {
@@ -626,9 +635,16 @@ fn classification_end(text: &str, start: usize, finish: bool) -> Option<usize> {
     text[start..]
         .char_indices()
         .find(|(_, ch)| {
-            *ch == '\n'
+            matches!(*ch, '\n' | '\r')
                 || (!ch.is_whitespace() && !matches!(ch, '#' | '*' | '-' | '_' | '=' | '~' | '`'))
         })
-        .map(|(at, ch)| start + at + ch.len_utf8())
+        .map(|(at, ch)| {
+            let end = start + at + ch.len_utf8();
+            if ch == '\r' && text.as_bytes().get(end) == Some(&b'\n') {
+                end + 1
+            } else {
+                end
+            }
+        })
         .or_else(|| finish.then_some(text.len()))
 }

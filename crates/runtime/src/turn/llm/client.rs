@@ -6232,6 +6232,7 @@ pub(crate) struct PreparedStreamingCall<'a> {
     cache_capability: Option<CacheCapability>,
     wire_output_limit: Option<usize>,
     authorized_tool_names: HashSet<String>,
+    declared_tool_names: HashSet<String>,
     url: String,
     judgment_provenance: Option<astra_turn_types::JudgmentResponseProvenance>,
     preparation_elapsed: std::time::Duration,
@@ -6422,13 +6423,9 @@ pub(crate) fn prepare_streaming_call_with_origin<'a>(
         RuntimeToolChoice::Auto => {}
         RuntimeToolChoice::None => apply_no_tool_choice(&mut body, provider, tools)?,
     }
+    let declared_tool_names = tool_schema_names(tools);
     let authorized_tool_names = match tool_choice {
-        RuntimeToolChoice::Auto => tools
-            .iter()
-            .filter_map(tool_schema_name)
-            .filter_map(canonical_valid_tool_name)
-            .map(ToString::to_string)
-            .collect::<HashSet<_>>(),
+        RuntimeToolChoice::Auto => declared_tool_names.clone(),
         RuntimeToolChoice::None => HashSet::new(),
     };
     if is_cache_ttl_downgraded_route(provider, base_url, upstream_name) {
@@ -6454,6 +6451,7 @@ pub(crate) fn prepare_streaming_call_with_origin<'a>(
         cache_capability,
         wire_output_limit,
         authorized_tool_names,
+        declared_tool_names,
         url,
         judgment_provenance,
         preparation_elapsed: preparation_started.elapsed(),
@@ -6720,6 +6718,7 @@ async fn call_prepared_llm_attempts(
         cache_capability,
         wire_output_limit,
         authorized_tool_names,
+        declared_tool_names,
         url,
         judgment_provenance,
         preparation_elapsed,
@@ -7278,7 +7277,7 @@ async fn call_prepared_llm_attempts(
                     response,
                     request_id,
                     &route,
-                    &authorized_tool_names,
+                    &declared_tool_names,
                     cancel,
                     stream_callback.as_deref_mut(),
                     started,
@@ -7304,7 +7303,7 @@ async fn call_prepared_llm_attempts(
                     )
                     .await
                 } else {
-                    collect_llm_stream_for_wire(
+                    collect_llm_stream_for_wire_with_declared_names(
                         byte_stream,
                         model_name,
                         started,
@@ -7313,6 +7312,7 @@ async fn call_prepared_llm_attempts(
                         idle_pre,
                         idle_post,
                         &authorized_tool_names,
+                        &declared_tool_names,
                         stream_callback.as_deref_mut(),
                         attempt_observer.zip(observed_attempt),
                     )
@@ -7915,14 +7915,23 @@ fn recover_tool_calls(text: &mut String, calls: &mut Vec<Value>) -> ToolCallReco
     }
 }
 
-fn discard_unadmitted_calls(calls: &mut Vec<Value>, authorized: &HashSet<String>) -> bool {
+fn discard_undeclared_calls(calls: &mut Vec<Value>, declared: &HashSet<String>) -> bool {
     let reported = calls.len();
     calls.retain(|call| {
         tool_call_name(call)
             .and_then(canonical_valid_tool_name)
-            .is_some_and(|name| authorized.contains(name))
+            .is_some_and(|name| declared.contains(name))
     });
     calls.len() < reported
+}
+
+fn tool_schema_names(tools: &[Value]) -> HashSet<String> {
+    tools
+        .iter()
+        .filter_map(tool_schema_name)
+        .filter_map(canonical_valid_tool_name)
+        .map(ToString::to_string)
+        .collect()
 }
 
 /// Fail closed when a tool-only reply cannot become a usable answer (malformed
@@ -7954,6 +7963,35 @@ async fn collect_llm_stream_for_wire(
     stream_callback: Option<&mut LlmStreamCallback<'_>>,
     usage_observer: Option<(&dyn ProviderAttemptObserver, u32)>,
 ) -> Result<LlmCallResult, StreamCollectError> {
+    collect_llm_stream_for_wire_with_declared_names(
+        stream,
+        model_name,
+        started,
+        provider_work_budget,
+        cancel,
+        idle_pre,
+        idle_post,
+        authorized_tool_names,
+        authorized_tool_names,
+        stream_callback,
+        usage_observer,
+    )
+    .await
+}
+
+async fn collect_llm_stream_for_wire_with_declared_names(
+    stream: impl futures_util::Stream<Item = Result<Bytes, reqwest::Error>> + Unpin + Send + 'static,
+    model_name: &str,
+    started: Instant,
+    provider_work_budget: Option<std::time::Duration>,
+    cancel: LlmCancel<'_>,
+    idle_pre: std::time::Duration,
+    idle_post: std::time::Duration,
+    authorized_tool_names: &HashSet<String>,
+    declared_tool_names: &HashSet<String>,
+    stream_callback: Option<&mut LlmStreamCallback<'_>>,
+    usage_observer: Option<(&dyn ProviderAttemptObserver, u32)>,
+) -> Result<LlmCallResult, StreamCollectError> {
     collect_llm_stream_with_usage_observer(
         stream,
         model_name,
@@ -7964,6 +8002,7 @@ async fn collect_llm_stream_for_wire(
         idle_post,
         llm_semantic_progress_timeout(),
         Some(authorized_tool_names),
+        Some(declared_tool_names),
         stream_callback,
         usage_observer,
     )
@@ -8019,6 +8058,7 @@ async fn collect_llm_stream_with_semantic_progress_deadline_and_surface(
         idle_post,
         semantic_progress_timeout,
         authorized_tool_names,
+        authorized_tool_names,
         stream_callback,
         None,
     )
@@ -8035,6 +8075,7 @@ async fn collect_llm_stream_with_usage_observer(
     idle_post: std::time::Duration,
     semantic_progress_timeout: std::time::Duration,
     authorized_tool_names: Option<&HashSet<String>>,
+    declared_tool_names: Option<&HashSet<String>>,
     mut stream_callback: Option<&mut LlmStreamCallback<'_>>,
     usage_observer: Option<(&dyn ProviderAttemptObserver, u32)>,
 ) -> Result<LlmCallResult, StreamCollectError> {
@@ -8523,14 +8564,11 @@ async fn collect_llm_stream_with_usage_observer(
         .into_iter()
         .map(|(_, v)| Value::Object(v))
         .collect();
-    // A native request despite tool_choice=none belongs to the caller's
-    // rejection/repair path. Never synthesize such a request from prose.
-    let native_on_text_only =
-        !tool_calls.is_empty() && authorized_tool_names.is_some_and(HashSet::is_empty);
+    // A text-only response may still echo a tool from its declared schema. Keep
+    // that attempt as non-executable evidence for the runtime rejection path.
     let recovery = recover_tool_calls(&mut full_text, &mut tool_calls);
-    let discarded_tool_calls = !native_on_text_only
-        && authorized_tool_names
-            .is_some_and(|authorized| discard_unadmitted_calls(&mut tool_calls, authorized));
+    let discarded_tool_calls = declared_tool_names
+        .is_some_and(|declared| discard_undeclared_calls(&mut tool_calls, declared));
     reasoning = astra_turn_core::xml_tool_call_fallback::filter_dsml_tool_call_markup_for_display(
         &reasoning,
     );
@@ -10249,15 +10287,10 @@ async fn call_llm_nonstream_attempts(
     if provider != "typesafe" {
         result.judgment_provenance = judgment_provenance;
     }
-    if matches!(tool_choice, RuntimeToolChoice::Auto) && !result.tool_calls.is_empty() {
-        let authorized_tool_names = tools
-            .iter()
-            .filter_map(tool_schema_name)
-            .filter_map(canonical_valid_tool_name)
-            .map(str::to_string)
-            .collect::<HashSet<_>>();
-        result.discarded_tool_calls =
-            discard_unadmitted_calls(&mut result.tool_calls, &authorized_tool_names);
+    let declared_tool_names = tool_schema_names(tools);
+    result.discarded_tool_calls |=
+        discard_undeclared_calls(&mut result.tool_calls, &declared_tool_names);
+    if !result.discarded_tool_calls && !result.tool_calls.is_empty() {
         if let Err(error) = validate_tool_reply(true, &result.tool_calls, &result.full_text) {
             finish_observed_provider_error(attempt_observer, observed_attempt, &error)
                 .await
@@ -18741,8 +18774,8 @@ mod tests {
         assert_eq!(result.tool_calls.len(), 1);
         assert_eq!(result.tool_calls[0]["function"]["name"], "bash");
 
-        let no_tools = HashSet::new();
-        let result = collect_llm_stream_for_wire(
+        let no_authorized_tools = HashSet::new();
+        let result = collect_llm_stream_for_wire_with_declared_names(
             stream::iter(vec![Ok(Bytes::from(body))]),
             "deepseek-test",
             Instant::now(),
@@ -18750,14 +18783,19 @@ mod tests {
             LlmCancel::None,
             stream_idle_timeout(),
             stream_idle_timeout_after_progress(),
-            &no_tools,
+            &no_authorized_tools,
+            &HashSet::from(["bash".to_owned()]),
             None,
             None,
         )
         .await
-        .expect("collect with an explicitly empty surface");
-        assert!(result.tool_calls.is_empty());
-        assert!(result.discarded_tool_calls);
+        .expect("collect with a declared but unauthorized tool");
+        assert_eq!(result.tool_calls.len(), 1);
+        assert_eq!(result.tool_calls[0]["function"]["name"], "bash");
+        assert!(
+            result.discarded_tool_calls,
+            "undeclared memory call is dropped"
+        );
         assert!(result.full_text.is_empty());
     }
 
@@ -30992,11 +31030,19 @@ mod tests {
             delta: Value,
             names: &[&str],
         ) -> Result<LlmCallResult, StreamCollectError> {
+            collect_with_declared(delta, names, names).await
+        }
+
+        async fn collect_with_declared(
+            delta: Value,
+            names: &[&str],
+            declared: &[&str],
+        ) -> Result<LlmCallResult, StreamCollectError> {
             let event = json!({"choices":[{"delta":delta}]});
             let frames = vec![Ok(Bytes::from(format!(
                 "data: {event}\n\ndata: [DONE]\n\n"
             )))];
-            collect_llm_stream_for_wire(
+            collect_llm_stream_for_wire_with_declared_names(
                 stream::iter(frames),
                 "kimi-k2.5",
                 Instant::now(),
@@ -31005,6 +31051,7 @@ mod tests {
                 stream_idle_timeout(),
                 stream_idle_timeout_after_progress(),
                 &names.iter().map(|s| s.to_string()).collect(),
+                &declared.iter().map(|s| s.to_string()).collect(),
                 None,
                 None,
             )
@@ -31030,19 +31077,16 @@ mod tests {
             assert!(filtered.discarded_tool_calls);
             assert!(filtered.tool_calls.is_empty());
             assert!(filtered.full_text.trim().is_empty());
-            let text_only = collect(delta.clone(), &[]).await.unwrap();
+            let text_only = collect_with_declared(delta.clone(), &[], &["read_file"])
+                .await
+                .unwrap();
             assert!(text_only.full_text.trim().is_empty());
-            if delta.get("tool_calls").is_some() {
-                assert_eq!(
-                    text_only.tool_calls.len(),
-                    1,
-                    "preserve native rejection evidence"
-                );
-                assert!(!text_only.discarded_tool_calls);
-            } else {
-                assert!(text_only.tool_calls.is_empty());
-                assert!(text_only.discarded_tool_calls);
-            }
+            assert_eq!(
+                text_only.tool_calls.len(),
+                1,
+                "all declared encodings preserve rejection evidence"
+            );
+            assert!(!text_only.discarded_tool_calls);
             let admitted = collect(delta, &["read_file"]).await.unwrap();
             assert_eq!(admitted.tool_calls.len(), 1);
             assert_eq!(admitted.tool_calls[0]["function"]["name"], "read_file");

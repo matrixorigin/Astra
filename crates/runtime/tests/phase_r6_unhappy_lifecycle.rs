@@ -10,8 +10,8 @@ use astra_runtime::server::tool_transport::{
 };
 use astra_runtime::turn::agentic_loop::finalization::run_agentic_loop_with_host;
 use astra_services::models::{
-    PromptCacheCapabilityData, PromptCacheProtocolData, PromptCacheVolatileDeliveryData,
-    PromptCacheVolatilePlacementData,
+    PromptCacheCapabilityData, PromptCacheProtocolData, PromptCacheReuseScopeData,
+    PromptCacheVolatileDeliveryData, PromptCacheVolatilePlacementData,
 };
 use serde_json::{Value, json};
 
@@ -26,7 +26,12 @@ async fn recover_from_call(
         "role":"assistant", "content":preliminary_text,
         "tool_calls":[{"id":"call-unhappy","type":"function","function":{"name":name,"arguments":arguments}}]
     });
-    let (messages, records, text, interruption) = run_recovery(message, RECOVERY, None).await;
+    let (messages, records, text, interruption, _) = run_recovery_sequence(
+        message,
+        &[json!({"role":"assistant","content":RECOVERY})],
+        None,
+    )
+    .await;
     assert_eq!(text, RECOVERY);
     assert!(interruption.is_none());
     (messages, records)
@@ -42,47 +47,65 @@ async fn run_recovery(
     String,
     Option<astra_turn_core::interruption::InterruptionKind>,
 ) {
+    let (messages, records, text, interruption, _) = run_recovery_sequence(
+        message,
+        &[json!({"role":"assistant","content":recovery_content})],
+        cache,
+    )
+    .await;
+    (messages, records, text, interruption)
+}
+
+async fn run_recovery_sequence(
+    message: Value,
+    followups: &[Value],
+    cache: Option<PromptCacheCapabilityData>,
+) -> (
+    Vec<Value>,
+    Vec<Value>,
+    String,
+    Option<astra_turn_core::interruption::InterruptionKind>,
+    Vec<Value>,
+) {
     let workspace = tempfile::TempDir::new().unwrap();
     std::fs::write(
         workspace.path().join("evidence.txt"),
         "unchanged evidence\n",
     )
     .unwrap();
+    let mut responses = vec![message.clone()];
+    responses.extend(followups.iter().cloned());
+    let expected_completion = responses
+        .iter()
+        .map(|message| {
+            if message.get("tool_calls").is_some() {
+                5u64
+            } else {
+                6u64
+            }
+        })
+        .sum::<u64>();
+    let scripted = responses.into_iter().enumerate().map(|(index, message)| {
+        ProviderResponse::OpenAi(json!({
+            "id": format!("unhappy-response-{index}"),
+            "model": "provider-fixture-model",
+            "choices": [{
+                "index": 0,
+                "message": message.clone(),
+                "finish_reason": if message.get("tool_calls").is_some() { "tool_calls" } else { "stop" }
+            }],
+            "usage": {
+                "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+                "prompt_tokens": if index == 0 { 10 } else { 15 },
+                "completion_tokens": if message.get("tool_calls").is_some() { 5 } else { 6 },
+                "total_tokens": 21
+            }
+        }))
+    }).collect();
     let gateway = ProviderGateway::start(vec![ProviderScript::new(
         "bounded recovery",
         |r| r.path == "/v1/chat/completions" && r.body["model"] == "provider-fixture-model",
-        vec![
-            ProviderResponse::OpenAi(json!({
-                "id": "misbehaving-degraded-response",
-                "model": "provider-fixture-model",
-                "choices": [{
-                    "index": 0,
-                    "message": message,
-                    "finish_reason": if message.get("tool_calls").is_some() { "tool_calls" } else { "stop" }
-                }],
-                "usage": {
-                    "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
-                    "prompt_tokens": 10,
-                    "completion_tokens": 5,
-                    "total_tokens": 15
-                }
-            })),
-            ProviderResponse::OpenAi(json!({
-                "id": "recovery-degraded-response",
-                "model": "provider-fixture-model",
-                "choices": [{
-                    "index": 0,
-                    "message": {"role": "assistant", "content": recovery_content},
-                    "finish_reason": "stop"
-                }],
-                "usage": {
-                    "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
-                    "prompt_tokens": 15,
-                    "completion_tokens": 6,
-                    "total_tokens": 21
-                }
-            })),
-        ],
+        scripted,
     )])
     .await;
     let ledger = ProviderObservationsFixture::default();
@@ -116,25 +139,26 @@ async fn run_recovery(
     .await
     .expect("bounded recovery")
     .unwrap();
-    assert_eq!(state.llm_rounds_completed, 2);
-    assert_eq!((state.total_prompt, state.total_completion), (25, 11));
+    assert_eq!(state.llm_rounds_completed as usize, 1 + followups.len());
+    assert_eq!(state.total_prompt, 10 + 15 * followups.len() as u64);
+    assert_eq!(state.total_completion, expected_completion);
     assert_eq!(
         std::fs::read_to_string(workspace.path().join("evidence.txt")).unwrap(),
         "unchanged evidence\n"
     );
-    assert_eq!(ledger.attempt_count(), 2);
+    assert_eq!(ledger.attempt_count(), 1 + followups.len());
     ledger.assert_quiescent();
     gateway.assert_complete();
     let requests = gateway.requests.lock().await;
-    assert_eq!(requests.len(), 2);
-    if message.get("tool_calls").is_none() {
-        let uncached = cache.is_some_and(|cap| cap.protocol == PromptCacheProtocolData::None);
-        assert_eq!(
-            requests[1].body["tool_choice"],
-            if uncached { "none" } else { "auto" }
-        );
-    }
-    let messages = requests[1].body["messages"].as_array().unwrap().clone();
+    assert_eq!(requests.len(), 1 + followups.len());
+    let messages = requests.last().expect("at least the initial request").body["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let request_bodies = requests
+        .iter()
+        .map(|request| request.body.clone())
+        .collect();
     let records = state
         .stall
         .tool_call_records
@@ -142,9 +166,14 @@ async fn run_recovery(
         .map(|record| serde_json::to_value(record).unwrap())
         .collect();
     let interruption_kind = state.interruption.as_ref().map(|r| r.kind);
-    (messages, records, state.final_text, interruption_kind)
+    (
+        messages,
+        records,
+        state.final_text,
+        interruption_kind,
+        request_bodies,
+    )
 }
-
 fn paired_failure(messages: &[Value]) -> &str {
     let assistant = messages
         .iter()
@@ -217,6 +246,132 @@ async fn unhappy_assistant_final_then_extra_tool_calls() {
     assert_eq!(records[0]["ok"], false);
     assert!(paired_failure(&messages).contains("PATH_RESOLUTION_FAILED"));
     // The public loop delivers only the later answer after real tool completion.
+}
+
+#[tokio::test]
+async fn text_only_degraded_tool_request_is_rejected_and_reported_before_final_answer() {
+    let unknown = r#"<|tool_calls_section_begin|><|tool_call_begin|>functions.nonexistent_synth_tool:0<|tool_call_argument_begin|>{}<|tool_call_end|><|tool_calls_section_end|>"#;
+    let attempted_read = r#"<|tool_calls_section_begin|><|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"evidence.txt"}<|tool_call_end|><|tool_calls_section_end|>"#;
+    let no_cache = PromptCacheCapabilityData {
+        protocol: PromptCacheProtocolData::None,
+        volatile_placement: PromptCacheVolatilePlacementData::Free,
+        volatile_delivery: PromptCacheVolatileDeliveryData::All,
+        reuse_scope: None,
+    };
+    let cached = PromptCacheCapabilityData {
+        protocol: PromptCacheProtocolData::OpenAiAutoPrefix,
+        volatile_placement: PromptCacheVolatilePlacementData::AppendOnlyUserTail,
+        volatile_delivery: PromptCacheVolatileDeliveryData::RequiredOnly,
+        reuse_scope: Some(PromptCacheReuseScopeData::ConversationTurns),
+    };
+    let native_read = json!({
+        "role":"assistant", "content":"",
+        "tool_calls":[{"id":"call-text-only-read","type":"function","function":{
+            "name":"read_file","arguments":"{\"path\":\"evidence.txt\"}"
+        }}]
+    });
+    let cases = [
+        (
+            "default cache, prose plus K2",
+            None,
+            format!("I will read the evidence now.\n{attempted_read}"),
+        ),
+        (
+            "explicit no-cache, bare K2",
+            Some(no_cache),
+            attempted_read.to_owned(),
+        ),
+        (
+            "cached route, prose plus K2",
+            Some(cached),
+            format!("I will read the evidence now.\n{attempted_read}"),
+        ),
+    ];
+
+    for (label, cache, reply) in cases {
+        let (messages, records, answer, interruption, requests) = run_recovery_sequence(
+            json!({"role":"assistant","content":unknown}),
+            &[
+                json!({"role":"assistant","content":reply}),
+                json!({"role":"assistant","content":"The evidence is unchanged."}),
+            ],
+            cache,
+        )
+        .await;
+        assert_eq!(answer, "The evidence is unchanged.", "{label}");
+        assert!(interruption.is_none(), "{label}");
+        assert_eq!(requests.len(), 3, "{label}");
+        assert!(
+            records.iter().any(|record| {
+                record["name"] == "read_file"
+                    && record["ok"] == false
+                    && record["disposition"] == "rejected"
+            }),
+            "{label}: {records:?}"
+        );
+        assert!(
+            !records.iter().any(|record| {
+                record["name"] == "read_file" && record["disposition"] == "executed"
+            }),
+            "{label}: {records:?}"
+        );
+        assert!(
+            messages.iter().any(|entry| {
+                entry["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("text-only") || text.contains("read_file"))
+            }),
+            "{label}"
+        );
+    }
+
+    // The provider can also return a native call on the same text-only route;
+    // it must reach the same rejection receipt without gaining execution authority.
+    let (messages, records, answer, interruption, requests) = run_recovery_sequence(
+        json!({"role":"assistant","content":unknown}),
+        &[
+            native_read,
+            json!({"role":"assistant","content":"The evidence is unchanged."}),
+        ],
+        Some(no_cache),
+    )
+    .await;
+    assert_eq!(answer, "The evidence is unchanged.");
+    assert!(interruption.is_none());
+    assert_eq!(requests.len(), 3);
+    assert!(records.iter().any(|record| {
+        record["name"] == "read_file"
+            && record["ok"] == false
+            && record["disposition"] == "rejected"
+    }));
+    assert!(
+        !records
+            .iter()
+            .any(|record| { record["name"] == "read_file" && record["disposition"] == "executed" })
+    );
+    assert!(messages.iter().any(|entry| {
+        entry["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("read_file"))
+    }));
+}
+
+#[tokio::test]
+async fn indented_kimi_examples_remain_literal_in_the_agent_loop_for_all_line_endings() {
+    let call = r#"<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"evidence.txt"}<|tool_call_end|>"#;
+    for line_ending in ["\n", "\r\n", "\r"] {
+        let answer = format!("Example.\n\n    {call}").replace('\n', line_ending);
+        let (messages, records, delivered, interruption, requests) =
+            run_recovery_sequence(json!({"role":"assistant","content":answer}), &[], None).await;
+        assert_eq!(delivered, answer, "line_ending={line_ending:?}");
+        assert!(
+            records.is_empty(),
+            "line_ending={line_ending:?}: {records:?}"
+        );
+        assert!(interruption.is_none(), "line_ending={line_ending:?}");
+        assert_eq!(requests.len(), 1, "line_ending={line_ending:?}");
+        assert!(messages.iter().all(|message| message["role"] != "tool"));
+    }
 }
 
 #[tokio::test]

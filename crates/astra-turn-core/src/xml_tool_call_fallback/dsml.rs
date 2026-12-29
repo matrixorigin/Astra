@@ -12,6 +12,24 @@ mod tag;
 use markdown::Container;
 use uuid::Uuid;
 
+fn line_break_len(text: &str, offset: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    match bytes.get(offset)? {
+        b'\r' => Some(if bytes.get(offset + 1) == Some(&b'\n') {
+            2
+        } else {
+            1
+        }),
+        b'\n' => Some(1),
+        _ => None,
+    }
+}
+
+fn next_line_break(text: &str) -> Option<usize> {
+    let offset = text.find(['\r', '\n'])?;
+    offset.checked_add(line_break_len(text, offset)?)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Calls,
@@ -177,14 +195,13 @@ enum ScopeBody {
 impl ScopeBody {
     fn json_prefix(&mut self, text: &str, line_bounded: bool) -> usize {
         let start = if matches!(self, Self::Pending) {
-            let Some((index, first)) = text
-                .char_indices()
-                .find(|(_, ch)| !ch.is_whitespace() || (line_bounded && *ch == '\n'))
-            else {
+            let Some((index, first)) = text.char_indices().find(|(_, ch)| {
+                !ch.is_whitespace() || (line_bounded && matches!(*ch, '\n' | '\r'))
+            }) else {
                 return text.len();
             };
-            if line_bounded && first == '\n' {
-                return index + 1;
+            if line_bounded && matches!(first, '\n' | '\r') {
+                return index + line_break_len(text, index).unwrap_or(1);
             }
             if !matches!(first, '{' | '[' | '"') {
                 *self = Self::Markup;
@@ -237,7 +254,10 @@ impl ScopeBody {
             }
             // Escaped examples belong to a Markdown block. Revisit the
             // next line before granting the example any more JSON ownership.
-            if line_bounded && byte == b'\n' {
+            if line_bounded && matches!(byte, b'\n' | b'\r') {
+                if byte == b'\r' && text.as_bytes().get(index + 1) == Some(&b'\n') {
+                    return index + 2;
+                }
                 return index + 1;
             }
         }
@@ -440,6 +460,9 @@ impl Lexer {
         self.pending.push_str(chunk);
         let mut fragments = Vec::new();
         loop {
+            if !finish && self.remaining().ends_with('\r') {
+                break;
+            }
             if self.inline.is_some()
                 && (self.literal.is_none() || (finish && self.remaining().is_empty()))
             {
@@ -481,7 +504,7 @@ impl Lexer {
                     }
                 }
                 let terminator = self.opaque.as_ref().unwrap().terminator;
-                let line_end = self.remaining().find('\n').map(|at| at + 1);
+                let line_end = next_line_break(self.remaining());
                 let limit = line_end.unwrap_or(self.remaining().len());
                 let end = if let Some(at) = self.remaining()[..limit].find(terminator) {
                     let opaque = self.opaque.take().unwrap();
@@ -663,7 +686,7 @@ impl Lexer {
             // Publish whitespace incrementally instead of rescanning a growing
             // tail while waiting to decide whether the fence really closes.
             if self.fence_close_candidate {
-                if first == '\n' {
+                if matches!(first, '\n' | '\r') {
                     self.literal = None;
                 } else if matches!(first, ' ' | '\t' | '\r') {
                     let end = self
@@ -713,12 +736,12 @@ impl Lexer {
                     end
                 } else if !finish && close.starts_with(rest) {
                     break;
-                } else if first == '\n' {
-                    1
+                } else if matches!(first, '\n' | '\r') {
+                    line_break_len(rest, 0).unwrap_or(1)
                 } else {
                     rest.char_indices()
                         .skip(1)
-                        .find(|(_, c)| matches!(c, '<' | '{' | '[' | '\n'))
+                        .find(|(_, c)| matches!(c, '<' | '{' | '[' | '\n' | '\r'))
                         .map_or(rest.len(), |(i, _)| i)
                 };
                 let text = self.projection_text(self.cursor, self.cursor + end);
@@ -925,13 +948,13 @@ impl Lexer {
             // Scan each run once and compact only after the batch. In particular,
             // an ordinary multiline completion must not move its entire suffix
             // for every line. Newlines end a run so prefixes are checked anew.
-            let end = if first == '\n' {
-                1
+            let end = if matches!(first, '\n' | '\r') {
+                line_break_len(self.remaining(), 0).unwrap_or(1)
             } else {
                 self.remaining()
                     .char_indices()
                     .skip(1)
-                    .find(|(_, ch)| matches!(ch, '<' | '`' | '~' | '\n'))
+                    .find(|(_, ch)| matches!(ch, '<' | '`' | '~' | '\n' | '\r'))
                     .map(|(index, _)| index)
                     .unwrap_or(self.remaining().len())
             };
@@ -1040,8 +1063,21 @@ impl Lexer {
     }
 
     fn consume(&mut self, end: usize) {
-        for ch in self.pending[self.cursor..self.cursor + end].chars() {
-            if ch == '\n' {
+        let mut index = self.cursor;
+        let stop = self.cursor + end;
+        while index < stop {
+            let ch = self.pending[index..stop]
+                .chars()
+                .next()
+                .expect("nonempty slice");
+            let next = index + ch.len_utf8();
+            if matches!(ch, '\n' | '\r') {
+                let crlf = ch == '\r' && self.pending[next..stop].starts_with('\n');
+                if crlf {
+                    index += 2;
+                } else {
+                    index = next;
+                }
                 let blank = !self.line_has_text;
                 markdown::finish_container_line(&mut self.block_containers, blank);
                 self.html.newline(blank);
@@ -1064,22 +1100,24 @@ impl Lexer {
                 if blank || !self.line_paragraph {
                     self.paragraph_open = false;
                 }
-            } else {
-                if !ch.is_whitespace() {
-                    self.line_has_text = true;
-                    self.line_prefix_done = true;
-                    if self.line_paragraph
-                        && !self.indented
-                        && self.literal.is_none()
-                        && self.open.is_empty()
-                        && !self.html.active()
-                        && self.opaque.is_none()
-                    {
-                        self.paragraph_open = true;
-                    }
+                self.escaped = false;
+                continue;
+            }
+            if !ch.is_whitespace() {
+                self.line_has_text = true;
+                self.line_prefix_done = true;
+                if self.line_paragraph
+                    && !self.indented
+                    && self.literal.is_none()
+                    && self.open.is_empty()
+                    && !self.html.active()
+                    && self.opaque.is_none()
+                {
+                    self.paragraph_open = true;
                 }
             }
             self.escaped = ch == '\\' && !self.escaped;
+            index = next;
         }
         self.cursor += end;
         self.offset += end;

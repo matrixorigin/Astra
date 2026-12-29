@@ -694,6 +694,29 @@ mod tests {
     }
 
     #[test]
+    fn kimi_examples_keep_all_markdown_line_endings_literal() {
+        let payload = r#"<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"evidence.txt"}<|tool_call_end|>"#;
+        for newline in ["\n", "\r\n", "\r"] {
+            let text = format!("Example.\n\n    {payload}").replace('\n', newline);
+            assert!(parse_degraded_tool_calls(&text).is_none(), "{text:?}");
+            assert_eq!(strip_degraded_tool_calls(&text), text, "{text:?}");
+            for split in 0..=text.len() {
+                if !text.is_char_boundary(split) {
+                    continue;
+                }
+                let mut filter = DsmlToolCallStreamFilter::default();
+                let visible = format!(
+                    "{}{}{}",
+                    filter.push(&text[..split]),
+                    filter.push(&text[split..]),
+                    filter.finish()
+                );
+                assert_eq!(visible, text, "newline={newline:?}, split={split}");
+            }
+        }
+    }
+
+    #[test]
     fn dsml_nested_markup_cannot_become_a_second_call() {
         let text = "<｜DSML｜ calls><｜DSML｜ invoke name=\"write_file\">broken <｜DSML｜ invoke name=\"bash\">{\"command\":\"pwd\"}</｜DSML｜ invoke></｜DSML｜ invoke></｜DSML｜ calls>";
         let calls = parse_degraded_tool_calls(text).expect("retain invalid outer call");

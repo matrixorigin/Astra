@@ -311,15 +311,17 @@ pub(super) fn prepare(
     if api_off {
         body["reasoning"] = json!({"effort":"none"});
     }
+    let declared_tool_names = call
+        .tools
+        .iter()
+        .filter_map(tool_schema_name)
+        .filter_map(canonical_valid_tool_name)
+        .map(str::to_owned)
+        .collect::<HashSet<_>>();
     let authorized_tool_names = if matches!(tool_choice, RuntimeToolChoice::None) {
         HashSet::new()
     } else {
-        call.tools
-            .iter()
-            .filter_map(tool_schema_name)
-            .filter_map(canonical_valid_tool_name)
-            .map(str::to_owned)
-            .collect()
+        declared_tool_names.clone()
     };
     let judgment_provenance = discrete_judgment_provenance(&call);
     let request = PreparedProviderRequest::from_json_with_cache_capability(
@@ -335,6 +337,7 @@ pub(super) fn prepare(
         cache_capability: call.cache_capability,
         wire_output_limit: provider_request_output_limit(&body),
         authorized_tool_names,
+        declared_tool_names,
         url,
         judgment_provenance,
         preparation_elapsed: started.elapsed(),
