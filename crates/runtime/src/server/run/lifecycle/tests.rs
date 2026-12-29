@@ -44285,3 +44285,23 @@ async fn test_delegation_child(
         .into_iter();
     children.next().expect("durably admitted child")
 }
+
+pub(crate) fn rendered_child_outcome(
+    observed_at: &str,
+    output: &str,
+    metadata_time: &str,
+    offset: usize,
+) -> serde_json::Value {
+    use astra_text_utils::credential_redaction::SafeOutputProjection;
+    use serde_json::json;
+
+    let view = tool_outcome_cache::ToolOutcomeView {
+        observation: json!({
+            "request_id": "req",
+            "observed_at": observed_at,
+            "result": {"status": "success", "tool_result_fields": {"observed_at": metadata_time}}
+        }),
+        output: Some(SafeOutputProjection::new(output.to_owned())),
+    };
+    tool_outcome_cache::response(vec![view.page(offset, 64).unwrap()], None)
+}

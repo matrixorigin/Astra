@@ -17244,7 +17244,11 @@ mod tests {
             );
             assert_eq!(matches!(action, Action::Stop { .. }), tick == 3);
         }
-        let mut inspect = |offset, status| {
+        use crate::server::run::lifecycle::tests::rendered_child_outcome;
+        let mut tick = 0;
+        let mut inspect = |offset, status, output: &str, metadata_time: &str| {
+            tick += 1;
+            let time = format!("2026-12-01T00:00:{tick:02}Z");
             settle(
                 json!({"action":"get_result","agent_id":"worker","tool_outcomes":{
                     "exact":{"turn_chain_id":"chain","request_id":"req"}, "offset":offset,"max_bytes":64
@@ -17252,21 +17256,41 @@ mod tests {
                 json!({
                     "result_family":"control_receipt","action":"get_result","parent_run_id":"p",
                     "agent_id":"worker","run_id":"r","success":true,"status":status,
-                    "tool_outcomes":{"observations":[{"request_id":"req",
-                        "result":{"status":"success","output":"x".repeat(64),"offset":offset}}]}
+                    "tool_outcomes":rendered_child_outcome(&time, output, metadata_time, offset)
                 }),
             )
         };
+        let observed = AgentControlOutcome::ToolOutcomesObserved;
+        for repeat in 0..=3 {
+            let action = inspect(0, observed, "done", "original");
+            assert_eq!(matches!(action, Action::Stop { .. }), repeat == 3);
+        }
+        for changed in ["done", "changed"] {
+            assert!(matches!(
+                inspect(0, observed, changed, "updated"),
+                Action::Escalate {
+                    no_progress_cycles: 0,
+                    ..
+                }
+            ));
+            inspect(0, observed, changed, "updated");
+        }
+        let output = "x".repeat(256);
         for offset in [0, 64, 128] {
             assert!(!matches!(
-                inspect(offset, AgentControlOutcome::ToolOutcomesObserved),
+                inspect(offset, observed, &output, "updated"),
                 Action::Stop { .. }
             ));
         }
-        inspect(128, AgentControlOutcome::ToolOutcomesObserved);
-        inspect(192, AgentControlOutcome::ToolOutcomesUnavailable);
+        inspect(128, observed, &output, "updated");
+        inspect(
+            192,
+            AgentControlOutcome::ToolOutcomesUnavailable,
+            &output,
+            "updated",
+        );
         assert!(matches!(
-            inspect(128, AgentControlOutcome::ToolOutcomesObserved),
+            inspect(128, observed, &output, "updated"),
             Action::Stop {
                 no_progress_cycles: 3,
                 ..

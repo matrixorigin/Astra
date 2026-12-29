@@ -3099,17 +3099,23 @@ fn agent_delivery_identity(output: &str) -> Option<EvaluationIdentity> {
     };
     use sha2::{Digest, Sha256};
 
-    let value = agent_control_result_value(output)?;
+    let mut value = agent_control_result_value(output)?;
     if let Some(DecodedAgentToolResult::ControlReceipt(receipt)) = decode_agent_tool_result(&value)
     {
         let (domain, rows) = match receipt {
             AgentControlReceipt::List => ("agents", &value["agents"]),
             AgentControlReceipt::ToolOutcomesObserved => {
-                let rows = &value["tool_outcomes"]["observations"];
-                if rows.as_array()?.is_empty() {
+                let rows = value.get_mut("tool_outcomes")?.get_mut("observations")?;
+                let observations = rows.as_array_mut()?;
+                if observations.is_empty() {
                     return None;
                 }
-                ("child_tool_outcomes", rows)
+                // Single-page reads are rendered afresh on each poll. Ignore
+                // only the renderer clock, never timestamps inside the result.
+                for observation in observations {
+                    observation.as_object_mut()?.remove("observed_at");
+                }
+                ("child_tool_outcomes", &*rows)
             }
             _ => return None,
         };
