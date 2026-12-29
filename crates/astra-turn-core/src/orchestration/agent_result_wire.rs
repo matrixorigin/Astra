@@ -99,7 +99,8 @@ pub enum AgentControlReceipt {
     Wait(AgentWaitReceipt),
     SendMessage,
     List,
-    ToolOutcomes,
+    ToolOutcomesObserved,
+    ToolOutcomesUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,7 +217,17 @@ pub fn decode_agent_tool_result(value: &Value) -> Option<DecodedAgentToolResult>
                         && nonempty("run_id")
                         && value.get("tool_outcomes").is_some_and(Value::is_object) =>
                 {
-                    AgentControlReceipt::ToolOutcomes
+                    match outcome {
+                        AgentControlOutcome::ToolOutcomesObserved => {
+                            AgentControlReceipt::ToolOutcomesObserved
+                        }
+                        AgentControlOutcome::ToolOutcomesUnavailable => {
+                            AgentControlReceipt::ToolOutcomesUnavailable
+                        }
+                        _ => unreachable!(
+                            "tool outcome branch accepts only the two outcome statuses"
+                        ),
+                    }
                 }
                 _ => return None,
             };

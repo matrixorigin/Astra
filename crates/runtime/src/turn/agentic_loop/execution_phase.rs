@@ -17215,6 +17215,66 @@ mod tests {
     }
 
     #[test]
+    fn compaction_tracks_agent_observations_across_repeated_polls() {
+        use crate::turn::compaction_replay::CompactionConvergenceAction as Action;
+        use astra_turn_types::agent_tool_contract::AgentControlOutcome;
+        use serde_json::json;
+        let mut state = make_state();
+        let mut settle = |args: Value, output: Value| {
+            let mut record = executed_record("agent", true, Some(&args.to_string()));
+            record.runtime_model_result_full = Some(output.to_string());
+            let start = state.stall.tool_call_records.len();
+            state.stall.tool_call_records.push(record);
+            observe_settled_tool_round(&mut state, start);
+            state.compaction_effectiveness.record_pre_turn_summary()
+        };
+        for tick in 0..=4 {
+            let agents = if tick < 4 {
+                json!([])
+            } else {
+                json!([{"agent_id":"worker","run_id":"r","status":"running"}])
+            };
+            let action = settle(
+                json!({"action":"list"}),
+                json!({
+                    "result_family":"control_receipt", "action":"list", "parent_run_id":"p",
+                    "success":true, "status":AgentControlOutcome::ListObserved,
+                    "observed_at_ms":tick, "agents":agents
+                }),
+            );
+            assert_eq!(matches!(action, Action::Stop { .. }), tick == 3);
+        }
+        let mut inspect = |offset, status| {
+            settle(
+                json!({"action":"get_result","agent_id":"worker","tool_outcomes":{
+                    "exact":{"turn_chain_id":"chain","request_id":"req"}, "offset":offset,"max_bytes":64
+                }}),
+                json!({
+                    "result_family":"control_receipt","action":"get_result","parent_run_id":"p",
+                    "agent_id":"worker","run_id":"r","success":true,"status":status,
+                    "tool_outcomes":{"observations":[{"request_id":"req",
+                        "result":{"status":"success","output":"x".repeat(64),"offset":offset}}]}
+                }),
+            )
+        };
+        for offset in [0, 64, 128] {
+            assert!(!matches!(
+                inspect(offset, AgentControlOutcome::ToolOutcomesObserved),
+                Action::Stop { .. }
+            ));
+        }
+        inspect(128, AgentControlOutcome::ToolOutcomesObserved);
+        inspect(192, AgentControlOutcome::ToolOutcomesUnavailable);
+        assert!(matches!(
+            inspect(128, AgentControlOutcome::ToolOutcomesObserved),
+            Action::Stop {
+                no_progress_cycles: 3,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn task_list_only_resets_compaction_stagnation_on_new_observations() {
         use crate::turn::compaction_replay::CompactionConvergenceAction as Action;
 

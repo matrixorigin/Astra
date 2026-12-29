@@ -3984,9 +3984,9 @@ pub async fn prepare_agent_get_result(
                     })
                 });
         let status = if inspection_failed || exact_unavailable {
-            "tool_outcomes_unavailable"
+            AgentControlOutcome::ToolOutcomesUnavailable
         } else {
-            "tool_outcomes_observed"
+            AgentControlOutcome::ToolOutcomesObserved
         };
         return json!({"result_family":"control_receipt", "action":"get_result", "status":status, "success":true,
             "parent_run_id":ctx.run_id, "agent_id":agent_id, "run_id":child_run_id, "tool_outcomes":observation,

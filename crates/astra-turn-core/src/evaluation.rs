@@ -1011,6 +1011,10 @@ fn observation_evidence_identities(
     let Some(result) = delivered_model_result(record).filter(|value| !value.is_empty()) else {
         return (None, None);
     };
+    let request = EvaluationIdentity::new(b"observation_request", &request_key);
+    if record.name == "agent" {
+        return (Some(request), agent_delivery_identity(result));
+    }
     let result_key = match record.name.as_str() {
         "introspect" if args_value.as_ref().is_some_and(is_live_snapshot_request) => {
             let Some(revision) = crate::introspect::extract_evidence_revision(result) else {
@@ -1022,10 +1026,7 @@ fn observation_evidence_identities(
         _ => Cow::Borrowed(result),
     };
     (
-        Some(EvaluationIdentity::new(
-            b"observation_request",
-            &request_key,
-        )),
+        Some(request),
         Some(EvaluationIdentity::new(b"observation_result", &result_key)),
     )
 }
@@ -3089,15 +3090,37 @@ fn opaque_execution(record: &ToolCallRecord) -> bool {
         || record.name.starts_with("mcp_")
 }
 
-/// Consuming a child report changes inbox state, not necessarily the workspace.
-/// Ignore control receipts and volatile envelope fields such as elapsed time.
-fn child_report_identity(output: &str) -> Option<EvaluationIdentity> {
+/// Compare delivered observations and reports without treating polling clocks,
+/// display guidance or lifecycle acknowledgements as new work.
+fn agent_delivery_identity(output: &str) -> Option<EvaluationIdentity> {
     use crate::orchestration::agent_result_wire::{
-        agent_control_result_value, agent_tool_normal_result_available,
+        AgentControlReceipt, DecodedAgentToolResult, agent_control_result_value,
+        agent_tool_normal_result_available, decode_agent_tool_result,
     };
     use sha2::{Digest, Sha256};
 
     let value = agent_control_result_value(output)?;
+    if let Some(DecodedAgentToolResult::ControlReceipt(receipt)) = decode_agent_tool_result(&value)
+    {
+        let (domain, rows) = match receipt {
+            AgentControlReceipt::List => ("agents", &value["agents"]),
+            AgentControlReceipt::ToolOutcomesObserved => {
+                let rows = &value["tool_outcomes"]["observations"];
+                if rows.as_array()?.is_empty() {
+                    return None;
+                }
+                ("child_tool_outcomes", rows)
+            }
+            _ => return None,
+        };
+        let mut hash = Sha256::new();
+        hash.update(domain.as_bytes());
+        let encoded = serde_json::to_vec(rows).ok()?;
+        hash.update(encoded);
+        return Some(EvaluationIdentity {
+            digest: hash.finalize().into(),
+        });
+    }
     let slots = value["results"].as_array().map_or(&[][..], Vec::as_slice);
     let mut reports = std::iter::once(&value)
         .chain(slots.iter().filter_map(|slot| slot.get("result")))
@@ -3119,6 +3142,23 @@ fn child_report_identity(output: &str) -> Option<EvaluationIdentity> {
     })
 }
 
+/// A Bash label describes the invocation to the user. It has no effect on
+/// execution. Keep the exact operation identity for retry reconciliation.
+fn progress_request_identity(record: &ToolCallRecord) -> Option<EvaluationIdentity> {
+    if record.name == "bash" {
+        let mut args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
+        args.as_object_mut()?.remove("description");
+        return Some(EvaluationIdentity::new(
+            b"operation",
+            &operation_args_identity("bash", &args.to_string()),
+        ));
+    }
+    Some(EvaluationIdentity::new(
+        b"operation",
+        &operation_identity_key(record)?,
+    ))
+}
+
 /// Equality of model-visible deliveries for compaction only. An execution
 /// can advance a task without attesting to an unchanged workspace.
 pub fn settled_progress_evidence(
@@ -3135,16 +3175,12 @@ pub fn settled_progress_evidence(
             .unwrap_or(text);
         Some(EvaluationIdentity::new(b"execution_result", text))
     } else if astra_turn_types::agent_tool_contract::is_agent_runtime_tool(&record.name) {
-        delivered_model_result(record).and_then(child_report_identity)
+        Some(agent_delivery_identity(delivered_model_result(record)?)?)
     } else {
         None
     };
     if let Some(result) = execution_result {
-        return Some((
-            EvaluationIdentity::new(b"operation", &operation_identity_key(record)?),
-            result,
-            None,
-        ));
+        return Some((progress_request_identity(record)?, result, None));
     }
     if invalidates_workspace_evidence(record) {
         return None;
@@ -3265,6 +3301,26 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn bash_progress_ignores_only_the_display_label() {
+        let record = |args: Value| ToolCallRecord {
+            args_full: Some(args.to_string()),
+            result_full: Some("same output".to_owned()),
+            disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
+            ..journal_ok_call("bash")
+        };
+        let first = record(json!({"command":"pwd"}));
+        let relabeled = record(json!({"description":"Check directory","command":"pwd"}));
+        let moved = record(json!({"command":"pwd","workdir":"src"}));
+        let progress = settled_progress_evidence(&first).unwrap();
+        assert_eq!(progress, settled_progress_evidence(&relabeled).unwrap());
+        assert_ne!(progress, settled_progress_evidence(&moved).unwrap());
+        assert_ne!(
+            operation_identity_key(&first),
+            operation_identity_key(&relabeled)
+        );
+    }
+
+    #[test]
     fn only_delivered_reports_contribute_to_fanout_progress() {
         let pending = json!({"result_family":"child_result","agent_id":"a",
             "status":"still_running","result":"waiting"});
@@ -3275,7 +3331,7 @@ mod tests {
                 .iter()
                 .map(|child| json!({"result":child}))
                 .collect::<Vec<_>>();
-            child_report_identity(&json!({"group_id":"g","results":slots}).to_string())
+            agent_delivery_identity(&json!({"group_id":"g","results":slots}).to_string())
         };
         assert!(page(&[&pending]).is_none());
         let report = page(&[&done]).unwrap();
