@@ -161,7 +161,14 @@ calls still pass the same current-schema and provider-binding admission.
 When background tasks are authorized, `task_output` is visible by default for
 snapshots, bounded waits, paging and literal searches. Observation does not
 grant permission to send input or stop a task. The compact schema shares the
-same execution checks and output limits as the full contract.
+same execution checks and output limits as the full contract. A successful
+live snapshot with a nonterminal status is an observation even if it has no
+output yet. It conveys neither task completion nor a reason to stop observing.
+
+For a failed shell command, the diagnostic excerpt uses the last suitable
+stderr line in the visible, redacted tail. It can help locate the failure.
+The exit status remains authoritative and the excerpt does not establish
+which command failed in a compound invocation.
 
 Ordinary `agent` spawn, status (`list`), result collection (`get_result`), wait (`wait`), and
 communication (`send_message`) share a compact resident contract when the
