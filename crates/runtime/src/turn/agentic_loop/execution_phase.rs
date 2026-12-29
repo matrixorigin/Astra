@@ -7759,6 +7759,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn matched_reply_crosses_stop_only_until_first_successful_delivery() {
+        use astra_messaging::in_process::InProcessTransport;
+        use astra_messaging::router::AgentMailboxRouter;
+        use astra_messaging::types::{AgentAddress, AgentMessage, MessagePayload, MessageTarget};
+
+        let router = Arc::new(AgentMailboxRouter::new(
+            Arc::new(InProcessTransport::new()),
+            Arc::new(crate::server::delegation::engine::DelegationTracker::new()),
+        ));
+        let recipient = AgentAddress::new("recipient-run", "recipient");
+        let sender = AgentAddress::new("sender-run", "sender");
+        let mut state = make_state();
+        state.messaging.mailbox = Some(router.register(recipient.clone(), None).await.unwrap());
+        let _sender = router.register(sender.clone(), None).await.unwrap();
+        state.current_run_id = Some("recipient-run".into());
+        state
+            .messaging
+            .question_correlations
+            .reserve("recipient-run", "q", sender.clone())
+            .unwrap();
+        let reply = || {
+            AgentMessage::new(
+                sender.clone(),
+                MessageTarget::Direct {
+                    address: recipient.clone(),
+                },
+                MessagePayload::Response {
+                    request_id: "q".into(),
+                    accepted: true,
+                    data: Some(serde_json::json!("answer")),
+                },
+            )
+        };
+        router.send(reply()).await.unwrap();
+        for _ in 0..crate::turn::compaction_replay::PRE_TURN_SUMMARY_NO_PROGRESS_STOP_THRESHOLD {
+            state.compaction_effectiveness.record_pre_turn_summary();
+        }
+        let read = make_edge_tool("read_file", "evidence");
+        let mut host = MockHost::new(vec![edge_tool_result(vec![read], 10, 5, Some(1))])
+            .with_valid_tools(&["read_file"]);
+        inject_polled_user_intents_before_provider(&mut host, &mut state)
+            .await
+            .unwrap();
+        state.lease_volatile_pending().unwrap();
+        state.restore_volatile_attempt_lease();
+        assert!(state.has_pending_report());
+        assert_eq!(
+            state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            crate::turn::compaction_replay::PRE_TURN_SUMMARY_NO_PROGRESS_STOP_THRESHOLD
+        );
+        execute_turn_and_ingest_phase(&mut host, &mut state, 0, prep(false))
+            .await
+            .unwrap();
+        assert!(
+            host.executed_volatile[0]
+                .iter()
+                .any(|v| v.payload["response_match"] == "matched")
+        );
+        // MockHost leaves leasing to the test when there is no child barrier.
+        state.lease_volatile_pending().unwrap();
+        state.commit_volatile_attempt_lease();
+        assert!(
+            state
+                .messaging
+                .question_correlations
+                .pending("recipient-run")
+                .is_empty()
+        );
+        assert_eq!(
+            state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            0
+        );
+        // First summary accounts for the adopted reply. The next is stagnant.
+        state.compaction_effectiveness.record_pre_turn_summary();
+        router.send(reply()).await.unwrap();
+        inject_polled_user_intents_before_provider(&mut host, &mut state)
+            .await
+            .unwrap();
+        assert!(
+            state
+                .volatile_pending
+                .iter()
+                .any(|v| v.payload["response_match"] == "unverified")
+        );
+        state.compaction_effectiveness.record_pre_turn_summary();
+        assert!(!state.has_pending_report());
+        state.lease_volatile_pending().unwrap();
+        state.commit_volatile_attempt_lease();
+        assert_eq!(
+            state
+                .compaction_effectiveness
+                .consecutive_pre_turn_summaries_without_progress,
+            1
+        );
+    }
+
+    #[tokio::test]
     async fn mailbox_messages_keep_distinct_identity_across_safe_boundaries() {
         use astra_messaging::in_process::InProcessTransport;
         use astra_messaging::router::AgentMailboxRouter;

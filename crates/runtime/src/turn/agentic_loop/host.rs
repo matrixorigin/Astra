@@ -3275,15 +3275,28 @@ pub(crate) fn is_direct_child_result(injection: &VolatileInjection) -> bool {
         && injection.payload["schema"] == DIRECT_CHILD_RESULT_SCHEMA
 }
 
-/// The stop guard and successful lease commit must agree on what the
-/// provider can learn. References and bounded replays carry no new report.
-pub(super) fn pending_child_report(injection: &VolatileInjection) -> bool {
-    is_direct_child_result(injection)
-        && injection.payload["observed_by_provider"] != true
+fn first_delivery(injection: &VolatileInjection) -> bool {
+    injection.payload["observed_by_provider"] != true
         && injection.payload["delivery_count"]
             .as_u64()
             .unwrap_or_default()
             == 0
+}
+
+fn unseen_reply(injection: &VolatileInjection) -> Option<(&str, astra_messaging::AgentAddress)> {
+    if injection.kind != VolatileKind::Mailbox
+        || !first_delivery(injection)
+        || injection.payload["response_match"] == "not_adopted"
+    {
+        return None;
+    }
+    retained_response_identity(injection)
+}
+
+/// References and bounded replays carry no new report.
+fn pending_child_report(injection: &VolatileInjection) -> bool {
+    is_direct_child_result(injection)
+        && first_delivery(injection)
         && injection.payload["children"]
             .as_array()
             .is_some_and(|children| {
@@ -5174,6 +5187,24 @@ impl AgenticLoopState {
             .collect())
     }
 
+    /// Recheck live correlation: two queued answers can both have been
+    /// classified as matched before the first one consumed the question.
+    pub(super) fn has_pending_report(&self) -> bool {
+        self.volatile_pending.iter().any(|entry| {
+            if pending_child_report(entry) {
+                return true;
+            }
+            let (Some(run), Some((id, sender))) =
+                (self.current_run_id.as_deref(), unseen_reply(entry))
+            else {
+                return false;
+            };
+            self.messaging
+                .question_correlations
+                .expects_response(run, id, &sender)
+        })
+    }
+
     /// Commit only the authorities actually leased to the completed attempt.
     /// Facts queued after request construction remain pending.
     pub fn commit_volatile_attempt_lease(&mut self) {
@@ -5184,10 +5215,11 @@ impl AgenticLoopState {
                 return true;
             }
             if let Some(run_id) = run_id
-                && injection.payload["response_match"] != "not_adopted"
-                && let Some((request_id, sender)) = retained_response_identity(injection)
+                && let Some((request_id, sender)) = unseen_reply(injection)
+                && replies.observe_typed_response(run_id, request_id, &sender)
             {
-                replies.observe_typed_response(run_id, request_id, &sender);
+                self.compaction_effectiveness
+                    .record_settled_result_evidence();
             }
             let direct_child = is_direct_child_result(injection);
             if direct_child || is_retained_mailbox_context(injection) {
