@@ -138,13 +138,16 @@ criteria:
   - {type: journal_tool_call_count, name: write_file, min: 1, max: 1}
   - {type: exit_code, code: 0}
   - type: session_event_count
-    event_type: context_assembly_recorded
-    min: 1
-    json_match: {path: /context_assembly_trace/token_budget/compression_triggered, equals: true}
-  - type: session_event_count
     event_type: CompactionFired
     min: 3
-    json_match: {path: /payload/kind, equals: pre_turn_summary}
+    json_match:
+      path: /payload/kind
+      equals: pre_turn_summary
+      same_run_as:
+        event_type: context_assembly_recorded
+        run_id_path: /metadata/run_id
+        require_all: true
+        related_match: {path: /context_assembly_trace/token_budget/compression_triggered, equals: true}
   - {type: journal_tool_json, name: bash, document: arguments, path: /command, equals: python3 .continuity/submit.py}
   - {type: journal_tool_call_count, name: bash, min: 1, max: 1}
   - {type: journal_tool_call_count, name: memory, min: 0, max: 0}

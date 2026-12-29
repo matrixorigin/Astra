@@ -384,6 +384,7 @@ fn timeout_has_execution_progress(
                 Criterion::JournalToolJson { .. }
                 | Criterion::JournalToolJsonContains { .. }
                 | Criterion::JournalToolValueFlowBound { .. }
+                | Criterion::SessionMemoryAdmission { .. }
                 | Criterion::JournalToolArgumentSet { .. }
                 | Criterion::JournalDistinctArtifactReads { .. }
                 | Criterion::JournalArtifactConsumed { .. }

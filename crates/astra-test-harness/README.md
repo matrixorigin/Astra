@@ -363,7 +363,10 @@ separately from the live-model case counts.
 The optional [session evidence cases](cases/session_evidence) require a
 disposable deployment, `--fresh-owner`, session capture and a Git checkout
 as the working directory. They check a repository save against the next
-turn's actual memory index and a shell failure against visible stderr.
+turn's admitted memory excerpts and a shell failure against visible stderr.
+The memory check follows the ID from the successful write receipt to the
+next user turn's context trace. It accepts any ranking position. A retrieval
+candidate or a correct answer from conversation history alone cannot pass.
 
 After the standard suite and Edge check, the regression job runs
 [`session_evidence_after_compaction`](cases/compaction/session_evidence.yaml)
@@ -371,8 +374,9 @@ once in a fresh workspace. It updates only the disposable model registration
 through the admin CLI (32,768 context tokens and 8,192 output tokens). The
 provider and credentials stay in place. Using a separate step keeps the
 standard cases at their configured window. At least three pre-turn summaries,
-a CLI context trace confirming compression, successful coverage of the
-diagnostic files and an exact handoff are required. The step has seven
+successful coverage of the diagnostic files and an exact handoff are required.
+Every run that produced a summary must also have a CLI context trace confirming
+compression. One trace covers multiple summaries in the same run. The step has seven
 minutes plus one minute for cancellation and publishes its own sanitized
 summary and progress under `compaction/`. Full manual runs keep their original
 model configuration.
@@ -651,7 +655,8 @@ Use the execution details to distinguish dispatched calls from suppressed ones.
 | `text_json_array_count { path, min, max }`          | selected JSON array length is within the inclusive range      | envelope |
 | `text_json_path_absent { path }`                    | selected JSON pointer is absent (`null` is still present)      | envelope |
 | `text_json_dag { nodes_path, node_id_path, node_required_string_paths?, edges_path, predecessor_path, successor_path }` | required node strings are non-empty, endpoints are unique/resolved, and the graph is acyclic | envelope |
-| `session_event_count { event_type, min, max?, optional }` | session-capture event count is within bounds; JSON predicates can link a step event's `run_id` to another event such as its `agent_spawned` record | journal + step events |
+| `session_event_count { event_type, min, max?, optional, json_match? }` | Counts matching events. `json_match.same_run_as` filters by a related event's run ID. Set `require_all: true` inside the link to fail if any event matching the source predicate lacks that link, even when the minimum is met. | journal + step events |
+| `session_memory_admission { project_scope, memory_type, content_contains }` | One executed, index-eligible save in the requested scope must place the same memory ID and type in the following user turn's prompt. Choose a short marker visible in both the save and the bounded trace preview. | journal + context trace |
 | `session_child_result_adopted { expected_result?, spawn_match?, allow_get_result? }` | exact completed child result reaches its parent; without `expected_result`, a unique matching spawn must complete, then its full staged and adopted result hashes must match before parent finalization. This mode requires `spawn_match`; `allow_get_result` also accepts an exact complete foreground `agent(get_result)` or `agent_fanout(get_results)` read followed by the same parent's later finalization. | journal + trace events |
 | `journal_tool_called { name, optional }`            | tool name appears in journal `tool_calls`                    | journal     |
 | `journal_turn_tool_hidden { name }`                 | tool is absent from every canonical coordinator tool surface | journal     |

@@ -88,6 +88,7 @@ fn is_deterministic_product_oracle(criterion: &Criterion) -> bool {
         | Criterion::JournalArtifactConsumed { .. }
         | Criterion::JournalToolValueFlow { .. }
         | Criterion::JournalToolValueFlowBound { .. }
+        | Criterion::SessionMemoryAdmission { .. }
         | Criterion::ToolSequence { .. }
         | Criterion::JournalToolSequence { .. }
         | Criterion::JournalToolPrecedence { .. }

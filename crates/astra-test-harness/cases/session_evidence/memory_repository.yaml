@@ -15,11 +15,8 @@ steps:
       - {type: text_contains, needle: "EMBER-724"}
 criteria:
   - {type: exit_code, code: 0}
-  - {type: journal_tool_json_contains, name: memory, document: arguments, path: /content, contains: "EMBER-724"}
-  - {type: journal_tool_json, name: memory, document: result, path: /project_scope, equals: repository}
-  - {type: journal_tool_json, name: memory, document: result, path: /index_eligible, equals: true}
   - {type: journal_tool_call_count, name: memory, document: arguments, path: /action, equals: remember, min: 1, max: 1}
-  - type: session_event_count
-    event_type: context_assembly_recorded
-    min: 1
-    json_match: {path: /context_assembly_trace/system_prompt/repository_memories/0/memory_type, equals: semantic}
+  - type: session_memory_admission
+    project_scope: repository
+    memory_type: semantic
+    content_contains: "EMBER-724"
