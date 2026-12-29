@@ -1,4 +1,5 @@
-import { describe, expect, expectTypeOf, test } from 'vitest';
+import { describe, expect, expectTypeOf, test, vi } from 'vitest';
+import { AstraClient, type RuntimeArtifactListCursor } from '../index';
 import type {
   AgentCancelledEvent,
   AgentFailedEvent,
@@ -16,6 +17,34 @@ import type {
 } from '../react';
 
 describe('public SDK types', () => {
+  test('listSessionArtifacts reuses the full cursor across equal creation times', async () => {
+    const created_at = '2026-10-01T12:34:56.123456';
+    const cursor: RuntimeArtifactListCursor = { created_at, artifact_id: 'artifact-b' };
+    const fetchPage = vi.spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('Unexpected artifact request'))
+      .mockResolvedValueOnce(Response.json({ artifacts: [cursor], next_cursor: cursor }))
+      .mockResolvedValueOnce(Response.json({
+        artifacts: [{ created_at, artifact_id: 'artifact-a' }], next_cursor: null,
+      }));
+    try {
+      const client = new AstraClient({ baseUrl: 'http://localhost:8000' });
+      const first = await client.listSessionArtifacts('sx', { limit: 1 });
+      expectTypeOf(first.next_cursor).toEqualTypeOf<RuntimeArtifactListCursor | null | undefined>();
+      const second = await client.listSessionArtifacts('sx', { limit: 1, cursor: first.next_cursor });
+
+      expect(fetchPage).toHaveBeenCalledTimes(2);
+      expect(fetchPage.mock.calls[0][0]).toBe('http://localhost:8000/sessions/sx/artifacts?limit=1');
+      const query = new URL(String(fetchPage.mock.calls[1][0])).searchParams;
+      expect(query.get('limit')).toBe('1');
+      expect(query.get('after_created_at')).toBe(created_at);
+      expect(query.get('after_artifact_id')).toBe('artifact-b');
+      expect(second.artifacts?.[0].artifact_id).toBe('artifact-a');
+      expect(second.next_cursor).toBeNull();
+    } finally {
+      fetchPage.mockRestore();
+    }
+  });
+
   test('both terminal events expose bounded provider diagnostics', () => {
     const diagnostic: ProviderStreamDiagnostic = {
       code: 'unrecognized',

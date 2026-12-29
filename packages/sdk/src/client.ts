@@ -2112,8 +2112,10 @@ export class AstraClient {
     init: Pick<RequestInit, "signal"> = {},
   ): Promise<RuntimeArtifactListResponse> {
     const q = buildQueryString({
-      ...(params.limit !== undefined ? { limit: params.limit } : {}),
-      ...(params.offset !== undefined ? { offset: params.offset } : {}),
+      limit: params.limit,
+      offset: params.offset,
+      after_created_at: params.cursor?.created_at,
+      after_artifact_id: params.cursor?.artifact_id,
     });
     return this.fetch<RuntimeArtifactListResponse>(
       `${sessionArtifactsPath(sessionId)}${q}`,

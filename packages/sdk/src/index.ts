@@ -151,6 +151,7 @@ export type {
   RuntimeModelAccessProjection,
   RuntimeArtifactResponse,
   RuntimeArtifactListResponse,
+  RuntimeArtifactListCursor,
   RuntimeArtifactListParams,
   RuntimeSkillListItem,
   RuntimeSkillListCursor,

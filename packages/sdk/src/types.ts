@@ -1839,10 +1839,19 @@ export type RuntimeArtifactResponse = {
 
 export type RuntimeArtifactListResponse = {
   artifacts?: RuntimeArtifactResponse[];
+  next_cursor?: RuntimeArtifactListCursor | null;
+};
+
+export type RuntimeArtifactListCursor = {
+  created_at: string;
+  artifact_id: string;
 };
 
 export type RuntimeArtifactListParams = {
   limit?: number;
+  /** Pass next_cursor unchanged to preserve microseconds. Stop when it is null or absent. */
+  cursor?: RuntimeArtifactListCursor | null;
+  /** Legacy query parameter. The current server uses cursor for pagination. */
   offset?: number;
 };
 
