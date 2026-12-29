@@ -470,15 +470,20 @@ describe("Explain Analyze integrity", () => {
   it.each([
     started("tool", "tool_call", 20),
     finished("tool", "tool_call", 20, 30),
-  ])("rejects repeated dependencies within a $transition event but allows replay", (event) => {
+  ])("rejects repeated dependencies and self-references in a $transition event but allows replay", (event) => {
     const inputs = [finished("a", "tool_call", 0, 10), finished("b", "tool_call", 10, 20)];
-    const invalid = { ...event, dependency_node_ids: ["a", "b", "a"] };
-    expect(isExplainAnalyzeEventV1(invalid)).toBe(false);
-    expect(explainAnalyzeFactFingerprint(invalid)).toBeNull();
-    const graph = reduceExplainAnalyzeEvents([...inputs, invalid]);
-    expect(graph.integrity).toBe("unknown");
-    expect(graph.diagnostics).toEqual([{ code: "invalid_event" }]);
-    expect(graph.nodes.map((node) => node.nodeId)).toEqual(["a", "b"]);
+    for (const invalid of [
+      { ...event, dependency_node_ids: ["a", "b", "a"] },
+      { ...event, dependency_node_ids: ["a", event.node_id] },
+      { ...event, parent_node_id: event.node_id },
+    ]) {
+      expect(isExplainAnalyzeEventV1(invalid)).toBe(false);
+      expect(explainAnalyzeFactFingerprint(invalid)).toBeNull();
+      const graph = reduceExplainAnalyzeEvents([...inputs, invalid]);
+      expect(graph.integrity).toBe("unknown");
+      expect(graph.diagnostics).toEqual([{ code: "invalid_event" }]);
+      expect(graph.nodes.map((node) => node.nodeId)).toEqual(["a", "b"]);
+    }
 
     const valid = { ...event, dependency_node_ids: ["a", "b"] };
     const replay = reduceExplainAnalyzeEvents([...inputs, valid, { ...valid, index: 7 }]);

@@ -158,10 +158,11 @@ export function isExplainAnalyzeEventV1(
     !isNonNegativeInteger(value.elapsed_ms) ||
     (value.round_index !== undefined && !isNonNegativeInteger(value.round_index)) ||
     (value.attempt_index !== undefined && !isNonNegativeInteger(value.attempt_index)) ||
-    (value.parent_node_id !== undefined && !nonEmptyString(value.parent_node_id, 512)) ||
+    (value.parent_node_id !== undefined &&
+      (!nonEmptyString(value.parent_node_id, 512) || value.parent_node_id === value.node_id)) ||
     (value.dependency_node_ids !== undefined &&
       (!Array.isArray(value.dependency_node_ids) ||
-        !value.dependency_node_ids.every((id) => nonEmptyString(id, 512)) ||
+        !value.dependency_node_ids.every((id) => nonEmptyString(id, 512) && id !== value.node_id) ||
         new Set(value.dependency_node_ids).size !== value.dependency_node_ids.length))
   ) {
     return false;
