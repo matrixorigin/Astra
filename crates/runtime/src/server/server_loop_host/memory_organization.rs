@@ -277,6 +277,7 @@ impl ServerAgenticLoopHost {
             json!(notes)
         )));
         self.organization_input = Some(Input {
+            repository: page.repository,
             snapshot,
             notes,
             coverage,
@@ -288,6 +289,7 @@ impl ServerAgenticLoopHost {
 /// One immutable snapshot. Current-run tool receipts, never the prompt,
 /// establish what else the model has actually inspected.
 pub(super) struct Input {
+    repository: Option<String>,
     snapshot: Vec<Value>,
     notes: Vec<astra_tools::memoria::ContextNote>,
     coverage: MemoryOrganizationCoverage,
@@ -427,7 +429,7 @@ impl Input {
 
     // Only this admission batch uses the derived indexes. No cursor or
     // authority survives a change to the underlying run records.
-    fn batch_view(&self, records: &[ToolCallRecord]) -> BatchView {
+    fn batch_view(&self, records: &[ToolCallRecord]) -> BatchView<'_> {
         let mut notes = HashMap::new();
         for note in self
             .notes
@@ -476,7 +478,7 @@ impl Input {
                             .and_then(|old| notes.remove(old))
                             .and_then(|note| note.scope)
                     } else {
-                        Some(Scope::from_args(&args))
+                        Some(Scope::from_args(&args, self.repository.as_deref()))
                     };
                     notes.insert(
                         id,
@@ -489,7 +491,10 @@ impl Input {
                 }
             }
         }
-        let mut view = BatchView::default();
+        let mut view = BatchView {
+            repository: self.repository.as_deref(),
+            ..Default::default()
+        };
         for (id, note) in notes {
             if note.inspected {
                 view.inspected.insert(id);
@@ -509,13 +514,15 @@ struct Scope {
 }
 
 impl Scope {
-    fn from_args(args: &Value) -> Self {
+    fn from_args(args: &Value, repository: Option<&str>) -> Self {
         Self {
             kind: args["memory_type"]
                 .as_str()
                 .unwrap_or("semantic")
                 .to_owned(),
-            project: args["project"].as_str().map(|name| name.trim().to_owned()),
+            project: args["project"]
+                .as_str()
+                .map(|name| astra_tools::memoria::project_selector(name, repository).to_owned()),
         }
     }
 }
@@ -544,18 +551,19 @@ impl NoteState {
 }
 
 #[derive(Default)]
-struct BatchView {
+struct BatchView<'a> {
+    repository: Option<&'a str>,
     uncertain: bool,
     inspected: HashSet<String>,
     saved: HashSet<(Scope, String)>,
 }
 
-impl BatchView {
+impl BatchView<'_> {
     // Optional labels do not turn the same fact into a new one.
     fn already_saved(&self, args: &Value) -> bool {
         args["content"].as_str().is_some_and(|content| {
             self.saved
-                .contains(&(Scope::from_args(args), content.to_owned()))
+                .contains(&(Scope::from_args(args, self.repository), content.to_owned()))
         })
     }
 
@@ -696,6 +704,7 @@ mod tests {
 
     fn saved_note_fixture() -> Input {
         Input {
+            repository: None,
             coverage: Default::default(),
             snapshot: vec![history_summary_message("saved notes".into())],
             notes: vec![astra_tools::memoria::ContextNote {
@@ -708,6 +717,22 @@ mod tests {
                 is_topic: false,
                 profile_cursor: false,
             }],
+        }
+    }
+
+    #[test]
+    fn repository_aliases_match_without_absorbing_other_named_projects() {
+        let mut input = saved_note_fixture();
+        input.repository = Some("Spruce".into());
+        input.notes[0].project = Some(".".into());
+        let view = input.batch_view(&[]);
+        for project in [".", "spruce", "Spruce", "Spruce2"] {
+            assert_eq!(
+                view.already_saved(
+                    &json!({"project":project,"content":"saved notes","memory_type":"profile"})
+                ),
+                project != "Spruce2"
+            );
         }
     }
 
@@ -966,6 +991,7 @@ mod tests {
     #[test]
     fn uncertain_receipts_prevent_blind_writes_and_partial_reads_cannot_authorize_replacement() {
         let command = Input {
+            repository: None,
             coverage: Default::default(),
             snapshot: Vec::new(),
             notes: Vec::new(),

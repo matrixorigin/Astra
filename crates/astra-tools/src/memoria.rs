@@ -133,10 +133,15 @@ pub fn memory_project(row: &Value) -> Option<&str> {
     }
 }
 
-fn project_subject(name: &str, git: Option<&str>) -> String {
+/// Normalize model-facing selectors for writes, reads and organization.
+/// Repository identity always comes from the edge, never from the label.
+pub fn project_selector<'a>(name: &'a str, repository: Option<&str>) -> &'a str {
     let name = name.trim();
-    git.filter(|subject| git_project_name(subject) == Some(name))
-        .map_or_else(|| format!("project:{name}"), str::to_owned)
+    if repository.is_some_and(|repo| name.eq_ignore_ascii_case(repo)) {
+        "."
+    } else {
+        name
+    }
 }
 
 fn recall_limit(args: &Value) -> usize {
@@ -1289,6 +1294,19 @@ impl MemoriaToolGateway {
             return validation_error.to_string();
         }
 
+        let repo_name = self.git_project.as_deref().and_then(git_project_name);
+        let repository = if args["project"]
+            .as_str()
+            .is_some_and(|name| project_selector(name, repo_name) == ".")
+        {
+            let Some(subject) = self.git_project.as_deref() else {
+                return json!({"error":"No current Git repository is available. Use a named project for explicit recall, or omit project for a global note."}).to_string();
+            };
+            Some(subject)
+        } else {
+            None
+        };
+
         let owner = args["user_id"].as_str();
         let recall_lifecycle = if op == "recall" {
             let session_id = args["session_id"].as_str().unwrap_or_default();
@@ -1374,13 +1392,8 @@ impl MemoriaToolGateway {
                 }
             };
 
-        // Only bind a matching explicit project. The model cannot supply a
-        // raw subject ID. All response checks use the subject actually sent.
-        if self.git_project.is_some()
-            && let Some(name) = args.get("project").and_then(Value::as_str)
-        {
-            payload["subject_id"] =
-                Value::String(project_subject(name, self.git_project.as_deref()));
+        if let Some(subject) = repository {
+            payload["subject_id"] = json!(subject);
         }
 
         // `build_request_transport` preserves the old `if ep.is_empty()`
@@ -1546,11 +1559,25 @@ impl MemoriaToolGateway {
             return Self::empty_success_response(op, status).to_string();
         }
         if memory_operation_requires_write(op) {
-            return match serde_json::from_str(&text) {
+            let mut receipt = match serde_json::from_str(&text) {
                 Ok(response) => memory_write_receipt(op, &targets, status, response),
                 Err(_) => unknown_write(op),
+            };
+            if op == "remember" && receipt["status"] == "completed" {
+                // Report the scope we sent, never echo stored data or claim
+                // a future index read will include a particular record.
+                let kind = &payload["memory_type"];
+                let (scope, eligible) = if repository.is_some() {
+                    ("repository", kind != "working")
+                } else if payload.get("subject_id").is_some() {
+                    ("named_project", false)
+                } else {
+                    ("unscoped", kind == "profile")
+                };
+                receipt["project_scope"] = json!(scope);
+                receipt["index_eligible"] = json!(eligible);
             }
-            .to_string();
+            return receipt.to_string();
         }
         if op == "expand" {
             return Self::decorate_expand_response(
@@ -1860,6 +1887,12 @@ impl MemoriaToolGateway {
     pub fn build_direct_request(base: &str, op: &str, args: &Value) -> (String, Value, HttpMethod) {
         let inject_identity = |pl: &mut Value| {
             if let Some(obj) = pl.as_object_mut() {
+                if let Some(project) = args["project"].as_str().map(str::trim)
+                    && project != "."
+                    && matches!(op, "remember" | "recall")
+                {
+                    obj.insert("subject_id".into(), json!(format!("project:{project}")));
+                }
                 if let Some(sid) = args.get("session_id").and_then(Value::as_str) {
                     obj.insert("session_id".to_string(), json!(sid));
                 }
@@ -1903,12 +1936,6 @@ impl MemoriaToolGateway {
                     None => (raw_type, json!({"content":content})),
                 };
                 payload["memory_type"] = json!(resolved_type);
-
-                // Memoria deduplicates within a subject. This is not an access boundary.
-                if let Some(name) = args.get("project").and_then(Value::as_str) {
-                    let subject = project_subject(name, None);
-                    payload["subject_id"] = Value::String(subject);
-                }
 
                 if let Some(imp) = args.get("importance").and_then(Value::as_f64) {
                     payload["extra_metadata"]["importance"] = json!(imp);
@@ -1976,10 +2003,6 @@ impl MemoriaToolGateway {
                 inject_identity(&mut pl);
                 if let Some(kind) = args.get("memory_type").and_then(Value::as_str) {
                     pl["memory_types"] = json!([kind]);
-                }
-                if let Some(name) = args.get("project").and_then(Value::as_str) {
-                    let subject = project_subject(name, None);
-                    pl["subject_id"] = Value::String(subject);
                 }
                 // v2 `scope` → v1 `session_scope`. Memoria v1 understands
                 // "prefer" (rank session matches higher, still surface
@@ -2448,7 +2471,7 @@ mod tests {
                     "/v1/memories",
                     json!({"content":"new fact"}),
                     json!({"memory_id":"mem-after","content":"new fact","extra_metadata":{"structured_content":"PRIVATE-EXISTING-FACT"},"session_id":"PRIVATE-EXISTING-SESSION"}),
-                    json!({"status":"completed","memory_id":"mem-after"}),
+                    json!({"status":"completed","memory_id":"mem-after","project_scope":"unscoped","index_eligible":false}),
                 ),
                 (
                     "update",
@@ -3117,6 +3140,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn current_repository_requires_a_checkout_and_other_names_stay_explicit() {
+        use wiremock::matchers::body_partial_json;
+        let server = memory_server().await;
+        let gateway = index_gateway(&server, &Arc::default());
+        for (op, args) in [
+            ("remember", json!({"content":"release plan","project":"."})),
+            ("recall", json!({"query":"release plan","project":" . "})),
+        ] {
+            let result = gateway.call(op, &args).await;
+            assert!(
+                memoria_output_is_error(&result) && result.contains("Git repository"),
+                "{result}"
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let gateway =
+            gateway.with_git_project(Some("git:0123456789abcdef0123456789abcdef:juniper"));
+        for label in ["Spruce", "Juniper2"] {
+            let _write = Mock::given(method("POST"))
+                .and(path("/v1/memories"))
+                .and(body_partial_json(
+                    json!({"subject_id":format!("project:{label}")}),
+                ))
+                .respond_with(ResponseTemplate::new(201).set_body_json(json!({"memory_id":"m"})))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let result = gateway
+                .call(
+                    "remember",
+                    &json!({"content":"release plan","project":label}),
+                )
+                .await;
+            let receipt: Value = serde_json::from_str(&result).unwrap();
+            assert_eq!(receipt["project_scope"], "named_project");
+            assert_eq!(receipt["index_eligible"], false);
+        }
+    }
+
+    #[tokio::test]
     async fn git_project_binds_the_actual_write_opening_and_recall_to_one_subject() {
         use wiremock::matchers::{body_partial_json, query_param};
         let server = memory_server().await;
@@ -3136,11 +3199,17 @@ mod tests {
         let saved = gateway
             .call(
                 "remember",
-                &json!({"project":"Juniper","subject_id":other,
+                &json!({"project":"juniper","subject_id":other,
             "content":"Audit every release","memory_type":"semantic"}),
             )
             .await;
-        assert!(!memoria_output_is_error(&saved), "{saved}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&saved).unwrap(),
+            json!({
+                "status":"completed", "memory_id":"m", "project_scope":"repository",
+                "index_eligible":true
+            })
+        );
 
         Mock::given(method("GET"))
             .and(query_param("memory_type", "profile"))
@@ -3178,7 +3247,7 @@ mod tests {
                 .is_empty()
         );
 
-        // Only the exact subject can satisfy another write to this name.
+        // A same-name clone, a named project and this repository are distinct.
         let items: Vec<_> = [git, other, "project:Juniper"]
             .into_iter()
             .enumerate()
@@ -3200,7 +3269,10 @@ mod tests {
         let session = gateway.session_index("s", budget).await.unwrap();
         assert_eq!(session.notes.len(), 3);
         for (i, note) in session.notes.iter().enumerate() {
-            assert_eq!(note.project.as_deref(), Some("Juniper"));
+            assert_eq!(
+                note.project.as_deref(),
+                Some(if i == 0 { "." } else { "Juniper" })
+            );
             assert_eq!(note.different_project_scope, i != 0);
             assert!(!json!(note).to_string().contains("git:"));
         }
@@ -3218,7 +3290,7 @@ mod tests {
             let read = gateway
                 .call(
                     "recall",
-                    &json!({"query":"release","project":"Juniper",
+                    &json!({"query":"release","project":".",
                 "subject_id":other}),
                 )
                 .await;
@@ -4372,7 +4444,10 @@ mod tests {
         .await;
         assert!(MemoriaToolGateway::latest_recall(sibling).is_none());
         assert_eq!(saved["status"], "completed");
-        assert_eq!(saved, json!({"memory_id":"first","status":"completed"}));
+        assert_eq!(
+            saved,
+            json!({"memory_id":"first","status":"completed","project_scope":"unscoped","index_eligible":true})
+        );
         let original = open("preference-lifecycle-reader").await;
         let topic = original.notes.last().unwrap();
         assert!(topic.is_topic && topic.truncated);
@@ -5316,7 +5391,10 @@ mod tests {
                 .await;
             let response: Value = serde_json::from_str(&output).unwrap();
             if body.contains("mem-ok") {
-                assert_eq!(response, json!({"status":"completed","memory_id":"mem-ok"}));
+                assert_eq!(
+                    response,
+                    json!({"status":"completed","memory_id":"mem-ok","project_scope":"unscoped","index_eligible":false})
+                );
             } else {
                 let result = memory_tool_result(output);
                 assert!(
@@ -5711,7 +5789,7 @@ mod memoria_http_client_tests {
                 "memory_id":id, "content":text, "subject_id":subject, "memory_type":"semantic"
             })
         };
-        let args = json!({"query":"发布前审计", "project":"Juniper", "session_id":session,
+        let args = json!({"query":"发布前审计", "project":".", "session_id":session,
             "user_id":"diversity-owner", "top_k":3});
         for subject in [git, git, other] {
             let page = json!({"items":[

@@ -43,6 +43,7 @@ pub struct OpeningIndex {
 /// comparison, but cannot establish that the whole session was reviewed.
 #[derive(Debug)]
 pub struct SessionIndex {
+    pub repository: Option<String>,
     pub notes: Vec<ContextNote>,
     pub limited: bool,
 }
@@ -177,6 +178,10 @@ impl MemoriaToolGateway {
         let (rows, next) = reader
             .page(&self.circuit, "session", json!({"session_id":id,"limit":8}))
             .await?;
+        let repository = self
+            .git_project
+            .as_deref()
+            .and_then(super::git_project_name);
         let mut limited = next.is_some();
         let notes = distinct_rows(&rows)
             .filter_map(|row| {
@@ -185,14 +190,25 @@ impl MemoriaToolGateway {
                 let mut note = note?;
                 // A session can span checkouts. Compare before discarding the
                 // raw subject; only the scope distinction belongs in the prompt.
-                if let Some(name) = note.project.as_deref() {
-                    note.different_project_scope = row["subject_id"]
-                        != super::project_subject(name, self.git_project.as_deref());
+                if let Some(subject) = row["subject_id"].as_str() {
+                    if Some(subject) == self.git_project.as_deref() {
+                        // Use the same selector as the tool and the duplicate check.
+                        note.project = Some(".".to_owned());
+                    } else {
+                        note.different_project_scope = subject.starts_with("git:")
+                            || note.project.as_deref().is_some_and(|name| {
+                                super::project_selector(name, repository) == "."
+                            });
+                    }
                 }
                 Some(note)
             })
             .collect();
-        Ok(SessionIndex { notes, limited })
+        Ok(SessionIndex {
+            repository: repository.map(str::to_owned),
+            notes,
+            limited,
+        })
     }
 
     async fn index_transport(&self, deadline: Instant) -> Result<MemoriaToolTransport, IndexError> {
