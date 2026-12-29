@@ -192,15 +192,19 @@ async fn create_pipeline_modules_inner(
     // (server HOME skills + database skills visible to this user). That keeps
     // CLI and Web aligned for shared server capabilities without pretending
     // that project-local CLI skills are available to Web sessions.
-    // Always install the remote catalog provider. It reads tokens at
-    // call time, so sessions can recover after env-token expiry/login
-    // without requiring a full CLI restart to rebuild pipeline modules.
-    let profile_owned = profile.map(str::to_string);
-    let token_provider: astra_runtime::capabilities::TokenProvider =
-        std::sync::Arc::new(move || current_access_token(profile_owned.as_deref()));
-    let remote_catalog = Some(
-        astra_runtime::capabilities::RemoteSkillCatalogProvider::new(api.clone(), token_provider),
-    );
+    // Runner terminals are bound for the life of the process and cannot read /skills.
+    // Other sessions resolve the token on each call so login and refresh still work.
+    let remote_catalog = crate::cli::runner_terminal_auth::active()
+        .is_none()
+        .then(|| {
+            let profile_owned = profile.map(str::to_string);
+            let token_provider: astra_runtime::capabilities::TokenProvider =
+                std::sync::Arc::new(move || current_access_token(profile_owned.as_deref()));
+            astra_runtime::capabilities::RemoteSkillCatalogProvider::new(
+                api.clone(),
+                token_provider,
+            )
+        });
     let unified_skill_registry = if connect_external {
         astra_runtime::capabilities::build_cli_local_skill_registry(remote_catalog, project_root)
             .await
