@@ -1022,8 +1022,10 @@ textarea {
   border-right-color: rgb(var(--color-text));
 }
 
+/* Keep the pointer-outside fallback for browsers without :has(). */
 .astra-dot-nav-item:hover .astra-dot-nav-tip,
-.astra-dot-nav:not(:hover) .astra-dot-nav-item:focus-visible .astra-dot-nav-tip {
+.astra-dot-nav:is(:not(:hover), :not(:has(> .astra-dot-nav-item:hover)))
+  .astra-dot-nav-item:focus-visible .astra-dot-nav-tip {
   transform: translateY(-50%) translateX(0);
   opacity: 1;
 }

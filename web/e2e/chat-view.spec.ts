@@ -925,6 +925,9 @@ test('keyboard focus reveals the destination of each chat navigation dot', async
   const second = nav.getByRole('button', { name: /^Jump to Msg 6:/ });
   const firstTip = first.getByText(/^Msg 1:/);
   const secondTip = second.getByText(/^Msg 6:/);
+  // Park the pointer in the navigator's padding, beside the first button.
+  await nav.hover({ position: { x: 5, y: 24 } });
+  await expect(nav.locator('button:hover')).toHaveCount(0);
   await first.focus();
   await page.keyboard.press('Tab');
   await expect(second).toBeFocused();
