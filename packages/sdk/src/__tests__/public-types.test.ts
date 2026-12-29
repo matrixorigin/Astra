@@ -7,6 +7,8 @@ import type {
   RunErrorEvent,
   RunFinishedEvent,
   RunInterruptedEvent,
+  RuntimeConversationResponse,
+  RuntimeTranscriptItemResponse,
   ToolCallEvent,
   WorkspaceState,
 } from '../index';
@@ -152,5 +154,12 @@ describe('public SDK types', () => {
       'parent stopped',
       'agent_interrupted',
     ]);
+  });
+
+  test('transcript and raw conversation items expose nullable model item IDs', () => {
+    type RawItem = Extract<RuntimeConversationResponse['items'][number], { kind: 'raw' }>;
+    type Identity = { model_item_id?: string | null };
+    expectTypeOf<Pick<RuntimeTranscriptItemResponse, 'model_item_id'>>().toEqualTypeOf<Identity>();
+    expectTypeOf<Pick<RawItem, 'model_item_id'>>().toEqualTypeOf<Identity>();
   });
 });

@@ -1665,6 +1665,8 @@ export type RuntimeSessionListParams = {
 
 export type RuntimeTranscriptItemResponse = {
   image_count?: number;
+  /** Identifies the model message independently of the run and source event. */
+  model_item_id?: string | null;
   source_event_id?: string | null;
   session_id: string;
   item_seq: number;
