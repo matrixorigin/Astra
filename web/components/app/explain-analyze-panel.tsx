@@ -78,12 +78,14 @@ export function ExplainAnalyzePanel({
         current = current.parentNodeId ? nodeById.get(current.parentNodeId) : undefined;
       }
     }
-    return { included, matches };
-  }, [graph.nodes, search, graphView]);
+    const groups = clockGroups.map(([clockDomainId, nodes]) =>
+      [clockDomainId, nodes.filter((node) => included.has(node.nodeId))] as const,
+    );
+    return { included, matches, groups };
+  }, [graph.nodes, clockGroups, search, graphView]);
   const visibleClockGroups = useMemo(() => {
     let remaining = visibleCount;
-    return clockGroups.flatMap(([clockDomainId, allNodes], index) => {
-      const nodes = searchMatches ? allNodes.filter((node) => searchMatches.included.has(node.nodeId)) : allNodes;
+    return (searchMatches?.groups ?? clockGroups).flatMap(([clockDomainId, nodes], index) => {
       if (nodes.length === 0) return [];
       if (remaining <= 0) return [];
       const limit = Math.min(nodes.length, remaining);
@@ -391,11 +393,11 @@ export function ExplainAnalyzePanel({
                 missingEndNodeIds={missingEndNodeIds}
                 visibleLimit={limit}
                 expandedNodeIds={searchMatches ? searchMatches.included : expandedNodeIds}
-                collapsedNodeIds={searchMatches ? new Set() : collapsedNodeIds}
+                collapsedNodeIds={collapsedNodeIds}
                 onToggleNode={toggleNode}
               />
             ))}
-            {graph.nodes.length > visibleCount ? (
+            {(searchMatches?.included.size ?? graph.nodes.length) > visibleCount ? (
               <button type="button" onClick={() => setVisibleCount((count) => count + INITIAL_VISIBLE_NODES)}
                 className="rounded-control border border-border px-3 py-1.5 text-[10px] font-medium text-text-secondary transition hover:bg-surface-muted">
                 Show more stages

@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { vi } from "vitest";
+import * as sdk from "@astra/sdk";
 import { ExplainAnalyzePanel } from "@/components/app/explain-analyze-panel";
 
 function renderTimeline(element: Parameters<typeof render>[0]) {
@@ -458,6 +459,34 @@ describe("Explain Analyze multi-domain lifecycle and windowing", () => {
     expect(selected.getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByRole("slider", { name: "Timeline 12 position" })).toBeTruthy();
     expect(screen.queryByText("Show more stages", { selector: "button" })).toBeNull();
+  });
+
+  it("skips unchanged timelines when paging through search results", () => {
+    const initial = recordedStage("write", "Write", 0, 5);
+    const { rerender } = render(<ExplainAnalyzePanel events={initial} />);
+    const search = screen.getByRole("searchbox");
+    fireEvent.change(search, { target: { value: "Read last" } });
+    const formatMs = vi.spyOn(sdk, "formatMs");
+    try {
+      rerender(<ExplainAnalyzePanel events={[
+        ...initial,
+        ...Array.from({ length: 500 }, (_, i) => recordedStage(`read-${i}`, `Read ${i}`, 0, 42)).flat(),
+        ...recordedStage("last", "Read last", 0, 80, { clock_domain_id: "clock-2" }),
+      ]} />);
+      expect(screen.getByText("Read last")).toBeInTheDocument();
+      expect(screen.queryByText("Show more stages", { selector: "button" })).toBeNull();
+      fireEvent.change(search, { target: { value: "Read" } });
+      expect(screen.queryByText("Write")).toBeNull();
+      expect(screen.queryByText("Read last")).toBeNull();
+      // Only the first clock has 42 ms stages. Paging should not format its rows again.
+      expect(formatMs).toHaveBeenCalledWith(42);
+      formatMs.mockClear();
+      fireEvent.click(screen.getByText("Show more stages", { selector: "button" }));
+      expect(screen.getByText("Read last")).toBeInTheDocument();
+      expect(formatMs).not.toHaveBeenCalledWith(42);
+    } finally {
+      formatMs.mockRestore();
+    }
   });
 });
 
