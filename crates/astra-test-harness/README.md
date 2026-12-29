@@ -498,6 +498,13 @@ Prompts keep the full selector. Assertions use its configured model name, since
 reasoning effort is recorded separately and can be checked with `initial_thinking`.
 This includes follow-up prompts and criteria, nested assertions and exact child
 model identity checks. Unknown or malformed markers fail before execution.
+Use `verify_cmd` for checks on the resulting workspace and `teardown_cmd` for
+cleanup. Verification runs once after successful setup and all attempted steps.
+Exit 1 reports a behavior contract violation. Other nonzero exits, signals,
+launch errors and timeouts report unavailable verification. Cleanup still runs
+on failure, including failed setup. An earlier failure keeps its classification
+and the report records any cleanup errors separately.
+
 Model lists, grader model overrides, shell hooks and environment are literal,
 not templates. The delegation follow-up uses this binding and needs no second model.
 The safe preflight sidecar identifies selected model IDs and the unavailable

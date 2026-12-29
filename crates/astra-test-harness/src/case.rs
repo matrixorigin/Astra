@@ -123,6 +123,11 @@ pub struct Case {
     #[serde(default)]
     pub setup_cmd: Option<String>,
 
+    /// Check observable workspace effects before cleanup. Runs once after
+    /// successful setup. Exit 1 means a mismatch, other errors are inconclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_cmd: Option<String>,
+
     /// Shell command to run after the case (cleanup). Always runs,
     /// even on failure.
     #[serde(default)]

@@ -58,7 +58,7 @@ criteria:
           - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: tool_call_end_events}
           - {type: journal_tool_json_contains, name: introspect, document: result, path: "", contains: arguments_omitted}
   - {type: journal_tool_outcome_count, name: introspect, ok: false, min: 0, max: 0}
-teardown_cmd: |
+verify_cmd: |
   python3 - <<'PY'
   from pathlib import Path
   if Path("attempts").read_text().splitlines() != ["invoked"]:
