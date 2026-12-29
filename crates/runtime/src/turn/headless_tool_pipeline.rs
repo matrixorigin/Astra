@@ -5766,6 +5766,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retained_shell_notice_stays_visible_but_does_not_change_progress() {
+        let mut results = Vec::new();
+        for index in 0..2 {
+            let id = format!("bg-shell-{index:032x}");
+            let mut harness = PipelineHarness::new();
+            harness.valid_tool_names.insert("bash".into());
+            let edge = &mut harness.edge_tool_round[0];
+            edge.tool = "bash".into();
+            edge.args = json!({"command":"cat build.log"});
+            edge.output = astra_tools::shell_ops::capture_notice(&id) + "same preview";
+            let fields = edge.tool_result_fields.as_mut().unwrap();
+            fields.insert("task_output_retained".into(), json!(true));
+            fields.insert("task_id".into(), json!(id));
+            harness.tool_calls[0]["function"] =
+                json!({"name":"bash","arguments":edge.args.to_string()});
+            let mut pipeline = harness.pipeline();
+            assert!(pipeline.run_slot_with_control(0).await);
+            let record = &pipeline.ctx.tool_call_records[0];
+            assert!(
+                record
+                    .runtime_model_result_full
+                    .as_deref()
+                    .unwrap()
+                    .contains(&id)
+            );
+            results.push(astra_turn_core::evaluation::settled_progress_evidence(record).unwrap());
+        }
+        assert_eq!(results[0], results[1]);
+    }
+
+    #[tokio::test]
     async fn task_output_terminal_controls_survive_edge_recording_and_persistence() {
         let journal = tempfile::tempdir().unwrap();
         let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());

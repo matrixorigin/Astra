@@ -1077,12 +1077,9 @@ pub struct ToolCallRecord {
     /// feedback.
     #[serde(skip)]
     pub runtime_model_result_full: Option<String>,
-    /// Capture-owner observation digest computed before a presentation-only
-    /// retrieval handle (such as a `bg-shell` task ID) was prepended to the
-    /// rendered shell output. Live runtime lane only (skipped by serde) so
-    /// rotating capture handles do not masquerade as new execution output.
+    /// Verified retrieval notice length in the live model projection only.
     #[serde(skip)]
-    pub runtime_stable_observation_digest: Option<String>,
+    pub runtime_capture_notice_len: Option<usize>,
     /// Semantic `start_work` outcome captured before artifact presentation.
     /// This is live reconciliation authority, not journal data or model
     /// context; the exact call identity and executed disposition are checked

@@ -4116,7 +4116,7 @@ async fn full_background_history_keeps_new_foreground_output_recoverable() {
 }
 
 #[tokio::test]
-async fn retained_shell_capture_emits_stable_observation_digest_independent_of_task_id() {
+async fn retained_shell_capture_separates_retrieval_notice_from_command_output() {
     let (_workspace, executor) = fixture();
 
     let first = call(
@@ -4152,21 +4152,14 @@ async fn retained_shell_capture_emits_stable_observation_digest_independent_of_t
     assert!(first.output.contains(first_id));
     assert!(second.output.contains(second_id));
 
-    let first_digest = astra_tools::stable_observation_digest(Some(first_fields))
-        .expect("retained shell outcome must carry stable_observation_digest");
-    let second_digest = astra_tools::stable_observation_digest(Some(second_fields))
-        .expect("retained shell outcome must carry stable_observation_digest");
-    let changed_digest = astra_tools::stable_observation_digest(Some(changed_fields))
-        .expect("retained shell outcome must carry stable_observation_digest");
-
-    assert_eq!(
-        first_digest, second_digest,
-        "rotating bg-shell UUID handles with identical preview and terminal facts must yield the same observation digest"
-    );
-    assert_ne!(
-        first_digest, changed_digest,
-        "changed command output must yield a different observation digest"
-    );
+    use astra_tools::shell_ops::capture_notice_len;
+    let first_len = capture_notice_len(&first.output, Some(first_fields)).unwrap();
+    let second_len = capture_notice_len(&second.output, Some(second_fields)).unwrap();
+    let changed_len = capture_notice_len(&changed.output, Some(changed_fields)).unwrap();
+    assert_eq!(&first.output[first_len..], &second.output[second_len..]);
+    assert_ne!(&first.output[first_len..], &changed.output[changed_len..]);
+    assert_eq!(capture_notice_len(&first.output, Some(second_fields)), None);
+    assert_eq!(capture_notice_len(&first.output, None), None);
 
     // Retrieval via the real handle remains intact.
     let page = call(

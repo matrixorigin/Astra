@@ -778,10 +778,9 @@ fn tool_result_fields_for_model_roundtrip(
     existing_fields: Option<&serde_json::Map<String, Value>>,
 ) -> Option<serde_json::Map<String, Value>> {
     let mut fields = existing_fields.cloned().unwrap_or_default();
-    // Presentation authority and capture-owner observation digests are consumed
-    // by this runtime boundary and must not become model-visible instructions.
+    // Presentation authority is consumed by this runtime boundary. It is not
+    // provider context and must not become another model-visible instruction.
     fields.remove(astra_tools::MODEL_RESULT_PRESENTATION_FIELD);
-    fields.remove(astra_tools::STABLE_OBSERVATION_DIGEST_FIELD);
     if let Some(update) = canonical_work_task_board_update_for_record(tool_name, full_model_result)
     {
         fields.insert(CANONICAL_WORK_TASK_BOARD_UPDATE_FIELD.to_string(), update);
@@ -2006,14 +2005,19 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             };
             record.runtime_model_result_full =
                 (complete && !model_result_str.is_empty()).then(|| model_result_str.clone());
-            record.runtime_stable_observation_digest = (complete
-                && !post_tool_modified
-                && !model_result_str.is_empty())
-            .then(|| {
-                astra_tools::stable_observation_digest(execution.tool_result_fields.as_ref())
-                    .map(ToString::to_string)
-            })
-            .flatten();
+            record.runtime_capture_notice_len = if execution.name == "bash" && !post_tool_modified {
+                record
+                    .runtime_model_result_full
+                    .as_deref()
+                    .and_then(|text| {
+                        astra_tools::shell_ops::capture_notice_len(
+                            text,
+                            execution.tool_result_fields.as_ref(),
+                        )
+                    })
+            } else {
+                None
+            };
             // `work_precondition_error` marks `execution_started: false` with
             // `result_class: "execution_error"`, which maps to
             // `ToolCallDisposition::Rejected`. Preserve its typed receipt while
@@ -2982,22 +2986,10 @@ mod tests {
         assert_eq!(update["tasks"][0]["objective"], "Inspect the source");
         assert_eq!(update["tasks"][0]["expected_result"], "A cited finding");
 
-        let existing = serde_json::Map::from_iter([
-            ("disposition".to_string(), json!("executed")),
-            (
-                astra_tools::STABLE_OBSERVATION_DIGEST_FIELD.to_string(),
-                json!(astra_tools::compute_stable_observation_digest("sample")),
-            ),
-            ("task_id".to_string(), json!("bg-shell-test")),
-        ]);
+        let existing = serde_json::Map::from_iter([("disposition".to_string(), json!("executed"))]);
         let fields = tool_result_fields_for_model_roundtrip("start_work", &result, Some(&existing))
             .expect("the internal roundtrip metadata must be retained");
         assert_eq!(fields["disposition"], "executed");
-        assert_eq!(fields["task_id"], "bg-shell-test");
-        assert!(
-            !fields.contains_key(astra_tools::STABLE_OBSERVATION_DIGEST_FIELD),
-            "stable_observation_digest must be stripped before model roundtrip"
-        );
         assert_eq!(
             fields[CANONICAL_WORK_TASK_BOARD_UPDATE_FIELD]["tasks"][0]["expected_result"],
             "A cited finding"
