@@ -789,6 +789,7 @@ pub(crate) async fn run_agentic_headless_tool_round_with_action_fence<E: EdgeToo
                 // the full result was not delivered to the model.
                 tool_call_records[index].runtime_model_result_full = None;
                 tool_call_records[index].runtime_progress_range = None;
+                tool_call_records[index].runtime_task_output_omission = None;
             }
         } else if let Some(pending) = message["tool_call_id"]
             .as_str()

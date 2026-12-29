@@ -103,6 +103,19 @@ pub fn truncate_tool_result_for_model(tool_name: &str, sanitized_content: &str) 
     )
 }
 
+/// Preserve the exact notice span for the recorder without making it infer
+/// the projection budget or parse renderer-authored text.
+pub fn task_output_for_model(content: &str) -> (String, Option<std::ops::Range<usize>>) {
+    let budget = model_result_char_budget("task_output");
+    if content.chars().count() <= budget {
+        return (content.to_owned(), None);
+    }
+    super::storage::task_output_preview(
+        content,
+        budget.min(super::storage::TOOL_RESULT_PREVIEW_CHARS),
+    )
+}
+
 fn model_result_char_budget(tool_name: &str) -> usize {
     match tool_name {
         "read_file" => astra_core::runtime_limits::MAX_READ_FILE_RESULT_CHARS,
@@ -131,7 +144,7 @@ fn truncate_tool_result(tool_name: &str, content: &str, max_chars: usize) -> Str
 
     // Project the task receipt before generic JSON compression can discard
     // terminal state and wait controls. Use the same budget as recovery.
-    if tool_name == "task_output" {
+    if matches!(tool_name, "task_output" | "task_list") {
         return super::storage::model_preview(
             tool_name,
             content,

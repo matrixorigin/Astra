@@ -1082,6 +1082,10 @@ pub struct ToolCallRecord {
     /// upgrades a partial delivery into a complete observation.
     #[serde(skip)]
     pub runtime_progress_range: Option<std::ops::Range<usize>>,
+    /// Renderer-inserted notice relative to the delivered task log sample.
+    /// Never interpreted as an offset into the full retained output.
+    #[serde(skip)]
+    pub runtime_task_output_omission: Option<std::ops::Range<usize>>,
     /// Semantic `start_work` outcome captured before artifact presentation.
     /// This is live reconciliation authority, not journal data or model
     /// context; the exact call identity and executed disposition are checked

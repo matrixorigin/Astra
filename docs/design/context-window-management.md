@@ -395,7 +395,9 @@ progress and interrupts after three with `compaction_convergence_stopped`.
 Request assembly and turn preparation can cross both thresholds between
 provider calls. In that case, the next request carries the warning and the
 loop gives the model one chance to respond before enforcing the stop.
-Existing deadlines and round limits still apply.
+The warning stays pending across failed request preparation and is consumed
+only when a provider attempt produces an assistant decision. Existing
+overflow retry limits, deadlines and round limits still apply.
 
 New user guidance, confirmed workspace changes and newly delivered evidence
 can reset stagnation. A visible artifact preview counts only for its displayed
@@ -405,6 +407,11 @@ policy or byte limit alone adds no evidence. A narrower window of the same
 snapshot preserves the widest delivery. New output, a changed task revision,
 a task transition or a new child report can advance the investigation.
 Poll timestamps, Bash display labels and unavailable inspections do not.
+Large task lists retain whole rows from both ends. Elapsed and inactivity
+durations do not count as evidence, but the appearance of an inactivity
+warning does. Task log previews compare the delivered head and tail, excluding
+only the omission marker inserted by the renderer. Identical-looking text
+inside a log remains evidence.
 Five summaries without a workspace change can prompt a reminder but never
 stop a productive read-only investigation on their own.
 

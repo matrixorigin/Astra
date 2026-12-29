@@ -1431,6 +1431,7 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         }
         // A requested page already has a cursor. Keep it intact when its
         // sanitized envelope fits, without trusting Edge presentation flags.
+        let mut task_output_omission = None;
         let mut journal_result_inline = if execution.name == "task_output"
             && !is_err
             && journal_result_source.len()
@@ -1444,11 +1445,24 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
                 execution.tool_result_fields.as_ref(),
             )
             .unwrap_or_else(|| {
-                model_projection_before_artifact_replacement(
-                    &execution.name,
-                    &journal_result_source,
-                    astra_tools::model_result_presentation(execution.tool_result_fields.as_ref()),
-                )
+                let presentation =
+                    astra_tools::model_result_presentation(execution.tool_result_fields.as_ref());
+                if execution.name == "task_output"
+                    && presentation == astra_tools::ModelResultPresentation::Generic
+                {
+                    let (preview, omission) =
+                        astra_turn_core::tool_result_sanitize::task_output_for_model(
+                            &journal_result_source,
+                        );
+                    task_output_omission = omission;
+                    preview
+                } else {
+                    model_projection_before_artifact_replacement(
+                        &execution.name,
+                        &journal_result_source,
+                        presentation,
+                    )
+                }
             })
         } else {
             String::new()
@@ -2015,6 +2029,13 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             // Its offsets are valid only if both projections kept the envelope.
             record.runtime_progress_range = journal_result.preview_range.clone().filter(|_| {
                 !complete && !is_err && record.result_full.as_deref() == Some(&model_result_str)
+            });
+            record.runtime_task_output_omission = task_output_omission.filter(|_| {
+                record
+                    .runtime_progress_range
+                    .clone()
+                    .and_then(|range| model_result_str.get(range))
+                    == Some(journal_result_inline.as_str())
             });
             if execution.name == "bash"
                 && !post_tool_modified

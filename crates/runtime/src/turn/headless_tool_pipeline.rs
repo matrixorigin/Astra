@@ -5739,6 +5739,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_list_progress_ignores_clocks_only_on_rendered_attributes() {
+        use astra_turn_core::evaluation::SettledObservations;
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
+        let workspace = tempfile::tempdir().unwrap();
+        for rows in [1, 20, 32] {
+            let mut seen = SettledObservations::default();
+            let mut poll = async |tick: usize,
+                                  status: &str,
+                                  output: &str,
+                                  inactive: bool,
+                                  hidden: &str| {
+                let mut xml = format!(r#"<background_tasks count="{rows}">"#);
+                for i in 0..rows {
+                    let warning = if inactive {
+                        format!(r#" no_recent_output_ms="{tick}""#)
+                    } else {
+                        String::new()
+                    };
+                    let title = if i == rows / 2 && rows > 1 {
+                        hidden
+                    } else {
+                        "job"
+                    };
+                    xml.push_str(&format!("\n<task id=\"{i}\" kind=\"shell\" status=\"{status}\" elapsed_ms=\"{tick}\"{warning} title=\"{title}\" command=\"{}\" preview=\"elapsed_ms=&quot;{output}&quot;\" />","x".repeat(450)));
+                }
+                xml.push_str("\n</background_tasks>");
+                let mut harness = PipelineHarness::new();
+                let executor =
+                    server_executor_for_test_workspace(workspace.path(), &harness.session_id);
+                harness.run_id = format!("list-{rows}-{tick}");
+                harness.valid_tool_names.insert("task_list".into());
+                harness.tool_calls[0]["function"] = json!({"name":"task_list","arguments":"{}"});
+                let edge = &mut harness.edge_tool_round[0];
+                edge.tool = "task_list".into();
+                edge.args = json!({});
+                edge.output = xml;
+                let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
+                assert!(pipeline.run_slot_with_control(0).await);
+                let record = &pipeline.ctx.tool_call_records[0];
+                assert_eq!(record.result_artifact.is_some(), rows > 1);
+                let shown = pipeline.ctx.messages.last().unwrap()["content"]
+                    .as_str()
+                    .unwrap();
+                assert!(shown.contains(output));
+                if rows > 1 {
+                    assert!(!shown.contains(hidden));
+                }
+                seen.observe(record)
+            };
+            assert!(poll(1000, "running", "log1", false, "hidden-a").await);
+            assert!(!poll(1001, "running", "log1", false, "hidden-b").await);
+            assert!(poll(1002, "running", "log1", true, "hidden-b").await);
+            assert!(!poll(1003, "running", "log1", true, "hidden-b").await);
+            assert!(poll(1004, "running", "log2", true, "hidden-b").await);
+            assert!(poll(1005, "stopping", "log2", true, "hidden-b").await);
+        }
+    }
+
+    #[tokio::test]
+    async fn task_output_progress_excludes_only_renderer_inserted_omissions() {
+        use astra_turn_core::evaluation::SettledObservations;
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
+        let workspace = tempfile::tempdir().unwrap();
+        let mut seen = SettledObservations::default();
+        for (index, cap) in [65536, 32768, 65536, 32768, 32768, 32768]
+            .into_iter()
+            .enumerate()
+        {
+            let mut harness = PipelineHarness::new();
+            let executor =
+                server_executor_for_test_workspace(workspace.path(), &harness.session_id);
+            harness.run_id = format!("log-{index}");
+            let args = json!({"task_id":"build","offset":0,"max_bytes":cap});
+            harness.valid_tool_names.insert("task_output".into());
+            harness.tool_calls[0]["function"] =
+                json!({"name":"task_output","arguments":args.to_string()});
+            let edge = &mut harness.edge_tool_round[0];
+            edge.tool = "task_output".into();
+            edge.args = args;
+            let marker = if index < 4 { 123 } else { 456 };
+            let mut output = "a\tb\n".repeat(cap / 4);
+            let log = format!("日志\n\n[… truncated {marker} characters …]\n\n");
+            output.replace_range(..log.len(), &log);
+            if index == 5 {
+                output.replace_range(cap - 1.., "Z");
+            }
+            edge.output = json!({"task_id":"build","kind":"shell","status":"completed",
+                "total_bytes":131072,"output_revision":1,"next_offset":cap,"output":output})
+            .to_string();
+            let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
+            assert!(pipeline.run_slot_with_control(0).await);
+            let record = &pipeline.ctx.tool_call_records[0];
+            assert!(record.result_artifact.is_some());
+            let shown = pipeline.ctx.messages.last().unwrap()["content"]
+                .as_str()
+                .unwrap();
+            assert!(shown.contains(&log));
+            assert_eq!(
+                seen.observe(record),
+                index == 0 || index >= 4,
+                "read {index}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn task_output_progress_tracks_visible_pages_not_artifact_handles() {
         use astra_turn_core::evaluation::{SettledObservations, ToolEvaluationFact};
 

@@ -8614,12 +8614,10 @@ mod tests {
         );
         state.compaction_effectiveness.record_pre_turn_summary();
         state.compaction_effectiveness.record_pre_turn_summary();
-        // The lightweight mock only leases automatically when it owns a real
-        // child barrier; explicitly model the next provider boundary here.
-        state
-            .lease_volatile_pending()
-            .expect("bounded repeat provider request");
+        // Carry the same child barrier so the mock leases the repeat delivery
+        // together with any advisory queued during request preparation.
         let mut next = MockHost::new(vec![text_result("Done", 10, 5, Some(1))]);
+        next.direct_child_owner = host.direct_child_owner;
         execute_turn_and_ingest_phase(&mut next, &mut state, 1, prep(false))
             .await
             .expect("next provider round");
@@ -17018,6 +17016,65 @@ mod tests {
             post_compaction_target_tokens: None,
             effectiveness: ContextCompactionEffectiveness::Unmeasured,
         }]
+    }
+
+    #[tokio::test]
+    async fn compaction_warning_survives_preparation_overflow_until_a_provider_decision() {
+        use super::super::lifecycle::enforce_compaction_convergence;
+        use serde_json::json;
+
+        let mut host = MockHost::new(vec![text_result("consolidated", 300, 10, None)]);
+        host.provider_error_before_turn = Some((
+            0,
+            astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::ContextWindow,
+                "request preparation overflow",
+            ),
+        ));
+        let mut state = make_state();
+        state.max_turn_input_tokens = 4_096;
+        state.messages = vec![
+            json!({"role":"user", "content":"Inspect and report"}),
+            json!({"role":"assistant", "tool_calls":[{"id":"read", "type":"function", "function":{"name":"read_file", "arguments":"{}"}}]}),
+            json!({"role":"tool", "tool_call_id":"read", "content":"old evidence ".repeat(1800)}),
+            json!({"role":"assistant", "content":"partial answer ".repeat(800)}),
+        ];
+        super::super::host::tests::admit_history_recovery(&mut host, &mut state);
+        state.compaction_effectiveness.record_pre_turn_summary();
+        record_context_compactions(&mut host, &mut state, &wire_summary(2));
+        state.compaction_effectiveness.record_pre_turn_summary();
+        let prep = || TurnIterationPrep {
+            quiet: true,
+            turn_start_time: Instant::now(),
+        };
+        let first = execute_turn_and_ingest_phase(&mut host, &mut state, 0, prep())
+            .await
+            .unwrap();
+        assert!(matches!(first, TurnExecutionControl::ContinueLoop));
+        assert_eq!(host.turn_count(), 0);
+        assert!(!host.history_artifacts.is_empty());
+        let queued = state
+            .volatile_pending
+            .iter()
+            .find(|entry| entry.payload["signal"] == "compaction_convergence_escalation")
+            .unwrap()
+            .payload
+            .clone();
+        execute_turn_and_ingest_phase(&mut host, &mut state, 1, prep())
+            .await
+            .unwrap();
+        assert_eq!(host.turn_count(), 1);
+        let warnings: Vec<_> = host.executed_volatile[0]
+            .iter()
+            .filter(|entry| entry.payload["signal"] == "compaction_convergence_escalation")
+            .map(|entry| &entry.payload)
+            .collect();
+        assert_eq!(warnings, vec![&queued]);
+        assert!(
+            enforce_compaction_convergence(&mut host, &mut state, true)
+                .await
+                .is_some()
+        );
     }
 
     #[tokio::test]

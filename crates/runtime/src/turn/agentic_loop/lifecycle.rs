@@ -1642,7 +1642,11 @@ pub(super) async fn enforce_compaction_convergence<H: AgenticLoopHost>(
         Action::Escalate { .. } => None,
         // Let an unseen report reach the provider. Only a successful
         // delivery resets stagnation. Retry, deadline and round limits still apply.
-        Action::Stop { .. } if state.has_pending_report() => None,
+        Action::Stop { .. }
+            if state.has_pending_report() || state.has_pending_compaction_warning() =>
+        {
+            None
+        }
         Action::Stop {
             no_progress_cycles,
             no_mutation_cycles,
@@ -6945,6 +6949,10 @@ mod tests {
             "second non-converging pre-turn summary must emit escalation advisory"
         );
 
+        // The second round delivered the advisory before the next boundary.
+        state.lease_volatile_pending().unwrap();
+        state.commit_volatile_attempt_lease();
+
         // Cycle 3: post-input convergence check stops the run with explicit terminal reason.
         state.last_measured_prompt_tokens = Some(85_000);
         state.prompt_measurement_current = true;
@@ -7160,6 +7168,8 @@ mod tests {
                     .await
                     .is_some();
                 assert_eq!(stopped, !advancing && cycle == 4);
+                state.lease_volatile_pending().unwrap();
+                state.commit_volatile_attempt_lease();
             }
             assert_eq!(state.interruption.is_some(), !advancing);
             if advancing {

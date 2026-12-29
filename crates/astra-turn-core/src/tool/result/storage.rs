@@ -1289,6 +1289,115 @@ fn build_compact_replacement(tool_call_id: &str, tool_name: &str, artifact_uri: 
 
 pub(crate) const TASK_OUTPUT_PREVIEW_SEPARATOR: &str = "\nOutput preview:\n";
 
+/// The task renderer escapes angle brackets in attributes. Clip between
+/// complete rows so a separated clock value cannot become apparent output.
+fn task_list_preview(xml: &str, budget: usize) -> Option<String> {
+    const END: &str = "\n</background_tasks>";
+    const GAP: &str = "\n<!-- tasks omitted -->";
+    let (root, rows) = xml
+        .trim()
+        .strip_suffix("</background_tasks>")?
+        .split_once('>')?;
+    if !root.starts_with("<background_tasks ") {
+        return None;
+    }
+    let mut remaining = budget.checked_sub(root.chars().count() + 1 + GAP.len() + END.len())?;
+    let mut rows = rows.trim();
+    let mut head = format!("{root}>");
+    let mut tail = Vec::new();
+    let mut front = true;
+    while !rows.is_empty() {
+        let (row, rest) = if front {
+            rows.split_at(rows.find('>')? + 1)
+        } else {
+            let (rest, row) = rows.split_at(rows.rfind('<')?);
+            (row, rest)
+        };
+        if !row.starts_with("<task ") || !row.ends_with(" />") {
+            return None;
+        }
+        // Reserve the maximum decimal width so ticking clocks cannot
+        // displace a row when they gain another digit.
+        let cost = row.chars().count()
+            + 1
+            + [" elapsed_ms=\"", " no_recent_output_ms=\""]
+                .iter()
+                .filter_map(|key| row.split_once(key)?.1.split_once('"'))
+                .map(|(digits, _)| 20usize.saturating_sub(digits.len()))
+                .sum::<usize>();
+        if cost > remaining {
+            break;
+        }
+        remaining -= cost;
+        if front {
+            head.push('\n');
+            head.push_str(row);
+        } else {
+            tail.push(row);
+        }
+        rows = rest.trim();
+        front = !front;
+    }
+    if !rows.is_empty() {
+        head.push_str(GAP);
+    }
+    for row in tail.into_iter().rev() {
+        head.push('\n');
+        head.push_str(row);
+    }
+    head.push_str(END);
+    Some(head)
+}
+
+/// Keep task controls and the sampled log separate from the synthetic
+/// omission notice. The artifact still retains the complete document.
+pub(super) fn task_output_preview(
+    persisted: &str,
+    budget: usize,
+) -> (String, Option<std::ops::Range<usize>>) {
+    let Ok(Value::Object(mut object)) = serde_json::from_str::<Value>(persisted) else {
+        return (
+            astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
+                persisted, budget,
+            ),
+            None,
+        );
+    };
+    let Some(Value::String(output)) = object.remove("output") else {
+        return (truncate_preview(persisted, budget), None);
+    };
+    // A delegated task title can itself be longer than the preview.
+    // The ID identifies the task and the title remains in the artifact.
+    object.remove("title");
+    // The terminal error often repeats the captured log. Keep its typed
+    // facts and a bounded explanation before allocating space to output.
+    if let Some(Value::String(error)) = object
+        .get_mut("execution")
+        .and_then(|execution| execution.get_mut("error"))
+        && error.chars().count() > budget / 5
+    {
+        *error = astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
+            error,
+            budget / 5,
+        );
+    }
+    let controls = Value::Object(object).to_string();
+    let header = format!("{controls}{TASK_OUTPUT_PREVIEW_SEPARATOR}");
+    let remaining = budget.saturating_sub(header.chars().count());
+    // Reserve the omission marker. An indivisible edit anchor can still
+    // exceed the allowance, in which case retain only the controls.
+    let (sample, marker) =
+        astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars_with_marker(
+            &output,
+            remaining.saturating_sub(64),
+        );
+    if remaining > 0 && sample.chars().count() <= remaining {
+        (format!("{header}{sample}"), marker)
+    } else {
+        (truncate_preview(&controls, budget), None)
+    }
+}
+
 /// Produce a useful first view of a persisted result without loading the
 /// complete artifact into the next model request. Structured content results
 /// put their most useful navigation links after a large page-content field;
@@ -1296,50 +1405,18 @@ pub(crate) const TASK_OUTPUT_PREVIEW_SEPARATOR: &str = "\nOutput preview:\n";
 /// avoidable extra `introspect` round. Keep this projection structural and
 /// bounded: it does not inspect user prose or infer a task-specific answer.
 pub(super) fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
-    let Ok(Value::Object(mut object)) = serde_json::from_str::<Value>(persisted) else {
-        return if tool_name == "task_output" {
-            astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
-                persisted, budget,
-            )
-        } else {
-            truncate_preview(persisted, budget)
-        };
-    };
-    // Keep observation controls ahead of the unbounded log, regardless of
-    // the JSON map's key order. The artifact retains the original document.
-    if tool_name == "task_output"
-        && let Some(Value::String(output)) = object.remove("output")
+    if tool_name == "task_list"
+        && persisted.chars().count() > budget
+        && let Some(preview) = task_list_preview(persisted, budget)
     {
-        // A delegated task title can itself be longer than the preview.
-        // The ID identifies the task and the title remains in the artifact.
-        object.remove("title");
-        // The terminal error often repeats the captured log. Keep its typed
-        // facts and a bounded explanation before allocating space to output.
-        if let Some(Value::String(error)) = object
-            .get_mut("execution")
-            .and_then(|execution| execution.get_mut("error"))
-            && error.chars().count() > budget / 5
-        {
-            *error = astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
-                error,
-                budget / 5,
-            );
-        }
-        let controls = Value::Object(object).to_string();
-        let header = format!("{controls}{TASK_OUTPUT_PREVIEW_SEPARATOR}");
-        let remaining = budget.saturating_sub(header.chars().count());
-        // Reserve the omission marker. An indivisible edit anchor can still
-        // exceed the allowance, in which case retain only the controls.
-        let sample = astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
-            &output,
-            remaining.saturating_sub(64),
-        );
-        return if remaining > 0 && sample.chars().count() <= remaining {
-            format!("{header}{sample}")
-        } else {
-            truncate_preview(&controls, budget)
-        };
+        return preview;
     }
+    if tool_name == "task_output" {
+        return task_output_preview(persisted, budget).0;
+    }
+    let Ok(Value::Object(object)) = serde_json::from_str::<Value>(persisted) else {
+        return truncate_preview(persisted, budget);
+    };
     if object.get("content").and_then(Value::as_str).is_some()
         && object.get("links").and_then(Value::as_array).is_some()
     {

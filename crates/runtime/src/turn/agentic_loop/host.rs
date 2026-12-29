@@ -5177,6 +5177,15 @@ impl AgenticLoopState {
             .collect())
     }
 
+    /// A failed provider attempt restores its lease. Only a committed
+    /// decision consumes the advisory, even if the stop threshold was crossed.
+    pub(super) fn has_pending_compaction_warning(&self) -> bool {
+        self.volatile_pending.iter().any(|item| {
+            item.kind == VolatileKind::BudgetAdvisory
+                && item.payload["signal"] == "compaction_convergence_escalation"
+        })
+    }
+
     /// Recheck live correlation: two queued answers can both have been
     /// classified as matched before the first one consumed the question.
     pub(super) fn has_pending_report(&self) -> bool {
@@ -7205,7 +7214,9 @@ pub(crate) mod tests {
             self.executed_model_item_ids
                 .push(state.current_model_item_id.clone());
             self.executed_volatile.push(state.volatile_pending.clone());
-            if self.direct_child_completion_owner(state).is_some() {
+            if self.direct_child_completion_owner(state).is_some()
+                || state.has_pending_compaction_warning()
+            {
                 state.lease_volatile_pending()?;
             }
             self.text_only_turns

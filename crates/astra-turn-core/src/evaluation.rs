@@ -3287,7 +3287,7 @@ struct TaskWindow {
 }
 
 impl Delivery {
-    fn task(text: &str) -> Option<Self> {
+    fn task(text: &str, omission: Option<std::ops::Range<usize>>) -> Option<Self> {
         use crate::tool::result::storage::TASK_OUTPUT_PREVIEW_SEPARATOR;
         use astra_core::work_unit::WorkUnitStatus;
 
@@ -3297,17 +3297,30 @@ impl Delivery {
             .map_or((text, None), |(header, output)| (header, Some(output)));
         let receipt: Value = serde_json::from_str(header).ok()?;
         let status = WorkUnitStatus::parse(receipt["status"].as_str()?)?;
-        let window = receipt["output"]
-            .as_str()
-            .or(preview)
-            .map(|output| TaskWindow {
-                revision: receipt["output_revision"].as_u64(),
-                total_bytes: receipt["total_bytes"].as_u64(),
-                matching_lines: receipt["matching_lines"].as_u64(),
-                complete: receipt["output_complete"].as_bool(),
-                bytes: output.len(),
-                content: EvaluationIdentity::new(b"task_output", output),
-            });
+        let output = if let (Some(sample), Some(marker)) = (preview, omission) {
+            let head = sample.get(..marker.start)?;
+            let tail = sample.get(marker.end..)?;
+            // Frame the two slices so their boundary cannot collide with a
+            // different split or with an unabridged user log.
+            let sampled = format!("{}:{head}{tail}", head.len());
+            Some((
+                head.len() + tail.len(),
+                EvaluationIdentity::new(b"task_output_sample", &sampled),
+            ))
+        } else {
+            receipt["output"]
+                .as_str()
+                .or(preview)
+                .map(|text| (text.len(), EvaluationIdentity::new(b"task_output", text)))
+        };
+        let window = output.map(|(bytes, content)| TaskWindow {
+            revision: receipt["output_revision"].as_u64(),
+            total_bytes: receipt["total_bytes"].as_u64(),
+            matching_lines: receipt["matching_lines"].as_u64(),
+            complete: receipt["output_complete"].as_bool(),
+            bytes,
+            content,
+        });
         Some(Self::Task(status, window))
     }
 
@@ -3369,7 +3382,7 @@ fn settled_progress_evidence(record: &ToolCallRecord) -> Option<(EvaluationIdent
     } else if invalidates_workspace_evidence(record) {
         return None;
     } else if record.name == "task_output" {
-        Delivery::task(text)?
+        Delivery::task(text, record.runtime_task_output_omission.clone())?
     } else {
         let (request, result) = observation_evidence_identities(record, Some(text));
         let (request, result) = request.zip(result)?;
