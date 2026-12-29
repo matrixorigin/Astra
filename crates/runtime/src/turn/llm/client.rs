@@ -5857,35 +5857,30 @@ pub(crate) fn split_think_chunks(content: &str, in_think: &mut bool) -> Vec<(Str
     out
 }
 
-/// Extract hidden reasoning blocks from text, returning `(reasoning,
-/// cleaned_text)`.  This is also used as a final safety net for non-streaming
-/// provider paths, while the streaming collector uses the stateful parser
-/// above to avoid counting a split `<thinking>` opener as visible progress.
-fn extract_think_tags(text: &str) -> Option<(String, String)> {
+/// Split the provider envelope before tool decoding, just as the SSE collector
+/// does. Preserve whitespace because it determines Markdown literal boundaries.
+fn split_message_content(content: &str) -> (String, String) {
+    let prefix = content.trim_start();
     if !HIDDEN_REASONING_TAGS
         .iter()
-        .any(|(open, close)| text.contains(open) || text.contains(close))
+        .any(|(open, _)| prefix.starts_with(open))
     {
-        return None;
+        return (content.to_owned(), String::new());
     }
     let mut state = HiddenReasoningStreamState::default();
+    let mut visible = String::new();
     let mut reasoning = String::new();
-    let mut cleaned = String::new();
-    for (chunk, is_reasoning) in split_hidden_reasoning_chunks(text, &mut state)
+    for (chunk, hidden) in split_hidden_reasoning_chunks(content, &mut state)
         .into_iter()
         .chain(finish_hidden_reasoning_chunks(&mut state))
     {
-        if is_reasoning {
+        if hidden {
             reasoning.push_str(&chunk);
         } else {
-            cleaned.push_str(&chunk);
+            visible.push_str(&chunk);
         }
     }
-    if reasoning.trim().is_empty() {
-        None
-    } else {
-        Some((reasoning.trim().to_string(), cleaned.trim().to_string()))
-    }
+    (visible, reasoning)
 }
 
 pub(crate) fn apply_llm_header_overrides(
@@ -8542,16 +8537,6 @@ async fn collect_llm_stream_with_usage_observer(
     );
     canonicalize_provider_tool_calls(&mut tool_calls);
 
-    // Extract <think>...</think> blocks from content into reasoning.
-    // Models like MiniMax embed thinking in content with <think> tags
-    // instead of using a separate reasoning_content field.
-    if reasoning.is_empty() {
-        if let Some((extracted_reasoning, cleaned_text)) = extract_think_tags(&full_text) {
-            reasoning = extracted_reasoning;
-            full_text = cleaned_text;
-        }
-    }
-
     // Malformed protocol markup with no usable output fails closed here. Valid
     // calls filtered out by the wire allowlist leave an empty collector result
     // so the agentic loop owns bounded final-answer recovery and exhaustion.
@@ -10420,10 +10405,10 @@ fn parse_openai_compatible_nonstream_response_with_call_evidence(
         && let Some(msg) = choice.get("message").and_then(Value::as_object)
     {
         if let Some(content) = msg.get("content").and_then(Value::as_str) {
-            full_text = content.to_string();
+            (full_text, reasoning) = split_message_content(content);
         }
         if let Some(r) = openai_reasoning_text(msg) {
-            reasoning = r.to_string();
+            reasoning.push_str(r);
         }
         if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
             tool_calls = tcs.clone();
@@ -10443,13 +10428,6 @@ fn parse_openai_compatible_nonstream_response_with_call_evidence(
         &reasoning,
     );
     canonicalize_provider_tool_calls(&mut tool_calls);
-
-    if reasoning.is_empty() {
-        if let Some((extracted_reasoning, cleaned_text)) = extract_think_tags(&full_text) {
-            reasoning = extracted_reasoning;
-            full_text = cleaned_text;
-        }
-    }
 
     (
         LlmCallResult {
@@ -27778,38 +27756,84 @@ mod tests {
         );
     }
 
-    // ── extract_think_tags (post-collection cleanup) ──────────────────────────
-
-    #[test]
-    fn extract_think_tags_minimax_real_pattern() {
-        // Real MiniMax M2.7 full_text after stream collection
-        let text = "<think>\nThe user says \"hi\". Should be concise.\n</think>\n\nHello! How can I help you today?";
-        let (reasoning, cleaned) = extract_think_tags(text).unwrap();
-        assert_eq!(reasoning, "The user says \"hi\". Should be concise.");
-        assert_eq!(cleaned, "Hello! How can I help you today?");
-    }
-
-    #[test]
-    fn extract_thinking_tags_is_provider_neutral() {
-        let (reasoning, cleaned) =
-            extract_think_tags("<thinking>internal plan</thinking>visible answer").unwrap();
-        assert_eq!(reasoning, "internal plan");
-        assert_eq!(cleaned, "visible answer");
-    }
-
-    #[test]
-    fn extract_think_tags_no_think_returns_none() {
-        assert!(extract_think_tags("Hello! How can I help?").is_none());
-    }
-
-    #[test]
-    fn extract_think_tags_skips_when_reasoning_already_set() {
-        // extract_think_tags is only called when reasoning.is_empty(),
-        // so this just verifies the function itself works correctly
-        let text = "<think>step 1</think>answer";
-        let (r, c) = extract_think_tags(text).unwrap();
-        assert_eq!(r, "step 1");
-        assert_eq!(c, "answer");
+    #[tokio::test]
+    async fn hidden_reasoning_is_separated_before_tool_recovery_on_both_transports() {
+        for call in [
+            r#"<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{"path":"c"}<|tool_call_end|>"#,
+            r#"<|open|>call tool="read_file"<|sep|>{"path":"c"}<|close|>call"#,
+        ] {
+            for (content, visible, expected_reasoning, count) in [
+                (
+                    format!("<think>\nreason\n</think>\n{call}"),
+                    "",
+                    "reason",
+                    1,
+                ),
+                (
+                    format!("<thinking>consider\n\n{call}\n\n</thinking>done"),
+                    "done",
+                    "consider",
+                    0,
+                ),
+                (format!("<think></think>{call}"), "", "", 1),
+                (format!("<think>\n\n{call}"), "", "", 0),
+                (
+                    "<think>step</think>answer <think>literal</think>".into(),
+                    "answer <think>literal</think>",
+                    "step",
+                    0,
+                ),
+            ] {
+                for extra in [None, Some("extra")] {
+                    let message = json!({"content":content, "reasoning_content":extra});
+                    let buffered = parse_openai_compatible_nonstream_response(
+                        &json!({"choices":[{"message":message}]}),
+                        "test",
+                    );
+                    let mut frames = content
+                        .as_bytes()
+                        .chunks(3)
+                        .map(|bytes| {
+                            let text = std::str::from_utf8(bytes).unwrap();
+                            let event = json!({"choices":[{"delta":{"content":text}}]});
+                            Ok(Bytes::from(format!("data: {event}\n\n")))
+                        })
+                        .collect::<Vec<_>>();
+                    if let Some(extra) = extra {
+                        let event = json!({"choices":[{"delta":{"reasoning_content":extra}}]});
+                        frames.push(Ok(Bytes::from(format!("data: {event}\n\n"))));
+                    }
+                    frames.push(Ok(Bytes::from("data: [DONE]\n\n")));
+                    let streamed = collect_llm_stream(
+                        stream::iter(frames),
+                        "test",
+                        Instant::now(),
+                        LlmCancel::None,
+                        stream_idle_timeout(),
+                        stream_idle_timeout_after_progress(),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(buffered.full_text, streamed.full_text);
+                    assert_eq!(buffered.full_text.trim(), visible);
+                    assert_eq!(buffered.reasoning, streamed.reasoning);
+                    let inline = buffered
+                        .reasoning
+                        .strip_suffix(extra.unwrap_or_default())
+                        .unwrap();
+                    assert_eq!(inline.trim(), expected_reasoning);
+                    for reply in [buffered, streamed] {
+                        assert_eq!(reply.tool_calls.len(), count);
+                        if count == 1 {
+                            let function = &reply.tool_calls[0]["function"];
+                            assert_eq!(function["name"], "read_file");
+                            assert_eq!(function["arguments"], r#"{"path":"c"}"#);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
