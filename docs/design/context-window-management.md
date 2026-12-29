@@ -416,12 +416,18 @@ or searching a suffix already known to have no match does not. When a retry
 produces the same bytes in the same run for the same operation, its new handle
 shares that coverage. Each read still requires its own verified handle.
 For the same task or child result and offset, changing a wait policy or byte
-limit alone adds no evidence. A narrower window preserves the widest delivery,
-even when a partial child report shrinks to whitespace. A live search can return a shorter
-set of matches as its tail rolls forward. Without a snapshot identifier,
-the loop compares the delivered matches at the same effective byte limit,
-even when a neighboring context line was omitted. Reducing that limit alone
-does not make a clipped subset new evidence.
+limit alone adds no evidence. A narrower child report preserves prior coverage
+even when a partial report shrinks to whitespace.
+
+A task search can show more hits in a smaller window by dropping surrounding
+lines. The CLI records where it skipped bytes in the numbered search output.
+The runtime excludes both those gaps and the hidden middle of a model preview
+when tracking delivered ranges. A newly visible hit counts even on a shorter
+page. Alternating two previously seen previews adds no evidence. These
+coordinates stay out of the prompt and journal. A live search can replace
+its hits as the tail rolls forward. At the same effective limit, or when both
+results are complete, a change in visible hits starts fresh coverage.
+
 New output, a changed task revision, a task transition or a new child
 report can advance the investigation.
 Poll timestamps and unavailable inspections do not. For an unchanged Bash

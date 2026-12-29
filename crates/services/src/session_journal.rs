@@ -979,6 +979,15 @@ pub struct TaskOutputOmission {
     pub output_bytes: usize,
 }
 
+/// Live coordinates for a task page. A search can skip context before a
+/// hit, then the model preview can remove another span from that page.
+#[derive(Clone, Debug, Default)]
+pub struct TaskOutputProjection {
+    /// Pairs of (offset in the rendered search, omitted bytes at that offset).
+    pub search_gaps: Vec<(usize, usize)>,
+    pub omission: Option<TaskOutputOmission>,
+}
+
 /// Per-tool-call audit record, embedded in turn events for granular tracking.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ToolCallRecord {
@@ -1090,9 +1099,9 @@ pub struct ToolCallRecord {
     /// upgrades a partial delivery into a complete observation.
     #[serde(skip)]
     pub runtime_progress_range: Option<std::ops::Range<usize>>,
-    /// Renderer-supplied boundaries for observing the two visible log slices.
+    /// Producer and renderer coordinates used only to assess visible progress.
     #[serde(skip)]
-    pub runtime_task_output_omission: Option<TaskOutputOmission>,
+    pub runtime_task_output_projection: Option<Box<TaskOutputProjection>>,
     /// Semantic `start_work` outcome captured before artifact presentation.
     /// This is live reconciliation authority, not journal data or model
     /// context; the exact call identity and executed disposition are checked

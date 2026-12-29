@@ -1805,13 +1805,14 @@ impl BackgroundTaskHandle {
             blocking_output_read(move |check| search(stdout.as_deref(), stderr.as_deref(), check))
                 .await
         };
-        let (output, matching_lines, truncated) = result
+        let search = result
             .map_err(|error| BackgroundTaskError::output_unavailable(id, error.to_string()))?
             .map_err(|detail| BackgroundTaskError::output_unavailable(id, detail))?;
         Ok(super::BgTaskOutputSearchSnapshot {
-            output,
-            matching_lines,
-            truncated,
+            output: search.output,
+            matching_lines: search.matching_lines,
+            truncated: search.truncated,
+            gaps: search.gaps,
             status,
             warning,
             output_complete: self
@@ -3346,14 +3347,26 @@ fn search_combined_output(
     let stderr = (file_len(stderr_path) > 0)
         .then(|| read_safe_projection(stderr_path, settled))
         .transpose()?;
-    search_projections(
+    let search = search_projections(
         stdout.as_deref(),
         stderr.as_deref(),
         pattern,
         context_lines,
         max_bytes,
         &|| Ok(()),
-    )
+    )?;
+    Ok((search.output, search.matching_lines, search.truncated))
+}
+
+struct SearchOutput {
+    output: String,
+    matching_lines: u64,
+    truncated: bool,
+    gaps: Vec<(usize, usize)>,
+}
+
+fn numbered_prefix_len(number: usize) -> usize {
+    number.ilog10() as usize + 1 + ": ".len()
 }
 
 fn search_projections(
@@ -3363,11 +3376,13 @@ fn search_projections(
     context_lines: usize,
     max_bytes: usize,
     check: &dyn Fn() -> Result<(), String>,
-) -> Result<(String, u64, bool), String> {
+) -> Result<SearchOutput, String> {
     let mut output = String::new();
     let mut matching_lines = 0;
     let mut full = false;
-    let mut omitted_context = false;
+    // The unbounded numbered search is the common coordinate space for
+    // every page size. Record only holes, never one entry per match.
+    let mut gaps = Vec::new();
     for (label, projection) in [("stdout", stdout), ("stderr", stderr)] {
         let Some(projection) = projection else {
             continue;
@@ -3400,7 +3415,7 @@ fn search_projections(
                 continue;
             };
 
-            let prefix_len = number.ilog10() as usize + 1 + ": ".len();
+            let prefix_len = numbered_prefix_len(number);
             let mut budget = max_bytes.saturating_sub(output.len() + prefix_len);
             if following == 0 && (context_lines > 0 || output.len() == stream_start) {
                 let separator = if output.is_empty() { "" } else { "\n" };
@@ -3426,10 +3441,11 @@ fn search_projections(
             // Only admit whole preceding lines that leave room for this hit.
             let prior_limit = max_bytes.saturating_sub(prefix_len + line.len() + 1);
             for (number, previous) in prior.drain(..) {
-                let checkpoint = output.len();
-                if append_numbered_search_line(&mut output, number, previous, prior_limit) {
-                    output.truncate(checkpoint);
-                    omitted_context = true;
+                let bytes = numbered_prefix_len(number) + previous.len() + 1;
+                if bytes <= prior_limit.saturating_sub(output.len()) {
+                    append_numbered_search_line(&mut output, number, previous, prior_limit);
+                } else {
+                    gaps.push((output.len(), bytes));
                 }
             }
             let start = if position + pattern.len() > budget {
@@ -3440,12 +3456,19 @@ fn search_projections(
             } else {
                 0
             };
-            omitted_context |= start != 0;
+            if start != 0 {
+                gaps.push((output.len() + prefix_len, start));
+            }
             full = append_numbered_search_line(&mut output, number, &line[start..], max_bytes);
             following = context_lines;
         }
     }
-    Ok((output, matching_lines, full || omitted_context))
+    Ok(SearchOutput {
+        output,
+        matching_lines,
+        truncated: full || !gaps.is_empty(),
+        gaps,
+    })
 }
 
 fn append_numbered_search_line(
@@ -5799,6 +5822,32 @@ mod tests {
             truncated && output.contains(hit) && output.contains("verdict=pending"),
             "{output}"
         );
+    }
+
+    #[test]
+    fn search_gaps_locate_retained_bytes_in_the_unbounded_search() {
+        let stdout = SafeOutputProjection::new(format!(
+            "{}\n{}\n{}\nhit one\nhit two\n",
+            "大".repeat(200),
+            "a".repeat(160),
+            "b".repeat(64),
+        ));
+        let stderr = SafeOutputProjection::new(format!("{}hit three\n", "长".repeat(800)));
+        let search = |limit| {
+            search_projections(Some(&stdout), Some(&stderr), "hit", 3, limit, &|| Ok(())).unwrap()
+        };
+        let full = search(65536);
+        assert!(full.gaps.is_empty());
+        for limit in [80, 128, 256, 512, 1024] {
+            let page = search(limit);
+            assert!(page.truncated && !page.gaps.is_empty());
+            assert_eq!(page.matching_lines, 3);
+            let mut expected = full.output.clone();
+            for (offset, skipped) in page.gaps {
+                expected.drain(offset..offset + skipped);
+            }
+            assert!(expected.starts_with(&page.output), "limit {limit}");
+        }
     }
 
     #[test]

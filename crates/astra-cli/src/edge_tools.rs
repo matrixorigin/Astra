@@ -892,6 +892,7 @@ struct BgTaskOutputSearchSnapshot {
     output: String,
     matching_lines: u64,
     truncated: bool,
+    gaps: Vec<(usize, usize)>,
     status: BgTaskOutputStatus,
     output_complete: Option<bool>,
     warning: Option<String>,
@@ -1347,7 +1348,7 @@ fn background_task_output_search_result_fields(
     pattern: &str,
     snapshot: &BgTaskOutputSearchSnapshot,
 ) -> serde_json::Map<String, Value> {
-    serde_json::Map::from_iter([(
+    let mut fields = serde_json::Map::from_iter([(
         "background_task_observation".to_string(),
         serde_json::json!({
             "task_id": task_id,
@@ -1361,7 +1362,14 @@ fn background_task_output_search_result_fields(
             "truncated": snapshot.truncated,
             "output_complete": snapshot.output_complete,
         }),
-    )])
+    )]);
+    if !snapshot.gaps.is_empty() {
+        fields.insert(
+            astra_turn_core::tool_result_storage::TASK_SEARCH_GAPS_FIELD.into(),
+            json!(snapshot.gaps),
+        );
+    }
+    fields
 }
 
 fn background_task_id_arg(args: &Value) -> Result<Option<String>, &'static str> {

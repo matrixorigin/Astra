@@ -3342,48 +3342,76 @@ struct TaskWindow {
     revision: Option<u64>,
     total_bytes: Option<u64>,
     matching_lines: Option<u64>,
-    search_limit: Option<usize>,
-    // Keep one comparison point for clipped polls without replacing the
-    // widest result or retaining a history of every requested limit.
-    narrower_poll: Option<(usize, EvaluationIdentity)>,
-    full_search_result: bool,
     complete: Option<bool>,
+    live_poll: Option<LiveSearchPoll>,
     page: LogPage,
+}
+
+/// A rolling tail can replace hits without changing the match count.
+/// Compare the last poll at the same limit, or two complete result sets.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+struct LiveSearchPoll {
+    limit: usize,
+    complete: bool,
+    content: EvaluationIdentity,
+}
+
+impl LiveSearchPoll {
+    fn changed(self, next: Self) -> bool {
+        (self.limit == next.limit || (self.complete && next.complete))
+            && self.content != next.content
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LogPage {
-    bytes: usize,
-    gap: Option<Range<usize>>,
+    visible: Vec<Range<usize>>,
     content: EvaluationIdentity,
 }
 
 impl LogPage {
-    fn observe(&mut self, page: &Self, covered: &mut DeliveredBytes) -> bool {
-        // Empty wait deltas must not evict the last comparison point.
-        if page.bytes == 0 {
-            return false;
+    /// Translate a delivered slice through any context skipped by the search
+    /// renderer. Only visible bytes enter coverage, including when both the
+    /// search and the model preview omitted parts of the same page.
+    fn visible_ranges(
+        size: usize,
+        hidden: Range<usize>,
+        gaps: &[(usize, usize)],
+    ) -> Option<Vec<Range<usize>>> {
+        if hidden.start > hidden.end
+            || hidden.end > size
+            || gaps.last().is_some_and(|&(at, _)| at > size)
+            || gaps.windows(2).any(|pair| pair[0].0 > pair[1].0)
+        {
+            return None;
         }
-        let extended = page.record(covered);
-        let same_window = self.bytes == page.bytes && self.gap == page.gap;
-        let changed = self.content != page.content;
-        // A covered subset cannot replace a more informative comparison
-        // point. The next wide read may have changed at the same positions.
-        if changed && !extended && !same_window {
-            return false;
+        let mut ranges = Vec::with_capacity(gaps.len() + 1 + usize::from(!hidden.is_empty()));
+        for slice in [0..hidden.start, hidden.end..size] {
+            let mut start = slice.start;
+            let mut shift = 0usize;
+            for &(at, skipped) in gaps {
+                if at >= slice.end {
+                    break;
+                }
+                if at > start {
+                    ranges.push(start.checked_add(shift)?..at.checked_add(shift)?);
+                    start = at;
+                }
+                shift = shift.checked_add(skipped)?;
+            }
+            if start < slice.end {
+                ranges.push(start.checked_add(shift)?..slice.end.checked_add(shift)?);
+            }
         }
-        self.clone_from(page);
-        changed
+        Some(ranges)
     }
 
     fn record(&self, covered: &mut DeliveredBytes) -> bool {
-        if let Some(gap) = &self.gap {
-            let end = self.bytes + gap.len();
-            // Record both slices even if the first already extended coverage.
-            covered.include(0..gap.start) | covered.include(gap.end..end)
-        } else {
-            covered.include(0..self.bytes)
+        let mut extended = false;
+        for range in &self.visible {
+            extended |= covered.include(range.clone());
         }
+        extended
     }
 }
 
@@ -3426,7 +3454,8 @@ impl Delivery {
         use crate::tool::result::storage::TASK_OUTPUT_PREVIEW_SEPARATOR;
         use astra_core::work_unit::WorkUnitStatus;
 
-        let omission = record.runtime_task_output_omission.as_ref();
+        let projection = record.runtime_task_output_projection.as_deref();
+        let omission = projection.and_then(|p| p.omission.as_ref());
 
         // A bounded preview carries the same receipt ahead of the delivered log.
         let (header, preview) = text
@@ -3435,45 +3464,52 @@ impl Delivery {
         let receipt: Value = serde_json::from_str(header).ok()?;
         let status = WorkUnitStatus::parse(receipt["status"].as_str()?)?;
         let matching_lines = receipt["matching_lines"].as_u64();
-        // A live search has no snapshot ID. Keep the effective limit out of
-        // query identity, but use it to distinguish a narrower request.
-        let args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
-        let search_limit =
-            matching_lines.map(|_| astra_tools::tool_engine::task_output_window_bytes(&args));
-        let full_search_result = matching_lines.is_some()
-            && receipt["truncated"].as_bool() == Some(false)
-            && omission.is_none();
+        let mut args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
+        let search = matching_lines.is_some();
+        let gaps = projection
+            .filter(|_| search)
+            .map_or(&[][..], |p| p.search_gaps.as_slice());
+        if search && let Some(lines) = receipt["context_lines"].as_u64() {
+            args.as_object_mut()?
+                .insert("context_lines".into(), lines.into());
+        }
         let output = if let (Some(sample), Some(omission)) = (preview, omission) {
             let head = sample.get(..omission.marker.start)?;
             let tail = sample.get(omission.marker.end..)?;
-            let bytes = head.len() + tail.len();
-            let hidden = omission.output_bytes.checked_sub(bytes)?;
-            // An offset-free shell read is anchored at the end. Measure its
-            // slices backwards so growing the tail preserves prior coverage.
-            let from_tail = receipt["kind"] == "shell" && !args["offset"].is_u64();
-            let first = if from_tail { tail.len() } else { head.len() };
+            let size = omission.output_bytes;
+            // Only the default shell tail is end-relative. A literal search
+            // always scans forwards, even though it has no offset argument.
+            let from_tail = !search && receipt["kind"] == "shell" && !args["offset"].is_u64();
+            let (first, last) = if from_tail {
+                (tail.len(), head.len())
+            } else {
+                (head.len(), tail.len())
+            };
             let sampled = format!("{}:{head}{tail}", head.len());
             Some(LogPage {
-                bytes,
-                gap: Some(first..first + hidden),
+                visible: LogPage::visible_ranges(size, first..size.checked_sub(last)?, gaps)?,
                 content: EvaluationIdentity::new(b"task_output_sample", &sampled),
             })
-        } else {
-            receipt["output"].as_str().or(preview).map(|text| LogPage {
-                bytes: text.len(),
-                gap: None,
+        } else if let Some(text) = receipt["output"].as_str().or(preview) {
+            Some(LogPage {
+                visible: LogPage::visible_ranges(text.len(), 0..0, gaps)?,
                 content: EvaluationIdentity::new(b"task_output", text),
             })
+        } else {
+            None
         };
         let window = output.map(|page| {
+            let live_poll = (search && !status.is_terminal()).then(|| LiveSearchPoll {
+                limit: astra_tools::tool_engine::task_output_window_bytes(&args),
+                complete: receipt["truncated"] == false && omission.is_none(),
+                content: page.content,
+            });
             Box::new(TaskWindow {
                 revision: receipt["output_revision"].as_u64(),
                 total_bytes: receipt["total_bytes"].as_u64(),
                 matching_lines,
-                search_limit,
-                narrower_poll: None,
-                full_search_result,
                 complete: receipt["output_complete"].as_bool(),
+                live_poll,
                 page,
             })
         });
@@ -3491,7 +3527,7 @@ impl Observation {
             Delivery::Artifact(range) => {
                 covered.include(range.clone());
             }
-            Delivery::Task(_, Some(window)) if window.search_limit.is_none() => {
+            Delivery::Task(_, Some(window)) => {
                 window.page.record(&mut covered);
             }
             _ => {}
@@ -3514,11 +3550,7 @@ impl Observation {
             (Task(prior, Some(old)), Task(status, Some(new)))
                 if status == prior && new.same_snapshot(old) =>
             {
-                if new.search_limit.is_some() {
-                    new.search_advances(old)
-                } else {
-                    return old.page.observe(&new.page, &mut self.covered);
-                }
+                return old.observe(new, &mut self.covered);
             }
             _ => self.last != incoming,
         };
@@ -3537,27 +3569,25 @@ impl TaskWindow {
             && self.complete == other.complete
     }
 
-    fn search_advances(&self, other: &mut Self) -> bool {
-        if self.revision.is_none()
-            && self.total_bytes.is_none()
-            && let Some(limit) = self.search_limit
-        {
-            // A search can omit a neighboring line yet deliver every hit.
-            // Only discount a shorter, clipped result when the cap shrank.
-            if self.search_limit < other.search_limit {
-                let prior = other.narrower_poll.replace((limit, self.page.content));
-                if let Some((cap, content)) = prior
-                    && cap == limit
-                {
-                    return self.page.content != content;
-                }
-                if !self.full_search_result && self.page.bytes < other.page.bytes {
-                    return false;
-                }
-            }
-            return self.page.content != other.page.content;
+    fn observe(&mut self, new: &Self, covered: &mut DeliveredBytes) -> bool {
+        if new.page.visible.is_empty() {
+            return false;
         }
-        self.page.bytes >= other.page.bytes && self.page.content != other.page.content
+        // Only a changed live result starts a different coordinate space.
+        // Keep the previous coverage when a smaller poll adds nothing.
+        if let (Some(prior), Some(now)) = (self.live_poll, new.live_poll)
+            && prior.changed(now)
+        {
+            covered.0.clear();
+        }
+        self.live_poll = new.live_poll;
+        let extended = new.page.record(covered);
+        if !extended && self.page.visible != new.page.visible {
+            return false;
+        }
+        let changed = self.page.content != new.page.content;
+        self.page.clone_from(&new.page);
+        changed
     }
 }
 
@@ -3863,6 +3893,9 @@ mod tests {
         assert!(poll(first, 8192, false));
         assert!(!poll(&first[..32], 32, true));
         assert!(!poll(first, 8192, false));
+        // A rolling search can stop clipping when the new hit is shorter.
+        assert!(!poll(&first[..32], 32, true));
+        assert!(poll("[stdout matches only]\n1: hit\n", 32, false));
         for output in ["new result", "another", "four", "end"] {
             let fresh = format!("[stdout matches only]\n1: hit {output}\n");
             assert!(poll(&fresh, 8192, false), "{fresh}");

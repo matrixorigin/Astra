@@ -19941,7 +19941,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 durable_record.runtime_args_full = None;
                 durable_record.runtime_model_result_full = None;
                 durable_record.runtime_progress_range = None;
-                durable_record.runtime_task_output_omission = None;
+                durable_record.runtime_task_output_projection = None;
                 durable_record.execution_completion = None;
                 HistoricalToolCallContinuation {
                     record: durable_record,

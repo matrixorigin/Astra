@@ -1126,6 +1126,19 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
         } else {
             work_establishment_rejection_receipt(&execution.name, &initial_sanitized.content)
         };
+        // These private offsets describe only the producer's original page.
+        // Consume them before metadata reaches persistence or model context.
+        let search_gaps = execution
+            .tool_result_fields
+            .as_mut()
+            .and_then(|fields| {
+                fields.remove(astra_turn_core::tool_result_storage::TASK_SEARCH_GAPS_FIELD)
+            })
+            .filter(|_| {
+                execution.name == "task_output" && initial_sanitized.content == execution.result_str
+            })
+            .and_then(|value| serde_json::from_value::<Vec<(usize, usize)>>(value).ok())
+            .unwrap_or_default();
         let edge_challenge = execution
             .tool_result_fields
             .as_mut()
@@ -2030,13 +2043,25 @@ impl<'a, E: EdgeToolRoundRow> HeadlessToolExecutionPipeline<'a, E> {
             record.runtime_progress_range = journal_result.preview_range.clone().filter(|_| {
                 !complete && !is_err && record.result_full.as_deref() == Some(&model_result_str)
             });
-            record.runtime_task_output_omission = task_output_omission.filter(|_| {
-                record
+            if (!search_gaps.is_empty() || task_output_omission.is_some())
+                && !is_err
+                && !post_tool_modified
+                && journal_result_source == cache_observation
+                && record
                     .runtime_progress_range
                     .clone()
-                    .and_then(|range| model_result_str.get(range))
+                    .map_or(Some(model_result_str.as_str()), |range| {
+                        model_result_str.get(range)
+                    })
                     == Some(journal_result_inline.as_str())
-            });
+            {
+                record.runtime_task_output_projection = Some(Box::new(
+                    astra_services::session_journal::TaskOutputProjection {
+                        search_gaps,
+                        omission: task_output_omission,
+                    },
+                ));
+            }
             if execution.name == "bash"
                 && !post_tool_modified
                 && let Some(mut range) = record.runtime_progress_range.clone().or_else(|| {
