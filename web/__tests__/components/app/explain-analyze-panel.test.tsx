@@ -454,6 +454,7 @@ describe("Explain Analyze multi-domain lifecycle and windowing", () => {
     const showMore = screen.getByText("Show more stages", { selector: "button" });
     fireEvent.click(showMore);
     expect(container.querySelectorAll(".explain-analyze-bar").length).toBe(600);
+    expect(selected).toBeInTheDocument();
     expect(selected.getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByRole("slider", { name: "Timeline 12 position" })).toBeTruthy();
     expect(screen.queryByText("Show more stages", { selector: "button" })).toBeNull();
@@ -495,6 +496,19 @@ describe("Explain Analyze tree view", () => {
     expect(screen.queryByRole("button", { name: /Inspect Read project configuration/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Expand User turn" }));
     expect(screen.getByRole("button", { name: /Inspect Read project configuration/ }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("complementary", { name: "Stage details: Read project configuration" })).toBeTruthy();
+  });
+
+  it("reopens a collapsed branch when inspecting a dependency inside it", () => {
+    render(<ExplainAnalyzePanel events={[
+      ...facts,
+      ...recordedStage("result", "Report result", 2_000, 2_500, { dependency_node_ids: ["tree-call"] }),
+    ]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Collapse User turn" }));
+    expect(screen.queryByRole("button", { name: /Inspect Read project configuration/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Inspect Report result/ }));
+    fireEvent.click(within(screen.getByRole("complementary")).getByRole("button", { name: "Read project configuration" }));
+    expect(screen.getByRole("button", { name: /Inspect Read project configuration/, pressed: true })).toBeTruthy();
     expect(screen.getByRole("complementary", { name: "Stage details: Read project configuration" })).toBeTruthy();
   });
 

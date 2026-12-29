@@ -1,7 +1,7 @@
 "use client";
 
 import { AlertTriangle, ChevronRight, Clock3, Cpu, Download, GitBranch, Layers, Pause, Play, RotateCcw, Wrench } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, ReactNode } from "react";
 import {
   explainAnalyzeMaxConcurrency,
@@ -184,7 +184,7 @@ export function ExplainAnalyzePanel({
     window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
   };
 
-  const toggleNode = (nodeId: string, currentlyOpen: boolean) => {
+  const toggleNode = useCallback((nodeId: string, currentlyOpen: boolean) => {
     if (currentlyOpen) {
       setExpandedNodeIds((current) => {
         const next = new Set(current);
@@ -194,13 +194,14 @@ export function ExplainAnalyzePanel({
       setCollapsedNodeIds((current) => new Set(current).add(nodeId));
       return;
     }
+    if (!collapsedNodeIds.has(nodeId)) return;
     setCollapsedNodeIds((current) => {
       const next = new Set(current);
       next.delete(nodeId);
       return next;
     });
     setExpandedNodeIds((current) => new Set(current).add(nodeId));
-  };
+  }, [collapsedNodeIds]);
 
   const copyTree = async () => {
     try {
@@ -428,7 +429,7 @@ function StatusLegend({ colorClass, label }: { colorClass: string; label: string
   );
 }
 
-function TimelineDomain({
+const TimelineDomain = memo(function TimelineDomain({
   graphView,
   domainNumber,
   nodes,
@@ -686,7 +687,7 @@ function TimelineDomain({
 
     </div>
   );
-}
+});
 
 function GraphCanvas({
   domain,
@@ -952,8 +953,7 @@ function renderTimelineNode({
   );
   const request = node.kind === "provider_attempt" ? requestIdentity(node) : "";
   const usage = node.usage ? formatUsage(node.usage) : node.context ? formatExplainAnalyzeContext(node.context) : "";
-  const treeDepth = Math.min(depth, 8);
-  const indent = treeDepth * (graphView === "tree" ? 20 : 12);
+  const indentStep = graphView === "tree" ? 20 : 12;
 
   return (
     <div key={node.nodeId} className="explain-analyze-tree-node">
@@ -971,10 +971,6 @@ function renderTimelineNode({
             "explain-analyze-node-copy flex min-w-0 items-start gap-2",
             depth > 0 && "explain-analyze-node-copy-nested",
           )}
-          style={{
-            paddingLeft: `${indent}px`,
-            "--explain-tree-indent": `${indent}px`,
-          } as CSSProperties}
         >
           {children.length > 0 ? (
             <button
@@ -1018,7 +1014,7 @@ function renderTimelineNode({
                 </span>
               ) : null}
             </div> : null}
-            {graphView === "tree" ? (
+            {graphView === "tree" && (node.usage || node.context || node.kind === "provider_attempt") ? (
           <span className="explain-analyze-tree-usage" title={node.usage ? formatUsageDetail(node.usage) : undefined}>
             {node.usage ? <>
               <span>{[
@@ -1030,7 +1026,7 @@ function renderTimelineNode({
                 node.usage.cache_creation_tokens ? `write ${node.usage.cache_creation_tokens.toLocaleString()}` : null,
                 node.usage.basis === "runtime_estimated" ? "estimated" : node.usage.basis === "provider_partial" ? "partial" : null,
               ].filter(Boolean).join(" · ")}</span>
-            </> : node.context ? usage : node.kind === "provider_attempt" ? "Unreported" : ""}
+            </> : node.context ? usage : "Unreported"}
           </span>
             ) : null}
             {graphView === "timeline" && dependencies.length > 0 ? (
@@ -1048,11 +1044,7 @@ function renderTimelineNode({
           <span className={cn("explain-analyze-tree-status", status.textClass)}>{status.label}</span>
         </> : null}
         {graphView === "timeline" ? <><div
-          className="relative h-8 rounded"
-          style={{
-            backgroundImage:
-              "linear-gradient(90deg, transparent 24.8%, rgba(120,130,150,.22) 25%, transparent 25.2%, transparent 49.8%, rgba(120,130,150,.22) 50%, transparent 50.2%, transparent 74.8%, rgba(120,130,150,.22) 75%, transparent 75.2%)",
-          }}
+          className="explain-analyze-track relative h-8 rounded"
         >
           <button
             type="button"
@@ -1077,7 +1069,10 @@ function renderTimelineNode({
       {isOpen && children.length > 0 ? (
         <div
           className="explain-analyze-tree-children"
-          style={{ "--explain-tree-parent-indent": `${indent}px` } as CSSProperties}
+          style={{
+            "--explain-tree-parent-indent": `${Math.min(depth, 8) * indentStep}px`,
+            "--explain-tree-indent": `${Math.min(depth + 1, 8) * indentStep}px`,
+          } as CSSProperties}
         >
           {children.map((child) => renderTimelineNode({
             node: child,
