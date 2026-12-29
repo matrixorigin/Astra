@@ -2380,6 +2380,39 @@ fn step_open_call_slice<'a>(
     }
 }
 
+/// Extend confirmed calls only across their own delimiters. The display
+/// filter also hides incomplete sections and prose in gaps, neither of
+/// which can authorize a preceding bare invocation.
+pub(super) fn include_call_delimiters(text: &str, decoded: &mut KimiDecoded) {
+    let mut remaining = decoded.calls.as_mut_slice();
+    for span in &decoded.strip_ranges {
+        let count = remaining
+            .iter()
+            .take_while(|c| c.span.start < span.end)
+            .count();
+        let (calls, tail) = remaining.split_at_mut(count);
+        remaining = tail;
+        let raw = &text[span.clone()];
+        let (open, close, separator) =
+            if raw.starts_with(SECTION_BEGIN) && raw.ends_with(SECTION_END) {
+                (SECTION_BEGIN, SECTION_END, "")
+            } else if raw.starts_with(OPEN_TOOLS) && raw.ends_with(CLOSE_TOOLS_WITH_SEP) {
+                (OPEN_TOOLS, CLOSE_TOOLS_WITH_SEP, SEP)
+            } else if raw.starts_with(OPEN_TOOLS) && raw.ends_with(CLOSE_TOOLS_BARE) {
+                (OPEN_TOOLS, CLOSE_TOOLS_BARE, SEP)
+            } else {
+                continue;
+            };
+        super::include_call_delimiters(
+            text,
+            calls,
+            span.clone(),
+            span.start + open.len()..span.end - close.len(),
+            separator,
+        );
+    }
+}
+
 /// Decode all Kimi / Moonshot tool-call envelopes in `text` in a single O(n)
 /// pass using the exact same iterative boundary state machine as streaming.
 pub(super) fn decode(text: &str) -> KimiDecoded {

@@ -292,16 +292,43 @@ fn select_non_overlapping(mut candidates: Vec<ParsedDegradedCall>) -> Vec<Parsed
             .cmp(&right.span.start)
             .then_with(|| right.span.end.cmp(&left.span.end))
     });
-    let mut selected = Vec::with_capacity(candidates.len());
     let mut last_end = 0;
-    for candidate in candidates {
+    candidates.retain(|candidate| {
         if candidate.span.start < last_end {
-            continue;
+            return false;
         }
         last_end = candidate.span.end;
-        selected.push(candidate);
+        true
+    });
+    candidates
+}
+
+fn include_call_delimiters(
+    text: &str,
+    calls: &mut [ParsedDegradedCall],
+    envelope: Range<usize>,
+    body: Range<usize>,
+    separator: &str,
+) {
+    let Some((first, rest)) = calls.split_first_mut() else {
+        return;
+    };
+    if body.start > first.span.start || !text[body.start..first.span.start].trim().is_empty() {
+        return;
     }
-    selected
+    first.span.start = envelope.start;
+    let mut previous = first;
+    for call in rest {
+        if text[previous.span.end..call.span.start].trim() == separator {
+            previous.span.end = call.span.start;
+        }
+        previous = call;
+    }
+    if let Some(gap) = text.get(previous.span.end..body.end).map(str::trim)
+        && (gap.is_empty() || gap == separator)
+    {
+        previous.span.end = envelope.end;
+    }
 }
 
 fn bare_invokes_form_terminal_suffix(text: &str, candidates: &[ParsedDegradedCall]) -> bool {
@@ -342,61 +369,43 @@ fn remove_ranges(text: &str, ranges: &[Range<usize>]) -> String {
 }
 
 fn parse_degraded_response(text: &str) -> ParsedDegradedResponse {
-    let kimi_decoded = kimi::decode(text);
+    let mut kimi_decoded = kimi::decode(text);
     let has_kimi_markup =
         kimi_decoded.has_unparseable_leak || !kimi_decoded.strip_ranges.is_empty();
     let has_unparseable_kimi_markup =
         kimi_decoded.has_unparseable_leak && kimi_decoded.calls.is_empty();
 
-    let candidates: Vec<ParsedDegradedCall> = dsml::decode_tags(text, &kimi_decoded.dsml_tags)
-        .calls
-        .into_iter()
-        .filter(|candidate| !in_literal(&kimi_decoded.strip_ranges, candidate.span.start))
-        .collect();
-    let bare_suffix = bare_invokes_form_terminal_suffix(text, &candidates);
-    let accepted_invokes: Vec<ParsedDegradedCall> = candidates
+    let mut candidates = dsml::decode_tags(text, &kimi_decoded.dsml_tags).calls;
+    candidates.retain(|call| !in_literal(&kimi_decoded.strip_ranges, call.span.start));
+    if candidates
         .iter()
-        .filter(|invoke| {
-            invoke.format == DegradedCallFormat::Invoke && (invoke.explicit_dsml || bare_suffix)
-        })
-        .cloned()
-        .collect();
-
-    let accepted_invoke_ranges: Vec<Range<usize>> = accepted_invokes
-        .iter()
-        .map(|invoke| invoke.span.clone())
-        .chain(kimi_decoded.strip_ranges.iter().cloned())
-        .collect();
-    let mut tool_tags = candidates
-        .into_iter()
-        .filter(|candidate| candidate.format == DegradedCallFormat::ToolCallTag)
-        .collect::<Vec<_>>();
-
-    // Apply the ambiguity guard only to residual text outside accepted invoke
-    // blocks. A large structured block must not subsidize prose around an
-    // unrelated, ambiguous tag.
-    let residual_total = text.len().saturating_sub(
-        accepted_invoke_ranges
-            .iter()
-            .map(|range| range.end.saturating_sub(range.start))
-            .sum::<usize>(),
-    );
-    let tag_bytes = tool_tags
-        .iter()
-        .map(|tag| tag.span.end.saturating_sub(tag.span.start))
-        .sum::<usize>();
-    if residual_total > 0
-        && !tool_tags.is_empty()
-        && residual_total.saturating_sub(tag_bytes) as f64 / residual_total as f64
-            > MAX_NON_XML_RATIO
+        .any(|call| !call.explicit_dsml && call.format == DegradedCallFormat::Invoke)
     {
-        tool_tags.clear();
+        kimi::include_call_delimiters(text, &mut kimi_decoded);
+    }
+    candidates.extend(kimi_decoded.calls);
+    let mut parsed = select_non_overlapping(candidates);
+    if !bare_invokes_form_terminal_suffix(text, &parsed) {
+        parsed.retain(|call| call.explicit_dsml || call.format != DegradedCallFormat::Invoke);
     }
 
-    let mut parsed = accepted_invokes;
-    parsed.extend(kimi_decoded.calls);
-    parsed.extend(tool_tags);
-    let parsed = select_non_overlapping(parsed);
+    // Only residual prose competes with ambiguous tool tags. Keep the
+    // already ordered candidates in place through both admission checks.
+    let mut residual = text.len();
+    let mut tag_bytes = 0;
+    for call in &parsed {
+        match call.format {
+            DegradedCallFormat::Invoke => residual -= call.span.len(),
+            DegradedCallFormat::ToolCallTag => tag_bytes += call.span.len(),
+            DegradedCallFormat::KimiNative => {}
+        }
+    }
+    if tag_bytes > 0 {
+        residual = residual.saturating_sub(kimi_decoded.strip_ranges.iter().map(Range::len).sum());
+        if residual.saturating_sub(tag_bytes) as f64 > MAX_NON_XML_RATIO * residual as f64 {
+            parsed.retain(|call| call.format != DegradedCallFormat::ToolCallTag);
+        }
+    }
     if parsed.is_empty() {
         return ParsedDegradedResponse {
             calls: Vec::new(),
@@ -2002,6 +2011,84 @@ Done."#;
         let calls = parse_degraded_tool_calls(text).expect("both adjacent blocks should parse");
         assert_eq!(calls.len(), 2);
         assert_eq!(strip_degraded_tool_calls(text), "");
+    }
+
+    #[test]
+    fn mixed_suffix_uses_complete_envelopes_in_source_order() {
+        let bare = r#"<invoke name="first"/>"#;
+        let k2 = r#"<|tool_calls_section_begin|><|tool_call_begin|>functions.second:0<|tool_call_argument_begin|>{}<|tool_call_end|><|tool_calls_section_end|>"#;
+        let moonshot = r#"<|open|>tools<|sep|><|open|>call tool="third"<|sep|>{}<|close|>call<|sep|><|close|>tools<|sep|>"#;
+        let dsml = r#"<|DSML|calls><|DSML|invoke name="fourth">{}</|DSML|invoke></|DSML|calls>"#;
+        let blocks = [
+            (bare, "first"),
+            (k2, "second"),
+            (moonshot, "third"),
+            (dsml, "fourth"),
+            ("<tool_call>fifth({})</tool_call>", "fifth"),
+        ];
+        for (a, first) in blocks {
+            for (b, second) in blocks {
+                for (c, third) in blocks {
+                    for gap in ["", " ", "\n"] {
+                        let text = [a, b, c].join(gap);
+                        let result = analyze_degraded_tool_calls(&text);
+                        let names = result
+                            .calls
+                            .iter()
+                            .map(|call| call["function"]["name"].as_str().unwrap());
+                        assert!(names.eq([first, second, third]), "{text}");
+                        assert!(result.stripped_text.trim().is_empty(), "{text}");
+                    }
+                }
+            }
+        }
+        for (block, name) in [(k2, "second"), (moonshot, "third"), (dsml, "fourth")] {
+            for text in [
+                format!("{bare} example {block}"),
+                format!("{bare}{block} example"),
+            ] {
+                let result = analyze_degraded_tool_calls(&text);
+                assert_eq!(result.calls.len(), 1);
+                assert_eq!(result.calls[0]["function"]["name"], name);
+                assert!(
+                    result.stripped_text.contains(bare),
+                    "{text} -> {:?}",
+                    result.stripped_text
+                );
+            }
+        }
+        let multiple = moonshot.replace(
+            "<|close|>tools",
+            r#"<|open|>call tool="other"<|sep|>{}<|close|>call<|sep|><|close|>tools"#,
+        );
+        assert_eq!(
+            analyze_degraded_tool_calls(&format!("{bare}{multiple}"))
+                .calls
+                .len(),
+            3
+        );
+        let broken = dsml.replace("</|DSML|invoke>", "");
+        let result = analyze_degraded_tool_calls(&format!("{bare}{broken}"));
+        assert_eq!(result.calls.len(), 1);
+        assert_eq!(result.calls[0]["function"]["name"], "fourth");
+        let with_prose = k2.replace("<|tool_call_begin|>", "example <|tool_call_begin|>");
+        assert_eq!(
+            analyze_degraded_tool_calls(&format!("{bare}{with_prose}"))
+                .calls
+                .len(),
+            1
+        );
+        for invalid in [
+            "<|tool_calls_section_begin|>",
+            "<|open|>tools<|sep|><|close|>tools",
+            "<|DSML|calls></|DSML|calls>",
+        ] {
+            assert!(
+                analyze_degraded_tool_calls(&format!("{bare}{invalid}"))
+                    .calls
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

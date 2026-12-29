@@ -57,6 +57,17 @@ pub(super) struct Tag {
     attributes: Option<tag::Attributes>,
 }
 
+impl Tag {
+    fn self_closed(&self) -> bool {
+        self.raw.trim_end_matches('>').trim_end().ends_with('/')
+    }
+
+    // A complete self-closing example left in prose is not a truncated tail.
+    fn projection_literal(&self) -> bool {
+        self.literal || self.self_closed()
+    }
+}
+
 enum Fragment {
     Text {
         text: String,
@@ -343,7 +354,7 @@ impl Lexer {
                         literal,
                     },
                     Fragment::Tag(mut tag) => {
-                        let (visible, literal) = (tag.visible, tag.literal);
+                        let (visible, literal) = (tag.visible, tag.projection_literal());
                         let text = if let Some((tags, offset)) = &mut capture {
                             // The outer lexer never consumes Kimi payloads. Rebase
                             // its tags onto the original provider byte offsets.
@@ -1062,7 +1073,10 @@ fn project_fragments(fragments: Vec<Fragment>) -> Projection {
                 visible: true,
                 literal,
             } => (text, literal),
-            Fragment::Tag(tag) if tag.visible => (tag.raw, tag.literal),
+            Fragment::Tag(tag) if tag.visible => {
+                let literal = tag.projection_literal();
+                (tag.raw, literal)
+            }
             _ => continue,
         };
         let start = output.text.len();
@@ -1109,13 +1123,31 @@ pub(super) fn decode(text: &str) -> Decoded {
 pub(super) fn decode_tags(text: &str, tags: &[Tag]) -> Decoded {
     let mut decoded = Decoded::default();
     let mut index = 0;
+    let mut container: Option<(Range<usize>, usize)> = None;
     while index < tags.len() {
         let opener = &tags[index];
+        // Include paired protocol delimiters in suffix coverage, never
+        // arbitrary prose or empty containers between adjacent calls.
+        if opener.family == Family::Dsml && opener.kind == Kind::Calls && !opener.literal {
+            if opener.closing {
+                if let Some((start, first)) = container.take() {
+                    super::include_call_delimiters(
+                        text,
+                        &mut decoded.calls[first..],
+                        start.start..opener.span.end,
+                        start.end..opener.span.start,
+                        "",
+                    );
+                }
+            } else if opener.recoverable && !opener.self_closed() {
+                container = Some((opener.span.clone(), decoded.calls.len()));
+            }
+        }
         if !opener.recoverable || !matches!(opener.kind, Kind::Invoke | Kind::ToolCall) {
             index += 1;
             continue;
         }
-        let self_closed = opener.raw.trim_end_matches('>').trim_end().ends_with('/');
+        let self_closed = opener.self_closed();
         let mut open = Scopes::default();
         open.push(
             opener.family,
@@ -1138,7 +1170,7 @@ pub(super) fn decode_tags(text: &str, tags: &[Tag]) -> Decoded {
                         }
                         return tag.kind == Kind::Calls;
                     }
-                    if !tag.raw.trim_end_matches('>').trim_end().ends_with('/') {
+                    if !tag.self_closed() {
                         open.push(tag.family, tag.kind, tag.literal, tag.attributes.as_ref());
                     }
                     false
@@ -1180,6 +1212,11 @@ pub(super) fn decode_tags(text: &str, tags: &[Tag]) -> Decoded {
                     } else {
                         None
                     };
+                    // Preserve malformed input for argument rejection, but
+                    // never let it validate another, ambiguous invocation.
+                    if arguments.is_none() {
+                        container = None;
+                    }
                     let arguments = arguments
                         .map(|value| value.to_string())
                         .unwrap_or_else(|| text[opener.span.start..span_end].to_owned());
