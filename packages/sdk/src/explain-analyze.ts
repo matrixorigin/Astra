@@ -161,7 +161,8 @@ export function isExplainAnalyzeEventV1(
     (value.parent_node_id !== undefined && !nonEmptyString(value.parent_node_id, 512)) ||
     (value.dependency_node_ids !== undefined &&
       (!Array.isArray(value.dependency_node_ids) ||
-        !value.dependency_node_ids.every((id) => nonEmptyString(id, 512))))
+        !value.dependency_node_ids.every((id) => nonEmptyString(id, 512)) ||
+        new Set(value.dependency_node_ids).size !== value.dependency_node_ids.length))
   ) {
     return false;
   }

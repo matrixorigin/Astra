@@ -467,6 +467,26 @@ describe("Explain Analyze integrity", () => {
     expect(renderExplainAnalyzeHtml([turn, malformed])).toContain('>Incomplete</span>');
   });
 
+  it.each([
+    started("tool", "tool_call", 20),
+    finished("tool", "tool_call", 20, 30),
+  ])("rejects repeated dependencies within a $transition event but allows replay", (event) => {
+    const inputs = [finished("a", "tool_call", 0, 10), finished("b", "tool_call", 10, 20)];
+    const invalid = { ...event, dependency_node_ids: ["a", "b", "a"] };
+    expect(isExplainAnalyzeEventV1(invalid)).toBe(false);
+    expect(explainAnalyzeFactFingerprint(invalid)).toBeNull();
+    const graph = reduceExplainAnalyzeEvents([...inputs, invalid]);
+    expect(graph.integrity).toBe("unknown");
+    expect(graph.diagnostics).toEqual([{ code: "invalid_event" }]);
+    expect(graph.nodes.map((node) => node.nodeId)).toEqual(["a", "b"]);
+
+    const valid = { ...event, dependency_node_ids: ["a", "b"] };
+    const replay = reduceExplainAnalyzeEvents([...inputs, valid, { ...valid, index: 7 }]);
+    expect(replay.integrity).toBe("consistent");
+    expect(replay.duplicateEventCount).toBe(1);
+    expect(replay.nodes.find((node) => node.nodeId === "tool")?.dependencyNodeIds).toEqual(["a", "b"]);
+  });
+
   it("repairs dangling edges when facts arrive without requiring a separate start", () => {
     const tool = finished("tool", "tool_call", 20, 50, {
       parent_node_id: "turn", dependency_node_ids: ["preparation"],
