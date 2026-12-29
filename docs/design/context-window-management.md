@@ -57,12 +57,16 @@ history. Its observations remain available in structured diagnostics. The CLI
 keeps those observations out of the transcript. The server reports a summary
 as such only when it installs the canonical rewrite. A CLI or TUI attached to a
 Server run shows that report, and pressure warnings, as they stream, including
-when the turn later fails or is cancelled. The CLI includes confirmed root history savings and wire reductions in
-the turn's compression trace. Warnings and replayed notices add no savings.
-The Server assigns each user-facing
-notice a `compaction_id` before live delivery and persistence. On reconnect the
-CLI uses the run and that ID to skip repeats, even when only replay has a journal
-index. For older servers the CLI uses an available index. An unindexed legacy
+when the turn later fails or is cancelled. The CLI includes confirmed root
+history savings and wire reductions in the turn's compression trace.
+
+On same-run reconnect, the CLI keeps the original request snapshot and its
+measured token usage. A root reduction first seen during replay marks that
+snapshot as compressed, even if the run fails. Replay never creates a missing
+snapshot. Warnings, duplicates, child runs and notices after root settlement
+add no savings. The Server assigns each user-facing notice a `compaction_id`
+before live delivery and persistence. On reconnect the CLI uses the run and
+that ID to skip repeats, even when only replay has a journal index. For older servers the CLI uses an available index. An unindexed legacy
 notice may repeat. A congested TUI can skip advisories without interrupting
 the answer. Stream JSON retains strict delivery.
 Plain CLI diagnostics use a bounded stderr queue and

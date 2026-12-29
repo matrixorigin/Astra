@@ -697,8 +697,11 @@ remote run remains protected by Server session-slot admission. An unconfirmed
 local execution or failed owner cleanup is not treated as a clean stream
 failure and retains its local exclusion until its own authority settles.
 
-During interactive CLI recovery, replayed requests prompt a check of the
-Run's current wait. Child prompts may be absent from the root journal.
+At the start of interactive recovery, the CLI explains that it reattaches
+in read-only mode. A new local tool call requires a follow-up message.
+Historical tool requests never trigger a stop instruction or a second
+execution. Replayed interaction requests prompt a check of the Run's
+current wait. Child prompts may be absent from the root journal.
 After the first verified attachment, the CLI follows confirmed Session tree
 reads across reconnects and backoff. Ready root frames take priority over
 status checks, so a historical prompt cannot hold up a buffered answer.

@@ -2632,8 +2632,9 @@ pub struct ProjectedCompactions {
 }
 
 impl ProjectedCompactions {
-    pub fn tokens_freed(&self) -> u64 {
-        self.tokens_freed
+    /// Settle savings for this attachment, retaining notice identities for replay.
+    pub fn take_tokens_freed(&mut self) -> u64 {
+        std::mem::take(&mut self.tokens_freed)
     }
 
     /// Live frames nest counters under `data`. Replay can also flatten them.
@@ -7200,11 +7201,15 @@ mod context_manifest_trace_sse_tests {
         // a pressure warning represents another history reduction.
         let mut replay = Value::Object(replayed);
         replay["index"] = json!(77);
-        for frame in [live, replay, warning] {
+        for (frame, expected_savings) in [(live, 29_822), (replay, 0), (warning, 0)] {
             let effects = dispatch_chat_turn_sse_event_block(
                 &format!("data: {frame}\n\n"),
                 &mut accum,
                 &mut pending,
+            );
+            assert_eq!(
+                accum.projected_compactions.take_tokens_freed(),
+                expected_savings
             );
             notices.extend(effects.into_iter().filter_map(|effect| match effect {
                 SseRenderEffect::Compaction(event) => Some(event),
@@ -7213,7 +7218,6 @@ mod context_manifest_trace_sse_tests {
         }
 
         assert_eq!(notices.len(), 2);
-        assert_eq!(accum.projected_compactions.tokens_freed(), 29_822);
         assert_eq!(notices[0].kind, CompactionKind::PreTurnSummary);
         assert_eq!(notices[0].tokens_after, 47_625);
         assert_eq!(
@@ -7285,7 +7289,7 @@ mod context_manifest_trace_sse_tests {
             );
         }
         assert!(accum.context_compactions.is_empty());
-        assert_eq!(accum.projected_compactions.tokens_freed(), 0);
+        assert_eq!(accum.projected_compactions.take_tokens_freed(), 0);
     }
 
     #[test]

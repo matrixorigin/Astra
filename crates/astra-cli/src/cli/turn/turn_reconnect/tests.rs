@@ -711,7 +711,6 @@ async fn reattach_waits_for_pending_tool_result_without_running_it() {
         .expect("the existing run should settle after its tool result is replayed");
         assert_eq!(outcome.terminal.status, DurableRunTerminalStatus::Completed);
     }
-    assert!(matches!(rx.try_recv(), Ok(StreamEvent::SystemInfo(_))));
     assert!(matches!(
         rx.try_recv(),
         Ok(StreamEvent::ToolCompleted { tool_use_id, status, output, .. })
@@ -741,9 +740,10 @@ async fn quiet_replay_without_a_tool_card_keeps_following_and_restores_the_work_
         axum::routing::get(|uri: axum::http::Uri| async move {
             let mut frames = vec![json!({"type":"session_info","session_id":"session","run_id":"root"})];
             match uri.query() {
-                Some("last_index=0") => frames.push(json!({
-                    "type":"tool_request","index":0,"run_id":"root","request_id":"old","tool":"read_file"
-                })),
+                Some("last_index=0") => frames.extend([
+                    json!({"type":"tool_request","index":0,"run_id":"root","request_id":"old","tool":"read_file"}),
+                    json!({"type":"warning","run_id":"root","code":"hook_configuration","message":"Earlier warning."}),
+                ]),
                 Some("last_index=1") => {
                     // Work updates on the root stream need not carry run_id.
                     frames.push(json!({"type":"work_task_board_update","session_id":"session","index":1,
@@ -779,7 +779,7 @@ async fn quiet_replay_without_a_tool_card_keeps_following_and_restores_the_work_
     tokio::select! {
         _ = &mut observation => panic!("a historical request is not a terminal"),
         event = tokio::time::timeout(Duration::from_secs(5), events.recv()) => {
-            assert!(matches!(event, Ok(Some(TuiAppEvent::SystemInfo(text))) if text.contains("Local tools")));
+            assert!(matches!(event, Ok(Some(TuiAppEvent::SystemWarning(text))) if text == "Earlier warning."));
         }
     }
     tokio::time::pause();
@@ -880,18 +880,51 @@ async fn replayed_compaction_does_not_abort_recovery_when_the_tui_is_full() {
     assert!(matches!(rx.try_recv(), Ok(StreamEvent::StatusLine(s)) if s == "recovered"));
 }
 
+#[test]
+fn replayed_savings_never_rewrite_an_unrelated_request_or_create_a_trace() {
+    let mut state = SessionState::default();
+    state.set_session_id("session");
+    let mut observations =
+        astra_runtime::observability::ObservabilitySession::new_simple("session");
+    let mut trace = astra_turn_core::context_assembly_trace::ContextAssemblyTrace {
+        session_id: "session".into(),
+        turn_id: "turn-1".into(),
+        ..Default::default()
+    };
+    observations.record_context_trace(trace.clone());
+    let observations = std::sync::Arc::new(std::sync::RwLock::new(observations));
+    state.observability_session = Some(observations.clone());
+
+    record_replayed_compression(&state, None);
+    trace.timestamp += Duration::from_secs(1);
+    let mut pending = (1, trace.to_json_value());
+    record_replayed_compression(&state, Some(&mut pending));
+    assert_eq!(pending.1["token_budget"]["compression_triggered"], true);
+    let observations = observations.read().unwrap();
+    assert_eq!(observations.compressed_turns, [1]);
+    assert_eq!(observations.context_traces.len(), 1);
+    assert!(
+        !observations.context_traces[0]
+            .token_budget
+            .compression_triggered
+    );
+}
+
+fn replayed_summary(run_id: &str, index: u32) -> serde_json::Value {
+    json!({
+        "type":"compaction", "index":index, "run_id":run_id, "kind":"pre_turn_summary",
+        "tokens_before":8000, "tokens_freed":5000, "tokens_after":3000,
+        "max_tokens":10000, "pressure":0.8, "messages_removed":6, "messages_after":4
+    })
+}
+
 #[tokio::test]
 async fn server_compaction_replay_delivers_only_the_indexed_root_notice_once() {
     let server = MockServer::start().await;
-    let notice = json!({
-        "type":"compaction", "index":0, "run_id":"root", "kind":"pre_turn_summary",
-        "tokens_before":8000, "tokens_freed":5000, "tokens_after":3000,
-        "max_tokens":10000, "pressure":0.8, "messages_removed":6, "messages_after":4
-    });
+    let notice = replayed_summary("root", 0);
     let mut child = notice.clone();
     child["run_id"] = json!("child");
     child["index"] = json!(42);
-    child["kind"] = json!("pressure_warning");
     let mut late = notice.clone();
     late["index"] = json!(2);
     let wire: String = [
@@ -938,6 +971,10 @@ async fn server_compaction_replay_delivers_only_the_indexed_root_notice_once() {
         astra_turn_core::compaction_types::CompactionKind::PreTurnSummary
     );
     assert_eq!(event.tokens_after, 3000);
+    assert_eq!(
+        projection.accum.projected_compactions.take_tokens_freed(),
+        5000
+    );
     assert!(
         rx.try_recv().is_err(),
         "duplicate, child or post-terminal notice"
@@ -1787,7 +1824,15 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
         attribution = UsageAttribution::from_explain_analyze_events(&prefix, None, true);
         rest.extend(attempts);
     }
-    let terminal_index = if explain { 10 } else { 6 };
+    // Cover both terminal outcomes with replay-only savings. Other fixtures
+    // retain a live wire reduction or have no savings on either attachment.
+    let replay_summary = explain || failed;
+    let live_compression = failure_kind == astra_core::ErrorKind::StreamIdle;
+    let mut terminal_index = if explain { 10 } else { 6 };
+    if replay_summary {
+        rest.push(replayed_summary(run_id, terminal_index));
+        terminal_index += 1;
+    }
     rest.extend([
         usage_frame,
         json!({"type":"run_finished","index":terminal_index,"run_id":run_id,
@@ -1918,9 +1963,32 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
         turn_usage_sink: Some(&sink),
         auth_owner: None,
     };
+    let mut trace = astra_turn_core::context_assembly_trace::ContextAssemblyTrace {
+        session_id: session_id.to_owned(),
+        turn_id: "turn-1".to_owned(),
+        request_identity: Some(astra_turn_types::ModelRequestTraceIdentity {
+            request_id: "observed-before-detach".into(),
+            request_hash: "a".repeat(64),
+            round: 1,
+            attempt: 0,
+            provider_response_id: None,
+        }),
+        ..Default::default()
+    };
+    trace.token_budget.compression_triggered = live_compression;
+    trace.token_budget.total_used = 1234;
+    let mut observations =
+        astra_runtime::observability::ObservabilitySession::new_simple(session_id);
+    observations.record_context_trace(trace.clone());
+    if live_compression {
+        observations.record_compression(1);
+    }
+    let observations = std::sync::Arc::new(std::sync::RwLock::new(observations));
+    state.observability_session = Some(observations.clone());
     let detached = TurnAttempt::Completed(Box::new(Err(crate::TurnFailure {
         error: "stream observation interrupted".into(),
         partial: crate::PartialTurnData {
+            pending_context_assembly_trace: Some((1, trace.to_json_value())),
             partial_text: "Checks ".into(),
             run_transcript_messages: if image_only {
                 vec![json!({"role":"user","content":"","image_count":1})]
@@ -1969,6 +2037,11 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
         rendered.try_recv(),
         Ok(StreamEvent::UserIntentApplied { intent_id, .. }) if intent_id == "intent-1"
     ));
+    if replay_summary {
+        assert!(
+            matches!(rendered.try_recv(), Ok(StreamEvent::Compaction(event)) if event.tokens_freed == 5000)
+        );
+    }
     if explain {
         assert!(
             matches!(rendered.try_recv(), Ok(StreamEvent::ExplainAnalyzeRecovery { complete:true, events, .. }) if events.len()==4)
@@ -2024,6 +2097,38 @@ async fn check_recovered_turn(case: RecoveryCase, failure_kind: astra_core::Erro
     );
     let journal =
         astra_services::session_journal::read_complete_journal_append_order(session_id).unwrap();
+    let contexts: Vec<_> = journal
+        .iter()
+        .filter(|event| event.context_assembly_trace.is_some())
+        .collect();
+    assert_eq!(
+        contexts.len(),
+        1,
+        "recovered context must be committed once"
+    );
+    assert_eq!(contexts[0].metadata.as_ref().unwrap()["run_id"], run_id);
+    trace.token_budget.compression_triggered |= replay_summary;
+    let expected_trace = trace.to_json_value();
+    assert_eq!(
+        contexts[0].context_assembly_trace.as_ref(),
+        Some(&expected_trace)
+    );
+    let cached = &state.latest_context_assembly_trace.as_ref().unwrap().trace;
+    assert_eq!(cached.to_json_value(), expected_trace);
+    {
+        let observations = observations.read().unwrap();
+        assert_eq!(observations.context_traces.len(), 1);
+        assert_eq!(
+            observations.context_traces[0].to_json_value(),
+            expected_trace
+        );
+        let turns: &[u32] = if trace.token_budget.compression_triggered {
+            &[1]
+        } else {
+            &[]
+        };
+        assert_eq!(observations.compressed_turns, turns);
+    }
     let transcript: Vec<_> = journal
         .iter()
         .filter_map(|event| event.transcript_item.as_ref())

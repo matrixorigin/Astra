@@ -633,7 +633,7 @@ async fn consume_remote_turn_inner(
     }
     // History rewrites arrive as live notices. Wire-only reductions are
     // reported separately in context_meta. Settle both at the turn boundary.
-    let mut tokens_freed = host.projected_compactions.tokens_freed();
+    let mut tokens_freed = host.projected_compactions.take_tokens_freed();
     for observation in &turn.core.context_compactions {
         if let Some(event) = observation.record_projection(
             state.max_turn_input_tokens,
