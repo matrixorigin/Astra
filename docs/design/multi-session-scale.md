@@ -55,7 +55,7 @@ database pool or a model provider's quota.
 
 | Budget | Default | Scope and behavior |
 | --- | ---: | --- |
-| `ASTRA_RUN_CONCURRENCY_LIMIT` | 200 | Executing run loops per process. The process and owner admission checks can reject a request with HTTP 429 before the timed execution wait (30 seconds). |
+| `ASTRA_RUN_CONCURRENCY_LIMIT` | 500 | Executing run loops per process. The process and owner admission checks can reject a request with HTTP 429 before the timed execution wait (30 seconds). |
 | `ASTRA_MAX_CONCURRENT_TOOL_EXECUTIONS` | 10 | Shared dispatch slots for parallel tool batches in a process. Serial dispatch is separate. A server batch has at most four calls in flight, including receipt lookups. Slots are reused as calls finish and results retain input order. |
 | `ASTRA_MAX_CONCURRENT_AGENTS` | 10 | Active dynamic children per agent tree, including reserved fanout slots. Clones share occupancy. Separate roots have separate limits. |
 

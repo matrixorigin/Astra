@@ -10,7 +10,7 @@
 use astra_turn_core::pipeline_metrics::MetricsRegistry;
 
 const DEFAULT_POD_COUNT: u32 = 1;
-const DEFAULT_RUN_SLOTS_PER_POD: u32 = 200;
+const DEFAULT_RUN_SLOTS_PER_POD: u32 = 500;
 const DEFAULT_TOOL_SLOTS_PER_POD: u32 =
     astra_turn_core::parallel_tool_exec::DEFAULT_MAX_CONCURRENT_TOOL_EXECUTIONS as u32;
 const DEFAULT_ENDPOINT_RPC_SLOTS_PER_POD: u32 = 128;
@@ -536,9 +536,9 @@ mod tests {
     fn default_run_limit_keeps_headroom_for_other_owners() {
         let capacity = CapacityInput::default();
         let limits = capacity.process_admission_limits();
-        assert_eq!(capacity.run_concurrency_limit(), 200);
-        assert_eq!(limits.global.provider_slots, 200);
-        assert_eq!(limits.per_owner.provider_slots, 160);
+        assert_eq!(capacity.run_concurrency_limit(), 500);
+        assert_eq!(limits.global.provider_slots, 500);
+        assert_eq!(limits.per_owner.provider_slots, 400);
     }
 
     #[test]
