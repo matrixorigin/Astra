@@ -2082,7 +2082,8 @@ pub(crate) async fn save_session_continuation_handler(
 ) -> Result<Json<astra_turn_types::SessionCursorV1>, (StatusCode, Json<ErrorResponse>)> {
     use crate::server::context_history_artifact::SOURCE_HISTORY_BYTES;
     use crate::turn::cloud::compaction::{
-        adjust_spill_boundary_for_tool_pairs, build_spill_summary, prepare_conversation_summary,
+        SummaryCoverage, adjust_spill_boundary_for_tool_pairs, build_spill_summary,
+        prepare_mechanical_summary, summary_keep_mask,
     };
     const CONTINUATION_BYTES: u64 = 256 * 1024;
     let user = state.auth_service.current_user(&headers).await?;
@@ -2138,15 +2139,21 @@ pub(crate) async fn save_session_continuation_handler(
         ));
     }
     let count = adjust_spill_boundary_for_tool_pairs(&messages, messages.len().saturating_sub(6));
+    let Some(reply_keep) = summary_keep_mask(&messages, count, SummaryCoverage::Semantic) else {
+        return Err(error_response(
+            StatusCode::CONFLICT,
+            "Session cannot be shortened while preserving its active evidence",
+        ));
+    };
     let summary = astra_turn_core::cloud::history_summary::history_summary_message(format!(
         "{}\n\nExact previous context: {}{}{}",
-        build_spill_summary(&messages[..count]),
+        build_spill_summary(&messages[..count], &reply_keep[..count]),
         astra_turn_types::CONTEXT_HISTORY_ARTIFACT_URI_PREFIX,
         astra_turn_types::CONTEXT_HISTORY_MANIFEST_ID_PREFIX,
         head.latest_manifest_root,
     ));
     let Some((candidate, _)) =
-        prepare_conversation_summary(&messages, count, summary, 0, 128_000, None, None)
+        prepare_mechanical_summary(&messages, &reply_keep, summary, 0, 128_000, None, None)
     else {
         return Err(error_response(
             StatusCode::CONFLICT,

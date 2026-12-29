@@ -165,7 +165,7 @@ pub fn strip_analysis_block(raw: &str) -> String {
 pub const REQUIRED_SUMMARY_HEADINGS: &str =
     "### Primary Request\n### Pending Tasks\n### Current Work\n### Current State";
 
-fn summary_markdown(summary: &str) -> &str {
+pub(super) fn summary_markdown(summary: &str) -> &str {
     // A model may wrap the entire handoff in a Markdown fence. Parse its
     // contents, leaving code examples within the handoff intact.
     if let Some((open, rest)) = summary.split_once('\n')

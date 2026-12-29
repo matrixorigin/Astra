@@ -967,13 +967,15 @@ async fn compact_history(
             count,
             crate::turn::cloud::compaction::SummaryCoverage::Semantic,
         )
-        && let Ok(public_history) =
+        && let Ok((public_history, opening)) =
             crate::turn::llm::model_origin::compaction_input(history, &reply_keep)
-        && let Some(summary) = astra_turn_core::cloud_summary::generate_compact_summary(
-            &public_history,
-            summary_client,
-        )
-        .await
+        && let Some(summary) =
+            astra_turn_core::cloud_summary::generate_compact_summary_with_opening(
+                &public_history,
+                opening,
+                summary_client,
+            )
+            .await
         && crate::prompts::estimate_str_tokens(&summary) <= cfg.summary_token_budget
         && let Some((candidate, _)) = prepare_conversation_summary(
             history,

@@ -23704,18 +23704,18 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         ) else {
             return Err("Tool history is incomplete and cannot be summarized.");
         };
-        let public_history = match crate::turn::llm::model_origin::compaction_input(
+        let (public_history, opening) = match crate::turn::llm::model_origin::compaction_input(
             &state.messages[..spill_count],
             &reply_keep[..spill_count],
         ) {
-            Ok(history) => history,
+            Ok(parts) => parts,
             Err(error) => {
                 tracing::warn!(%error, "skipping pre-turn compaction with incomplete tool history");
                 return Err("Tool history is incomplete and cannot be summarized.");
             }
         };
         let started_us = crate::turn::agentic_loop::host::now_us();
-        let summary_text = astra_turn_core::cloud_summary::generate_inline_summary(
+        let summary_text = astra_turn_core::cloud_summary::generate_inline_summary_with_opening(
             &system_messages,
             &public_history,
             if matches!(
@@ -23726,6 +23726,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             } else {
                 astra_turn_core::cloud_summary::InlineSummaryHistoryProjection::Semantic
             },
+            opening,
             &accounted_client,
         )
         .await;

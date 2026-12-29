@@ -149,12 +149,12 @@ new one.
 
 ### Handoff provenance and cost
 
-The trailing summary request belongs to the runtime. The handoff does not
-reconstruct a transcript of user messages. The runtime quotes a single text
-request directly when it fits in 1 KiB after redaction and quoting. For
-multiple messages, prior summaries, long or multimodal requests, the handoff
-keeps the resolved goal and exclusions so that earlier instructions do not
-override subsequent corrections. Original history supplies exact wording.
+The trailing summary request belongs to the runtime. The runtime quotes a
+single unpaired text request when it fits in 1 KiB after redaction and
+quoting. If that request already has a paired answer, the handoff keeps
+the model's account of what was completed. Multiple inputs, prior summaries,
+long requests and multimodal requests also keep the resolved goal and
+exclusions. The original history supplies exact wording.
 
 ### Previously answered questions
 
@@ -163,8 +163,8 @@ input by run ID at canonical commit. During compaction, if the final reply is
 removed together with the intervening rounds, the opening keeps its exact
 text and provenance. The provider sees the question once, as quoted
 `[User]` evidence in a `<conversation-history>` block alongside the answer.
-Adjacent typed answered exchanges share one block and instruction preamble;
-a summary, tool, control, ordinary assistant or other raw message stops the
+Adjacent answered exchanges share one block and one instruction.
+A summary, tool, control, ordinary assistant or other raw message stops the
 run. The live request, in-run guidance, controls and retained tool groups keep
 their existing roles. Unmatched, interrupted, multimodal or legacy turns
 without completion evidence do not acquire an inferred answer.
@@ -172,12 +172,17 @@ without completion evidence do not acquire an inferred answer.
 Short answers use `[Assistant]`. The existing summary inference can supply
 a one-line `[Assistant Summary]` for a pairable long reply in the spill prefix.
 Reply labels and attachment use the same retention mask and run-pairing rules.
-A missing, ambiguous or oversized note produces `[Answer omitted]`, never an
-automatic excerpt of the source answer. Notes that cannot be paired remain in
-the global summary without their internal reply indices. Answer text is limited
-to 160 estimated tokens per reply. Measure both histories with the summary
-at its actual position, including the leading preamble when needed, shared
-wrappers and escaping. Start with omission markers. Restore replies newest
+Only the model summary can supply notes. They must be plain `[Reply N]` lines
+under `Current State`. Code samples, quotations, lists and examples in other
+sections do not supply notes. Mechanical archive previews skip terminal
+answers that already appear in the history block. They still include unpaired
+progress updates and tool observations. A missing, ambiguous or oversized
+note produces `[Answer omitted]`. Unpaired notes stay in the global summary
+without their internal reply indices.
+
+Answer text is limited to 160 estimated tokens per reply. Measure both
+histories with the summary at its actual position, including the leading
+preamble when needed, shared wrappers and escaping. Start with omission markers. Restore replies newest
 first, charging an upper bound on the extra tokens each rendered reply adds
 over its marker. The total increase must fit both 1/16 of the input budget
 and 1,280 tokens. Accept the rewrite only if the resulting request is

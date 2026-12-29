@@ -50,7 +50,7 @@ fn opening(message: &Value) -> Option<&str> {
 
 /// Pair only a removed terminal answer with a retained opening from the same
 /// run. Retained intervening input, guidance and tool rounds block the pair.
-fn paired_answers(source: &[Value], keep: &[bool]) -> Vec<Option<usize>> {
+pub fn paired_answers(source: &[Value], keep: &[bool]) -> Vec<Option<usize>> {
     assert_eq!(source.len(), keep.len());
     let mut paired = vec![None; source.len()];
     let mut answer = None;
@@ -72,7 +72,7 @@ fn paired_answers(source: &[Value], keep: &[bool]) -> Vec<Option<usize>> {
     paired
 }
 
-fn long_replies_from_pairs<'a>(
+pub fn long_replies_from_pairs<'a>(
     source: &'a [Value],
     paired: &'a [Option<usize>],
 ) -> impl Iterator<Item = usize> + 'a {
@@ -96,19 +96,46 @@ pub fn long_replies(source: &[Value], keep: &[bool]) -> Vec<usize> {
 
 fn answer_line(line: &str) -> Option<(usize, &str)> {
     let (id, text) = line.strip_prefix("[Reply ")?.split_once(']')?;
-    if !text.is_empty() && !text.starts_with(' ') {
+    if id.is_empty()
+        || !id.bytes().all(|byte| byte.is_ascii_digit())
+        || (id.len() > 1 && id.starts_with('0'))
+        || (!text.is_empty() && !text.starts_with(' '))
+    {
         return None;
     }
     Some((id.parse().ok()?, text.trim()))
 }
 
-/// Consume only notes requested for answers that can actually be attached.
+pub struct PreparedSummary {
+    summary: Value,
+    notes: std::collections::HashMap<usize, String>,
+}
+
+impl PreparedSummary {
+    pub fn semantic(source: &[Value], keep: &[bool], mut summary: Value) -> Self {
+        let requested = long_replies(source, keep);
+        let notes = split_notes(&mut summary, &requested);
+        Self { summary, notes }
+    }
+
+    pub fn mechanical(summary: Value) -> Self {
+        Self {
+            summary,
+            notes: std::collections::HashMap::new(),
+        }
+    }
+}
+
+/// Consume only physical note lines from paragraphs in Current State. Markdown
+/// containers keep code, quotations, lists and inline-code examples inert.
 /// Unrequested notes remain anonymous global-summary text: their conclusion is
 /// useful, but an internal source index must never escape into the handoff.
 fn split_notes(
     summary: &mut Value,
     requested: &[usize],
 ) -> std::collections::HashMap<usize, String> {
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
     let mut notes = std::collections::HashMap::new();
     let Some(text) = summary["content"]
         .as_str()
@@ -116,25 +143,51 @@ fn split_notes(
     else {
         return notes;
     };
-    let mut body = String::new();
-    for line in text.split_inclusive('\n') {
-        if let Some((id, note)) = answer_line(line.trim().trim_start_matches("- ")) {
-            if requested.contains(&id) {
-                notes
-                    .entry(id)
-                    .and_modify(|v: &mut String| v.clear())
-                    .or_insert_with(|| note.to_owned());
-            } else {
-                body.push_str(note);
-                if line.ends_with('\n') {
-                    body.push('\n');
-                }
+    let mut body = String::with_capacity(text.len());
+    let mut last_end = 0;
+    let mut current_state = false;
+    let mut excluded = 0usize;
+    for (event, range) in Parser::new(text).into_offset_iter() {
+        match event {
+            Event::Start(Tag::BlockQuote(_) | Tag::CodeBlock(_) | Tag::List(_)) => {
+                excluded += 1;
             }
-        } else {
-            body.push_str(line);
+            Event::End(TagEnd::BlockQuote(_) | TagEnd::CodeBlock | TagEnd::List(_)) => {
+                excluded = excluded.saturating_sub(1);
+            }
+            Event::Start(Tag::Heading { .. }) if excluded == 0 => {
+                current_state = text[range].trim() == "### Current State";
+            }
+            Event::Text(_) if current_state && excluded == 0 => {
+                let start = range.start;
+                if start < last_end
+                    || (start != 0 && text.as_bytes()[start - 1] != b'\n')
+                    || !text[start..].starts_with("[Reply ")
+                {
+                    continue;
+                }
+                let line = text[start..].lines().next().expect("reply line");
+                let Some((id, note)) = answer_line(line) else {
+                    continue;
+                };
+                body.push_str(&text[last_end..start]);
+                if requested.contains(&id) {
+                    notes
+                        .entry(id)
+                        .and_modify(|value: &mut String| value.clear())
+                        .or_insert_with(|| note.to_owned());
+                } else {
+                    body.push_str(note);
+                }
+                last_end = start + line.len();
+            }
+            _ => {}
         }
     }
-    summary["content"] = Value::String(body);
+    if last_end != 0 {
+        body.push_str(&text[last_end..]);
+        summary["content"] = Value::String(body);
+    }
     notes
 }
 
@@ -147,7 +200,7 @@ fn split_notes(
 pub fn attach_answers<F>(
     source: &[Value],
     keep: &[bool],
-    mut summary: Value,
+    prepared: PreparedSummary,
     retained: &mut Vec<Value>,
     summary_index: usize,
     budget: usize,
@@ -161,9 +214,8 @@ pub fn attach_answers<F>(
         delta: usize,
     }
 
+    let PreparedSummary { summary, notes } = prepared;
     let paired = paired_answers(source, keep);
-    let requested = long_replies_from_pairs(source, &paired).collect::<Vec<_>>();
-    let notes = split_notes(&mut summary, &requested);
     let before = message_tokens(source);
     let mut candidates = Vec::new();
     let mut row_index = retained.len();

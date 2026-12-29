@@ -235,17 +235,44 @@ pub(crate) fn public_summary_history(
 pub(crate) fn compaction_input(
     messages: &[Value],
     keep: &[bool],
-) -> Result<Vec<Value>, astra_core::ClassifiedError> {
-    public_history(messages, Some(keep))
+) -> Result<
+    (
+        Vec<Value>,
+        astra_turn_core::cloud_summary::SummaryOpeningStatus,
+    ),
+    astra_core::ClassifiedError,
+> {
+    use astra_turn_core::cloud::answered_history::paired_answers;
+    use astra_turn_core::cloud_summary::SummaryOpeningStatus;
+
+    let paired = paired_answers(messages, keep);
+    let mut human = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| astra_turn_types::is_human_user_message(message));
+    let opening = match (human.next(), human.next()) {
+        (Some((index, _)), None)
+            if paired[index].is_some()
+                && !messages.iter().any(|message| {
+                    astra_turn_core::cloud::history_summary::history_summary_text(message).is_some()
+                }) =>
+        {
+            SummaryOpeningStatus::Paired
+        }
+        _ => SummaryOpeningStatus::Unpaired,
+    };
+    public_history(messages, Some(&paired)).map(|history| (history, opening))
 }
 
 fn public_history(
     messages: &[Value],
-    compact: Option<&[bool]>,
+    compact: Option<&[Option<usize>]>,
 ) -> Result<Vec<Value>, astra_core::ClassifiedError> {
     use astra_turn_core::cloud::answered_history;
     let long = compact
-        .map(|keep| answered_history::long_replies(messages, keep))
+        .map(|paired| {
+            answered_history::long_replies_from_pairs(messages, paired).collect::<Vec<_>>()
+        })
         .unwrap_or_default();
     let mut projected = Vec::with_capacity(messages.len());
     let mut index = 0;

@@ -176,6 +176,15 @@ pub enum InlineSummaryHistoryProjection {
     AppendOnlyRuntimeAuthorityPrefix,
 }
 
+/// Internal association fact computed before private run metadata is removed.
+/// It never becomes part of the provider request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SummaryOpeningStatus {
+    #[default]
+    Unpaired,
+    Paired,
+}
+
 fn system_has_append_only_runtime_authority_policy(messages: &[Value]) -> bool {
     messages
         .iter()
@@ -269,10 +278,19 @@ pub async fn generate_compact_summary(
     messages: &[Value],
     client: &dyn SummaryLlmClient,
 ) -> Option<String> {
-    generate_inline_summary(
+    generate_compact_summary_with_opening(messages, SummaryOpeningStatus::Unpaired, client).await
+}
+
+pub async fn generate_compact_summary_with_opening(
+    messages: &[Value],
+    opening: SummaryOpeningStatus,
+    client: &dyn SummaryLlmClient,
+) -> Option<String> {
+    generate_inline_summary_with_opening(
         &[json!({"role":"system", "content":COMPACT_SYSTEM_PROMPT})],
         messages,
         InlineSummaryHistoryProjection::Semantic,
+        opening,
         client,
     )
     .await
@@ -316,6 +334,23 @@ pub async fn generate_inline_summary(
     system_messages: &[Value],
     history: &[Value],
     history_projection: InlineSummaryHistoryProjection,
+    client: &dyn SummaryLlmClient,
+) -> Result<String, &'static str> {
+    generate_inline_summary_with_opening(
+        system_messages,
+        history,
+        history_projection,
+        SummaryOpeningStatus::Unpaired,
+        client,
+    )
+    .await
+}
+
+pub async fn generate_inline_summary_with_opening(
+    system_messages: &[Value],
+    history: &[Value],
+    history_projection: InlineSummaryHistoryProjection,
+    opening: SummaryOpeningStatus,
     client: &dyn SummaryLlmClient,
 ) -> Result<String, &'static str> {
     let runtime_frames_visible = matches!(
@@ -439,10 +474,16 @@ pub async fn generate_inline_summary(
         return Err("The model returned no usable summary text.");
     }
     // Only runtime-marked history may supply recovery references.
-    let grounded =
-        super::compact_prompt::ground_summary(&resp.text, compact_request(history).as_deref())
-            .ok_or("The model returned an incomplete or ambiguous handoff.")?;
-    let mut summary = history_preview(&grounded);
+    let request = match opening {
+        SummaryOpeningStatus::Paired => None,
+        SummaryOpeningStatus::Unpaired => compact_request(history),
+    };
+    let grounded = super::compact_prompt::ground_summary(&resp.text, request.as_deref())
+        .ok_or("The model returned an incomplete or ambiguous handoff.")?;
+    // A grounded response is known to have the structured headings. Unwrap only
+    // its outer Markdown fence; examples inside the handoff remain untouched.
+    let grounded = super::compact_prompt::summary_markdown(&grounded);
+    let mut summary = history_preview(grounded);
     carry_history_links(&mut summary, history);
     Ok(summary)
 }
