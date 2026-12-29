@@ -3294,6 +3294,7 @@ pub(crate) fn apply_acknowledged_user_intents<H: AgenticLoopHost>(
         state.task_profile.verification_required = false;
         state.hooks.completion_settlement = Default::default();
         state.compaction_effectiveness.record_user_progress();
+        state.stall.seen_observation_results.clear();
         state.turn_guard.set_task_profile(state.task_profile);
         if let Some(executor) = state.runtime_tool_executor.as_deref() {
             executor.set_workspace_mutation_intent(
@@ -5931,7 +5932,6 @@ pub(crate) fn parallel_batching_advisory_message() -> String {
 /// Record one settled tool round as advisory evidence. Provider retries never
 /// pass through this boundary and cannot repeat the preceding round's signal.
 pub(crate) fn observe_settled_tool_round(state: &mut AgenticLoopState, records_start: usize) {
-    use astra_turn_core::evaluation::ToolEvaluationFact;
     use astra_turn_core::loop_circuit_breaker::BreakerAction;
 
     // Require execution-owner applied/changed evidence (retaining trusted
@@ -5952,28 +5952,11 @@ pub(crate) fn observe_settled_tool_round(state: &mut AgenticLoopState, records_s
         state.stall.seen_observation_results.clear();
     } else {
         for record in state.stall.tool_call_records.iter().skip(records_start) {
-            if !record.was_executed() || record.outcome_is_unknown() || !record.ok {
-                continue;
-            }
-            let fact = ToolEvaluationFact::from_record(record);
-            let Some((request_id, result_id)) = fact.observation_evidence_identity() else {
-                // Unavailable evidence (e.g. spilled artifact without
-                // `runtime_model_result_full`, preview-only record, non-observation
-                // tool, or unmarked live `introspect`): fail closed instead of
-                // hashing storage handles or claiming new observation evidence.
+            let Some((request_id, result_id, coverage)) =
+                astra_turn_core::evaluation::settled_progress_evidence(record)
+            else {
                 continue;
             };
-            let coverage = fact.observation_coverage().map(ToOwned::to_owned);
-            let is_live_introspect = record.name == "introspect"
-                && record
-                    .authoritative_args_full()
-                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-                    .is_some_and(|args| {
-                        args.get("artifact").is_none() && args.get("explain").is_none()
-                    });
-            if is_live_introspect && coverage.is_none() {
-                continue;
-            }
             let observed = (result_id, coverage);
             if state
                 .stall
@@ -17064,6 +17047,45 @@ mod tests {
             0,
             "confirmed trusted partial mutation receipt must reset stagnation streak"
         );
+    }
+
+    #[test]
+    fn compaction_tracks_distinct_execution_results_without_granting_workspace_proof() {
+        use crate::turn::compaction_replay::CompactionConvergenceAction as Action;
+        for name in ["bash", "run_script", "mcp_report"] {
+            let mut state = make_state();
+            let mut settle = |request: &str, output: &str| {
+                let mut record = executed_record(name, true, Some(request));
+                record.workspace_mutation_observed = Some(false);
+                record.runtime_model_result_full = Some(output.into());
+                assert!(
+                    astra_turn_core::evaluation::ToolEvaluationFact::from_record(&record)
+                        .invalidates_workspace_evidence()
+                );
+                let start = state.stall.tool_call_records.len();
+                state.stall.tool_call_records.push(record);
+                observe_settled_tool_round(&mut state, start);
+                state.compaction_effectiveness.record_pre_turn_summary()
+            };
+            let check = r#"{"command":"cargo test"}"#;
+            for (args, output) in [
+                (check, "passed"),
+                (r#"{"command":"cargo check"}"#, "passed"),
+                (check, "new tests passed"),
+            ] {
+                assert_eq!(settle(args, output), Action::Continue);
+            }
+            for _ in 0..2 {
+                settle(check, "new tests passed");
+            }
+            assert!(matches!(
+                settle(check, "new tests passed"),
+                Action::Stop {
+                    no_progress_cycles: 3,
+                    no_mutation_cycles: 6
+                }
+            ));
+        }
     }
 
     #[tokio::test]

@@ -200,7 +200,7 @@ impl CompactionEffectivenessTracker {
         self.pre_turn_summary_escalation_emitted = false;
     }
 
-    /// Record settled forward evidence from a successful executed observation
+    /// Record settled forward evidence from a successful tool
     /// call that delivered new or changed model-visible evidence (including
     /// polling/paging calls that reuse a request while returning updated
     /// results). Immediately reconciles any pending no-progress streak armed
@@ -239,6 +239,12 @@ impl CompactionEffectivenessTracker {
                 self.consecutive_pre_turn_summaries_without_progress = self
                     .consecutive_pre_turn_summaries_without_progress
                     .saturating_add(1);
+                // An imminent stop supersedes an earlier read-only reminder.
+                if self.consecutive_pre_turn_summaries_without_progress
+                    == PRE_TURN_SUMMARY_NO_PROGRESS_ESCALATE_THRESHOLD
+                {
+                    self.pre_turn_summary_escalation_emitted = false;
+                }
             }
         }
         self.saw_mutation_since_last_pre_turn_summary = false;
@@ -249,7 +255,7 @@ impl CompactionEffectivenessTracker {
     /// Current convergence state based on accumulated `PreTurnSummary` streaks.
     ///
     /// Only sustained stagnation (`no_progress_cycles` — repeated summaries with
-    /// no novel tool signatures/mutations or a tripped breaker) can stop a run.
+    /// no new settled evidence or confirmed mutations) can stop a run.
     /// Reaching `PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD` without
     /// stagnation stays advisory (`Escalate`) so productive read-only tasks are
     /// not terminated merely because they do not write workspace files.

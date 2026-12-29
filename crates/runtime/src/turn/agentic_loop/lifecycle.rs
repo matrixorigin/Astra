@@ -1609,9 +1609,11 @@ pub(super) async fn enforce_compaction_convergence<H: AgenticLoopHost>(
                     round = state.llm_rounds_completed,
                     no_progress_cycles,
                     no_mutation_cycles,
-                    "repeated pre-turn summaries observed without forward progress"
+                    "pre-turn summary advisory threshold reached"
                 );
-                let fact = if no_progress_cycles > 0 {
+                let fact = if no_progress_cycles + 1
+                    == super::super::compaction_replay::PRE_TURN_SUMMARY_NO_PROGRESS_STOP_THRESHOLD
+                {
                     format!(
                         "Conversation history has been summarized {no_progress_cycles} consecutive time(s) without forward progress ({no_mutation_cycles} without workspace mutation). Another non-converging summary cycle will stop the run."
                     )
@@ -7021,6 +7023,31 @@ mod tests {
             after_large_pressure >= 0.80,
             "large unsent tool output must raise pressure: {after_large_pressure}"
         );
+    }
+
+    #[tokio::test]
+    async fn compaction_convergence_warns_only_before_actual_stop_after_read_only_progress() {
+        for productive in [4, 5] {
+            let mut state = make_state();
+            let mut host = MockHost::new(vec![]);
+            for cycle in 1..=productive + 3 {
+                if cycle <= productive {
+                    state
+                        .compaction_effectiveness
+                        .record_settled_result_evidence();
+                }
+                state.compaction_effectiveness.record_pre_turn_summary();
+                state.volatile_pending.clear();
+                let outcome = enforce_compaction_convergence(&mut host, &mut state, true).await;
+                assert_eq!(outcome.is_some(), cycle == productive + 3);
+                let warning = state.volatile_pending.iter().any(|item| {
+                    item.payload["fact"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("will stop"))
+                });
+                assert_eq!(warning, cycle == productive + 2);
+            }
+        }
     }
 
     #[tokio::test]

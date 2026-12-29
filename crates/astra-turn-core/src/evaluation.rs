@@ -3069,6 +3069,40 @@ pub fn shell_segment_has_non_benign_redirect(segment: &str) -> bool {
     false
 }
 
+fn opaque_execution(record: &ToolCallRecord) -> bool {
+    crate::tool::categories::registry().is_shell(&record.name)
+        || record.name == "run_script"
+        || record.name.starts_with("mcp_")
+}
+
+/// Equality of model-visible deliveries for compaction only. An execution
+/// can advance a task without attesting to an unchanged workspace.
+pub fn settled_progress_evidence(
+    record: &ToolCallRecord,
+) -> Option<(EvaluationIdentity, EvaluationIdentity, Option<Vec<String>>)> {
+    if !record.was_executed() || !record.ok || record.outcome_is_unknown() {
+        return None;
+    }
+    if opaque_execution(record) {
+        let result = delivered_model_result(record).filter(|text| !text.is_empty())?;
+        return Some((
+            EvaluationIdentity::new(b"operation", &operation_identity_key(record)?),
+            EvaluationIdentity::new(b"execution_result", result),
+            None,
+        ));
+    }
+    if invalidates_workspace_evidence(record) {
+        return None;
+    }
+    let (request, result) = observation_evidence_identities(record);
+    let (request, result) = request.zip(result)?;
+    let coverage = observation_coverage(record);
+    if coverage.is_none() && observation_scope(record).is_some() {
+        return None;
+    }
+    Some((request, result, coverage))
+}
+
 /// Whether a tool call can change the program being validated. A possible
 /// workspace mutation starts a new observation window.
 fn invalidates_workspace_evidence(record: &ToolCallRecord) -> bool {
@@ -3106,10 +3140,7 @@ fn invalidates_workspace_evidence(record: &ToolCallRecord) -> bool {
     {
         return true;
     }
-    if crate::tool::categories::registry().is_shell(&record.name)
-        || record.name == "run_script"
-        || record.name.starts_with("mcp_")
-    {
+    if opaque_execution(record) {
         // Neither a command shape nor a successful result attests that an
         // opaque invocation left the workspace unchanged.
         return true;

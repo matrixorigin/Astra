@@ -18010,52 +18010,26 @@ impl ServerAgenticLoopHost {
                 count,
             )
         {
-            if !link_in_summary {
-                if let Some((id, history)) = source.snapshot {
-                    let written = tokio::select! {
-                        biased;
-                        _ = crate::turn::llm::client::wait_llm_cancel(request_llm_cancel(&state.cancellation)) => return None,
-                        result = tokio::time::timeout(Duration::from_secs(2), self.write_context_history(state, &id, history)) => result,
+            let linked_candidate = link_in_summary
+                .then(|| {
+                    use astra_turn_core::cloud_summary::{
+                        EARLIEST_LINK, earliest_summary_source, link_summary_source,
                     };
-                    if cancelled() {
-                        return None;
-                    }
-                    if !matches!(written, Ok(Ok(()))) {
-                        tracing::warn!("summary history archive unavailable");
-                    }
-                }
-                return prepare(summary);
-            }
-            use astra_turn_core::cloud_summary::{
-                EARLIEST_LINK, earliest_summary_source, link_summary_source,
-            };
-            let linked = link_summary_source(summary, &source.handle);
-            let fit = |text: &str| {
-                (crate::prompts::estimate_str_tokens(text)
-                    <= crate::prompts::CompactConfig::default().summary_token_budget)
-                    .then(|| prepare(text))
-                    .flatten()
-            };
-            let candidate = earliest_summary_source(&state.messages[..count])
-                .filter(|handle| *handle != source.handle)
-                .and_then(|handle| fit(&format!("{linked}{EARLIEST_LINK}{handle}")))
-                .or_else(|| fit(&linked));
-            let Some(candidate) = candidate else {
-                if let Some((id, history)) = source.snapshot {
-                    let written = tokio::select! {
-                        biased;
-                        _ = crate::turn::llm::client::wait_llm_cancel(request_llm_cancel(&state.cancellation)) => return None,
-                        result = tokio::time::timeout(Duration::from_secs(2), self.write_context_history(state, &id, history)) => result,
+                    let linked = link_summary_source(summary, &source.handle);
+                    let fit = |text: &str| {
+                        (crate::prompts::estimate_str_tokens(text)
+                            <= crate::prompts::CompactConfig::default().summary_token_budget)
+                            .then(|| prepare(text))
+                            .flatten()
                     };
-                    if cancelled() {
-                        return None;
-                    }
-                    if !matches!(written, Ok(Ok(()))) {
-                        tracing::warn!("summary history archive unavailable");
-                    }
-                }
-                return prepare(summary);
-            };
+                    earliest_summary_source(&state.messages[..count])
+                        .filter(|handle| *handle != source.handle)
+                        .and_then(|handle| fit(&format!("{linked}{EARLIEST_LINK}{handle}")))
+                        .or_else(|| fit(&linked))
+                })
+                .flatten();
+            let linked = linked_candidate.is_some();
+            let candidate = linked_candidate.or_else(|| prepare(summary))?;
             let Some((id, history)) = source.snapshot else {
                 return Some(candidate);
             };
@@ -18067,10 +18041,13 @@ impl ServerAgenticLoopHost {
             if cancelled() {
                 return None;
             }
-            if matches!(written, Ok(Ok(()))) {
-                return Some(candidate);
+            if !matches!(written, Ok(Ok(()))) {
+                tracing::warn!("summary history archive unavailable");
+                if linked {
+                    return prepare(summary);
+                }
             }
-            tracing::warn!("summary history archive unavailable");
+            return Some(candidate);
         }
         prepare(summary)
     }
@@ -43434,10 +43411,35 @@ mod tests {
         assert_eq!(state.messages.last(), Some(&active_control));
     }
 
+    fn summary_archive_fixture(
+        directory: &Path,
+    ) -> (
+        AgenticLoopState,
+        Arc<crate::server::explain_analyze_artifact::tests::MemoryStore>,
+    ) {
+        use crate::server::explain_analyze_artifact::tests::MemoryStore;
+        let store = Arc::new(MemoryStore::default());
+        let mut state = create_test_state();
+        state.current_session_id = Some("session".into());
+        state.current_run_id = Some("run-archive".into());
+        state.max_turn_input_tokens = 20_000;
+        state.runtime_tool_executor = Some(Arc::new(
+            crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
+                directory.to_path_buf(),
+                "owner".into(),
+                "session".into(),
+                None,
+                None,
+            )
+            .with_test_session_artifact_store(store.clone()),
+        ));
+        (state, store)
+    }
+
     #[tokio::test]
     async fn pre_turn_summary_rejects_a_summary_that_does_not_reduce_tokens() {
-        let mut state = create_test_state();
-        state.max_turn_input_tokens = 20_000;
+        let directory = tempfile::tempdir().unwrap();
+        let (mut state, store) = summary_archive_fixture(directory.path());
         state.messages.push(
             astra_turn_core::cloud::history_summary::history_summary_message(
                 "ONLY_PRIOR_SUMMARY_FACT".into(),
@@ -43458,20 +43460,23 @@ mod tests {
         let spill_count = pre_turn_summary_spill_count(&state);
         assert!(spill_count > 0);
 
-        assert!(
-            test_host_builder("owner", "session")
-                .build()
-                .apply_pre_turn_summary(
-                    &mut state,
-                    0.9,
-                    CompactionKind::PreTurnSummary,
-                    &"oversized ".repeat(2_000),
-                    false,
-                    spill_count,
-                )
-                .await
-                .is_none()
-        );
+        for can_recover in [false, true] {
+            assert!(
+                test_host_builder("owner", "session")
+                    .build()
+                    .apply_pre_turn_summary(
+                        &mut state,
+                        0.9,
+                        CompactionKind::PreTurnSummary,
+                        &"oversized ".repeat(2_000),
+                        can_recover,
+                        spill_count,
+                    )
+                    .await
+                    .is_none()
+            );
+        }
+        assert!(store.artifacts.lock().unwrap().is_empty());
         assert_eq!(state.messages, before);
         assert_eq!(state.compact_tier_applied, CompactionTier::Normal);
         assert!(!state.context_compression_triggered);
@@ -43479,27 +43484,12 @@ mod tests {
 
     #[tokio::test]
     async fn pre_turn_summary_archives_rereadable_tool_outputs_without_introspect() {
-        use crate::server::explain_analyze_artifact::tests::MemoryStore;
         use astra_turn_core::cloud::history_summary::{
             context_history_artifact_handles, history_summary_text,
         };
 
         let directory = tempfile::tempdir().unwrap();
-        let store = Arc::new(MemoryStore::default());
-        let mut state = create_test_state();
-        state.current_session_id = Some("session".into());
-        state.current_run_id = Some("run-archive".into());
-        state.max_turn_input_tokens = 20_000;
-        state.runtime_tool_executor = Some(Arc::new(
-            crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
-                directory.path().to_path_buf(),
-                "owner".into(),
-                "session".into(),
-                None,
-                None,
-            )
-            .with_test_session_artifact_store(store.clone()),
-        ));
+        let (mut state, store) = summary_archive_fixture(directory.path());
         state.messages = vec![json!({"role": "user", "content": "Inspect build logs"})];
         for index in 0..10 {
             let call_id = format!("call-{index}");
