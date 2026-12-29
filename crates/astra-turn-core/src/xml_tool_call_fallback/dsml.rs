@@ -50,11 +50,10 @@ pub(super) struct Tag {
     recoverable: bool,
     visible: bool,
     closing: bool,
-    pub(super) span: Range<usize>,
+    span: Range<usize>,
     raw: String,
     literal: bool,
     literal_block: usize,
-    paragraph_epoch: usize,
     attributes: Option<tag::Attributes>,
 }
 
@@ -74,8 +73,6 @@ enum Fragment {
         text: String,
         visible: bool,
         literal: bool,
-        escaped_start: bool,
-        paragraph_epoch: usize,
     },
     Tag(Tag),
     Incomplete,
@@ -86,8 +83,6 @@ pub(super) struct LexedPiece {
     pub text: String,
     pub visible: bool,
     pub literal: bool,
-    pub escaped_start: bool,
-    pub paragraph_epoch: usize,
 }
 
 #[derive(Debug, Default)]
@@ -102,7 +97,6 @@ pub(super) struct Lexer {
     paragraph_open: bool,
     line_paragraph: bool,
     literal_block: usize,
-    paragraph_epoch: usize,
     line_probe: markdown::LineProbe,
     line_opaque_block: bool,
     fence_containers: Arc<[Container]>,
@@ -121,6 +115,7 @@ pub(super) struct Lexer {
     line_has_text: bool,
     escaped: bool,
     open: Scopes,
+    native_example: Option<(&'static str, ScopeBody)>,
 }
 
 /// An inline opener is provisional until an equal run closes it in its block.
@@ -133,7 +128,6 @@ struct InlineProbe {
     line_has_text: bool,
     line_paragraph: bool,
     paragraph_open: bool,
-    paragraph_epoch: usize,
     escaped: bool,
     competing_run: bool,
     line_containers: Arc<[Container]>,
@@ -355,18 +349,13 @@ impl Lexer {
                         text,
                         visible,
                         literal,
-                        escaped_start,
-                        paragraph_epoch,
                     } => LexedPiece {
                         text,
                         visible,
                         literal,
-                        escaped_start,
-                        paragraph_epoch,
                     },
                     Fragment::Tag(mut tag) => {
-                        let (visible, literal, paragraph_epoch) =
-                            (tag.visible, tag.projection_literal(), tag.paragraph_epoch);
+                        let (visible, literal) = (tag.visible, tag.projection_literal());
                         let text = if let Some((tags, offset)) = &mut capture {
                             // The outer lexer never consumes Kimi payloads. Rebase
                             // its tags onto the original provider byte offsets.
@@ -381,8 +370,6 @@ impl Lexer {
                             text,
                             visible,
                             literal,
-                            escaped_start: false,
-                            paragraph_epoch,
                         }
                     }
                     Fragment::Incomplete => return None,
@@ -416,7 +403,6 @@ impl Lexer {
             line_has_text: self.line_has_text,
             line_paragraph: self.line_paragraph,
             paragraph_open: self.paragraph_open,
-            paragraph_epoch: self.paragraph_epoch,
             escaped: self.escaped,
             competing_run: false,
             line_containers: self.line_containers.clone(),
@@ -438,8 +424,6 @@ impl Lexer {
                 text: self.pending[start..end].to_owned(),
                 visible: true,
                 literal: true,
-                escaped_start: false,
-                paragraph_epoch: self.paragraph_epoch,
             });
             self.stream_published = Some(base + end);
         }
@@ -482,15 +466,12 @@ impl Lexer {
                     };
                     self.prefix_cursor = markdown::Cursor::default();
                     if let Some(prefix) = prefix {
-                        let paragraph_epoch = self.paragraph_epoch;
                         let text = self.projection_text(self.cursor, self.cursor + prefix.end);
                         self.consume(prefix.end);
                         fragments.push(Fragment::Text {
                             text,
                             visible: true,
                             literal: true,
-                            escaped_start: false,
-                            paragraph_epoch,
                         });
                         self.line_prefix_done = true;
                     } else {
@@ -521,15 +502,12 @@ impl Lexer {
                 if end == 0 {
                     break;
                 }
-                let paragraph_epoch = self.paragraph_epoch;
                 let text = self.projection_text(self.cursor, self.cursor + end);
                 self.consume(end);
                 fragments.push(Fragment::Text {
                     text,
                     visible: true,
                     literal: true,
-                    escaped_start: false,
-                    paragraph_epoch,
                 });
                 continue;
             }
@@ -609,11 +587,11 @@ impl Lexer {
                         self.literal = None;
                     }
                     if interrupts {
-                        self.paragraph_epoch += 1;
-                        if escaped_scope {
-                            self.open.clear();
-                            self.literal_block += 1;
-                        }
+                        self.native_example = None;
+                    }
+                    if escaped_scope && interrupts {
+                        self.open.clear();
+                        self.literal_block += 1;
                     }
                     let continuation = self.paragraph_open && !interrupts;
                     self.line_paragraph = boundary
@@ -646,7 +624,6 @@ impl Lexer {
                     }
                     let end = prefix.end;
                     if end > 0 {
-                        let paragraph_epoch = self.paragraph_epoch;
                         let text = self
                             .inline
                             .is_none()
@@ -658,8 +635,6 @@ impl Lexer {
                                 text,
                                 visible: true,
                                 literal: true,
-                                escaped_start: false,
-                                paragraph_epoch,
                             });
                         }
                     }
@@ -675,15 +650,12 @@ impl Lexer {
                 if end == 0 {
                     break;
                 }
-                let paragraph_epoch = self.paragraph_epoch;
                 let text = self.projection_text(self.cursor, self.cursor + end);
                 self.consume(end);
                 fragments.push(Fragment::Text {
                     text,
                     visible: true,
                     literal: true,
-                    escaped_start: false,
-                    paragraph_epoch,
                 });
                 continue;
             }
@@ -699,19 +671,64 @@ impl Lexer {
                         .bytes()
                         .take_while(|ch| matches!(ch, b' ' | b'\t' | b'\r'))
                         .count();
-                    let paragraph_epoch = self.paragraph_epoch;
                     let text = self.projection_text(self.cursor, self.cursor + end);
                     self.consume(end);
                     fragments.push(Fragment::Text {
                         text,
                         visible: true,
                         literal: true,
-                        escaped_start: false,
-                        paragraph_epoch,
                     });
                     continue;
                 }
                 self.fence_close_candidate = false;
+            }
+            // Resolve Markdown escaping here, before both display and call
+            // recovery. A literal example cannot open nested calls. Reuse the
+            // XML argument scanner so quoted closers remain ordinary data.
+            if self.escaped
+                && first == '<'
+                && self.native_example.is_none()
+                && self.literal.is_none()
+                && !self.indented
+                && !self.html.active()
+                && self.open.is_empty()
+                && let Some((width, close)) = super::kimi::escaped_opener(self.remaining(), finish)
+            {
+                if width == 0 {
+                    break;
+                }
+                self.native_example = Some((close, ScopeBody::Markup));
+            }
+            if let Some((close, body)) = &mut self.native_example {
+                let rest = &self.pending[self.cursor..];
+                if matches!(body, ScopeBody::Markup) && matches!(first, '{' | '[') {
+                    *body = ScopeBody::Pending;
+                }
+                let json = body.json_prefix(rest, true);
+                let end = if json > 0 {
+                    json
+                } else if rest.starts_with(*close) {
+                    let end = close.len();
+                    self.native_example = None;
+                    end
+                } else if !finish && close.starts_with(rest) {
+                    break;
+                } else if first == '\n' {
+                    1
+                } else {
+                    rest.char_indices()
+                        .skip(1)
+                        .find(|(_, c)| matches!(c, '<' | '{' | '[' | '\n'))
+                        .map_or(rest.len(), |(i, _)| i)
+                };
+                let text = self.projection_text(self.cursor, self.cursor + end);
+                self.consume(end);
+                fragments.push(Fragment::Text {
+                    text,
+                    visible: true,
+                    literal: true,
+                });
+                continue;
             }
             let json = self.open.frames.last_mut().map_or(0, |scope| {
                 scope
@@ -719,7 +736,6 @@ impl Lexer {
                     .json_prefix(&self.pending[self.cursor..], scope.literal)
             });
             if json != 0 {
-                let paragraph_epoch = self.paragraph_epoch;
                 let text = self.projection_text(self.cursor, self.cursor + json);
                 let visible = self.open.visible();
                 self.consume(json);
@@ -727,8 +743,6 @@ impl Lexer {
                     text,
                     visible,
                     literal: true,
-                    escaped_start: false,
-                    paragraph_epoch,
                 });
                 continue;
             }
@@ -741,7 +755,6 @@ impl Lexer {
                     }
                     tag::Scan::Incomplete => {
                         let len = self.remaining().len();
-                        let paragraph_epoch = self.paragraph_epoch;
                         if self.open.visible() && (self.escaped || !self.open.is_empty()) {
                             let text = self.projection_text(self.cursor, self.pending.len());
                             self.consume(len);
@@ -749,8 +762,6 @@ impl Lexer {
                                 text,
                                 visible: true,
                                 literal: true,
-                                escaped_start: false,
-                                paragraph_epoch,
                             });
                         } else {
                             self.consume(len);
@@ -761,7 +772,6 @@ impl Lexer {
                     tag::Scan::Opaque { end, terminator }
                         if self.open.is_empty() && !self.escaped =>
                     {
-                        let paragraph_epoch = self.paragraph_epoch;
                         let text = self.projection_text(self.cursor, self.cursor + end);
                         if !self.line_has_text {
                             self.line_paragraph = false;
@@ -777,13 +787,10 @@ impl Lexer {
                             text,
                             visible: true,
                             literal: true,
-                            escaped_start: false,
-                            paragraph_epoch,
                         });
                         continue;
                     }
                     tag::Scan::Html { end, name, closing } => {
-                        let paragraph_epoch = self.paragraph_epoch;
                         let text = self.projection_text(self.cursor, self.cursor + end);
                         if self.open.is_empty() && !self.escaped {
                             self.html.tag(&text, &name, closing);
@@ -794,8 +801,6 @@ impl Lexer {
                             text,
                             visible,
                             literal: true,
-                            escaped_start: false,
-                            paragraph_epoch,
                         });
                         continue;
                     }
@@ -813,7 +818,6 @@ impl Lexer {
                         let span = self.offset..self.offset + end;
                         let escaped = self.escaped;
                         let literal_block = self.literal_block;
-                        let paragraph_epoch = self.paragraph_epoch;
                         let mut literal = self.html.active()
                             || self.open.literal()
                             || (self.open.is_empty() && escaped);
@@ -840,7 +844,6 @@ impl Lexer {
                             raw,
                             literal,
                             literal_block,
-                            paragraph_epoch,
                             attributes,
                         }));
                         continue;
@@ -905,7 +908,6 @@ impl Lexer {
                     }
                     _ => {}
                 }
-                let paragraph_epoch = self.paragraph_epoch;
                 let text = self
                     .inline
                     .is_none()
@@ -916,8 +918,6 @@ impl Lexer {
                         text,
                         visible: true,
                         literal: true,
-                        escaped_start: false,
-                        paragraph_epoch,
                     });
                 }
                 continue;
@@ -935,8 +935,6 @@ impl Lexer {
                     .map(|(index, _)| index)
                     .unwrap_or(self.remaining().len())
             };
-            let escaped_start = self.escaped;
-            let paragraph_epoch = self.paragraph_epoch;
             let text = self
                 .inline
                 .is_none()
@@ -953,8 +951,6 @@ impl Lexer {
                     text,
                     visible: self.open.visible(),
                     literal,
-                    escaped_start,
-                    paragraph_epoch,
                 });
             }
         }
@@ -1029,7 +1025,6 @@ impl Lexer {
         self.line_has_text = inline.line_has_text;
         self.line_paragraph = inline.line_paragraph;
         self.paragraph_open = inline.paragraph_open;
-        self.paragraph_epoch = inline.paragraph_epoch;
         self.line_containers = inline.line_containers;
         self.block_containers = inline.block_containers;
         self.line_prefix_done = inline.line_prefix_done;
@@ -1051,11 +1046,9 @@ impl Lexer {
                 markdown::finish_container_line(&mut self.block_containers, blank);
                 self.html.newline(blank);
                 if blank || !self.line_paragraph {
+                    self.native_example = None;
                     if matches!(self.literal, Some((_, _, false))) {
                         self.literal = None;
-                    }
-                    if self.open.markdown_active() {
-                        self.paragraph_epoch += 1;
                     }
                     if self.open.literal() {
                         self.open.clear();
@@ -1132,7 +1125,6 @@ fn project_fragments(fragments: Vec<Fragment>) -> Projection {
                 text,
                 visible: true,
                 literal,
-                ..
             } => (text, literal),
             Fragment::Tag(tag) if tag.visible => {
                 let literal = tag.projection_literal();

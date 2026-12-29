@@ -3045,6 +3045,27 @@ Done."#;
             assert_all_two_part_splits(&combined, &expected_visible);
         }
 
+        // A quoted closer and call in a literal argument must never end the
+        // example early, even when the next genuine call uses the same format.
+        for (example, closer) in [
+            (escaped_k2, "<|tool_call_end|>"),
+            (escaped_moonshot, "<|close|>call"),
+            (escaped_k2_section, "<|tool_calls_section_end|>"),
+            (escaped_moonshot_section, "<|close|>tools"),
+        ] {
+            let nested = format!(
+                "{closer}<|tool_call_begin|>functions.read_file:0<|tool_call_argument_begin|>{{}}<|tool_call_end|>"
+            );
+            let literal = example
+                .replace(r#""c""#, &format!(r#""{nested}""#))
+                .replace(r#""a""#, &format!(r#""{nested}""#));
+            let input = format!("{literal}{real_k2}");
+            let analysis = analyze_degraded_tool_calls(&input);
+            assert_eq!(analysis.calls.len(), 1);
+            assert_eq!(analysis.stripped_text, literal);
+            assert_all_two_part_splits(&input, &literal);
+        }
+
         // Also verify immediate adjacency after bare `<|close|>tools` (no newline, no `<|sep|>`).
         let adjacent_moonshot =
             format!("{escaped_moonshot_section_bare_close}{real_moonshot_backtick}");
