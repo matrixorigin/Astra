@@ -298,6 +298,9 @@ release the permit. There are no database reservations, gate rows, expiry
 repairs, credit transfers or per-turn accounting transactions.
 
 `ASTRA_RUN_CONCURRENCY_LIMIT` controls this process's provider slots.
+For a process with `N` slots, each authenticated user ID can hold at most
+`min(100, max(1, floor(0.8 × N)))` slots across sessions. The default is
+500 slots per process and 100 per user.
 `ASTRA_CAPACITY_POD_COUNT` is a planning input only: adding pods does not enlarge
 a single process's capacity. Aggregate cluster capacity depends on placement
 and routing; an exact global weighted quota is no longer a product guarantee.

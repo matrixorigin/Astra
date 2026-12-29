@@ -11,6 +11,7 @@ use astra_turn_core::pipeline_metrics::MetricsRegistry;
 
 const DEFAULT_POD_COUNT: u32 = 1;
 const DEFAULT_RUN_SLOTS_PER_POD: u32 = 500;
+const MAX_RUN_SLOTS_PER_OWNER: u32 = 100;
 const DEFAULT_TOOL_SLOTS_PER_POD: u32 =
     astra_turn_core::parallel_tool_exec::DEFAULT_MAX_CONCURRENT_TOOL_EXECUTIONS as u32;
 const DEFAULT_ENDPOINT_RPC_SLOTS_PER_POD: u32 = 128;
@@ -204,8 +205,7 @@ impl CapacityInput {
             .run_slots_per_pod
             .saturating_mul(4)
             .saturating_div(5)
-            .max(1)
-            .min(global_provider_slots);
+            .clamp(1, MAX_RUN_SLOTS_PER_OWNER);
 
         astra_services::WeightedAdmissionLimits {
             global: astra_services::AdmissionWork {
@@ -538,7 +538,7 @@ mod tests {
         let limits = capacity.process_admission_limits();
         assert_eq!(capacity.run_concurrency_limit(), 500);
         assert_eq!(limits.global.provider_slots, 500);
-        assert_eq!(limits.per_owner.provider_slots, 400);
+        assert_eq!(limits.per_owner.provider_slots, 100);
     }
 
     #[test]
