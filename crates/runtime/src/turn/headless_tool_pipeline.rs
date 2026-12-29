@@ -5752,16 +5752,31 @@ mod tests {
         let mut executor = server_executor_for_test_workspace(workspace.path(), "test-session");
         executor.set_agent_tool_context(context.clone());
         let mut seen = astra_turn_core::evaluation::SettledObservations::default();
-        for i in 0..=5 {
+        for (i, (expected, lines)) in [
+            ("completed", 1),
+            ("interrupted", 1),
+            ("completed", 1000),
+            ("interrupted", 1000),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let id = format!("worker-{i}");
-            let mut child =
-                durable_run(&format!("report-run-{i}"), 1, astra_core::STATUS_COMPLETED);
-            bind_durable_child_identity(&mut child, id.clone());
-            let body = if i == 0 {
-                String::new()
+            let interrupted = expected == "interrupted";
+            let status = if interrupted {
+                astra_core::STATUS_FAILED
             } else {
-                "a \"测试\" line\n".repeat(1000)
+                astra_core::STATUS_COMPLETED
             };
+            let mut child = durable_run(&format!("report-run-{i}"), 1, status);
+            if interrupted {
+                child.error_code = Some(
+                    astra_services::coordination::AGENT_RESULT_PARTIAL_DURABLE_ERROR_CODE.into(),
+                );
+                child.error_message = Some("budget_exhausted".into());
+            }
+            bind_durable_child_identity(&mut child, id.clone());
+            let body = "a \"测试\" line\n".repeat(lines);
             child.events.push(json!({
                 "event_type":"text_done",
                 "data":{"full_text":format!("REPORT-{i} {body} END-{i}"), "applied_user_intents":[]}
@@ -5786,8 +5801,9 @@ mod tests {
                     attempt == 0,
                     "child {i}, read {attempt}"
                 );
-                if i == 0 {
+                let report = if lines == 1 {
                     assert!(record.runtime_model_result_full.is_some());
+                    shown
                 } else {
                     assert!(record.runtime_model_result_full.is_none());
                     assert!(outcome.agent_receipts.is_empty());
@@ -5795,13 +5811,16 @@ mod tests {
                     if let Some(previous) = first_artifact.replace(artifact.clone()) {
                         assert_ne!(artifact, previous);
                     }
-                    let preview = &shown[record.runtime_progress_range.clone().unwrap()];
-                    let partial: Value = serde_json::from_str(preview).unwrap();
-                    assert_eq!(partial["agent_id"], id);
-                    assert_eq!(partial["incomplete"], true);
-                    assert!(preview.contains(&format!("END-{i}")));
-                    assert!(partial.get("result").is_none());
+                    &shown[record.runtime_progress_range.clone().unwrap()]
+                };
+                let visible: Value = serde_json::from_str(report).unwrap();
+                assert_eq!(visible["agent_id"], id);
+                assert_eq!(visible["status"], expected);
+                assert!(report.contains(&format!("END-{i}")));
+                if lines > 1 || interrupted {
+                    assert_eq!(visible["incomplete"], true);
                 }
+                assert_eq!(visible.get("result").is_some(), lines == 1);
             }
         }
     }

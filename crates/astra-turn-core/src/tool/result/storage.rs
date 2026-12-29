@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::orchestration::agent_result_wire::AgentToolResultStatusKind;
+
 /// Maximum length of the human-readable portion of a sanitized filename.
 /// Full filename has an 8-char hex hash suffix to prevent collisions when
 /// different `tool_call_id`s sanitize to the same string.
@@ -1504,14 +1506,14 @@ pub(super) fn task_output_preview(
 
 pub(super) enum AgentPreview {
     List(Value),
-    Report(Value),
+    Report(Value, AgentToolResultStatusKind),
 }
 
 impl AgentPreview {
     pub(super) fn parse(content: &str) -> Option<Self> {
         use crate::orchestration::agent_result_wire::{
             AgentControlReceipt, DecodedAgentToolResult, agent_control_result_value,
-            agent_tool_normal_result_available, decode_agent_tool_result,
+            decode_agent_tool_result,
         };
 
         let value = agent_control_result_value(content)?;
@@ -1519,10 +1521,8 @@ impl AgentPreview {
             DecodedAgentToolResult::ControlReceipt(AgentControlReceipt::List) => {
                 Some(Self::List(value))
             }
-            DecodedAgentToolResult::ChildResult(_)
-                if agent_tool_normal_result_available(&value) =>
-            {
-                Some(Self::Report(value))
+            DecodedAgentToolResult::ChildResult(status) if status.report_text(&value).is_some() => {
+                Some(Self::Report(value, status))
             }
             _ => None,
         }
@@ -1531,7 +1531,7 @@ impl AgentPreview {
     pub(super) fn render(self, budget: usize) -> Option<String> {
         match self {
             Self::List(value) => render_agent_list_preview(value, budget),
-            Self::Report(value) => ChildReportPreview::render(&value, budget),
+            Self::Report(value, status) => ChildReportPreview::render(&value, status, budget),
         }
     }
 }
@@ -1543,19 +1543,29 @@ impl AgentPreview {
 pub(crate) struct ChildReportPreview {
     agent_id: String,
     run_id: Option<String>,
+    status: AgentToolResultStatusKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cancelled_by_user: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instruction: Option<String>,
     incomplete: bool,
     result_head: String,
     result_tail: String,
 }
 
 impl ChildReportPreview {
-    fn render(value: &Value, budget: usize) -> Option<String> {
+    fn render(value: &Value, status: AgentToolResultStatusKind, budget: usize) -> Option<String> {
         use astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars_with_marker;
 
         let report = value["result"].as_str()?;
+        let cancelled_by_user = value["cancelled_by_user"].as_bool();
         let mut preview = Self {
             agent_id: value["agent_id"].as_str()?.to_owned(),
             run_id: value["run_id"].as_str().map(str::to_owned),
+            status,
+            cancelled_by_user,
+            instruction: (cancelled_by_user == Some(true))
+                .then(|| "Do NOT respawn or retry.".into()),
             incomplete: true,
             result_head: String::new(),
             result_tail: String::new(),
@@ -1582,6 +1592,7 @@ impl ChildReportPreview {
     pub(crate) fn has_visible_report(text: &str) -> bool {
         serde_json::from_str::<Self>(text).is_ok_and(|preview| {
             preview.incomplete
+                && preview.status.is_terminal()
                 && !preview.agent_id.trim().is_empty()
                 && (!preview.result_head.is_empty() || !preview.result_tail.is_empty())
         })
@@ -2238,39 +2249,57 @@ mod tests {
         use crate::orchestration::agent_result_wire::agent_tool_normal_result_available;
         use serde_json::json;
 
-        let source = json!({
-            "result_family":"child_result", "agent_id":"worker", "run_id":"child-run",
-            "status":"completed", "result":format!("HEAD {} TAIL", "📄\n\"\\\u{001b}".repeat(150)),
-            "status_fingerprint":"never-progress", "duration_ms":123
-        })
-        .to_string();
-        let dir = tempfile::tempdir().unwrap();
-        let mut message = json!({"role":"tool","tool_call_id":"report","content":source});
-        mark_tool_result_run_id(&mut message, Some("run")).unwrap();
-        assert!(project_tool_result_for_request(dir.path(), &message, "agent", 64).is_none());
-        let stored = project_tool_result_for_request(dir.path(), &message, "agent", 512).unwrap();
-        let preview = &stored.replacement[stored.preview_range.unwrap()];
-        assert!(preview.chars().count() <= 512);
-        let partial: Value = serde_json::from_str(preview).unwrap();
-        assert_eq!(partial["agent_id"], "worker");
-        assert_eq!(partial["run_id"], "child-run");
-        assert!(
-            partial["result_head"]
-                .as_str()
-                .unwrap()
-                .starts_with("HEAD ")
-        );
-        assert!(partial["result_tail"].as_str().unwrap().ends_with(" TAIL"));
-        assert!(!agent_tool_normal_result_available(&partial));
-        assert_eq!(
-            read_verified_persisted_result(
-                dir.path(),
-                &stored.descriptor,
-                stored.descriptor.byte_len
-            )
-            .unwrap(),
-            source
-        );
+        for status in ["completed", "interrupted", "failed", "cancelled"] {
+            let agent_id = "w".repeat(252);
+            let source = json!({
+                "result_family":"child_result", "agent_id":agent_id, "run_id":"f93441a3-986f-4755-8090-87cf3bd2baae",
+                "status":status, "incomplete":status != "completed",
+                "cancelled_by_user":status == "cancelled",
+                "result":format!("HEAD {} TAIL", "📄\n\"\\\u{001b}".repeat(150)),
+                "status_fingerprint":"never-progress", "duration_ms":123
+            })
+            .to_string();
+            let dir = tempfile::tempdir().unwrap();
+            let mut message = json!({"role":"tool","tool_call_id":"report","content":source});
+            mark_tool_result_run_id(&mut message, Some("run")).unwrap();
+            assert!(project_tool_result_for_request(dir.path(), &message, "agent", 64).is_none());
+            let stored =
+                project_tool_result_for_request(dir.path(), &message, "agent", 512).unwrap();
+            let preview = &stored.replacement[stored.preview_range.unwrap()];
+            assert!(preview.chars().count() <= 512);
+            let partial: Value = serde_json::from_str(preview).unwrap();
+            assert_eq!(partial["agent_id"], agent_id);
+            assert_eq!(partial["run_id"], "f93441a3-986f-4755-8090-87cf3bd2baae");
+            assert_eq!(partial["status"], status);
+            if status == "cancelled" {
+                assert_eq!(partial["cancelled_by_user"], true);
+                assert!(
+                    partial["instruction"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Do NOT respawn")
+                );
+            }
+            assert_eq!(partial["incomplete"], true);
+            assert!(partial.get("result").is_none());
+            assert!(
+                partial["result_head"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("HEAD ")
+            );
+            assert!(partial["result_tail"].as_str().unwrap().ends_with(" TAIL"));
+            assert!(!agent_tool_normal_result_available(&partial));
+            assert_eq!(
+                read_verified_persisted_result(
+                    dir.path(),
+                    &stored.descriptor,
+                    stored.descriptor.byte_len
+                )
+                .unwrap(),
+                source
+            );
+        }
     }
 
     #[test]

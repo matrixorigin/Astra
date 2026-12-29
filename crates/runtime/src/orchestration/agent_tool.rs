@@ -33,9 +33,9 @@ use astra_tools::agent_tool_contract::{
 };
 use astra_turn_core::orchestration::agent_result_wire::{
     AGENT_RESULT_CLASS_AGENT_INCOMPLETE, AGENT_RESULT_CLASS_RUNNING, AGENT_RESULT_CLASS_SUCCESS,
-    CHILD_OUTCOME_GUIDANCE, DecodedAgentToolResult, agent_tool_error_body,
-    agent_tool_normal_result_available, agent_tool_result_needs_recovery, decode_agent_tool_result,
-    fanout_child_result_class, fanout_item_needs_recovery, fanout_slot_status_is_recoverable_issue,
+    CHILD_OUTCOME_GUIDANCE, agent_tool_error_body, agent_tool_normal_result_available,
+    agent_tool_report, agent_tool_result_needs_recovery, fanout_child_result_class,
+    fanout_item_needs_recovery, fanout_slot_status_is_recoverable_issue,
     project_wait_for_agent_status, render_agent_tool_admission_error,
     render_agent_tool_admission_error_with_kind, render_agent_tool_error,
     render_unknown_agent_result,
@@ -3145,14 +3145,7 @@ fn child_result_facts(
 }
 
 fn fanout_result_has_usable_partial(result: &Value) -> bool {
-    matches!(
-        decode_agent_tool_result(result),
-        Some(DecodedAgentToolResult::ChildResult(_))
-    ) && agent_tool_result_needs_recovery(result)
-        && result
-            .get("result")
-            .and_then(Value::as_str)
-            .is_some_and(|partial| !partial.trim().is_empty())
+    agent_tool_report(result).is_some() && agent_tool_result_needs_recovery(result)
 }
 
 fn fanout_slot_status_label(status: AgentFanoutSlotStatus) -> &'static str {
@@ -4118,7 +4111,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::orchestration::{SpawnAgentExecutor, SpawnRunConfig, SpawnRunResult};
     use crate::server::delegation::engine::DelegationTracker;
-    use astra_turn_core::orchestration::agent_result_wire::render_wait_for_agent_status;
+    use astra_turn_core::orchestration::agent_result_wire::{
+        DecodedAgentToolResult, decode_agent_tool_result, render_wait_for_agent_status,
+    };
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};

@@ -3285,20 +3285,39 @@ fn unseen_reply(injection: &VolatileInjection) -> Option<(&str, astra_messaging:
     retained_response_identity(injection)
 }
 
-/// References and bounded replays carry no new report.
-fn pending_child_report(injection: &VolatileInjection) -> bool {
-    is_direct_child_result(injection)
-        && first_delivery(injection)
-        && injection.payload["children"]
-            .as_array()
-            .is_some_and(|children| {
-                children.iter().any(|child| {
-                    child["status"] == "completed"
-                        && child["result"]
-                            .as_str()
-                            .is_some_and(|s| !s.trim().is_empty())
-                })
-            })
+/// Ownership is checked when the direct-child barrier stages this batch.
+/// Bounded replays cannot postpone convergence or add evidence again.
+fn pending_child_reports(injection: &VolatileInjection) -> impl Iterator<Item = &Value> {
+    use astra_turn_core::orchestration::agent_result_wire::AgentToolResultStatusKind;
+
+    let children = if is_direct_child_result(injection) && first_delivery(injection) {
+        injection.payload["children"].as_array()
+    } else {
+        None
+    };
+    children.into_iter().flatten().filter(|child| {
+        child["agent_id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+            && child["status"]
+                .as_str()
+                .is_some_and(|status| AgentToolResultStatusKind::parse_wire(status).is_terminal())
+    })
+}
+
+fn has_inline_report(child: &Value) -> bool {
+    child["result"]
+        .as_str()
+        .is_some_and(|text| !text.trim().is_empty())
+}
+
+fn can_fetch_report(child: &Value) -> bool {
+    child["result_truncated"] == true
+        && child["result_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > 0)
+        && child["get_result"]["action"] == "get_result"
+        && child["get_result"]["agent_id"] == child["agent_id"]
 }
 
 impl VolatileKind {
@@ -5218,7 +5237,11 @@ impl AgenticLoopState {
     /// classified as matched before the first one consumed the question.
     pub(super) fn has_pending_report(&self) -> bool {
         self.volatile_pending.iter().any(|entry| {
-            if pending_child_report(entry) {
+            // Let the parent see a new reference once. Only delivered text
+            // earns progress when the provider attempt commits.
+            if pending_child_reports(entry)
+                .any(|child| has_inline_report(child) || can_fetch_report(child))
+            {
                 return true;
             }
             let (Some(run), Some((id, sender))) =
@@ -5276,7 +5299,7 @@ impl AgenticLoopState {
                     }
                     return false;
                 }
-                if pending_child_report(injection) {
+                if pending_child_reports(injection).any(has_inline_report) {
                     self.compaction_effectiveness
                         .record_settled_result_evidence();
                 }
@@ -16917,11 +16940,16 @@ mod parallel_execution_tests {
     }
 
     #[test]
-    fn child_lease_only_counts_new_completed_text_as_progress() {
+    fn child_lease_only_counts_new_terminal_text_as_progress() {
         for (status, text, expected) in [
             ("completed", "report", 0),
             ("completed", "", 2),
-            ("interrupted", "partial", 2),
+            ("interrupted", "partial", 0),
+            ("failed", "retained", 0),
+            ("cancelled", "retained", 0),
+            ("interrupted", "  ", 2),
+            ("still_running", "activity", 2),
+            ("unknown", "text", 2),
         ] {
             let mut state = make_state();
             state.compaction_effectiveness.record_pre_turn_summary();
@@ -16934,10 +16962,7 @@ mod parallel_execution_tests {
             );
             state.lease_volatile_pending().unwrap();
             state.restore_volatile_attempt_lease();
-            assert_eq!(
-                state.volatile_pending.iter().any(pending_child_report),
-                expected == 0
-            );
+            assert_eq!(state.has_pending_report(), expected == 0);
             state.compaction_effectiveness.record_pre_turn_summary();
             assert_eq!(
                 state
@@ -16947,7 +16972,7 @@ mod parallel_execution_tests {
             );
             state.lease_volatile_pending().unwrap();
             state.commit_volatile_attempt_lease();
-            assert!(!state.volatile_pending.iter().any(pending_child_report));
+            assert!(!state.has_pending_report());
             assert_eq!(
                 state
                     .compaction_effectiveness
@@ -16960,6 +16985,25 @@ mod parallel_execution_tests {
                     .consecutive_pre_turn_summaries_without_mutation,
                 2
             );
+        }
+    }
+
+    #[test]
+    fn child_reference_must_identify_retrievable_output() {
+        for (bytes, target) in [(0, "a"), (100, "other")] {
+            let mut state = make_state();
+            state.push_volatile_payload(
+                VolatileKind::BackgroundTaskNotification,
+                serde_json::json!({
+                    "schema": DIRECT_CHILD_RESULT_SCHEMA,
+                    "children": [{
+                        "agent_id":"a", "status":"interrupted", "result":"",
+                        "result_bytes":bytes, "result_truncated":true,
+                        "get_result":{"action":"get_result", "agent_id":target}
+                    }]
+                }),
+            );
+            assert!(!state.has_pending_report());
         }
     }
 

@@ -8563,13 +8563,18 @@ mod tests {
         }));
     }
 
-    #[tokio::test]
-    async fn delivered_direct_child_evidence_survives_a_provider_round() {
+    async fn deliver_child_at_stop_threshold(
+        status: crate::orchestration::AgentStatus,
+    ) -> (MockHost, AgenticLoopState) {
         let mut state = make_state();
         state.current_run_id = Some("parent-run".into());
         for _ in 0..crate::turn::compaction_replay::PRE_TURN_SUMMARY_NO_PROGRESS_STOP_THRESHOLD {
             state.compaction_effectiveness.record_pre_turn_summary();
         }
+        // The warning attempt is over. Only an unseen report can defer the stop.
+        state
+            .compaction_effectiveness
+            .pre_turn_summary_escalation_emitted = true;
         let owner = crate::orchestration::FanoutParentAdmission::consumed_direct_child_for_test(
             "parent-run",
             "child",
@@ -8578,10 +8583,7 @@ mod tests {
             agent_id: "child".into(),
             run_id: "child-run".into(),
             parent_agent_id: "parent".into(),
-            status: crate::orchestration::AgentStatus::Completed {
-                result: "new findings".into(),
-                finish_reason: None,
-            },
+            status,
             applied_user_intents: vec![],
         });
         let mut read = make_edge_tool("read_file", "evidence");
@@ -8592,11 +8594,7 @@ mod tests {
         execute_turn_and_ingest_phase(&mut host, &mut state, 0, prep(false))
             .await
             .expect("provider round");
-        assert!(
-            host.executed_volatile[0]
-                .iter()
-                .any(|entry| { entry.payload["schema"] == DIRECT_CHILD_RESULT_SCHEMA })
-        );
+        assert_eq!(host.executed_volatile.len(), 1);
         assert!(
             state.volatile_pending.iter().any(|entry| {
                 entry.payload["schema"] == DIRECT_CHILD_RESULT_SCHEMA
@@ -8606,6 +8604,58 @@ mod tests {
             "pending={:?}",
             state.volatile_pending
         );
+        assert!(!state.has_pending_report());
+        (host, state)
+    }
+
+    #[tokio::test]
+    async fn child_reference_gets_one_delivery_without_resetting_stagnation() {
+        use crate::orchestration::agent_tool::MAX_FANOUT_AGGREGATE_BYTES;
+        use crate::turn::compaction_replay::PRE_TURN_SUMMARY_NO_PROGRESS_STOP_THRESHOLD;
+        // Both aggregate framing and the producer's own cap can remove the text.
+        for bytes in [MAX_FANOUT_AGGREGATE_BYTES, MAX_FANOUT_AGGREGATE_BYTES + 1] {
+            let (mut host, mut state) =
+                deliver_child_at_stop_threshold(crate::orchestration::AgentStatus::Completed {
+                    result: "x".repeat(bytes),
+                    finish_reason: None,
+                })
+                .await;
+            let entry = host.executed_volatile[0]
+                .iter()
+                .find(|entry| entry.payload["schema"] == DIRECT_CHILD_RESULT_SCHEMA)
+                .unwrap();
+            let child = &entry.payload["children"][0];
+            assert_eq!(child["result"], "");
+            assert_eq!(child["result_bytes"], bytes);
+            assert_eq!(child["get_result"]["agent_id"], "child");
+            assert_eq!(
+                state
+                    .compaction_effectiveness
+                    .consecutive_pre_turn_summaries_without_progress,
+                PRE_TURN_SUMMARY_NO_PROGRESS_STOP_THRESHOLD
+            );
+            assert!(
+                super::super::lifecycle::enforce_compaction_convergence(
+                    &mut host, &mut state, true
+                )
+                .await
+                .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn delivered_direct_child_evidence_survives_a_provider_round() {
+        let (host, mut state) =
+            deliver_child_at_stop_threshold(crate::orchestration::AgentStatus::Interrupted {
+                partial_result: "new findings".into(),
+                finish_reason: "budget_exhausted".into(),
+            })
+            .await;
+        assert!(host.executed_volatile[0].iter().any(|entry| {
+            entry.payload["schema"] == DIRECT_CHILD_RESULT_SCHEMA
+                && entry.payload["children"][0]["result"] == "new findings"
+        }));
         assert_eq!(
             state
                 .compaction_effectiveness
@@ -17356,12 +17406,17 @@ mod tests {
         use crate::turn::compaction_replay::CompactionConvergenceAction as Action;
         use serde_json::json;
 
-        for name in ["agent", "agent_fanout"] {
+        for (name, status) in [
+            ("agent", "completed"),
+            ("agent", "interrupted"),
+            ("agent_fanout", "completed"),
+            ("agent_fanout", "interrupted"),
+        ] {
             let mut state = make_state();
             let mut settle = |page: usize, report: &str, elapsed: usize| {
                 let child = json!({
-                    "result_family":"child_result", "agent_id":"worker", "status":"completed",
-                    "result": report, "elapsed_ms": elapsed
+                    "result_family":"child_result", "agent_id":"worker", "status":status,
+                    "incomplete":status != "completed", "result": report, "elapsed_ms": elapsed
                 });
                 let (args, output) = if name == "agent" {
                     (json!({"action":"get_result","agent_id":"worker"}), child)

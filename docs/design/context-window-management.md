@@ -419,7 +419,11 @@ does not make a clipped subset new evidence.
 New output, a changed task revision, a task transition or a new child
 report can advance the investigation.
 Poll timestamps, Bash display labels and unavailable inspections do not.
-For a long direct child report, only the displayed child identity and the
+An interrupted, failed or cancelled child can leave useful findings. A
+successful read of new findings counts as progress while the child outcome
+stays incomplete. A first notification with only a retrieval reference gets
+one chance to reach the model. The reference and its replay add no progress.
+For a long direct child report, the displayed child identity, outcome and
 sanitized beginning and end of the report count. A change confined to
 the omitted middle, the duration or the status fingerprint adds no evidence.
 The preview cannot acknowledge collection or satisfy a complete read.

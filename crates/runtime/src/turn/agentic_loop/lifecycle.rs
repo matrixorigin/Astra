@@ -1640,8 +1640,8 @@ pub(super) async fn enforce_compaction_convergence<H: AgenticLoopHost>(
             None
         }
         Action::Escalate { .. } => None,
-        // Let an unseen report reach the provider. Only a successful
-        // delivery resets stagnation. Retry, deadline and round limits still apply.
+        // Let an unseen report or its retrieval instructions reach the provider.
+        // Only evidence resets stagnation. Retry, deadline and round limits still apply.
         Action::Stop { .. }
             if state.has_pending_report() || state.has_pending_compaction_warning() =>
         {

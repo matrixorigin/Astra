@@ -3106,8 +3106,8 @@ struct ChildWindow {
 /// display guidance or lifecycle acknowledgements as new work.
 fn agent_delivery(output: &str) -> Option<(EvaluationIdentity, Option<ChildWindow>)> {
     use crate::orchestration::agent_result_wire::{
-        AgentControlReceipt, DecodedAgentToolResult, agent_control_result_value,
-        agent_tool_normal_result_available, decode_agent_tool_result,
+        AgentControlReceipt, DecodedAgentToolResult, agent_control_result_value, agent_tool_report,
+        decode_agent_tool_result,
     };
     use sha2::{Digest, Sha256};
 
@@ -3152,22 +3152,24 @@ fn agent_delivery(output: &str) -> Option<(EvaluationIdentity, Option<ChildWindo
     let slots = value["results"].as_array().map_or(&[][..], Vec::as_slice);
     let mut reports = std::iter::once(&value)
         .chain(slots.iter().filter_map(|slot| slot.get("result")))
-        .filter(|child| agent_tool_normal_result_available(child))
-        .filter_map(|child| Some((child["agent_id"].as_str()?, child["result"].as_str()?)))
-        .filter(|(_, text)| !text.is_empty())
+        .filter_map(|child| {
+            let (status, text) = agent_tool_report(child)?;
+            Some((child["agent_id"].as_str()?, status.as_str(), text))
+        })
         .peekable();
     reports.peek()?;
     let mut hash = Sha256::new();
     hash.update(b"astra.child_reports.v1");
     let mut reporters = (!slots.is_empty()).then(Sha256::new);
     let mut bytes = 0;
-    for (agent, text) in reports {
+    for (agent, status, text) in reports {
         if let Some(ids) = &mut reporters {
             ids.update((agent.len() as u64).to_be_bytes());
             ids.update(agent.as_bytes());
+            ids.update(status.as_bytes());
             bytes += text.len();
         }
-        for field in [agent, text] {
+        for field in [agent, status, text] {
             hash.update((field.len() as u64).to_be_bytes());
             hash.update(field.as_bytes());
         }
@@ -3753,8 +3755,14 @@ mod tests {
                 ..journal_ok_call("agent_fanout")
             })
         };
-        let wide = report("b", &"x".repeat(256));
-        let narrow = report("b", &"x".repeat(64));
+        let interrupted = |length| {
+            let mut child = report("b", &"x".repeat(length));
+            child["status"] = json!("interrupted");
+            child["incomplete"] = json!(true);
+            child
+        };
+        let wide = interrupted(256);
+        let narrow = interrupted(64);
         assert!(!observe(256, &[&pending]));
         assert!(observe(256, &[&pending, &wide]));
         assert!(!observe(64, &[&pending, &narrow]));
@@ -3763,6 +3771,10 @@ mod tests {
         assert!(observe(64, &[&finished, &narrow]));
         assert!(!observe(64, &[&finished, &narrow]));
         assert!(observe(256, &[&finished, &wide]));
+        // Completion is visible even if the final report repeats the partial text.
+        let completed = report("b", &"x".repeat(64));
+        assert!(observe(64, &[&finished, &completed]));
+        assert!(!observe(64, &[&finished, &completed]));
     }
 
     #[test]

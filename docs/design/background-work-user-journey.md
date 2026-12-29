@@ -273,9 +273,12 @@ child has unknown status. Keep any earlier terminal notices.
 Status inspection neither stops a child nor consumes its result. `get_result`
 and fanout `get_results` read snapshots without waiting for running children.
 Durable reconciliation may still require I/O.
-A long direct report can appear as an incomplete preview with a child ID,
-run ID, `result_head` and `result_tail`. Use the tool-result artifact for the
-full text. Displaying a preview does not mark the report collected.
+A long direct report can appear as a preview with a child ID, run ID,
+`status`, `result_head` and `result_tail`. The child status describes how the
+child stopped. The preview always has `incomplete: true`, even when the child
+completed. Use the tool-result artifact for the full text. Displaying a
+preview does not mark the report collected. If the first notification has
+only a reference, use the supplied `get_result` action to read the findings.
 
 For recoverable fanout groups in `task_list`, `count` covers the full set.
 `visible` counts the groups shown in that view. When groups are omitted,
