@@ -20,17 +20,23 @@ export function ProjectsList() {
   const sortId = useId();
   const [query, setQuery] = useState('');
   const debounced = useDebouncedValue(query, 250);
-  const [sort, setSort] = useState<SortMode>((searchParams.get('sort') as SortMode) || 'activity');
+  const urlSort = searchParams.get('sort');
+  const selectedSort: SortMode = urlSort === 'name' || urlSort === 'created' ? urlSort : 'activity';
+  const [sort, setSort] = useState(selectedSort);
   const read = useCallback((cursor?: string) =>
     listProjects({ q: debounced, sort, cursor }), [debounced, sort]);
   const { items, loading, error, reload, loadMore } = usePagedList(read);
 
   useEffect(() => {
+    setSort(selectedSort);
+  }, [selectedSort, urlSort]);
+
+  function changeSort(next: SortMode) {
+    setSort(next);
     const params = new URLSearchParams(searchParams.toString());
-    params.set('sort', sort);
+    params.set('sort', next);
     router.replace(`/projects?${params.toString()}`, { scroll: false });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sort]);
+  }
 
   const searching = query !== debounced;
   return (
@@ -54,7 +60,7 @@ export function ProjectsList() {
           <select
             id={sortId}
             value={sort}
-            onChange={(event) => setSort(event.target.value as SortMode)}
+            onChange={(event) => changeSort(event.target.value as SortMode)}
             className="h-9 rounded-control border border-border bg-surface px-3 text-sm outline-none focus:border-accent"
           >
             <option value="activity">Activity</option>
