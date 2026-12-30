@@ -936,6 +936,24 @@ pub async fn compact_with_memoria(
     result
 }
 
+fn summary_can_reduce_context(
+    history: &[Value],
+    reply_keep: &[bool],
+    count: usize,
+    history_tokens: usize,
+) -> bool {
+    let removable_tokens: usize = history
+        .iter()
+        .zip(reply_keep)
+        .take(count)
+        .filter(|(_, keep)| !**keep)
+        .map(|(message, _)| {
+            crate::prompts::estimate_message_batch_tokens(std::slice::from_ref(message))
+        })
+        .sum();
+    removable_tokens.saturating_mul(10) >= history_tokens
+}
+
 async fn compact_history(
     messages: &[Value],
     params: &MemoriaCompactParams,
@@ -952,8 +970,11 @@ async fn compact_history(
     };
     if !cfg.should_summarize(params.tier)
         || cfg.summary_token_budget < crate::prompts::estimate_str_tokens(REQUIRED_SUMMARY_HEADINGS)
-        || crate::prompts::estimate_message_batch_tokens(history) <= budget_tokens
     {
+        return result;
+    }
+    let history_tokens = crate::prompts::estimate_message_batch_tokens(history);
+    if history_tokens <= budget_tokens {
         return result;
     }
     let count = summary_spill_count(history, params.keep_recent_turns.saturating_mul(2), |_| {
@@ -967,6 +988,7 @@ async fn compact_history(
             count,
             crate::turn::cloud::compaction::SummaryCoverage::Semantic,
         )
+        && summary_can_reduce_context(history, &reply_keep, count, history_tokens)
         && let Ok((public_history, opening)) =
             crate::turn::llm::model_origin::compaction_input(history, &reply_keep)
         && let Some(summary) =
@@ -2445,6 +2467,49 @@ mod tests {
         let err = client.health_check().await.unwrap_err();
         assert!(err.contains("503"), "expected status in error: {err}");
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn summary_skips_when_removable_history_cannot_reduce_budget() {
+        let mut history = Vec::new();
+        for index in 0..20 {
+            history.push(user(&format!(
+                "repeated user requirement {index}: {}",
+                "detail ".repeat(200)
+            )));
+            history.push(assistant(&"acknowledged ".repeat(5)));
+        }
+        let summary = MockSummaryClient::success(
+            "### Primary Request\nContinue\n### Pending Tasks\nNone\n### Current Work\nWork\n### Current State\nIn progress",
+        );
+        let result = compact_with_memoria(
+            &history,
+            Some("session"),
+            &MemoriaCompactConfig {
+                min_tokens_for_retrieval: 100,
+                ..Default::default()
+            },
+            &MemoriaCompactParams {
+                budget_tokens: 1000,
+                tier: CompactionTier::AggressivePrune,
+                keep_recent_turns: 1,
+                fixed_tokens: 100,
+            },
+            Some(&MockMemoriaPort::new(vec![])),
+            Some(&CompactConfig {
+                enable_summary: true,
+                summary_min_tier: CompactionTier::AggressivePrune,
+                ..Default::default()
+            }),
+            Some(&summary),
+        )
+        .await;
+        assert_eq!(
+            summary.calls.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "a summary that cannot meaningfully reduce retained user history must not call the model"
+        );
+        assert!(result.history_summary.is_none());
     }
 }
 
