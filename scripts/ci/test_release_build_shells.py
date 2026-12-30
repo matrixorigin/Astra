@@ -30,6 +30,34 @@ def workflow_run_script(path, step_name):
 
 
 class ReleaseShellTests(unittest.TestCase):
+    def test_candidate_verification_requires_every_native_build_and_darwin_lease(self):
+        # Use the runner's standard Ruby YAML parser. The CI contract suite has no pip setup.
+        workflow = json.loads(subprocess.check_output(
+            ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(STDIN.read))"],
+            input=(ROOT / ".github/workflows/release-binaries.yml").read_text(), text=True,
+        ))
+        jobs = workflow["jobs"]
+        verify = jobs["verify"]
+        # Default Actions success() blocks failure, cancellation and skipped dependencies.
+        self.assertTrue({"build", "darwin-lease"}.issubset(verify["needs"]))
+        self.assertNotIn("if", verify)
+        for name in ("build", "darwin-lease"):
+            self.assertFalse(jobs[name].get("continue-on-error", False), name)
+        lease = jobs["darwin-lease"]
+        self.assertNotIn("if", lease)
+        self.assertEqual({"contents": "read"}, lease.get("permissions", workflow["permissions"]))
+        self.assertNotIn("environment", lease)
+        self.assertNotIn("secrets", json.dumps(lease).lower())
+        builds = jobs["build"]["strategy"]["matrix"]["include"]
+        platforms = {(entry["target"], entry["os"]) for entry in builds if entry["target"].endswith("-darwin")}
+        self.assertTrue(platforms)
+        self.assertEqual(platforms, {(entry["target"], entry["os"])
+                                     for entry in lease["strategy"]["matrix"]["include"]})
+        for step in lease["steps"]:
+            if "run" in step:
+                self.assertNotIn("if", step)
+                self.assertFalse(step.get("continue-on-error", False))
+
     def test_darwin_lease_runs_without_binaries_and_rejects_wrong_source(self):
         script = workflow_run_script(
             ".github/workflows/release-binaries.yml", "Verify Darwin session execution lease contract"
