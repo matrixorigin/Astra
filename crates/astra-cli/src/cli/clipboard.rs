@@ -1,5 +1,48 @@
 //! Local clipboard process boundary for CLI commands and the TUI.
 
+#[cfg(windows)]
+pub(crate) fn windows_clipboard_text() -> Option<String> {
+    use std::ffi::c_void;
+    const CF_UNICODETEXT: u32 = 13;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(owner: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalLock(handle: *mut c_void) -> *const u16;
+        fn GlobalUnlock(handle: *mut c_void) -> i32;
+        fn GlobalSize(handle: *mut c_void) -> usize;
+    }
+    // CF_UNICODETEXT is a NUL-terminated UTF-16 HGLOBAL owned by Windows.
+    // Copy it while locked, bounding the scan by the allocation size.
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        let mut text = None;
+        if !handle.is_null() {
+            let ptr = GlobalLock(handle);
+            if !ptr.is_null() {
+                let units = GlobalSize(handle) / size_of::<u16>();
+                if let Some(len) = (0..units).find(|&i| *ptr.add(i) == 0)
+                    && len > 0
+                {
+                    text = Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                        ptr, len,
+                    )));
+                }
+                GlobalUnlock(handle);
+            }
+        }
+        CloseClipboard();
+        text.map(|value| value.replace("\r\n", "\n"))
+    }
+}
+
 use std::{
     io::Write,
     process::{Command as SysCommand, Stdio},

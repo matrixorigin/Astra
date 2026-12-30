@@ -228,7 +228,14 @@ fn map_crossterm_event(event: Event, received_at: Instant) -> Option<TuiEvent> {
         // same physical keypress, which would otherwise cause a single ↑ to
         // trigger HistoryPrev multiple times.
         Event::Key(key_event) if key_event.kind == KeyEventKind::Press => {
-            Some(TuiEvent::Key(normalize_key_event(key_event), received_at))
+            let key = normalize_key_event(key_event);
+            // Legacy Windows consoles forward Ctrl+V as a key instead of
+            // bracketed paste. Leave non-text clipboards to the image handler.
+            #[cfg(windows)]
+            if let Some(text) = windows_paste(key, crate::cli::clipboard::windows_clipboard_text) {
+                return Some(TuiEvent::Paste(text));
+            }
+            Some(TuiEvent::Key(key, received_at))
         }
         Event::Key(_) => None,
         Event::Resize(width, height) => Some(TuiEvent::Resize {
@@ -240,6 +247,31 @@ fn map_crossterm_event(event: Event, received_at: Instant) -> Option<TuiEvent> {
         Event::FocusGained | Event::FocusLost => Some(TuiEvent::Draw),
         _ => None,
     }
+}
+
+#[cfg(windows)]
+fn windows_paste(key: KeyEvent, read_text: impl FnOnce() -> Option<String>) -> Option<String> {
+    if matches!(key.code, KeyCode::Char('v' | 'V')) && key.modifiers == KeyModifiers::CONTROL {
+        return read_text();
+    }
+    None
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn windows_ctrl_v_routes_text_and_preserves_image_fallback() {
+    let key = normalize_key_event(KeyEvent::new(KeyCode::Char('\u{16}'), KeyModifiers::NONE));
+    let text = "中文🙂\nsecond line";
+    assert_eq!(
+        windows_paste(key, || Some(text.into())).as_deref(),
+        Some(text)
+    );
+    assert_eq!(windows_paste(key, || None), None);
+    let plain = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE);
+    assert_eq!(
+        windows_paste(plain, || panic!("unexpected clipboard read")),
+        None
+    );
 }
 
 fn normalize_key_event(mut key_event: KeyEvent) -> KeyEvent {
