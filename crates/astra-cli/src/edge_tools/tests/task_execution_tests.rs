@@ -273,15 +273,38 @@ async fn task_output_pattern_preserves_literal_boundaries_in_results_and_receipt
     assert!(tiny.output.contains("max_bytes"));
 }
 
+async fn task_output_record(
+    executor: &ToolExecutor,
+    args: Value,
+) -> (Value, astra_services::session_journal::ToolCallRecord) {
+    use astra_services::session_journal::{ToolCallDisposition, ToolCallRecord};
+    use astra_turn_core::tool_result_storage::TASK_OUTPUT_PROJECTION_FIELD;
+
+    let reply = call(executor, "task_output", args.clone()).await;
+    assert!(!reply.is_error, "{reply:?}");
+    let receipt = serde_json::from_str(&reply.output).unwrap();
+    let projection = reply
+        .tool_result_fields
+        .and_then(|mut fields| fields.remove(TASK_OUTPUT_PROJECTION_FIELD))
+        .map(|value| serde_json::from_value(value).unwrap());
+    let record = ToolCallRecord {
+        name: "task_output".into(),
+        ok: true,
+        disposition: Some(ToolCallDisposition::Executed),
+        runtime_args_full: Some(args.to_string()),
+        runtime_model_result_full: Some(reply.output),
+        runtime_task_output_projection: projection,
+        ..Default::default()
+    };
+    (receipt, record)
+}
+
 #[tokio::test]
 async fn task_output_search_progress_tracks_delivered_lines_across_context_widths() {
     use astra_runtime::turn::compaction_replay::{
         CompactionConvergenceAction, CompactionEffectivenessTracker,
     };
-    use astra_services::session_journal::{ToolCallDisposition, ToolCallRecord};
-    use astra_turn_core::{
-        evaluation::SettledObservations, tool_result_storage::TASK_OUTPUT_PROJECTION_FIELD,
-    };
+    use astra_turn_core::evaluation::SettledObservations;
 
     let (_root, executor) = fixture();
     let id = launch(
@@ -309,27 +332,13 @@ async fn task_output_search_progress_tracks_delivered_lines_across_context_width
             let args = json!({
                 "task_id": task, "pattern": pattern, "context_lines": width, "max_bytes": limit
             });
-            let reply = call(&executor, "task_output", args.clone()).await;
-            assert!(!reply.is_error, "{reply:?}");
-            let receipt: Value = serde_json::from_str(&reply.output).unwrap();
+            let (receipt, record) = task_output_record(&executor, args.clone()).await;
+            assert!(record.runtime_task_output_projection.is_some());
             assert_eq!(receipt["task_id"], id);
             assert_eq!(
                 receipt["output"].as_str().unwrap().contains("before"),
                 pattern == "hit" && width > 0
             );
-            let mut fields = reply.tool_result_fields.unwrap();
-            let record = ToolCallRecord {
-                name: "task_output".into(),
-                ok: true,
-                disposition: Some(ToolCallDisposition::Executed),
-                runtime_args_full: Some(args.to_string()),
-                runtime_model_result_full: Some(reply.output),
-                runtime_task_output_projection: Some(
-                    serde_json::from_value(fields.remove(TASK_OUTPUT_PROJECTION_FIELD).unwrap())
-                        .unwrap(),
-                ),
-                ..Default::default()
-            };
             let advanced = seen.observe(&record);
             let last_new = usize::from(pattern == "hit");
             assert_eq!(advanced, i <= last_new, "{args}");
@@ -503,6 +512,13 @@ async fn task_output_reports_only_its_window_and_acknowledges_the_terminal_fact(
             .unwrap()
             .terminal_unobserved()
     );
+
+    // A complete capture serves both requests from one addressable document.
+    let (_, current) = task_output_record(&executor, json!({"task_id":id})).await;
+    let (_, page) = task_output_record(&executor, json!({"task_id":id,"offset":0})).await;
+    let mut seen = astra_turn_core::evaluation::SettledObservations::default();
+    assert!(seen.observe(&current));
+    assert!(!seen.observe(&page));
 }
 
 #[tokio::test]
@@ -2595,8 +2611,7 @@ async fn capture_limit_does_not_stop_the_command_or_claim_a_complete_search() {
     let fields = result.tool_result_fields.as_ref().unwrap();
     assert_eq!(fields["exit_code"], 0);
     assert_eq!(fields["bash_output_capture"]["complete"], false);
-    let latest = call(&executor, "task_output", json!({"task_id":id})).await;
-    let latest: Value = serde_json::from_str(&latest.output).unwrap();
+    let (latest, tail) = task_output_record(&executor, json!({"task_id":id})).await;
     assert_eq!(latest["terminal"], true);
     assert!(
         latest["output"]
@@ -2609,9 +2624,21 @@ async fn capture_limit_does_not_stop_the_command_or_claim_a_complete_search() {
         latest.get("next_offset").is_none(),
         "live tail is not a historical cursor"
     );
-    let page = call(&executor, "task_output", json!({"task_id":id,"offset":0})).await;
-    let page: Value = serde_json::from_str(&page.output).unwrap();
+    let (page, first) = task_output_record(&executor, json!({"task_id":id,"offset":0})).await;
     assert_eq!(page["output_complete"], false);
+    let next = page["next_offset"].as_u64().unwrap();
+    assert!(next > 0);
+
+    // Switching between two frozen views must not evict either one's coverage.
+    let mut seen = astra_turn_core::evaluation::SettledObservations::default();
+    assert!(seen.observe(&tail));
+    assert!(seen.observe(&first));
+    for previous in [&tail, &first, &tail] {
+        assert!(!seen.observe(previous));
+    }
+    let (_, second) = task_output_record(&executor, json!({"task_id":id,"offset":next})).await;
+    assert!(seen.observe(&second));
+    assert!(!seen.observe(&first));
     let search = call(
         &executor,
         "task_output",

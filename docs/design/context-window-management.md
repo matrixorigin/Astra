@@ -417,7 +417,10 @@ produces the same bytes in the same run for the same operation, its new handle
 shares that coverage. Each read still requires its own verified handle.
 Changing a wait policy or byte limit alone adds no evidence. For a paged
 task result, the returned end cursor and sanitized page length locate the
-delivered bytes. A live fanout group exposes one document per revision.
+delivered bytes. Implicit and explicit reads with returned cursors share
+coverage. If capture is incomplete, the cursorless recent tail and the
+retained file have independent coverage, even after the task finishes.
+A live fanout group exposes one document per revision.
 Changing the window cannot add or remove slots from that document.
 
 Aggregate and individual child reads share coverage for each slot and report

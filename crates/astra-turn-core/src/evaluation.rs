@@ -3506,9 +3506,9 @@ impl Delivery {
         let args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
         let gaps = projection.map_or(&[][..], |p| p.gaps.as_slice());
 
-        // Key evidence by the resolved task and exact literal. A returned cursor
-        // locates the page even when the reader advanced to a UTF-8 boundary.
-        // Without it, keep distinct historical requests separate.
+        // A cursor addresses the retained document, even for an implicit tail
+        // read. A cursorless snapshot can come from a different stream buffer.
+        // Keep their coverage separate, but share it across all located pages.
         let task = receipt["task_id"]
             .as_str()
             .or_else(|| args["task_id"].as_str())?
@@ -3516,8 +3516,9 @@ impl Delivery {
         let end = receipt["next_offset"]
             .as_u64()
             .filter(|_| matching_lines.is_none());
-        let offset = args["offset"].as_u64().filter(|_| end.is_none());
-        let selector = (task, args["pattern"].as_str(), offset);
+        let positioned = end.is_some();
+        let unlocated_offset = args["offset"].as_u64().filter(|_| !positioned);
+        let selector = (task, args["pattern"].as_str(), positioned, unlocated_offset);
         let query =
             EvaluationIdentity::from_bytes(b"task_output", &serde_json::to_vec(&selector).ok()?);
         let output = if let Some(text) = receipt["output"].as_str().or(preview) {
