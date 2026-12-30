@@ -112,7 +112,7 @@ jobs:
           fi
           export ASTRA_BUILD_SOURCE_GIT_SHA="$source_sha"
           export ASTRA_BUILD_SOURCE_GIT_DIRTY=false
-          # Keep the same declaration for subsequent Cargo tests in this job.
+          # Keep the same declaration for subsequent steps in this job.
           printf 'ASTRA_BUILD_SOURCE_GIT_SHA=%s\nASTRA_BUILD_SOURCE_GIT_DIRTY=false\n' \
             "$source_sha" >> "$GITHUB_ENV"
           set --
@@ -156,18 +156,6 @@ jobs:
             fi
           done
 
-      - name: Verify Darwin session execution lease contract
-        if: ${{ contains(matrix.target, 'apple-darwin') }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --release --locked --no-default-features \
-            --manifest-path Cargo.toml --target "${{ matrix.target }}" \
-            -p astra-services --lib macos_session_execution_lease
-          cargo test --release --locked --no-default-features \
-            --manifest-path Cargo.toml --target "${{ matrix.target }}" \
-            -p astra-cli --lib session_execution_lease::tests
-
       - name: Package client archive
         shell: bash
         run: |
@@ -204,9 +192,71 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  darwin-lease:
+    name: Session lease ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            suffix: darwin-amd64
+          - os: macos-15
+            target: aarch64-apple-darwin
+            suffix: darwin-arm64
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ env.RELEASE_SOURCE_SHA }}
+
+      - name: Cache Cargo registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: release-cargo-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            release-cargo-${{ runner.os }}-${{ matrix.target }}-
+
+      - name: Install pinned Rust target
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          rustup target add "${{ matrix.target }}"
+
+      - name: Verify Darwin session execution lease contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          # This job has its own checkout and no dependency on the candidate build.
+          if [[ "$(git rev-parse --verify 'HEAD^{commit}')" != "$RELEASE_SOURCE_SHA" ]]; then
+            echo "Darwin lease checkout does not match the release" >&2
+            exit 1
+          fi
+          changes="$(git status --porcelain=v1 --untracked-files=no)"
+          if [[ -n "$changes" ]]; then
+            echo "Darwin lease checkout has tracked changes" >&2
+            exit 1
+          fi
+          export ASTRA_BUILD_SOURCE_GIT_SHA="$RELEASE_SOURCE_SHA"
+          export ASTRA_BUILD_SOURCE_GIT_DIRTY=false
+          cargo test --release --locked --no-default-features \
+            --manifest-path Cargo.toml --target "${{ matrix.target }}" \
+            -p astra-services --lib macos_session_execution_lease
+          cargo test --release --locked --no-default-features \
+            --manifest-path Cargo.toml --target "${{ matrix.target }}" \
+            -p astra-cli --lib session_execution_lease::tests
+
   verify:
     name: Verify Complete Client Set
-    needs: build
+    needs: [build, darwin-lease]
     runs-on: ubuntu-latest
     timeout-minutes: 15
 

@@ -30,6 +30,44 @@ def workflow_run_script(path, step_name):
 
 
 class ReleaseShellTests(unittest.TestCase):
+    def test_darwin_lease_runs_without_binaries_and_rejects_wrong_source(self):
+        script = workflow_run_script(
+            ".github/workflows/release-binaries.yml", "Verify Darwin session execution lease contract"
+        ).replace("${{ matrix.target }}", "x86_64-apple-darwin")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "source").write_text("original")
+            subprocess.run(["git", "add", "source"], cwd=root, check=True)
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                            "commit", "-qm", "fixture"], cwd=root, check=True)
+            sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            stub = """
+cargo() {
+  test "$ASTRA_BUILD_SOURCE_GIT_SHA" = "$RELEASE_SOURCE_SHA" || return 5
+  test "$ASTRA_BUILD_SOURCE_GIT_DIRTY" = false || return 6
+  case "$*" in
+    *astra-services*) touch services; if [ "$FAIL" = services ]; then return 7; fi ;;
+    *astra-cli*) touch cli; if [ "$FAIL" = cli ]; then return 8; fi ;;
+    *) return 9 ;;
+  esac
+}
+"""
+            for state in ("clean", "services", "cli", "wrong-revision", "dirty"):
+                with self.subTest(state=state):
+                    for marker in ("services", "cli"):
+                        (root / marker).unlink(missing_ok=True)
+                    if state == "dirty":
+                        (root / "source").write_text("changed")
+                    result = subprocess.run(
+                        ["bash", "-c", stub + script], cwd=root, capture_output=True, text=True,
+                        env={**os.environ, "FAIL": state, "RELEASE_SOURCE_SHA": "0" * 40
+                             if state == "wrong-revision" else sha},
+                    )
+                    self.assertEqual(result.returncode == 0, state == "clean", result.stderr)
+                    self.assertEqual((root / "services").exists(), state in ("clean", "services", "cli"))
+                    self.assertEqual((root / "cli").exists(), state in ("clean", "cli"))
+
     def test_musl_install_isolates_sources_and_preserves_failures(self):
         script = workflow_run_script(
             ".github/workflows/release-binaries.yml", "Install musl build dependencies"
