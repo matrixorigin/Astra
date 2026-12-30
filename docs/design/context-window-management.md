@@ -22,21 +22,28 @@ runtime records its byte length and leaves its token contribution to the
 provider. Request body byte limits remain independent.
 
 Loop admission, model changes and request preparation use the catalog window
-minus the resolved output, protocol and summary reserves. An explicit operator
-cap can reduce that input limit. An exhausted window fails admission. The
+minus the resolved output, protocol and summary reserves. A positive operator
+cap can reduce that limit. Zero disables only the operator cap. A model with
+no usable input is rejected before it can replace the active model. Automatic
+routing also preserves the baseline model's effective input budget. The
 configured compression threshold applies once to usable input. A warning
 starts ten percentage points earlier. A changed output allowance also
 changes the input budget, even when the model and raw window stay the same.
 
 History reduction uses the same message token estimator as request preparation.
 Reserve the actual system, schema, framing and retrieved memory costs once.
-Automatic preparation uses the larger of the local estimate and the latest
-applicable physical request input (including cache reads and writes). A history
-rewrite invalidates that measurement for pressure, not for accounting. The run
-total never measures occupancy. A pressure warning marks an upward crossing
-of a warning or reduction threshold, not a reduction. Cache creation alone is
-not a cache break; the cache diagnostics owner compares request prefixes, not
-parent session turn numbers.
+For an unchanged request prefix, automatic preparation adds the local estimate
+of appended messages to the measured input, including cache reads and writes.
+A failed attempt can protect more history from editing without extending
+the prefix covered by the last measurement. Retries still count the unmeasured
+suffix. A request with unknown usage keeps the pressure sample for unchanged
+history but does not inherit the previous request's accounting or terminal
+usage. A handoff without a reliable measured prefix uses the larger of the
+local estimate and the applicable measurement until fresh usage arrives.
+Rewriting history invalidates the pressure sample
+while retaining its accounting record. Run totals track cumulative usage.
+A pressure warning records an upward threshold crossing. Cache diagnostics
+compare request prefixes to distinguish cache creation from a cache break.
 
 When consecutive measured requests for the same run, agent, offering and
 model have identical system and tool prefixes, a drop of at least half
@@ -251,14 +258,15 @@ has to fit the provider's input budget.
 
 Manual, pre-turn and request-time summaries use the same session history reader.
 The model supplies the topic guide, including decision rationale, corrections,
-temporary exceptions, confirmed actions and pending work. The runtime supplies
-the link. It reuses the admitted immutable manifest when it covers the removed
-prefix. Otherwise, with a current reader, it can save one bounded public snapshot
-after checking that the linked replacement still saves tokens. This optional
-write has a two-second timeout within the execution deadline. Ordinary turns
-perform no archive queries or additional inference.
+temporary exceptions, confirmed actions and pending work. The runtime reuses
+an admitted immutable manifest when it covers the removed prefix. Otherwise,
+if the session store is available and the replacement fits, the runtime can
+save one bounded public snapshot with a two-second timeout within the
+execution deadline. A new recovery link requires an admitted reader and
+room in the summary. Saving the snapshot alone grants no read access.
+Ordinary turns perform no archive queries or additional inference.
 
-The source includes the preceding summary. A successful archive replaces the
+The source includes the preceding summary. A linked summary replaces the
 old reference list with the latest source and, when the budget allows, one
 shortcut to the earliest linked snapshot. The shortcut comes from an earlier
 summary footer and needs no separate archive read or write. Use it for early
@@ -384,6 +392,94 @@ restore. The shared validator checks unique invocation identity and
 original result attribution before the canonical projection removes incidental
 metadata; malformed or mismatched links cannot acquire authority through that
 projection. Provider requests still strip this internal bookkeeping.
+
+## Repeated pre-turn summaries
+
+The loop warns the model after two consecutive pre-turn summaries without
+progress and interrupts after three with `compaction_convergence_stopped`.
+Request assembly and turn preparation can cross both thresholds between
+provider calls. In that case, the next request carries the warning and the
+loop gives the model one chance to respond before enforcing the stop.
+The warning stays pending across failed request preparation until a provider
+attempt produces an assistant decision. Applying new user guidance clears
+the previous objective's warning and counters. Other budget advisories and
+child results remain pending. Existing overflow retry limits, deadlines and
+round limits still apply.
+
+New user guidance, confirmed workspace changes and newly delivered evidence
+can reset stagnation. A visible artifact preview counts only for its displayed
+content. A new recovery handle adds no evidence and a preview cannot establish
+a complete read. For each immutable artifact and literal search, the loop
+tracks the byte intervals delivered across cursors. Extending a page or
+filling a gap adds evidence. Moving the search start to return the same hit
+or searching a suffix already known to have no match does not. When a retry
+produces the same bytes in the same run for the same operation, its new handle
+shares that coverage. Each read still requires its own verified handle.
+Changing a wait policy or byte limit alone adds no evidence. For a paged
+task result, the returned end cursor and sanitized page length locate the
+delivered bytes. Implicit and explicit reads with returned cursors share
+coverage. If capture is incomplete, the cursorless recent tail and the
+retained file have independent coverage, even after the task finishes.
+A live fanout group exposes one document per revision.
+Changing the window cannot add or remove slots from that document.
+
+Aggregate and individual child reads share coverage for each slot and report
+version. Exact tool-outcome reads track the selected child invocation and
+returned byte ranges. Moving a cursor within covered bytes does not reset
+the guard. Filling a gap or extending coverage does, even if the new bytes
+repeat earlier text. This accounting does not acknowledge result collection
+or certify a child's completion.
+
+Live stdout and stderr are clipped separately. The CLI records each skipped
+prefix in the combined display so a visible stderr tail cannot cover unseen
+stdout. The runtime maps visible ranges through these gaps and excludes
+the hidden middle of a preview. Alternating two old pages adds no evidence.
+
+Live and retained searches use the resolved task ID and exact search literal
+as their progress key. Whitespace in the literal remains significant.
+Changing the context width or byte limit alone adds no evidence. Searches
+count all matches but track only displayed line bodies and context, separately
+for stdout and stderr. The CLI encodes their positions
+as gaps from the preceding span in each sanitized stream and in the rendered
+page. The runtime excludes bytes hidden by its final preview before merging
+coverage. A rolling match outside the page cannot reset coverage of a visible
+stream. A new visible context line counts even if the match count stays fixed.
+The runtime drops the per-line coordinates after settling the round. Only
+merged coverage is needed for later comparisons. These coordinates do not
+enter the prompt, session journal or retry key.
+Exact retry arguments still include the requested context width.
+
+New output, a changed task revision, a task transition or a new child
+report can advance the investigation.
+Poll timestamps and unavailable inspections do not. For an unchanged Bash
+result the display label, timeout, yield time and cache bypass flag do not
+reset stagnation. The command, working directory and other inputs still
+distinguish observations. Retry decisions keep the exact arguments.
+An interrupted, failed or cancelled child can leave useful findings. A
+successful read of new findings counts as progress while the child outcome
+stays incomplete. A first notification with only a retrieval reference gets
+one chance to reach the model. The reference and its replay add no progress.
+For a long direct child report, the displayed child identity, outcome and
+sanitized beginning and end of the report count. The preview keeps a bounded
+stop reason and error detail when they fit alongside the report and any
+user cancellation instruction. A change confined to
+the omitted middle, the duration or the status fingerprint adds no evidence.
+The preview cannot acknowledge collection or satisfy a complete read.
+Oversized child lists keep a bounded JSON preview of complete control rows.
+Only the displayed children contribute evidence. The original list, including
+descriptions and activity, remains available through the result artifact.
+Large task lists sample both ends of the ordinary tasks and recoverable
+fanout groups separately. When the controls at both ends fit, they take
+priority over display attributes such as the command and title. This keeps
+task IDs, status and output previews available even for long commands.
+Elapsed and inactivity durations do not count as evidence, but the appearance
+of an inactivity warning does. For a stable task snapshot the loop tracks
+the visible slices of the sanitized log. A larger request can switch from
+an inline result to a shorter preview and still expose a new tail. The
+omitted middle remains unseen. Only the renderer's omission marker is
+excluded from comparison. Identical-looking text inside a log remains evidence.
+Five summaries without a workspace change can prompt a reminder but never
+stop a productive read-only investigation on their own.
 
 ## Budget zones
 

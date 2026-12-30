@@ -8706,6 +8706,7 @@ impl AgenticRunLifecycleService {
             "cache_creation_tokens": loop_state.total_cache_creation,
             "completion_tokens": loop_state.total_completion,
             "tool_call_count": loop_state.total_tool_calls,
+            "llm_rounds": loop_state.step_recorder.provider_requests(),
             // This is the sum of every physical model request in the run,
             // not a context-window measurement.
             "usage_scope": "run_total",
@@ -13103,7 +13104,18 @@ impl AgenticRunLifecycleService {
             qualified_usage: facts.original.qualified_usage,
             last_request_usage: facts.original.last_request_usage,
             last_measured_prompt_tokens: facts.original.last_measured_prompt_tokens,
-            prompt_measurement_current: facts.original.prompt_measurement_current,
+            // A handoff retains the last attempted prefix, which may not
+            // match the sample. Use the unpaired estimate until fresh usage.
+            prompt_pressure_sample: facts
+                .original
+                .last_measured_prompt_tokens
+                .filter(|_| facts.original.prompt_measurement_current)
+                .map(
+                    |tokens| crate::turn::agentic_loop::host::PromptPressureSample {
+                        tokens,
+                        prefix_len: None,
+                    },
+                ),
             last_llm_context_manifest_trace: facts.original.last_request_context_estimate.map(
                 |context| {
                     json!({

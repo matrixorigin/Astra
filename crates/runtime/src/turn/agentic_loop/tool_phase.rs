@@ -1550,6 +1550,8 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 tracing::warn!(
                     target: "astra::loop_guard",
                     tier = "budget_wrapup_lockout",
+                    run_id = state.current_run_id.as_deref().unwrap_or(""),
+                    session_id = state.current_session_id.as_deref().unwrap_or(""),
                     round = state.llm_rounds_completed,
                     dropped_tool_calls = dropped_count,
                     "budget wrapup ignored — tool-call lockout engaged",
@@ -1618,6 +1620,8 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             tracing::warn!(
                 target: "astra::loop_guard",
                 tier = "budget_wrapup_abort",
+                run_id = state.current_run_id.as_deref().unwrap_or(""),
+                session_id = state.current_session_id.as_deref().unwrap_or(""),
                 round = state.llm_rounds_completed,
                 ignored_rounds = state.budget_wrapup_ignored_rounds,
                 "budget wrapup ignored after lockout — aborting turn",

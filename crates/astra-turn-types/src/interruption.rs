@@ -208,6 +208,7 @@ pub enum InterruptionReason {
     RequiredActionIncomplete,
     ToolNotSelected,
     EvidenceUnavailable,
+    CompactionConvergenceStopped,
 }
 
 impl InterruptionReason {
@@ -219,6 +220,7 @@ impl InterruptionReason {
             Self::RequiredActionIncomplete => "required_action_incomplete",
             Self::ToolNotSelected => "tool_not_selected",
             Self::EvidenceUnavailable => "evidence_unavailable",
+            Self::CompactionConvergenceStopped => "compaction_convergence_stopped",
         }
     }
 
@@ -232,6 +234,9 @@ impl InterruptionReason {
                 "The model repeatedly requested an unselected tool. The tool did not run."
             }
             Self::EvidenceUnavailable => "The execution evidence could not be confirmed.",
+            Self::CompactionConvergenceStopped => {
+                "The run repeatedly compacted conversation history without making forward progress and was stopped."
+            }
         }
     }
 }
@@ -1436,6 +1441,11 @@ mod tests {
                 InterruptionReason::EvidenceUnavailable,
                 "evidence_unavailable",
                 "evidence",
+            ),
+            (
+                InterruptionReason::CompactionConvergenceStopped,
+                "compaction_convergence_stopped",
+                "compacted conversation history without making forward progress",
             ),
         ] {
             let record = InterruptionRecord::new(

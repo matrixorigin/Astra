@@ -98,6 +98,7 @@ pub struct MissingToolInvocationPreparation {
     identity: ToolInvocationIdentity,
     tool: astra_turn_types::DurableToolReference,
     canonical_arguments_hash: String,
+    redacted_arguments: Option<serde_json::Value>,
 }
 
 impl MissingToolInvocationPreparation {
@@ -143,6 +144,7 @@ impl DatabaseToolInvocationLedger {
                 identity: identity.clone(),
                 tool: fingerprint.tool.clone(),
                 canonical_arguments_hash: fingerprint.canonical_arguments_hash.clone(),
+                redacted_arguments: fingerprint.redacted_arguments.clone(),
             },
         )))
     }
@@ -172,6 +174,7 @@ impl DatabaseToolInvocationLedger {
             tool: missing.tool.clone(),
             canonical_arguments_hash: missing.canonical_arguments_hash.clone(),
             policy_decision_id: decision.decision_id.clone(),
+            redacted_arguments: missing.redacted_arguments.clone(),
         };
         self.prepare_internal(&missing.identity, &fingerprint, decision, true)
             .await

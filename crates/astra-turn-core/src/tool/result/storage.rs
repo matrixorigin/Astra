@@ -16,11 +16,15 @@ use std::{
 };
 
 use astra_services::session_artifact_store::SESSION_TOOL_RESULT_ARTIFACT_URI_PREFIX;
-use astra_services::session_journal::{ToolResultArtifactDescriptor, ToolResultDocumentKind};
+use astra_services::session_journal::{
+    TaskOutputOmission, ToolResultArtifactDescriptor, ToolResultDocumentKind,
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+use crate::orchestration::agent_result_wire::AgentToolResultStatusKind;
 
 /// Maximum length of the human-readable portion of a sanitized filename.
 /// Full filename has an 8-char hex hash suffix to prevent collisions when
@@ -117,6 +121,8 @@ impl PersistedToolResultWindow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedToolResult {
     pub replacement: String,
+    /// Byte range of the rendered sample, excluding the rotating recovery envelope.
+    pub preview_range: Option<std::ops::Range<usize>>,
     pub descriptor: astra_services::session_journal::ToolResultArtifactDescriptor,
 }
 
@@ -421,7 +427,7 @@ pub fn project_tool_result_for_request(
     session_dir: &Path,
     message: &Value,
     tool_name: &str,
-    preview: &str,
+    preview_chars: usize,
 ) -> Option<PersistedToolResult> {
     let content = message.get("content")?.as_str()?;
     let descriptor = if message.get(TOOL_RESULT_ARTIFACT_DESCRIPTOR_FIELD).is_some() {
@@ -442,7 +448,18 @@ pub fn project_tool_result_for_request(
         )
         .ok()?
     };
-    persist_document(session_dir, descriptor, tool_name, content, Some(preview)).ok()
+    let preview = if tool_name == "agent"
+        && let Some(receipt) = AgentPreview::parse(content)
+    {
+        // Keep the original message if the selected scope cannot fit.
+        receipt.render(preview_chars)?
+    } else {
+        astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
+            content,
+            preview_chars,
+        )
+    };
+    persist_document(session_dir, descriptor, tool_name, content, Some(&preview)).ok()
 }
 
 fn persist_document(
@@ -454,14 +471,16 @@ fn persist_document(
 ) -> Result<PersistedToolResult, ToolResultPersistenceError> {
     publish_document(session_dir, &descriptor, content)?;
     let artifact_uri = session_tool_result_artifact_uri_for_descriptor(&descriptor);
+    let (replacement, preview_range) = build_replacement(
+        &descriptor.call_id,
+        tool_name,
+        content,
+        &artifact_uri,
+        model_preview,
+    );
     Ok(PersistedToolResult {
-        replacement: build_replacement(
-            &descriptor.call_id,
-            tool_name,
-            content,
-            &artifact_uri,
-            model_preview,
-        ),
+        replacement,
+        preview_range: Some(preview_range),
         descriptor,
     })
 }
@@ -505,6 +524,7 @@ pub fn prepare_tool_result_for_compaction(
     )?;
     let artifact_uri = session_tool_result_artifact_uri_for_descriptor(&descriptor);
     Ok(PersistedToolResult {
+        preview_range: None,
         replacement: build_compact_replacement(tool_call_id, tool_name, &artifact_uri),
         descriptor,
     })
@@ -1165,6 +1185,20 @@ pub fn resolve_session_tool_result_artifact_request(
     ))
 }
 
+/// History, tool-result and Explain artifact readers put the byte interval
+/// on the last header line. Only accept a complete frame. Never search the
+/// document body for a header or use this observation as proof of a read.
+pub(crate) fn delivered_artifact_range(text: &str) -> Option<std::ops::Range<usize>> {
+    let (header, body) = text.split_once("\n\n")?;
+    let line = header.lines().next_back()?.strip_prefix("Bytes: [")?;
+    let (span, total) = line.split_once(") of ")?;
+    let (start, end) = span.split_once("..")?;
+    let start = start.parse::<usize>().ok()?;
+    let end = end.parse::<usize>().ok()?;
+    let rest = body.get(end.checked_sub(start)?..)?;
+    (end <= total.parse().ok()? && rest.starts_with("\n\n")).then_some(start..end)
+}
+
 /// Return the storage directory for tool results under a session.
 pub fn tool_results_dir(session_dir: &Path) -> PathBuf {
     session_dir.join(astra_services::session_artifact_store::LOCAL_SESSION_TOOL_RESULTS_DIR)
@@ -1215,7 +1249,7 @@ fn build_replacement(
     persisted_content: &str,
     artifact_uri: &str,
     preview_override: Option<&str>,
-) -> String {
+) -> (String, std::ops::Range<usize>) {
     let total_chars = persisted_content.chars().count();
     let byte_limit = super::sanitize::model_result_byte_budget(tool_name);
     // A call ID is also retained in the typed descriptor. An unusually long
@@ -1241,11 +1275,12 @@ fn build_replacement(
         &default_preview
     };
 
-    // Try to cut at a newline for cleaner preview
+    // Only trim generic previews. The task renderers already chose complete
+    // boundaries and the final line can be the XML closing tag.
     let preview = if let Some(nl_pos) = preview.rfind('\n') {
         if byte_limit.is_none()
             && preview_override.is_none()
-            && tool_name != "task_output"
+            && !matches!(tool_name, "task_output" | "task_list")
             && nl_pos > TOOL_RESULT_PREVIEW_CHARS / 2
         {
             &preview[..nl_pos]
@@ -1255,7 +1290,8 @@ fn build_replacement(
     } else {
         preview
     };
-    format!(
+    const FOOTER: &str = "\n...[truncated — full output is available through the session tool-result artifact, not workspace filesystem tools]\n";
+    let replacement = format!(
         "{PERSISTED_TAG_OPEN}\n\
          Tool `{tool_name}` produced {total_chars} chars of output.\n\
          Tool result id: {tool_call_id}\n\
@@ -1264,11 +1300,11 @@ fn build_replacement(
          Reading retained output requires an authorized artifact reader; the handle does not grant access. Do not search, copy, or read physical local session paths.\n\
          \n\
          Preview (~{prev_len} chars; structured head/tail when available):\n\
-         {preview}\n\
-         ...[truncated — full output is available through the session tool-result artifact, not workspace filesystem tools]\n\
-         {PERSISTED_TAG_CLOSE}",
+         {preview}{FOOTER}{PERSISTED_TAG_CLOSE}",
         prev_len = preview.chars().count(),
-    )
+    );
+    let end = replacement.len() - FOOTER.len() - PERSISTED_TAG_CLOSE.len();
+    (replacement, end - preview.len()..end)
 }
 
 fn build_compact_replacement(tool_call_id: &str, tool_name: &str, artifact_uri: &str) -> String {
@@ -1281,6 +1317,384 @@ fn build_compact_replacement(tool_call_id: &str, tool_name: &str, artifact_uri: 
     )
 }
 
+/// Private Edge result metadata. Consumed before journal or model projection.
+pub const TASK_OUTPUT_PROJECTION_FIELD: &str = "task_output_projection";
+
+pub(crate) const TASK_OUTPUT_PREVIEW_SEPARATOR: &str = "\nOutput preview:\n";
+
+/// The task renderer escapes angle brackets in attributes. Clip between
+/// complete rows so a separated clock value cannot become apparent output.
+fn task_list_preview(xml: &str, budget: usize) -> Option<String> {
+    const END: &str = "\n</background_tasks>";
+    let (root, rows) = xml
+        .trim()
+        .strip_suffix("</background_tasks>")?
+        .split_once('>')?;
+    if !root.starts_with("<background_tasks ") {
+        return None;
+    }
+    let remaining = budget.checked_sub(root.chars().count() + 1 + END.len())?;
+
+    // The CLI can append recoverable groups after ordinary rows. Keep the
+    // container intact and share the budget when both sections are large.
+    let (tasks, groups) = if let Some((tasks, groups)) = rows.split_once("<agent_fanouts ") {
+        let (attrs, entries) = groups
+            .trim_end()
+            .strip_suffix("</agent_fanouts>")?
+            .split_once('>')?;
+        // The CLI may already have capped this list. Sample only real groups,
+        // then account for both that cap and any further omissions here.
+        let (count, attrs) = attrs.strip_prefix("count=\"")?.split_once('"')?;
+        let total = count.parse::<usize>().ok()?;
+        let (_, extra) = attrs.strip_prefix(" visible=\"")?.split_once('"')?;
+        let entries = entries
+            .split_once("<truncated ")
+            .map_or(entries, |(rows, _)| rows);
+        let open =
+            |shown| format!("\n<agent_fanouts count=\"{total}\" visible=\"{shown}\"{extra}>");
+        let omitted = |hidden| format!("\n<truncated hidden=\"{hidden}\" />");
+        let close = "\n</agent_fanouts>";
+        let limit = if tasks.trim().is_empty() {
+            remaining
+        } else {
+            remaining / 2
+        };
+        // Reserve the widest possible counters before selecting either edge.
+        let overhead = open(total).chars().count() + omitted(total).len() + close.len();
+        let (mut entries, shown) = task_rows_preview(entries, limit.checked_sub(overhead)?)?;
+        let hidden = total.checked_sub(shown)?;
+        if hidden > 0 {
+            entries.push_str(&omitted(hidden));
+        }
+        (tasks, format!("{}{entries}{close}", open(shown)))
+    } else {
+        (rows, String::new())
+    };
+    let (tasks, _) = task_rows_preview(tasks, remaining.checked_sub(groups.chars().count())?)?;
+    Some(format!("{root}>{tasks}{groups}{END}"))
+}
+
+fn task_row_cost(row: &str) -> usize {
+    // Reserve maximum decimal widths so ticking clocks cannot displace a row.
+    row.chars().count()
+        + 1
+        + [" elapsed_ms=\"", " no_recent_output_ms=\""]
+            .iter()
+            .filter_map(|key| row.split_once(key)?.1.split_once('"'))
+            .map(|(digits, _)| 20usize.saturating_sub(digits.len()))
+            .sum::<usize>()
+}
+
+fn task_rows_preview(rows: &str, budget: usize) -> Option<(String, usize)> {
+    use std::{borrow::Cow, sync::LazyLock};
+
+    const GAP: &str = "\n<!-- tasks omitted -->";
+    // Only strip entire display attributes, never cut inside escaped text.
+    // The same long shell command can occupy both title and command.
+    static DISPLAY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#" (?:title|description|command|instruction)="[^"]*""#).unwrap()
+    });
+    fn edge(rows: &str, front: bool) -> Option<(&str, &str)> {
+        if front {
+            Some(rows.split_at(rows.find('>')? + 1))
+        } else {
+            let (rest, row) = rows.split_at(rows.rfind('<')?);
+            Some((row, rest))
+        }
+    }
+
+    let mut rows = rows.trim();
+    if rows.is_empty() {
+        return Some((String::new(), 0));
+    }
+    let mut shown = 0;
+    let mut remaining = budget.checked_sub(GAP.len())?;
+    let mut head = String::new();
+    let mut tail = Vec::new();
+    let mut front = true;
+    let mut opposite_blocked = false;
+    while !rows.is_empty() {
+        let (row, rest) = edge(rows, front)?;
+        let rest = rest.trim();
+        if !(row.starts_with("<task ")
+            || row.starts_with("<agent_fanout ")
+            || row.starts_with("<truncated "))
+            || !row.ends_with(" />")
+        {
+            return None;
+        }
+        let mut cost = task_row_cost(row);
+        // Give both ends a chance to show their controls before spending
+        // space on display text. A just-fitting title can hide the other end.
+        let reserve = if cost <= remaining && !opposite_blocked && !rest.is_empty() {
+            let (opposite, _) = edge(rest, !front)?;
+            task_row_cost(&DISPLAY.replace_all(opposite, ""))
+        } else {
+            0
+        };
+        let mut displayed = Cow::Borrowed(row);
+        if cost > remaining.saturating_sub(reserve) {
+            let compact = DISPLAY.replace_all(row, "");
+            let compact_cost = task_row_cost(&compact);
+            if cost > remaining || compact_cost.saturating_add(reserve) <= remaining {
+                cost = compact_cost;
+                displayed = compact;
+            }
+        }
+        if cost > remaining {
+            if opposite_blocked {
+                break;
+            }
+            // Leave this edge in the omitted middle. The other edge may
+            // still hold a short task with an actionable control.
+            opposite_blocked = true;
+            front = !front;
+            continue;
+        }
+        remaining -= cost;
+        shown += usize::from(!row.starts_with("<truncated "));
+        if front {
+            head.push('\n');
+            head.push_str(&displayed);
+        } else {
+            tail.push(displayed);
+        }
+        rows = rest;
+        if !opposite_blocked {
+            front = !front;
+        }
+    }
+    if !rows.is_empty() {
+        head.push_str(GAP);
+    }
+    for row in tail.into_iter().rev() {
+        head.push('\n');
+        head.push_str(&row);
+    }
+    Some((head, shown))
+}
+
+/// Keep task controls and the sampled log separate from the synthetic
+/// omission notice. The artifact still retains the complete document.
+pub(super) fn task_output_preview(
+    persisted: &str,
+    budget: usize,
+) -> (String, Option<TaskOutputOmission>) {
+    let Ok(Value::Object(mut object)) = serde_json::from_str::<Value>(persisted) else {
+        return (
+            astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
+                persisted, budget,
+            ),
+            None,
+        );
+    };
+    let Some(Value::String(output)) = object.remove("output") else {
+        return (truncate_preview(persisted, budget), None);
+    };
+    // A delegated task title can itself be longer than the preview.
+    // The ID identifies the task and the title remains in the artifact.
+    object.remove("title");
+    // The terminal error often repeats the captured log. Keep its typed
+    // facts and a bounded explanation before allocating space to output.
+    if let Some(Value::String(error)) = object
+        .get_mut("execution")
+        .and_then(|execution| execution.get_mut("error"))
+        && error.chars().count() > budget / 5
+    {
+        *error = astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
+            error,
+            budget / 5,
+        );
+    }
+    let controls = Value::Object(object).to_string();
+    let header = format!("{controls}{TASK_OUTPUT_PREVIEW_SEPARATOR}");
+    let remaining = budget.saturating_sub(header.chars().count());
+    // Reserve the omission marker. An indivisible edit anchor can still
+    // exceed the allowance, in which case retain only the controls.
+    let (sample, marker) =
+        astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars_with_marker(
+            &output,
+            remaining.saturating_sub(64),
+        );
+    if remaining > 0 && sample.chars().count() <= remaining {
+        let omission = marker.map(|marker| TaskOutputOmission {
+            marker,
+            output_bytes: output.len(),
+        });
+        (format!("{header}{sample}"), omission)
+    } else {
+        (truncate_preview(&controls, budget), None)
+    }
+}
+
+pub(super) enum AgentPreview {
+    List(Value),
+    Report(Value, AgentToolResultStatusKind),
+}
+
+impl AgentPreview {
+    pub(super) fn parse(content: &str) -> Option<Self> {
+        use crate::orchestration::agent_result_wire::{
+            AgentControlReceipt, DecodedAgentToolResult, agent_control_result_value,
+            decode_agent_tool_result,
+        };
+
+        let value = agent_control_result_value(content)?;
+        match decode_agent_tool_result(&value)? {
+            DecodedAgentToolResult::ControlReceipt(AgentControlReceipt::List) => {
+                Some(Self::List(value))
+            }
+            DecodedAgentToolResult::ChildResult(status) if status.report_text(&value).is_some() => {
+                Some(Self::Report(value, status))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn render(self, budget: usize) -> Option<String> {
+        match self {
+            Self::List(value) => render_agent_list_preview(value, budget),
+            Self::Report(value, status) => ChildReportPreview::render(&value, status, budget),
+        }
+    }
+}
+
+/// A sample can establish progress, never full delivery. Keep the result and
+/// collection fields of the child protocol out of this projection entirely.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChildReportPreview {
+    agent_id: String,
+    run_id: Option<String>,
+    status: AgentToolResultStatusKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finish_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cancelled_by_user: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    instruction: Option<String>,
+    incomplete: bool,
+    result_head: String,
+    result_tail: String,
+}
+
+impl ChildReportPreview {
+    fn render(value: &Value, status: AgentToolResultStatusKind, budget: usize) -> Option<String> {
+        use astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars_with_marker;
+
+        let report = value["result"].as_str()?;
+        let cancelled_by_user = value["cancelled_by_user"].as_bool();
+        let mut preview = Self {
+            agent_id: value["agent_id"].as_str()?.to_owned(),
+            run_id: value["run_id"].as_str().map(str::to_owned),
+            status,
+            finish_reason: None,
+            error: None,
+            reason: None,
+            cancelled_by_user,
+            instruction: (cancelled_by_user == Some(true))
+                .then(|| "Do NOT respawn or retry.".into()),
+            incomplete: true,
+            result_head: String::new(),
+            result_tail: String::new(),
+        };
+        let mut limit =
+            budget.checked_sub(serde_json::to_string(&preview).ok()?.chars().count())?;
+        // Keep the stop explanation beside the retained findings. Charge
+        // escaped JSON and leave room for text even on a request-only refit.
+        for (key, field) in [
+            ("finish_reason", &mut preview.finish_reason),
+            ("error", &mut preview.error),
+            ("reason", &mut preview.reason),
+        ] {
+            let Some(detail) = value[key].as_str().filter(|s| !s.trim().is_empty()) else {
+                continue;
+            };
+            let sample = astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
+                detail,
+                160.min(limit / 2),
+            );
+            let cost = key.len() + 4 + serde_json::to_string(&sample).ok()?.chars().count();
+            if cost <= limit / 2 {
+                *field = Some(sample);
+                limit -= cost;
+            }
+        }
+        // JSON escaping can expand both slices. Refit the sanitized text,
+        // never clip an escape or mistake a user-written notice for our gap.
+        while limit > 0 {
+            let (sample, gap) = truncate_redacted_head_tail_chars_with_marker(report, limit);
+            let gap = gap.unwrap_or(sample.len()..sample.len());
+            preview.result_head = sample[..gap.start].to_owned();
+            preview.result_tail = sample[gap.end..].to_owned();
+            let rendered = serde_json::to_string(&preview).ok()?;
+            let size = rendered.chars().count();
+            if size <= budget {
+                return Some(rendered);
+            }
+            limit -= (size - budget).min(limit.div_ceil(2));
+        }
+        None
+    }
+
+    pub(crate) fn has_visible_report(text: &str) -> bool {
+        serde_json::from_str::<Self>(text).is_ok_and(|preview| {
+            preview.incomplete
+                && preview.status.is_terminal()
+                && !preview.agent_id.trim().is_empty()
+                && (!preview.result_head.is_empty() || !preview.result_tail.is_empty())
+        })
+    }
+}
+
+/// Keep complete child controls in producer order. The full list remains
+/// in the artifact. Do not let the poll clock shift the last visible row.
+fn render_agent_list_preview(mut receipt: Value, budget: usize) -> Option<String> {
+    let agents = std::mem::take(receipt["agents"].as_array_mut()?);
+    receipt.as_object_mut()?.remove("observed_at_ms");
+    receipt["truncated"] = Value::Bool(true);
+    // Reserve the widest count and charge each escaped row just once. A
+    // request-only refit can have less space than the full guidance alone.
+    let total = receipt
+        .get("agents_omitted")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .checked_add(agents.len() as u64)?;
+    receipt["agents_omitted"] = total.into();
+    let mut header = receipt.to_string().chars().count();
+    if header > budget {
+        receipt["instruction"] = "Missing means unknown.".into();
+        header = receipt.to_string().chars().count();
+    }
+    let mut remaining = budget.checked_sub(header)?;
+    let visible = receipt["agents"].as_array_mut()?;
+    for mut row in agents {
+        row.as_object_mut()?.retain(|field, _| {
+            matches!(
+                field.as_str(),
+                "agent_id"
+                    | "run_id"
+                    | "status"
+                    | "revision"
+                    | "terminal"
+                    | "tool_calls"
+                    | "result_available"
+            )
+        });
+        let cost = row.to_string().chars().count() + usize::from(!visible.is_empty());
+        if cost <= remaining {
+            remaining -= cost;
+            visible.push(row);
+        }
+    }
+    receipt["agents_omitted"] = (total - visible.len() as u64).into();
+    Some(receipt.to_string())
+}
+
 /// Produce a useful first view of a persisted result without loading the
 /// complete artifact into the next model request. Structured content results
 /// put their most useful navigation links after a large page-content field;
@@ -1288,50 +1702,24 @@ fn build_compact_replacement(tool_call_id: &str, tool_name: &str, artifact_uri: 
 /// avoidable extra `introspect` round. Keep this projection structural and
 /// bounded: it does not inspect user prose or infer a task-specific answer.
 pub(super) fn model_preview(tool_name: &str, persisted: &str, budget: usize) -> String {
-    let Ok(Value::Object(mut object)) = serde_json::from_str::<Value>(persisted) else {
-        return if tool_name == "task_output" {
-            astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
-                persisted, budget,
-            )
-        } else {
-            truncate_preview(persisted, budget)
-        };
-    };
-    // Keep observation controls ahead of the unbounded log, regardless of
-    // the JSON map's key order. The artifact retains the original document.
-    if tool_name == "task_output"
-        && let Some(Value::String(output)) = object.remove("output")
+    if tool_name == "agent"
+        && persisted.chars().count() > budget
+        && let Some(preview) = AgentPreview::parse(persisted).and_then(|p| p.render(budget))
     {
-        // A delegated task title can itself be longer than the preview.
-        // The ID identifies the task and the title remains in the artifact.
-        object.remove("title");
-        // The terminal error often repeats the captured log. Keep its typed
-        // facts and a bounded explanation before allocating space to output.
-        if let Some(Value::String(error)) = object
-            .get_mut("execution")
-            .and_then(|execution| execution.get_mut("error"))
-            && error.chars().count() > budget / 5
-        {
-            *error = astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
-                error,
-                budget / 5,
-            );
-        }
-        let controls = Value::Object(object).to_string();
-        let header = format!("{controls}\nOutput preview:\n");
-        let remaining = budget.saturating_sub(header.chars().count());
-        // Reserve the omission marker. An indivisible edit anchor can still
-        // exceed the allowance, in which case retain only the controls.
-        let sample = astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(
-            &output,
-            remaining.saturating_sub(64),
-        );
-        return if remaining > 0 && sample.chars().count() <= remaining {
-            format!("{header}{sample}")
-        } else {
-            truncate_preview(&controls, budget)
-        };
+        return preview;
     }
+    if tool_name == "task_list"
+        && persisted.chars().count() > budget
+        && let Some(preview) = task_list_preview(persisted, budget)
+    {
+        return preview;
+    }
+    if tool_name == "task_output" {
+        return task_output_preview(persisted, budget).0;
+    }
+    let Ok(Value::Object(object)) = serde_json::from_str::<Value>(persisted) else {
+        return truncate_preview(persisted, budget);
+    };
     if object.get("content").and_then(Value::as_str).is_some()
         && object.get("links").and_then(Value::as_array).is_some()
     {
@@ -1909,13 +2297,175 @@ mod tests {
     }
 
     #[test]
+    fn child_preview_preserves_why_work_stopped_within_the_request_budget() {
+        use crate::orchestration::agent_result_wire::project_wait_for_agent_status;
+        use crate::orchestration_types::AgentStatus;
+
+        let partial = "work retained\n".repeat(1000);
+        let statuses = [
+            AgentStatus::Interrupted {
+                partial_result: partial.clone(),
+                finish_reason: "budget_exhausted".into(),
+            },
+            AgentStatus::Failed {
+                partial_result: partial.clone(),
+                finish_reason: Some("provider_error".into()),
+                error: "Upstream unavailable".into(),
+            },
+            AgentStatus::Cancelled {
+                partial_result: partial,
+                by_user: true,
+                reason: "User cancelled".into(),
+            },
+        ];
+        for status in statuses {
+            let mut raw = project_wait_for_agent_status("worker", &status, None);
+            raw["result_family"] = serde_json::json!("child_result");
+            let rendered = AgentPreview::parse(&raw.to_string())
+                .unwrap()
+                .render(512)
+                .unwrap();
+            assert!(rendered.chars().count() <= 512);
+            assert!(ChildReportPreview::has_visible_report(&rendered));
+            let preview: Value = serde_json::from_str(&rendered).unwrap();
+            for key in [
+                "status",
+                "finish_reason",
+                "error",
+                "reason",
+                "cancelled_by_user",
+            ] {
+                assert_eq!(preview[key], raw[key], "{key}");
+            }
+            assert!(preview.get("result").is_none());
+        }
+    }
+
+    #[test]
+    fn bounded_agent_report_recovers_the_original_without_certifying_delivery() {
+        use crate::orchestration::agent_result_wire::agent_tool_normal_result_available;
+        use serde_json::json;
+
+        for status in ["completed", "interrupted", "failed", "cancelled"] {
+            let agent_id = "w".repeat(252);
+            let source = json!({
+                "result_family":"child_result", "agent_id":agent_id, "run_id":"f93441a3-986f-4755-8090-87cf3bd2baae",
+                "status":status, "incomplete":status != "completed",
+                "cancelled_by_user":status == "cancelled",
+                "result":format!("HEAD {} TAIL", "📄\n\"\\\u{001b}".repeat(150)),
+                "status_fingerprint":"never-progress", "duration_ms":123
+            })
+            .to_string();
+            let dir = tempfile::tempdir().unwrap();
+            let mut message = json!({"role":"tool","tool_call_id":"report","content":source});
+            mark_tool_result_run_id(&mut message, Some("run")).unwrap();
+            assert!(project_tool_result_for_request(dir.path(), &message, "agent", 64).is_none());
+            let stored =
+                project_tool_result_for_request(dir.path(), &message, "agent", 512).unwrap();
+            let preview = &stored.replacement[stored.preview_range.unwrap()];
+            assert!(preview.chars().count() <= 512);
+            let partial: Value = serde_json::from_str(preview).unwrap();
+            assert_eq!(partial["agent_id"], agent_id);
+            assert_eq!(partial["run_id"], "f93441a3-986f-4755-8090-87cf3bd2baae");
+            assert_eq!(partial["status"], status);
+            if status == "cancelled" {
+                assert_eq!(partial["cancelled_by_user"], true);
+                assert!(
+                    partial["instruction"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Do NOT respawn")
+                );
+            }
+            assert_eq!(partial["incomplete"], true);
+            assert!(partial.get("result").is_none());
+            assert!(
+                partial["result_head"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("HEAD ")
+            );
+            assert!(partial["result_tail"].as_str().unwrap().ends_with(" TAIL"));
+            assert!(!agent_tool_normal_result_available(&partial));
+            assert_eq!(
+                read_verified_persisted_result(
+                    dir.path(),
+                    &stored.descriptor,
+                    stored.descriptor.byte_len
+                )
+                .unwrap(),
+                source
+            );
+        }
+    }
+
+    #[test]
+    fn request_projection_keeps_complete_agent_status_and_recovers_hidden_children() {
+        use crate::orchestration::agent_result_wire::{
+            AgentControlReceipt, DecodedAgentToolResult, decode_agent_tool_result,
+        };
+        use serde_json::json;
+
+        let parent = "00000000-0000-4000-8000-000000000001";
+        let agents: Vec<_> = (0..12)
+            .map(|i| {
+                let run = format!("00000000-0000-4000-8000-{i:012}");
+                json!({
+                    "agent_id": format!("worker_{parent}@{run}"), "run_id": run,
+                    "parent_run_id": parent, "status": "failed", "terminal": true,
+                    "description": "审阅\n\"📄\"".repeat(12), "revision": 2,
+                    "tool_calls": 0, "result_available": true
+                })
+            })
+            .collect();
+        let source = json!({
+            "result_family":"control_receipt", "action":"list", "success":true, "status":"ok",
+            "parent_run_id":parent, "coverage":"in_memory", "agent_id":null, "observed_at_ms":42,
+            "agents":agents, "instruction":"Keep prior terminal notices. ".repeat(15)
+        })
+        .to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let mut message = json!({"role":"tool", "tool_call_id":"list", "content":source});
+        mark_tool_result_run_id(&mut message, Some("run")).unwrap();
+        assert!(project_tool_result_for_request(dir.path(), &message, "agent", 64).is_none());
+        assert!(!tool_results_dir(dir.path()).exists());
+        let stored = project_tool_result_for_request(dir.path(), &message, "agent", 512).unwrap();
+        let preview = &stored.replacement[stored.preview_range.unwrap()];
+        assert!(preview.chars().count() <= 512);
+        let shown: Value = serde_json::from_str(preview).unwrap();
+        assert!(matches!(
+            decode_agent_tool_result(&shown),
+            Some(DecodedAgentToolResult::ControlReceipt(
+                AgentControlReceipt::List
+            ))
+        ));
+        assert_eq!(shown["agents"][0]["agent_id"], agents[0]["agent_id"]);
+        assert_eq!(shown["agents"][0]["run_id"], agents[0]["run_id"]);
+        assert_eq!(shown["agents"][0]["status"], "failed");
+        assert_eq!(
+            shown["agents_omitted"],
+            agents.len() - shown["agents"].as_array().unwrap().len()
+        );
+        let narrower: Value =
+            serde_json::from_str(&AgentPreview::parse(preview).unwrap().render(320).unwrap())
+                .unwrap();
+        assert_eq!(narrower["agents"], json!([]));
+        assert_eq!(narrower["agents_omitted"], agents.len());
+        assert_eq!(
+            read_verified_persisted_result(dir.path(), &stored.descriptor, source.len() as u64)
+                .unwrap(),
+            source
+        );
+    }
+
+    #[test]
     fn request_projection_reuses_only_exact_recoverable_descriptors() {
         let dir = tempfile::tempdir().unwrap();
         let mut message =
             serde_json::json!({"role":"tool", "tool_call_id":"call", "content":"evidence"});
         mark_tool_result_run_id(&mut message, Some("run")).unwrap();
         let project = |message: &Value| {
-            project_tool_result_for_request(dir.path(), message, "read_file", "preview")
+            project_tool_result_for_request(dir.path(), message, "read_file", 512)
         };
         let stored = project(&message).unwrap();
         mark_tool_result_artifact_descriptor(&mut message, Some(&stored.descriptor)).unwrap();
@@ -1930,7 +2480,7 @@ mod tests {
             let mut invalid = message.clone();
             invalid[field] = Value::from(value);
             assert!(
-                project_tool_result_for_request(unused.path(), &invalid, "read_file", "preview")
+                project_tool_result_for_request(unused.path(), &invalid, "read_file", 512)
                     .is_none()
             );
         }
@@ -2013,6 +2563,104 @@ mod tests {
                 "storage has no current reader authority; request assembly owns recovery instructions"
             );
         }
+    }
+
+    #[test]
+    fn task_list_preview_keeps_waiting_task_after_oversized_first_row() {
+        let command = "x".repeat(4096);
+        let waiting = r#"<task id="question" kind="shell" status="waiting_for_input" live_control="available" stdin="true" />"#;
+        let xml = format!(
+            r#"<background_tasks count="2"><task id="build" kind="shell" status="running" title="{command}" command="{command}" stdin="false" />{waiting}</background_tasks>"#
+        );
+        let shown = model_preview("task_list", &xml, TOOL_RESULT_PREVIEW_CHARS);
+        assert!(shown.contains(r#"id="build" kind="shell" status="running""#));
+        assert!(shown.contains(waiting));
+
+        // Even if the first row cannot fit without its display text, the
+        // other end can still contain a short actionable task.
+        let xml = format!(
+            r#"<background_tasks count="2"><task id="build" status="running" output_ref="{command}" />{waiting}</background_tasks>"#
+        );
+        let shown = model_preview("task_list", &xml, 256);
+        assert!(shown.contains(waiting));
+        assert!(shown.contains("<!-- tasks omitted -->"));
+        assert!(shown.chars().count() <= 256);
+    }
+
+    #[test]
+    fn task_list_preview_reserves_both_edges_before_spending_on_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        for size in [3000, 3200, 3260, 3300, 4096] {
+            let command = format!("printf %s &quot;{}&quot;", "x".repeat(size));
+            let mut xml = String::from(r#"<background_tasks count="6">"#);
+            for (id, title) in [
+                ("build", command.as_str()),
+                ("a", "a"),
+                ("b", "b"),
+                ("c", "c"),
+                ("d", "d"),
+            ] {
+                xml.push_str(&format!(
+                    r#"<task id="{id}" kind="shell" status="running" live_control="available" elapsed_ms="50" title="{title}" stdin="false" command="{title}" outcome_unknown="false" cleanup_unconfirmed="false" />"#));
+            }
+            xml.push_str(r#"<task id="question" kind="shell" status="waiting_for_input" live_control="available" stdin="true" /></background_tasks>"#);
+            let stored = persist_tool_result_with_descriptor(
+                dir.path(),
+                "run",
+                &format!("list-{size}"),
+                "task_list",
+                &xml,
+            )
+            .unwrap();
+            let shown = &stored.replacement[stored.preview_range.unwrap()];
+            assert!(shown.contains(r#"id="build" kind="shell" status="running""#));
+            assert!(shown.contains(r#"id="question" kind="shell" status="waiting_for_input" live_control="available" stdin="true""#), "{size}");
+            assert!(shown.ends_with("</background_tasks>"));
+            assert!(shown.chars().count() <= TOOL_RESULT_PREVIEW_CHARS);
+        }
+    }
+
+    #[test]
+    fn task_list_preview_bounds_nested_groups_without_splitting_attributes() {
+        let title = "长任务 &quot; &gt;".repeat(250);
+        let mut xml =
+            String::from(r#"<background_tasks count="0"><agent_fanouts count="10" visible="8">"#);
+        for id in 1..=8 {
+            xml.push_str(&format!(
+                r#"<agent_fanout id="{id}" title="{title}" status="completed" />"#
+            ));
+        }
+        xml.push_str(r#"<truncated hidden="2" /></agent_fanouts></background_tasks>"#);
+        let shown = model_preview("task_list", &xml, 320);
+        assert!(shown.chars().count() <= 320);
+        assert!(shown.contains(r#"<agent_fanout id="1" status="completed" />"#));
+        let visible = shown.matches("<agent_fanout ").count();
+        assert!(shown.contains(&format!(
+            r#"<agent_fanouts count="10" visible="{visible}">"#
+        )));
+        assert!(shown.contains(&format!(r#"<truncated hidden="{}" />"#, 10 - visible)));
+        assert!(shown.ends_with("</agent_fanouts>\n</background_tasks>"));
+
+        // The default artifact path must not trim the last line of a
+        // structured preview even when a long title fills most of it.
+        let dir = tempfile::tempdir().unwrap();
+        let stored =
+            persist_tool_result_with_descriptor(dir.path(), "run", "list", "task_list", &xml)
+                .unwrap();
+        let preview = &stored.replacement[stored.preview_range.unwrap()];
+        assert!(preview.contains(r#"<agent_fanout id="1""#));
+        assert!(preview.contains(r#"<agent_fanouts count="10" visible="8">"#));
+        assert!(preview.contains(r#"<truncated hidden="2" />"#));
+        assert_eq!(
+            read_verified_persisted_result(
+                dir.path(),
+                &stored.descriptor,
+                stored.descriptor.byte_len
+            )
+            .unwrap(),
+            xml
+        );
+        assert!(preview.ends_with("</agent_fanouts>\n</background_tasks>"));
     }
 
     #[test]

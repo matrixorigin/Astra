@@ -1321,4 +1321,29 @@ mod tests {
             Some("run_finished")
         );
     }
+
+    #[test]
+    fn llm_round_completed_is_excluded_from_client_sse_and_hot_run_event_sql() {
+        let round_event = json!({
+            "type": "llm_round_completed",
+            "round": 3,
+            "attempt": 0,
+            "model": "gpt-4o",
+            "purpose": "primary_agent",
+            "status": "succeeded",
+            "duration_ms": 420,
+            "input_tokens": 12000,
+            "output_tokens": 350,
+            "tool_names": ["read_file", "grep"],
+        });
+        assert!(
+            !live_delta_event_for_persistence(&round_event),
+            "per-round telemetry must not add a per-round agent_run_events SQL transaction (run-level llm_rounds lives in durable terminal accounting and per-round records live in the step journal)"
+        );
+        let projected = astra_services::runs::transform_run_event_for_client(round_event);
+        assert!(
+            projected.is_null(),
+            "internal per-round telemetry must not alter public client SSE streams: {projected}"
+        );
+    }
 }

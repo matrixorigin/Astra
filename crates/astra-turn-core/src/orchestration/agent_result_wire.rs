@@ -8,6 +8,20 @@ use serde_json::{Value, json};
 use std::str::FromStr;
 use std::time::Duration;
 
+/// Delivery counters and the backing store may change between reads. Only
+/// bind a cursor to the child execution and its complete governed result.
+pub fn fanout_result_version(row: &Value, text: &str) -> Value {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for field in [&row["agent_id"], &row["run_id"], &row["result"]["status"]] {
+        let bytes = field.as_str().unwrap_or_default().as_bytes();
+        digest.update((bytes.len() as u64).to_be_bytes());
+        digest.update(bytes);
+    }
+    digest.update(text.as_bytes());
+    json!(format!("{:x}", digest.finalize()))
+}
+
 /// Wire-level status of an agent tool result.
 ///
 /// Serde round-trips to the lowercase wire strings (e.g. `"completed"`,
@@ -31,6 +45,24 @@ pub enum AgentToolResultStatusKind {
 }
 
 impl AgentToolResultStatusKind {
+    /// These are the wire counterparts of the child states that retain output.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Interrupted | Self::Failed | Self::Cancelled
+        )
+    }
+
+    /// Text the parent can inspect, including retained work from a stopped
+    /// child. A nonempty page of a normal result can contain only whitespace.
+    pub(crate) fn report_text(self, child: &Value) -> Option<&str> {
+        let text = child.get("result")?.as_str()?;
+        (self.is_terminal()
+            && !text.is_empty()
+            && (!text.trim().is_empty() || agent_tool_normal_result_available(child)))
+        .then_some(text)
+    }
+
     /// Return the serde wire name (the lowercase string used in JSON output).
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -99,7 +131,8 @@ pub enum AgentControlReceipt {
     Wait(AgentWaitReceipt),
     SendMessage,
     List,
-    ToolOutcomes,
+    ToolOutcomesObserved,
+    ToolOutcomesUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,7 +249,17 @@ pub fn decode_agent_tool_result(value: &Value) -> Option<DecodedAgentToolResult>
                         && nonempty("run_id")
                         && value.get("tool_outcomes").is_some_and(Value::is_object) =>
                 {
-                    AgentControlReceipt::ToolOutcomes
+                    match outcome {
+                        AgentControlOutcome::ToolOutcomesObserved => {
+                            AgentControlReceipt::ToolOutcomesObserved
+                        }
+                        AgentControlOutcome::ToolOutcomesUnavailable => {
+                            AgentControlReceipt::ToolOutcomesUnavailable
+                        }
+                        _ => unreachable!(
+                            "tool outcome branch accepts only the two outcome statuses"
+                        ),
+                    }
                 }
                 _ => return None,
             };
@@ -266,6 +309,14 @@ pub fn agent_tool_structured_result_class(value: &Value) -> Option<&'static str>
 /// not certify that the child accomplished the assigned work.
 pub fn agent_tool_normal_result_available(value: &Value) -> bool {
     agent_tool_structured_result_class(value) == Some(AGENT_RESULT_CLASS_SUCCESS)
+}
+
+/// Decode a report without treating its availability as a successful outcome.
+pub fn agent_tool_report(value: &Value) -> Option<(AgentToolResultStatusKind, &str)> {
+    let DecodedAgentToolResult::ChildResult(status) = decode_agent_tool_result(value)? else {
+        return None;
+    };
+    Some((status, status.report_text(value)?))
 }
 
 pub fn agent_tool_result_needs_recovery(value: &Value) -> bool {
@@ -543,12 +594,7 @@ pub fn project_agent_tool_wire<'a>(
         .is_some_and(|result| !result.trim().is_empty());
     let child_terminal = matches!(
         &decoded,
-        Some(DecodedAgentToolResult::ChildResult(
-            AgentToolResultStatusKind::Completed
-                | AgentToolResultStatusKind::Failed
-                | AgentToolResultStatusKind::Cancelled
-                | AgentToolResultStatusKind::Interrupted
-        ))
+        Some(DecodedAgentToolResult::ChildResult(status)) if status.is_terminal()
     );
     let outcome = match decoded {
         Some(DecodedAgentToolResult::ControlReceipt(AgentControlReceipt::Spawn))

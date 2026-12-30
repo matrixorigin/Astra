@@ -99,7 +99,7 @@ impl ServerAgenticLoopHost {
         budget: u64,
         source: &str,
     ) {
-        state.prompt_measurement_current = false;
+        state.prompt_pressure_sample = None;
         state.max_turn_input_tokens = budget;
         self.model_override = Some(execution.model_name.clone());
         state.policy_model_name = Some(execution.model_name.clone());

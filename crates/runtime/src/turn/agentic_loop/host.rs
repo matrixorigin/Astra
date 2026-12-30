@@ -2196,6 +2196,8 @@ pub struct StallTrackingState {
     pub active_work_registry: Option<std::sync::Arc<astra_core::work_unit::ActiveWorkRegistry>>,
     /// Per-turn tool-call dedup signatures.
     pub turn_sigs: Vec<BTreeSet<astra_turn_core::stall::StallSignature>>,
+    /// Model-visible evidence since the last workspace change or user guidance.
+    pub settled_observations: astra_turn_core::evaluation::SettledObservations,
     /// Stall events: `(description, turn_number)`.
     pub events: Vec<(String, u32)>,
     /// Verdict audit trail.
@@ -3017,7 +3019,9 @@ impl OriginalLoopExecutionFacts {
             qualified_usage: state.qualified_usage,
             last_request_usage: state.last_request_usage,
             last_measured_prompt_tokens: state.last_measured_prompt_tokens,
-            prompt_measurement_current: state.prompt_measurement_current,
+            // Never associate an older pressure sample with the latest request.
+            prompt_measurement_current: state.prompt_pressure_sample.is_some()
+                && state.last_measured_prompt_tokens.is_some(),
             last_request_context_estimate: state.last_request_context_estimate(),
             agentic_turn_budget: state.agentic_turn_budget,
             budget_is_explicit: state.budget_is_explicit,
@@ -3261,6 +3265,59 @@ fn retained_response_identity(
 pub(crate) fn is_direct_child_result(injection: &VolatileInjection) -> bool {
     injection.kind == VolatileKind::BackgroundTaskNotification
         && injection.payload["schema"] == DIRECT_CHILD_RESULT_SCHEMA
+}
+
+fn first_delivery(injection: &VolatileInjection) -> bool {
+    injection.payload["observed_by_provider"] != true
+        && injection.payload["delivery_count"]
+            .as_u64()
+            .unwrap_or_default()
+            == 0
+}
+
+fn unseen_reply(injection: &VolatileInjection) -> Option<(&str, astra_messaging::AgentAddress)> {
+    if injection.kind != VolatileKind::Mailbox
+        || !first_delivery(injection)
+        || injection.payload["response_match"] == "not_adopted"
+    {
+        return None;
+    }
+    retained_response_identity(injection)
+}
+
+/// Ownership is checked when the direct-child barrier stages this batch.
+/// Bounded replays cannot postpone convergence or add evidence again.
+fn pending_child_reports(injection: &VolatileInjection) -> impl Iterator<Item = &Value> {
+    use astra_turn_core::orchestration::agent_result_wire::AgentToolResultStatusKind;
+
+    let children = if is_direct_child_result(injection) && first_delivery(injection) {
+        injection.payload["children"].as_array()
+    } else {
+        None
+    };
+    children.into_iter().flatten().filter(|child| {
+        child["agent_id"]
+            .as_str()
+            .is_some_and(|id| !id.trim().is_empty())
+            && child["status"]
+                .as_str()
+                .is_some_and(|status| AgentToolResultStatusKind::parse_wire(status).is_terminal())
+    })
+}
+
+fn has_inline_report(child: &Value) -> bool {
+    child["result"]
+        .as_str()
+        .is_some_and(|text| !text.trim().is_empty())
+}
+
+fn can_fetch_report(child: &Value) -> bool {
+    child["result_truncated"] == true
+        && child["result_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > 0)
+        && child["get_result"]["action"] == "get_result"
+        && child["get_result"]["agent_id"] == child["agent_id"]
 }
 
 impl VolatileKind {
@@ -3856,6 +3913,14 @@ impl ToolLedgerReceiptAccumulator {
     }
 }
 
+/// Last usable provider measurement for compaction only. A failed request
+/// can move the protected history boundary without measuring its input.
+#[derive(Clone, Copy)]
+pub(crate) struct PromptPressureSample {
+    pub(crate) tokens: u64,
+    pub(crate) prefix_len: Option<usize>,
+}
+
 pub struct AgenticLoopState {
     pub(crate) pending_provider_continuation: Option<Value>,
     pub(crate) pending_anthropic_replay_blocks:
@@ -4071,9 +4136,8 @@ pub struct AgenticLoopState {
     // ── Current context pressure and physical usage ──
     /// Provider input measured for the latest request, even after history changes.
     pub last_measured_prompt_tokens: Option<u64>,
-    /// Whether the latest physical sample may still floor context pressure.
-    /// Canonical replacement invalidates this fact without changing paid usage.
-    pub(crate) prompt_measurement_current: bool,
+    /// Independent of request accounting. Cleared on history or model changes.
+    pub(crate) prompt_pressure_sample: Option<PromptPressureSample>,
     /// Only upward threshold crossings emit a new pressure warning.
     pub(crate) last_preparation_pressure: f64,
     /// Consecutive fatal ingests whose error matched context-window / PTL patterns.
@@ -4359,7 +4423,7 @@ impl AgenticLoopState {
             rate_limit_cooldown: Default::default(),
             last_composite_snapshot: None,
             last_measured_prompt_tokens: None,
-            prompt_measurement_current: false,
+            prompt_pressure_sample: None,
             last_preparation_pressure: 0.0,
             consecutive_context_window_errors: 0,
             manual_compaction_requested: false,
@@ -4503,8 +4567,7 @@ impl AgenticLoopState {
     }
 
     pub(crate) fn current_prompt_measurement(&self) -> Option<u64> {
-        self.last_measured_prompt_tokens
-            .filter(|_| self.prompt_measurement_current)
+        self.prompt_pressure_sample.map(|sample| sample.tokens)
     }
 
     fn last_request_context_estimate(&self) -> Option<astra_turn_types::TerminalRequestContext> {
@@ -4547,7 +4610,14 @@ impl AgenticLoopState {
 
     pub(crate) fn record_prompt_measurement(&mut self, measured: Option<u64>) {
         self.last_measured_prompt_tokens = measured;
-        self.prompt_measurement_current = measured.is_some();
+        // A new request starts with unknown usage. Do not erase the previous
+        // sample or advance its prefix until a provider measures the new input.
+        if let Some(tokens) = measured {
+            self.prompt_pressure_sample = Some(PromptPressureSample {
+                tokens,
+                prefix_len: self.last_request_message_count,
+            });
+        }
     }
 
     pub(crate) fn initialize_canonical_rewrite_proof(
@@ -5141,6 +5211,50 @@ impl AgenticLoopState {
             .collect())
     }
 
+    /// A failed provider attempt restores its lease. Only a committed
+    /// decision consumes the advisory, even if the stop threshold was crossed.
+    pub(super) fn has_pending_compaction_warning(&self) -> bool {
+        self.volatile_pending
+            .iter()
+            .any(Self::is_compaction_warning)
+    }
+
+    fn is_compaction_warning(item: &VolatileInjection) -> bool {
+        item.kind == VolatileKind::BudgetAdvisory
+            && item.payload["signal"] == "compaction_convergence_escalation"
+    }
+
+    /// A new objective supersedes queued warnings, including those restored
+    /// after an aborted request. Keep unrelated budget and child context.
+    pub(super) fn reset_compaction_convergence(&mut self) {
+        self.compaction_effectiveness
+            .reset_execution_convergence_state();
+        self.volatile_pending
+            .retain(|item| !Self::is_compaction_warning(item));
+    }
+
+    /// Recheck live correlation: two queued answers can both have been
+    /// classified as matched before the first one consumed the question.
+    pub(super) fn has_pending_report(&self) -> bool {
+        self.volatile_pending.iter().any(|entry| {
+            // Let the parent see a new reference once. Only delivered text
+            // earns progress when the provider attempt commits.
+            if pending_child_reports(entry)
+                .any(|child| has_inline_report(child) || can_fetch_report(child))
+            {
+                return true;
+            }
+            let (Some(run), Some((id, sender))) =
+                (self.current_run_id.as_deref(), unseen_reply(entry))
+            else {
+                return false;
+            };
+            self.messaging
+                .question_correlations
+                .expects_response(run, id, &sender)
+        })
+    }
+
     /// Commit only the authorities actually leased to the completed attempt.
     /// Facts queued after request construction remain pending.
     pub fn commit_volatile_attempt_lease(&mut self) {
@@ -5151,18 +5265,20 @@ impl AgenticLoopState {
                 return true;
             }
             if let Some(run_id) = run_id
-                && injection.payload["response_match"] != "not_adopted"
-                && let Some((request_id, sender)) = retained_response_identity(injection)
+                && let Some((request_id, sender)) = unseen_reply(injection)
+                && replies.observe_typed_response(run_id, request_id, &sender)
             {
-                replies.observe_typed_response(run_id, request_id, &sender);
+                self.compaction_effectiveness
+                    .record_settled_result_evidence();
             }
-            if is_retained_mailbox_context(injection) || is_direct_child_result(injection) {
+            let direct_child = is_direct_child_result(injection);
+            if direct_child || is_retained_mailbox_context(injection) {
                 let delivery_count = injection.payload["delivery_count"]
                     .as_u64()
                     .unwrap_or_default()
                     .saturating_add(1);
                 if delivery_count >= 2 {
-                    if is_direct_child_result(injection) {
+                    if direct_child {
                         if let Some(children) = injection.payload["children"].as_array_mut() {
                             for child in children {
                                 *child = serde_json::json!({
@@ -5182,6 +5298,10 @@ impl AgenticLoopState {
                         return true;
                     }
                     return false;
+                }
+                if pending_child_reports(injection).any(has_inline_report) {
+                    self.compaction_effectiveness
+                        .record_settled_result_evidence();
                 }
                 injection.payload["delivery_count"] = Value::from(delivery_count);
                 injection.payload["observed_by_provider"] = Value::Bool(true);
@@ -6764,6 +6884,7 @@ pub(crate) mod tests {
         pub(crate) emitted_lines: Vec<String>,
         pub(crate) compaction_events: Vec<CompactionEvent>,
         summary_error: Option<&'static str>,
+        pub(crate) pre_turn_summary_tokens_freed: Option<u64>,
         pub(crate) cancel_after_compaction: Option<Arc<CancellationToken>>,
         pub(crate) history_artifacts: Vec<astra_turn_types::ContextHistoryArtifactV1>,
         pub(crate) history_artifact_error: bool,
@@ -6839,6 +6960,7 @@ pub(crate) mod tests {
                 emitted_lines: Vec::new(),
                 compaction_events: Vec::new(),
                 summary_error: None,
+                pre_turn_summary_tokens_freed: None,
                 cancel_after_compaction: None,
                 history_artifacts: Vec::new(),
                 history_artifact_error: false,
@@ -7143,7 +7265,9 @@ pub(crate) mod tests {
             self.executed_model_item_ids
                 .push(state.current_model_item_id.clone());
             self.executed_volatile.push(state.volatile_pending.clone());
-            if self.direct_child_completion_owner(state).is_some() {
+            if self.direct_child_completion_owner(state).is_some()
+                || state.has_pending_compaction_warning()
+            {
                 state.lease_volatile_pending()?;
             }
             self.text_only_turns
@@ -7287,11 +7411,26 @@ pub(crate) mod tests {
 
         async fn maybe_pre_turn_compact(
             &mut self,
-            _state: &mut AgenticLoopState,
-            _pressure: f64,
-            _kind: CompactionKind,
+            state: &mut AgenticLoopState,
+            pressure: f64,
+            kind: CompactionKind,
         ) -> Result<Option<CompactionEvent>, &'static str> {
-            self.summary_error.map_or(Ok(None), Err)
+            if let Some(error) = self.summary_error {
+                return Err(error);
+            }
+            if let Some(freed) = self.pre_turn_summary_tokens_freed {
+                return Ok(Some(CompactionEvent::new(
+                    kind,
+                    pressure,
+                    freed,
+                    state.last_measured_prompt_tokens.unwrap_or(freed),
+                    state.max_turn_input_tokens,
+                    1,
+                    state.messages.len(),
+                    vec!["llm_summary".to_string()],
+                )));
+            }
+            Ok(None)
         }
 
         fn on_compaction(&mut self, event: CompactionEvent) {
@@ -10312,7 +10451,7 @@ pub(crate) mod tests {
             let mut state = make_state();
             state.max_turn_input_tokens = 100_000;
             state.record_prompt_measurement(Some(10_000));
-            state.prompt_measurement_current = false;
+            state.prompt_pressure_sample = None;
             state.messages.clear();
             state
                 .messages
@@ -10360,7 +10499,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn unique_context_history() -> Vec<Value> {
+    pub(crate) fn unique_context_history() -> Vec<Value> {
         let mut messages = vec![json!({"role":"user","content":"Inspect the resources"})];
         for index in 0..20 {
             let id = format!("unique-{index}");
@@ -10585,7 +10724,8 @@ pub(crate) mod tests {
                     .iter()
                     .filter(|event| {
                         event.kind == CompactionKind::PressureWarning
-                            && event.tokens_before == measured
+                            && event.tokens_before >= measured
+                            && event.tokens_before < measured + 200
                     })
                     .count();
                 assert_eq!(
@@ -16797,6 +16937,74 @@ mod parallel_execution_tests {
             state.volatile_pending.is_empty(),
             "mailbox context is retained through one intervening decision, then retired"
         );
+    }
+
+    #[test]
+    fn child_lease_only_counts_new_terminal_text_as_progress() {
+        for (status, text, expected) in [
+            ("completed", "report", 0),
+            ("completed", "", 2),
+            ("interrupted", "partial", 0),
+            ("failed", "retained", 0),
+            ("cancelled", "retained", 0),
+            ("interrupted", "  ", 2),
+            ("still_running", "activity", 2),
+            ("unknown", "text", 2),
+        ] {
+            let mut state = make_state();
+            state.compaction_effectiveness.record_pre_turn_summary();
+            state.push_volatile_payload(
+                VolatileKind::BackgroundTaskNotification,
+                serde_json::json!({
+                    "schema": DIRECT_CHILD_RESULT_SCHEMA,
+                    "children": [{"agent_id":"a","status":status,"result":text}],
+                }),
+            );
+            state.lease_volatile_pending().unwrap();
+            state.restore_volatile_attempt_lease();
+            assert_eq!(state.has_pending_report(), expected == 0);
+            state.compaction_effectiveness.record_pre_turn_summary();
+            assert_eq!(
+                state
+                    .compaction_effectiveness
+                    .consecutive_pre_turn_summaries_without_progress,
+                2
+            );
+            state.lease_volatile_pending().unwrap();
+            state.commit_volatile_attempt_lease();
+            assert!(!state.has_pending_report());
+            assert_eq!(
+                state
+                    .compaction_effectiveness
+                    .consecutive_pre_turn_summaries_without_progress,
+                expected
+            );
+            assert_eq!(
+                state
+                    .compaction_effectiveness
+                    .consecutive_pre_turn_summaries_without_mutation,
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn child_reference_must_identify_retrievable_output() {
+        for (bytes, target) in [(0, "a"), (100, "other")] {
+            let mut state = make_state();
+            state.push_volatile_payload(
+                VolatileKind::BackgroundTaskNotification,
+                serde_json::json!({
+                    "schema": DIRECT_CHILD_RESULT_SCHEMA,
+                    "children": [{
+                        "agent_id":"a", "status":"interrupted", "result":"",
+                        "result_bytes":bytes, "result_truncated":true,
+                        "get_result":{"action":"get_result", "agent_id":target}
+                    }]
+                }),
+            );
+            assert!(!state.has_pending_report());
+        }
     }
 
     #[test]

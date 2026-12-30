@@ -33,9 +33,9 @@ use astra_tools::agent_tool_contract::{
 };
 use astra_turn_core::orchestration::agent_result_wire::{
     AGENT_RESULT_CLASS_AGENT_INCOMPLETE, AGENT_RESULT_CLASS_RUNNING, AGENT_RESULT_CLASS_SUCCESS,
-    CHILD_OUTCOME_GUIDANCE, DecodedAgentToolResult, agent_tool_error_body,
-    agent_tool_normal_result_available, agent_tool_result_needs_recovery, decode_agent_tool_result,
-    fanout_child_result_class, fanout_item_needs_recovery, fanout_slot_status_is_recoverable_issue,
+    CHILD_OUTCOME_GUIDANCE, agent_tool_error_body, agent_tool_normal_result_available,
+    agent_tool_report, agent_tool_result_needs_recovery, fanout_child_result_class,
+    fanout_item_needs_recovery, fanout_result_version, fanout_slot_status_is_recoverable_issue,
     project_wait_for_agent_status, render_agent_tool_admission_error,
     render_agent_tool_admission_error_with_kind, render_agent_tool_error,
     render_unknown_agent_result,
@@ -1981,19 +1981,6 @@ fn fanout_body(child: &Value) -> Option<std::borrow::Cow<'_, str>> {
     }
 }
 
-// Delivery counters and the backing store may change between reads. Only
-// bind a cursor to the child execution and its complete governed result.
-fn fanout_result_version(row: &Value, text: &str) -> Value {
-    let mut digest = Sha256::new();
-    for field in [&row["agent_id"], &row["run_id"], &row["result"]["status"]] {
-        let bytes = field.as_str().unwrap_or_default().as_bytes();
-        digest.update((bytes.len() as u64).to_be_bytes());
-        digest.update(bytes);
-    }
-    digest.update(text.as_bytes());
-    json!(format!("{:x}", digest.finalize()))
-}
-
 /// Compute once when constructing an immutable, governed historical group.
 /// Live pages compute the same identity lazily only for windowed results.
 pub fn cache_fanout_result_versions(group: &mut Value) {
@@ -3145,14 +3132,7 @@ fn child_result_facts(
 }
 
 fn fanout_result_has_usable_partial(result: &Value) -> bool {
-    matches!(
-        decode_agent_tool_result(result),
-        Some(DecodedAgentToolResult::ChildResult(_))
-    ) && agent_tool_result_needs_recovery(result)
-        && result
-            .get("result")
-            .and_then(Value::as_str)
-            .is_some_and(|partial| !partial.trim().is_empty())
+    agent_tool_report(result).is_some() && agent_tool_result_needs_recovery(result)
 }
 
 fn fanout_slot_status_label(status: AgentFanoutSlotStatus) -> &'static str {
@@ -3984,9 +3964,9 @@ pub async fn prepare_agent_get_result(
                     })
                 });
         let status = if inspection_failed || exact_unavailable {
-            "tool_outcomes_unavailable"
+            AgentControlOutcome::ToolOutcomesUnavailable
         } else {
-            "tool_outcomes_observed"
+            AgentControlOutcome::ToolOutcomesObserved
         };
         return json!({"result_family":"control_receipt", "action":"get_result", "status":status, "success":true,
             "parent_run_id":ctx.run_id, "agent_id":agent_id, "run_id":child_run_id, "tool_outcomes":observation,
@@ -4118,7 +4098,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::orchestration::{SpawnAgentExecutor, SpawnRunConfig, SpawnRunResult};
     use crate::server::delegation::engine::DelegationTracker;
-    use astra_turn_core::orchestration::agent_result_wire::render_wait_for_agent_status;
+    use astra_turn_core::orchestration::agent_result_wire::{
+        DecodedAgentToolResult, decode_agent_tool_result, render_wait_for_agent_status,
+    };
     use std::collections::HashMap;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -7997,6 +7979,52 @@ pub(crate) mod tests {
             assert!(state.turn_event_buffer.as_mut().unwrap().drain().is_empty());
             state.current_run_id = Some(ctx.run_id.clone());
         }
+    }
+
+    #[test]
+    fn fanout_progress_merges_aggregate_and_slot_pages_by_report_version() {
+        use astra_services::session_journal::{ToolCallDisposition, ToolCallRecord};
+        use astra_turn_core::evaluation::SettledObservations;
+
+        let mut seen = SettledObservations::default();
+        let mut read = |slot, offset, max_bytes, suffix: &str| {
+            let group = json!({"group_id":"g","target_count":1,"results":[{
+                "slot_index":0,"agent_id":"a","run_id":"run",
+                "result":{"agent_id":"a","result_family":"child_result","status":"completed",
+                    "result":format!("{}{suffix}", "重复".repeat(500))}
+            }]});
+            let options = FanoutResultReadOptions {
+                slot_index: slot,
+                offset,
+                max_bytes,
+            };
+            let output = options.render_page(&group).unwrap();
+            let mut args = json!({"action":"get_results","group_id":"g","max_bytes":max_bytes});
+            if let Some(index) = slot {
+                args["slot_index"] = json!(index);
+                args["offset"] = json!(offset);
+            }
+            seen.observe(&ToolCallRecord {
+                name: "agent_fanout".into(),
+                ok: true,
+                disposition: Some(ToolCallDisposition::Executed),
+                args_full: Some(args.to_string()),
+                runtime_model_result_full: Some(output),
+                ..Default::default()
+            })
+        };
+        assert!(read(None, 0, 2048, "A"));
+        for offset in [0, 1, 64, 128, 448] {
+            assert!(!read(Some(0), offset, 512, "A"));
+        }
+        assert!(read(Some(0), 2400, 600, "A"));
+        assert!(read(Some(0), 2000, 600, "A")); // fills the gap
+        assert!(!read(Some(0), 2000, 600, "A"));
+        assert!(read(None, 0, 4096, "A")); // unseen suffix
+        assert!(!read(Some(0), 0, 4096, "A"));
+        assert!(read(Some(0), 2048, 1024, "B"));
+        assert!(read(None, 0, 4096, "B"));
+        assert!(!read(Some(0), 0, 512, "B"));
     }
 
     #[test]

@@ -4776,6 +4776,93 @@ fn restore_step_checkpoint_runtime_state_rejects_event_cache_and_rederives_tool_
     );
 }
 
+#[tokio::test]
+async fn warm_start_restore_resets_execution_convergence_stop_and_allows_fresh_provider_call() {
+    use crate::turn::agentic_loop::finalization::run_agentic_loop_with_host;
+    use crate::turn::agentic_loop::host::AgenticLoopOutcome;
+    use crate::turn::agentic_loop::host::tests::{MockHost, make_state, text_result};
+
+    let mut state = make_state();
+    state.current_run_id = Some("run-new-after-convergence-stop".into());
+    state.current_session_id = Some("session-warm-start".into());
+    state
+        .messages
+        .push(json!({"role": "user", "content": "new request after previous stop"}));
+
+    let restored = astra_pipeline::step_restore::RestoredSession {
+        run_execution_budget: None,
+        run_execution_control: None,
+        conversation_cursor: None,
+        messages: Vec::new(),
+        budget_remaining_tokens: 0,
+        budget_remaining_rounds: 0,
+        blocked_tools: Vec::new(),
+        recent_tools: vec!["read_file".into()],
+        deferred_tool_activations: Vec::new(),
+        resume_turn: 0,
+        protocol_version: astra_pipeline::step_protocol::PROTOCOL_VERSION,
+        completed_tool_results: HashMap::new(),
+        interruption: None,
+        approval_overrides: None,
+        consecutive_context_window_errors: 0,
+        compaction_state: Some(json!({
+            "attempt_count": 6,
+            "cumulative_tokens_freed": 24_000,
+            "last_tokens_freed": 1_500,
+            "last_was_insufficient": false,
+            "consecutive_futile_attempts": 1,
+            "consecutive_pre_turn_summaries_without_progress": 3,
+            "consecutive_pre_turn_summaries_without_mutation": 5,
+            "pre_turn_summary_escalation_emitted": true,
+        })),
+        pipeline_state: None,
+        workspace_observation_quarantine: None,
+        cache_restore_report: Default::default(),
+    };
+
+    restore_step_checkpoint_runtime_state(restored, "2026-12-28", &mut state).unwrap();
+
+    // Cumulative diagnostics remain available across session warm-start.
+    assert_eq!(state.compaction_effectiveness.attempt_count, 6);
+    assert_eq!(
+        state.compaction_effectiveness.cumulative_tokens_freed,
+        24_000
+    );
+    assert_eq!(state.compaction_effectiveness.last_tokens_freed, 1_500);
+    assert_eq!(
+        state.compaction_effectiveness.consecutive_futile_attempts,
+        1
+    );
+    // Execution-scoped convergence counters and advisory latch are cleared.
+    assert_eq!(
+        state
+            .compaction_effectiveness
+            .consecutive_pre_turn_summaries_without_progress,
+        0
+    );
+    assert_eq!(
+        state
+            .compaction_effectiveness
+            .consecutive_pre_turn_summaries_without_mutation,
+        0
+    );
+    assert!(
+        !state
+            .compaction_effectiveness
+            .pre_turn_summary_escalation_emitted
+    );
+
+    // Fresh request must reach the provider instead of interrupting before its first call.
+    let mut host = MockHost::new(vec![text_result("fresh answer", 1_000, 50, None)]);
+    let outcome = run_agentic_loop_with_host(&mut host, &mut state)
+        .await
+        .expect("fresh run after warm-start must succeed");
+    assert!(matches!(outcome, AgenticLoopOutcome::Completed));
+    assert_eq!(host.turn_count(), 1);
+    assert_eq!(state.final_text, "fresh answer");
+    assert!(state.interruption.is_none());
+}
+
 #[test]
 fn run_scoped_agent_progress_filter_accepts_scoped_events_before_spawn() {
     let mut filter = server_loop_host::RunScopedAgentProgressFilter::new("root-run".to_string());
@@ -23054,6 +23141,45 @@ fn finalize_run_events_appends_run_finished_for_failures() {
     assert_eq!(events[1]["event_type"], "run_finished");
     assert_eq!(events[1]["data"]["error_code"], "unknown");
     assert_eq!(events[1]["data"]["error_kind"], "unknown");
+}
+
+#[test]
+fn finalize_run_events_records_llm_rounds_for_cancelled_runs() {
+    let svc = test_service();
+    let request = test_request("cancelled work");
+    let mut state = svc.build_initial_state(
+        "test-user",
+        &request,
+        "session-cancel",
+        "run-cancel",
+        None,
+        None,
+        None,
+    );
+    state.step_recorder.begin_turn(0);
+    for attempt in 0..7 {
+        let purpose = astra_turn_types::InferencePurpose::PrimaryAgent;
+        state
+            .step_recorder
+            .begin_llm_round("model", purpose, "request", attempt);
+        state.step_recorder.end_llm_round("model", purpose, None, 1);
+    }
+    state.step_recorder.end_turn(false);
+
+    let (events, status, error) = AgenticRunLifecycleService::finalize_run_events(
+        Ok(AgenticLoopOutcome::Cancelled),
+        vec![],
+        &state,
+    );
+
+    assert_eq!(status, RunStatus::Cancelled);
+    assert!(error.is_none());
+    let finished = events
+        .iter()
+        .find(|e| e["event_type"] == "run_finished")
+        .expect("cancelled run emits run_finished");
+    assert_eq!(finished["data"]["cancelled"], json!(true));
+    assert_eq!(finished["data"]["llm_rounds"], json!(7));
 }
 
 #[test]
@@ -44158,4 +44284,25 @@ async fn test_delegation_child(
         .unwrap()
         .into_iter();
     children.next().expect("durably admitted child")
+}
+
+pub(crate) fn rendered_child_outcome(
+    observed_at: &str,
+    output: &str,
+    metadata_time: &str,
+    offset: usize,
+    max_bytes: usize,
+) -> serde_json::Value {
+    use astra_text_utils::credential_redaction::SafeOutputProjection;
+    use serde_json::json;
+
+    let view = tool_outcome_cache::ToolOutcomeView {
+        observation: json!({
+            "request_id": "req",
+            "observed_at": observed_at,
+            "result": {"status": "success", "tool_result_fields": {"observed_at": metadata_time}}
+        }),
+        output: Some(SafeOutputProjection::new(output.to_owned())),
+    };
+    tool_outcome_cache::response(vec![view.page(offset, max_bytes).unwrap()], None)
 }
