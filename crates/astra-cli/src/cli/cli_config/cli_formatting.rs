@@ -317,6 +317,14 @@ fn compact_range(before: u32, count: u32) -> String {
 /// Keep the first N changes. Removing context creates gaps, so start a new
 /// hunk at each gap using the line numbers from the original input.
 pub fn compact_unified_diff_preview(diff: &str, max_changed_lines: usize) -> String {
+    compact_unified_diff_preview_from(diff, max_changed_lines, DiffSource::Preview)
+}
+
+pub(crate) fn compact_unified_diff_preview_from(
+    diff: &str,
+    max_changed_lines: usize,
+    source: DiffSource,
+) -> String {
     if max_changed_lines == 0 {
         return String::new();
     }
@@ -329,7 +337,7 @@ pub fn compact_unified_diff_preview(diff: &str, max_changed_lines: usize) -> Str
     let mut shown = 0;
     let mut remaining = 0usize;
     // A missing-newline annotation does not split a change group.
-    let mut lines = diff_lines(diff, DiffSource::Preview)
+    let mut lines = diff_lines(diff, source)
         .filter(|(line, kind)| *kind != DiffLineKind::Other || line.starts_with(' '))
         .peekable();
     while let Some((line, kind)) = lines.next() {

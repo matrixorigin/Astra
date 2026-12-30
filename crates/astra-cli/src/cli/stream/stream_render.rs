@@ -730,7 +730,8 @@ pub(crate) fn normalized_server_tool_completion_status(
 
 // CLI formatting utilities
 use crate::cli::cli_config::cli_formatting::{
-    colorize_diff_summary, compact_unified_diff_preview, extract_cli_diff_block, format_byte_size,
+    DiffSource, colorize_diff_summary, compact_unified_diff_preview,
+    compact_unified_diff_preview_from, extract_cli_diff_block, format_byte_size,
     format_duration_suffix, truncate_line,
 };
 
@@ -8670,7 +8671,11 @@ impl StreamRenderState {
                 // str_replace: sentinel-wrapped diff; write_file: JSON `_cli_unified_diff` (same as headless preview).
                 let diff_block = extract_cli_diff_block(output);
                 if let Some(ref diff) = diff_block {
-                    let preview = compact_unified_diff_preview(diff.as_ref(), 5);
+                    let preview = compact_unified_diff_preview_from(
+                        diff.as_ref(),
+                        5,
+                        DiffSource::SingleFileEdit,
+                    );
                     if !preview.is_empty() {
                         return Some(diff_summary(preview));
                     }
@@ -22659,6 +22664,34 @@ mod tests {
             "edit rows must not receive the generic four-column preview indent: {:?}",
             rows[1]
         );
+    }
+
+    #[test]
+    fn edit_diff_summary_keeps_header_like_changes_before_the_next_hunk() {
+        let render = StreamRenderState::new();
+        let raw = concat!(
+            "--- a/one\n+++ b/one\n@@ -1,3 +1,2 @@\n same\n-gone\n--- a/old\n+++ b/new\n",
+            "@@ -8 +7,2 @@\n-x\n+y\n+extra\n",
+        );
+        for (tool, output) in [
+            (
+                "write_file",
+                serde_json::json!({"_cli_unified_diff": raw}).to_string(),
+            ),
+            (
+                "str_replace",
+                format!("<<<ASTRA_UNIFIED_DIFF>>>\n{raw}<<<END_ASTRA_UNIFIED_DIFF>>>"),
+            ),
+        ] {
+            let summary = render
+                .format_output_summary(tool, &output, "completed")
+                .unwrap();
+            let rendered = format_terminal_tool_summary(tool, &summary, false);
+            let plain = crate::cli::terminal_region::strip_ansi_codes(&rendered);
+            assert!(plain.contains("3 - -- a/old"), "{plain}");
+            assert!(plain.contains("2 + ++ b/new"), "{plain}");
+            assert!(plain.contains("… +1 more changed lines"), "{plain}");
+        }
     }
 
     #[test]
