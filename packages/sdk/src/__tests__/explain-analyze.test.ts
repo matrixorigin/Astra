@@ -467,6 +467,48 @@ describe("Explain Analyze integrity", () => {
     expect(renderExplainAnalyzeHtml([turn, malformed])).toContain('>Incomplete</span>');
   });
 
+  it.each(["parent", "dependency"] as const)(
+    "rejects and excludes a stage that references itself as its %s",
+    (edge) => {
+      const edgeField = edge === "parent"
+        ? { parent_node_id: "stage" }
+        : { dependency_node_ids: ["stage"] };
+      const terminal = finished("stage", "preparation", 0, 10, edgeField);
+      const startedSelfReference = started("stage-start", "preparation", 0, edge === "parent"
+        ? { parent_node_id: "stage-start" }
+        : { dependency_node_ids: ["stage-start"] });
+
+      expect(isExplainAnalyzeEventV1(terminal)).toBe(false);
+      expect(isExplainAnalyzeEventV1(startedSelfReference)).toBe(false);
+      expect(explainAnalyzeFactFingerprint(terminal)).toBeNull();
+      expect(explainAnalyzeFactFingerprint(startedSelfReference)).toBeNull();
+
+      const alpha = finished("alpha", "preparation", 0, 5);
+      const beta = finished("beta", "preparation", 5, 10);
+      const graph = reduceExplainAnalyzeEvents([alpha, beta, terminal]);
+      expect(graph.integrity).toBe("unknown");
+      expect(graph.diagnostics).toContainEqual({ code: "invalid_event" });
+      expect(graph.nodes.map((node) => node.nodeId)).toEqual(["alpha", "beta"]);
+      expect(renderExplainAnalyzeText([alpha, beta, terminal])).not.toContain("stage");
+    },
+  );
+
+  it("continues to accept repeated dependencies without rejecting valid graph cycles", () => {
+    const repeated = finished("stage", "preparation", 0, 10, {
+      dependency_node_ids: ["alpha", "alpha"],
+    });
+    expect(isExplainAnalyzeEventV1(repeated)).toBe(true);
+    expect(explainAnalyzeFactFingerprint(repeated)).not.toBeNull();
+
+    const a = finished("a", "preparation", 0, 10, { parent_node_id: "b" });
+    const b = finished("b", "preparation", 0, 10, { parent_node_id: "a" });
+    const graph = reduceExplainAnalyzeEvents([a, b]);
+    expect(graph.integrity).toBe("unknown");
+    expect(graph.diagnostics).toContainEqual({
+      code: "parent_cycle", nodeId: "b", relatedNodeId: "a",
+    });
+  });
+
   it("repairs dangling edges when facts arrive without requiring a separate start", () => {
     const tool = finished("tool", "tool_call", 20, 50, {
       parent_node_id: "turn", dependency_node_ids: ["preparation"],

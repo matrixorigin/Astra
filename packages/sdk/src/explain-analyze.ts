@@ -165,6 +165,11 @@ export function isExplainAnalyzeEventV1(
   ) {
     return false;
   }
+  if (value.parent_node_id === value.node_id ||
+      (Array.isArray(value.dependency_node_ids) &&
+        value.dependency_node_ids.includes(value.node_id))) {
+    return false;
+  }
   if (value.auxiliary_usage !== undefined &&
       (value.kind !== "turn" || value.transition !== "finished" || !isAuxiliaryUsage(value.auxiliary_usage))) return false;
   if (value.auxiliary_details !== undefined &&
