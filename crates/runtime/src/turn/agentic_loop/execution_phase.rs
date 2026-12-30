@@ -17423,7 +17423,7 @@ mod tests {
             Some(r#"{"status":"running","output":"hit","matching_lines":1}"#.into());
         record.runtime_task_output_projection = Some(Box::new(
             astra_services::session_journal::TaskOutputProjection {
-                live_search: Some([vec![(0, 3, 0)], vec![]]),
+                search_spans: Some([vec![(0, 3, 0)], vec![]]),
                 ..Default::default()
             },
         ));

@@ -3202,10 +3202,8 @@ fn progress_query(tool: &str, mut args: Value) -> Option<EvaluationIdentity> {
             }
         }
         ("task_output", _) => {
-            if !fields.contains_key("pattern") {
-                fields.remove("context_lines");
-            }
             for key in [
+                "context_lines",
                 "block",
                 "timeout_ms",
                 "wake_on_output",
@@ -3309,8 +3307,8 @@ struct DeliveredBytes(Vec<Range<usize>>);
 impl DeliveredBytes {
     /// Clip only the rendered line bodies to the final model preview. A
     /// hidden match in one stream cannot invalidate coverage of the other.
-    fn live_search(
-        streams: &astra_services::session_journal::LiveSearchSpans,
+    fn search(
+        streams: &astra_services::session_journal::SearchSpans,
         size: usize,
         hidden: Range<usize>,
     ) -> Option<[Self; 2]> {
@@ -3364,7 +3362,7 @@ impl DeliveredBytes {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Delivery {
-    LiveSearch(
+    Search(
         astra_core::work_unit::WorkUnitStatus,
         u64,
         [DeliveredBytes; 2],
@@ -3517,10 +3515,6 @@ impl Delivery {
                 fields.insert("task_id".into(), id.into());
             }
         }
-        if search && let Some(lines) = receipt["context_lines"].as_u64() {
-            args.as_object_mut()?
-                .insert("context_lines".into(), lines.into());
-        }
         let output = if let Some(text) = receipt["output"].as_str().or(preview) {
             // Both sources must exclude exactly the same renderer omission.
             let (size, hidden) = if let Some(cut) = omission {
@@ -3535,13 +3529,12 @@ impl Delivery {
             };
             if let (Some(count), Some(streams)) = (
                 matching_lines,
-                projection.and_then(|p| p.live_search.as_ref()),
-            ) && !status.is_terminal()
-            {
-                let visible = DeliveredBytes::live_search(streams, size, hidden)?;
+                projection.and_then(|p| p.search_spans.as_ref()),
+            ) {
+                let visible = DeliveredBytes::search(streams, size, hidden)?;
                 return Some((
                     progress_query(&record.name, args)?,
-                    Self::LiveSearch(status, count, visible),
+                    Self::Search(status, count, visible),
                 ));
             }
             let origin = match end {
@@ -3605,9 +3598,7 @@ impl Observation {
     fn observe(&mut self, incoming: Delivery) -> bool {
         use Delivery::*;
         let advanced = match (&mut self.last, &incoming) {
-            (LiveSearch(prior, hits, covered), LiveSearch(status, count, streams))
-                if prior == status =>
-            {
+            (Search(prior, hits, covered), Search(status, count, streams)) if prior == status => {
                 let mut extended = *hits != *count;
                 *hits = *count;
                 for (seen, page) in covered.iter_mut().zip(streams) {
@@ -4076,7 +4067,6 @@ mod tests {
             json!({"task_id":"test","offset":4}),
             json!({"task_id":"test","pattern":"error"}),
             json!({"task_id":"test","pattern":"warning"}),
-            json!({"task_id":"test","pattern":"warning","context_lines":1}),
         ] {
             let query = record(args);
             assert!(seen.observe(&query));

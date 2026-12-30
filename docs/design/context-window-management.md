@@ -429,12 +429,13 @@ or certify a child's completion.
 
 Live stdout and stderr are clipped separately. The CLI records each skipped
 prefix in the combined display so a visible stderr tail cannot cover unseen
-stdout. Search uses the same representation for context skipped to fit
-matches. The runtime maps visible ranges through these gaps and excludes
+stdout. The runtime maps visible ranges through these gaps and excludes
 the hidden middle of a preview. Alternating two old pages adds no evidence.
 
-Live searches count all matches but track only displayed line bodies and
-context, separately for stdout and stderr. The CLI encodes their positions
+Live and retained searches share a progress key per task and literal.
+Changing the context width or byte limit alone adds no evidence. Searches
+count all matches but track only displayed line bodies and context, separately
+for stdout and stderr. The CLI encodes their positions
 as gaps from the preceding span in each sanitized stream and in the rendered
 page. The runtime excludes bytes hidden by its final preview before merging
 coverage. A rolling match outside the page cannot reset coverage of a visible
@@ -442,7 +443,7 @@ stream. A new visible context line counts even if the match count stays fixed.
 The runtime drops the per-line coordinates after settling the round. Only
 merged coverage is needed for later comparisons. These coordinates do not
 enter the prompt, session journal or retry key.
-Without a search pattern, context_lines does not affect progress.
+Exact retry arguments still include the requested context width.
 
 New output, a changed task revision, a task transition or a new child
 report can advance the investigation.

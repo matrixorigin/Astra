@@ -6124,12 +6124,12 @@ mod tests {
             .enumerate()
         {
             let mut output = header.to_owned();
-            let mut gaps = Vec::new();
-            if limit < context.len() {
-                gaps.push((header.len(), context.len()));
+            let skip = if limit < context.len() {
+                context.len()
             } else {
                 output.push_str(&context);
-            }
+                0
+            };
             output.push_str(&hits[..limit - output.len()]);
             let (record, shown) = deliver_task_page(
                 workspace.path(),
@@ -6137,7 +6137,7 @@ mod tests {
                 json!({"task_id":"build","pattern":"hit","max_bytes":limit}),
                 json!({"task_id":"build","kind":"shell","status":"completed","context_lines":1,
                     "matching_lines":6000,"pattern":"hit","truncated":true,"output":output}),
-                json!({"gaps":gaps}),
+                json!({"search_spans":[[[header.len(), limit-header.len(),skip]],[]]}),
             )
             .await;
             assert!(
@@ -6224,10 +6224,10 @@ mod tests {
                 workspace.path(), index + 20,
                 json!({"task_id":"sample","pattern":"x","max_bytes":text.len()}),
                 json!({"task_id":"sample","status":"running","kind":"shell","matching_lines":1,"output":text}),
-                json!({"live_search":[[[at,4,origin]],[]]}),
+                json!({"search_spans":[[[at,4,origin]],[]]}),
             ).await;
             assert_eq!(record.result_artifact.is_some(), index < 2);
-            assert!(!shown.contains("live_search"));
+            assert!(!shown.contains("search_spans"));
             assert_eq!(seen.observe(&record), index != 1);
         }
 
@@ -6250,7 +6250,7 @@ mod tests {
                 json!({"task_id":"live","pattern":"hit","max_bytes":cap}),
                 json!({"task_id":"live","kind":"shell","status":"running","matching_lines":1,
                     "truncated":line.len()>cap,"output":&line[..cap.min(line.len())]}),
-                json!({"live_search":[[[0,cap.min(line.len()),hit*65536]],[]]}),
+                json!({"search_spans":[[[0,cap.min(line.len()),hit*65536]],[]]}),
             )
             .await;
             assert_eq!(

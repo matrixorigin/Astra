@@ -982,7 +982,7 @@ pub struct TaskOutputOmission {
 /// Per stdout/stderr span: rendered gap, byte length, sanitized source gap.
 /// Both gaps start at the previous span's end (zero for the first span).
 /// Only displayed line bodies have coordinates. Labels and hidden matches do not.
-pub type LiveSearchSpans = [Vec<(usize, usize, u64)>; 2];
+pub type SearchSpans = [Vec<(usize, usize, u64)>; 2];
 
 /// Private source coordinates for progress evaluation. Only the runtime
 /// can mark a preview omission.
@@ -992,7 +992,7 @@ pub struct TaskOutputProjection {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<(usize, usize)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub live_search: Option<LiveSearchSpans>,
+    pub search_spans: Option<SearchSpans>,
     #[serde(skip)]
     pub omission: Option<TaskOutputOmission>,
 }

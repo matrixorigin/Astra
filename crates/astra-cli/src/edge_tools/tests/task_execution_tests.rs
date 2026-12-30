@@ -274,6 +274,68 @@ async fn task_output_pattern_preserves_literal_boundaries_in_results_and_receipt
 }
 
 #[tokio::test]
+async fn task_output_search_progress_tracks_delivered_lines_across_context_widths() {
+    use astra_runtime::turn::compaction_replay::{
+        CompactionConvergenceAction, CompactionEffectivenessTracker,
+    };
+    use astra_services::session_journal::{ToolCallDisposition, ToolCallRecord};
+    use astra_turn_core::{
+        evaluation::SettledObservations, tool_result_storage::TASK_OUTPUT_PROJECTION_FIELD,
+    };
+
+    let (_root, executor) = fixture();
+    let id = launch(
+        &executor,
+        "printf 'before\\nhit\\nafter\\n'; printf 'isolated\\n' >&2",
+        false,
+        10.0,
+    )
+    .await;
+    terminal(&executor, &id).await;
+    let mut seen = SettledObservations::default();
+    for pattern in ["absent", "isolated", "hit"] {
+        let mut guard = CompactionEffectivenessTracker::default();
+        for (i, width) in [0, 1, 3, 0, 20].into_iter().enumerate() {
+            let args =
+                json!({"task_id":id,"pattern":pattern,"context_lines":width,"max_bytes":512+i*32});
+            let reply = call(&executor, "task_output", args.clone()).await;
+            assert!(!reply.is_error, "{reply:?}");
+            assert_eq!(
+                output_chunk(&reply).contains("before"),
+                pattern == "hit" && width > 0
+            );
+            let mut fields = reply.tool_result_fields.unwrap();
+            let record = ToolCallRecord {
+                name: "task_output".into(),
+                ok: true,
+                disposition: Some(ToolCallDisposition::Executed),
+                runtime_args_full: Some(args.to_string()),
+                runtime_model_result_full: Some(reply.output),
+                runtime_task_output_projection: Some(
+                    serde_json::from_value(fields.remove(TASK_OUTPUT_PROJECTION_FIELD).unwrap())
+                        .unwrap(),
+                ),
+                ..Default::default()
+            };
+            let advanced = seen.observe(&record);
+            let last_new = usize::from(pattern == "hit");
+            assert_eq!(advanced, i <= last_new, "{args}");
+            if advanced {
+                guard.record_settled_result_evidence();
+            }
+            assert_eq!(
+                matches!(
+                    guard.record_pre_turn_summary(),
+                    CompactionConvergenceAction::Stop { .. }
+                ),
+                i >= last_new + 3,
+                "{args}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn task_output_search_keeps_execution_even_without_matching_lines() {
     let (_root, executor) = fixture();
     let id = launch(

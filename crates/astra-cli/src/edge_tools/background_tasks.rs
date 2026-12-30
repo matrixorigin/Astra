@@ -1808,7 +1808,7 @@ impl BackgroundTaskHandle {
                 search(
                     Some(&projection.stdout),
                     Some(&projection.stderr),
-                    Some(projection.starts),
+                    projection.starts,
                     check,
                 )
             })
@@ -1825,7 +1825,7 @@ impl BackgroundTaskHandle {
                 .map_err(|detail| BackgroundTaskError::output_unavailable(id, detail))?;
             warning = missing;
             blocking_output_read(move |check| {
-                search(stdout.as_deref(), stderr.as_deref(), None, check)
+                search(stdout.as_deref(), stderr.as_deref(), [0, 0], check)
             })
             .await
         };
@@ -1837,8 +1837,7 @@ impl BackgroundTaskHandle {
             matching_lines: search.matching_lines,
             truncated: search.truncated,
             projection: astra_services::session_journal::TaskOutputProjection {
-                gaps: search.gaps,
-                live_search: search.live_search,
+                search_spans: Some(search.search_spans),
                 ..Default::default()
             },
             status,
@@ -3400,18 +3399,17 @@ fn search_combined_output(
         pattern,
         context_lines,
         max_bytes,
-        None,
+        [0, 0],
         &|| Ok(()),
     )?;
     Ok((search.output, search.matching_lines, search.truncated))
 }
 
 struct SearchOutput {
-    live_search: Option<astra_services::session_journal::LiveSearchSpans>,
+    search_spans: astra_services::session_journal::SearchSpans,
     output: String,
     matching_lines: u64,
     truncated: bool,
-    gaps: Vec<(usize, usize)>,
 }
 
 fn numbered_prefix_len(number: usize) -> usize {
@@ -3424,17 +3422,16 @@ fn search_projections(
     pattern: &str,
     context_lines: usize,
     max_bytes: usize,
-    starts: Option<[u64; 2]>,
+    starts: [u64; 2],
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<SearchOutput, String> {
     let mut output = String::new();
     let mut matching_lines = 0;
     let mut full = false;
-    // Stable logs need only the gaps in the numbered view. Rolling streams
-    // need source locations, bounded by the lines actually rendered.
-    let mut gaps = Vec::new();
-    let mut live_search =
-        starts.map(|_| astra_services::session_journal::LiveSearchSpans::default());
+    // Both retained and rolling results use sanitized stream coordinates.
+    // Headers and context selection change rendered offsets between requests.
+    let mut omitted = false;
+    let mut search_spans = astra_services::session_journal::SearchSpans::default();
     for (stream, (label, projection)) in [("stdout", stdout), ("stderr", stderr)]
         .into_iter()
         .enumerate()
@@ -3455,20 +3452,18 @@ fn search_projections(
             let at = output.len();
             let clipped = append_utf8_bounded(output, line, limit);
             let full = clipped || append_utf8_bounded(output, "\n", limit);
-            if let (Some(spans), Some(origins)) = (&mut live_search, starts) {
-                // All lines (including lookbehind and clipped hits) borrow this projection.
-                let offset = line.as_ptr().addr() - projection.text().as_ptr().addr();
-                // Include a real newline so adjacent source ranges coalesce.
-                // Never assign a source byte to a synthetic trailing newline.
-                let newline =
-                    !full && projection.text().as_bytes().get(offset + line.len()) == Some(&b'\n');
-                let len = (output.len() - at).min(line.len() + usize::from(newline));
-                if len > 0 {
-                    let source = origins[stream] + offset as u64;
-                    spans[stream].push((at - rendered_end, len, source - source_end));
-                    rendered_end = at + len;
-                    source_end = source + len as u64;
-                }
+            // All lines (including lookbehind and clipped hits) borrow this projection.
+            let offset = line.as_ptr().addr() - projection.text().as_ptr().addr();
+            // Include a real newline so adjacent source ranges coalesce.
+            // Never assign a source byte to a synthetic trailing newline.
+            let newline =
+                !full && projection.text().as_bytes().get(offset + line.len()) == Some(&b'\n');
+            let len = (output.len() - at).min(line.len() + usize::from(newline));
+            if len > 0 {
+                let source = starts[stream] + offset as u64;
+                search_spans[stream].push((at - rendered_end, len, source - source_end));
+                rendered_end = at + len;
+                source_end = source + len as u64;
             }
             full
         };
@@ -3524,7 +3519,7 @@ fn search_projections(
                 if bytes <= prior_limit.saturating_sub(output.len()) {
                     append_line(&mut output, number, previous, prior_limit);
                 } else {
-                    gaps.push((output.len(), bytes));
+                    omitted = true;
                 }
             }
             let start = if position + pattern.len() > budget {
@@ -3535,19 +3530,16 @@ fn search_projections(
             } else {
                 0
             };
-            if start != 0 {
-                gaps.push((output.len() + prefix_len, start));
-            }
+            omitted |= start != 0;
             full = append_line(&mut output, number, &line[start..], max_bytes);
             following = context_lines;
         }
     }
     Ok(SearchOutput {
-        live_search,
+        search_spans,
         output,
         matching_lines,
-        truncated: full || !gaps.is_empty(),
-        gaps: if starts.is_some() { Vec::new() } else { gaps },
+        truncated: full || omitted,
     })
 }
 
@@ -5950,13 +5942,14 @@ mod tests {
                 } else {
                     (format!("hit {detail}\n"), i as u64 * 65536)
                 };
+                let width = [5, 10, 7, 8, 20][i];
                 let page = search_projections(
                     Some(&SafeOutputProjection::new(stdout.clone())),
                     Some(&SafeOutputProjection::new(stderr)),
                     "hit",
-                    20,
+                    width,
                     limit,
-                    Some([0, origin]),
+                    [0, origin],
                     &|| Ok(()),
                 )
                 .unwrap();
@@ -5966,19 +5959,19 @@ mod tests {
                     matching_lines: page.matching_lines,
                     truncated: page.truncated,
                     projection: astra_services::session_journal::TaskOutputProjection {
-                        live_search: page.live_search,
+                        search_spans: Some(page.search_spans),
                         ..Default::default()
                     },
                     status: WorkUnitStatus::Running,
                     output_complete: None,
                     warning: None,
                 };
-                let shown = format_background_task_output_search("task", "hit", 20, &snapshot);
+                let shown = format_background_task_output_search("task", "hit", width, &snapshot);
                 assert_eq!(shown.contains(&detail), growing_context);
                 let mut fields =
                     background_task_output_search_result_fields("task", "hit", &snapshot);
                 let args = json!({
-                    "task_id": "task", "pattern": "hit", "context_lines": 20, "max_bytes": limit
+                    "task_id": "task", "pattern": "hit", "context_lines": width, "max_bytes": limit
                 });
                 let projection = fields.remove(TASK_OUTPUT_PROJECTION_FIELD).unwrap();
                 let record = ToolCallRecord {
@@ -6011,21 +6004,13 @@ mod tests {
     #[test]
     fn dense_live_search_fits_the_edge_message_budget() {
         let stream = SafeOutputProjection::new("x\n".repeat(32768));
-        let page = search_projections(
-            Some(&stream),
-            None,
-            "x",
-            0,
-            65536,
-            Some([1 << 40, 0]),
-            &|| Ok(()),
-        )
-        .unwrap();
+        let page = search_projections(Some(&stream), None, "x", 0, 65536, [1 << 40, 0], &|| Ok(()))
+            .unwrap();
         assert!(page.truncated);
         assert_eq!(page.matching_lines, 32768);
         let wire = json!({
             "output": json!({"output":page.output}).to_string(),
-            "tool_result_fields": {"task_output_projection":{"live_search":page.live_search}}
+            "tool_result_fields": {"task_output_projection":{"search_spans":page.search_spans}}
         });
         // Leave room for the rest of the completion envelope.
         assert!(
@@ -6035,7 +6020,7 @@ mod tests {
     }
 
     #[test]
-    fn search_gaps_locate_retained_bytes_in_the_unbounded_search() {
+    fn retained_search_spans_locate_clipped_hits_and_context_in_each_stream() {
         let stdout = SafeOutputProjection::new(format!(
             "{}\n{}\n{}\nhit one\nhit two\n",
             "大".repeat(200),
@@ -6043,23 +6028,35 @@ mod tests {
             "b".repeat(64),
         ));
         let stderr = SafeOutputProjection::new(format!("{}hit three\n", "长".repeat(800)));
-        let search = |limit| {
-            search_projections(Some(&stdout), Some(&stderr), "hit", 3, limit, None, &|| {
-                Ok(())
-            })
-            .unwrap()
-        };
-        let full = search(65536);
-        assert!(full.gaps.is_empty());
-        for limit in [80, 128, 256, 512, 1024] {
-            let page = search(limit);
-            assert!(page.truncated && !page.gaps.is_empty());
+        for limit in [80, 128, 256, 512, 1024, 65536] {
+            let page = search_projections(
+                Some(&stdout),
+                Some(&stderr),
+                "hit",
+                3,
+                limit,
+                [0, 0],
+                &|| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(page.truncated, limit < 65536);
             assert_eq!(page.matching_lines, 3);
-            let mut expected = full.output.clone();
-            for (offset, skipped) in page.gaps {
-                expected.drain(offset..offset + skipped);
+            for (source, spans) in [stdout.text(), stderr.text()]
+                .into_iter()
+                .zip(page.search_spans)
+            {
+                let (mut rendered, mut origin) = (0, 0);
+                for (gap, len, skip) in spans {
+                    rendered += gap;
+                    origin += skip as usize;
+                    assert_eq!(
+                        &page.output[rendered..rendered + len],
+                        &source[origin..origin + len]
+                    );
+                    rendered += len;
+                    origin += len;
+                }
             }
-            assert!(expected.starts_with(&page.output), "limit {limit}");
         }
     }
 
