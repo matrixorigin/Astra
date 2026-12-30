@@ -1370,7 +1370,7 @@ fn task_observation_fields(
 ) -> serde_json::Map<String, Value> {
     let mut fields =
         serde_json::Map::from_iter([("background_task_observation".into(), observation)]);
-    if !projection.gaps.is_empty() || projection.first_hits.is_some() {
+    if !projection.gaps.is_empty() || projection.live_search.is_some() {
         fields.insert(
             astra_turn_core::tool_result_storage::TASK_OUTPUT_PROJECTION_FIELD.into(),
             json!(projection),

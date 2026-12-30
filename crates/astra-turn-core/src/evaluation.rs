@@ -3211,6 +3211,9 @@ fn progress_query(tool: &str, mut args: Value) -> Option<EvaluationIdentity> {
             }
         }
         ("task_output", _) => {
+            if !fields.contains_key("pattern") {
+                fields.remove("context_lines");
+            }
             for key in [
                 "block",
                 "timeout_ms",
@@ -3297,10 +3300,41 @@ impl SettledObservations {
 
 /// Sorted, disjoint byte intervals. Contiguous pages coalesce, while a
 /// skipped middle remains available to advance a later observation.
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct DeliveredBytes(Vec<Range<usize>>);
 
 impl DeliveredBytes {
+    /// Clip only the rendered line bodies to the final model preview. A
+    /// hidden match in one stream cannot invalidate coverage of the other.
+    fn live_search(
+        streams: &astra_services::session_journal::LiveSearchSpans,
+        size: usize,
+        hidden: Range<usize>,
+    ) -> Option<[Self; 2]> {
+        let mut visible = [Self::default(), Self::default()];
+        for (spans, bytes) in streams.iter().zip(&mut visible) {
+            let mut rendered_end = 0usize;
+            let mut source_end = 0usize;
+            for &(gap, len, skipped) in spans {
+                let at = rendered_end.checked_add(gap)?;
+                let origin = source_end.checked_add(usize::try_from(skipped).ok()?)?;
+                rendered_end = at.checked_add(len)?;
+                source_end = origin.checked_add(len)?;
+                if rendered_end > size {
+                    return None;
+                }
+                for slice in [0..hidden.start, hidden.end..size] {
+                    let start = at.max(slice.start);
+                    let stop = rendered_end.min(slice.end);
+                    if start < stop {
+                        bytes.include(origin + (start - at)..origin + (stop - at));
+                    }
+                }
+            }
+        }
+        Some(visible)
+    }
+
     fn include(&mut self, mut page: Range<usize>) -> bool {
         if page.is_empty() {
             return false;
@@ -3327,6 +3361,11 @@ impl DeliveredBytes {
 
 #[derive(Debug, PartialEq, Eq)]
 enum Delivery {
+    LiveSearch(
+        astra_core::work_unit::WorkUnitStatus,
+        u64,
+        [DeliveredBytes; 2],
+    ),
     Artifact(Range<usize>),
     LiteralMiss(usize),
     ChildPage(EvaluationIdentity, ChildWindow),
@@ -3347,12 +3386,9 @@ struct TaskWindow {
     page: LogPage,
 }
 
-/// A rolling tail can replace hits without changing the match count.
-/// Compare source positions across different limits. For a stable origin,
-/// compare content only when changing the limit cannot explain the change.
+/// Without source positions only compare polls of equal width or complete replies.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 struct LiveSearchPoll {
-    first_hits: Option<[Option<u64>; 2]>,
     limit: usize,
     complete: bool,
     content: EvaluationIdentity,
@@ -3361,9 +3397,7 @@ struct LiveSearchPoll {
 impl LiveSearchPoll {
     fn changed(self, next: Self) -> bool {
         self.content != next.content
-            && (self.first_hits != next.first_hits
-                || self.limit == next.limit
-                || (self.complete && next.complete))
+            && (self.limit == next.limit || (self.complete && next.complete))
     }
 }
 
@@ -3479,37 +3513,56 @@ impl Delivery {
         if end.is_some() {
             args.as_object_mut()?.remove("offset");
         }
-        let ranges = |size, hidden| {
-            let origin = match end {
-                Some(cursor) => usize::try_from(cursor).ok()?.checked_sub(size)?,
-                None => 0,
-            };
-            LogPage::visible_ranges(origin, size, hidden, gaps)
-        };
         if search && let Some(lines) = receipt["context_lines"].as_u64() {
             args.as_object_mut()?
                 .insert("context_lines".into(), lines.into());
         }
-        let output = if let (Some(sample), Some(omission)) = (preview, omission) {
-            let head = sample.get(..omission.marker.start)?;
-            let tail = sample.get(omission.marker.end..)?;
-            let size = omission.output_bytes;
-            let sampled = format!("{}:{head}{tail}", head.len());
+        let output = if let Some(text) = receipt["output"].as_str().or(preview) {
+            // Both sources must exclude exactly the same renderer omission.
+            let (size, hidden) = if let Some(cut) = omission {
+                let tail = text.get(cut.marker.end..)?;
+                let end = cut.output_bytes.checked_sub(tail.len())?;
+                if cut.marker.start > end {
+                    return None;
+                }
+                (cut.output_bytes, cut.marker.start..end)
+            } else {
+                (text.len(), 0..0)
+            };
+            if let (Some(count), Some(streams)) = (
+                matching_lines,
+                projection.and_then(|p| p.live_search.as_ref()),
+            ) && !status.is_terminal()
+            {
+                let visible = DeliveredBytes::live_search(streams, size, hidden)?;
+                return Some((
+                    progress_query(&record.name, args)?,
+                    Self::LiveSearch(status, count, visible),
+                ));
+            }
+            let origin = match end {
+                Some(cursor) => usize::try_from(cursor).ok()?.checked_sub(size)?,
+                None => 0,
+            };
+            let content = if let Some(cut) = omission {
+                let head = text.get(..cut.marker.start)?;
+                let tail = text.get(cut.marker.end..)?;
+                EvaluationIdentity::new(
+                    b"task_output_sample",
+                    &format!("{}:{head}{tail}", head.len()),
+                )
+            } else {
+                EvaluationIdentity::new(b"task_output", text)
+            };
             Some(LogPage {
-                visible: ranges(size, head.len()..size.checked_sub(tail.len())?)?,
-                content: EvaluationIdentity::new(b"task_output_sample", &sampled),
-            })
-        } else if let Some(text) = receipt["output"].as_str().or(preview) {
-            Some(LogPage {
-                visible: ranges(text.len(), 0..0)?,
-                content: EvaluationIdentity::new(b"task_output", text),
+                visible: LogPage::visible_ranges(origin, size, hidden, gaps)?,
+                content,
             })
         } else {
             None
         };
         let window = output.map(|page| {
             let live_poll = (search && !status.is_terminal()).then(|| LiveSearchPoll {
-                first_hits: projection.and_then(|p| p.first_hits),
                 limit: astra_tools::tool_engine::task_output_window_bytes(&args),
                 complete: receipt["truncated"] == false && omission.is_none(),
                 content: page.content,
@@ -3548,6 +3601,18 @@ impl Observation {
     fn observe(&mut self, incoming: Delivery) -> bool {
         use Delivery::*;
         let advanced = match (&mut self.last, &incoming) {
+            (LiveSearch(prior, hits, covered), LiveSearch(status, count, streams))
+                if prior == status =>
+            {
+                let mut extended = *hits != *count;
+                *hits = *count;
+                for (seen, page) in covered.iter_mut().zip(streams) {
+                    for range in &page.0 {
+                        extended |= seen.include(range.clone());
+                    }
+                }
+                return extended;
+            }
             (Artifact(_), Artifact(range)) => return self.covered.include(range.clone()),
             (LiteralMiss(earliest), LiteralMiss(start)) => start < earliest,
             // A newly completed child can add evidence even when a smaller
@@ -3962,6 +4027,12 @@ mod tests {
         let mut seen = SettledObservations::default();
         let first = record(json!({"task_id":"build"}));
         assert!(seen.observe(&first));
+        let plain = record(json!({"task_id":"build","context_lines":2}));
+        assert!(!seen.observe(&plain));
+        assert_ne!(
+            operation_identity_key(&first),
+            operation_identity_key(&plain)
+        );
         let mut waiting = record(json!({"task_id":"build","block":true,"timeout_ms":1000,
             "wake_on_output":true,"after_output_revision":1,"max_bytes":64}));
         assert_ne!(

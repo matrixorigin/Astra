@@ -979,16 +979,20 @@ pub struct TaskOutputOmission {
     pub output_bytes: usize,
 }
 
-/// Private source coordinates for live progress evaluation. The CLI supplies
-/// gaps and match locations. Only the runtime can mark a preview omission.
+/// Per stdout/stderr span: rendered gap, byte length, sanitized source gap.
+/// Both gaps start at the previous span's end (zero for the first span).
+/// Only displayed line bodies have coordinates. Labels and hidden matches do not.
+pub type LiveSearchSpans = [Vec<(usize, usize, u64)>; 2];
+
+/// Private source coordinates for progress evaluation. Only the runtime
+/// can mark a preview omission.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TaskOutputProjection {
     /// (rendered byte offset, skipped bytes) in the sanitized projection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gaps: Vec<(usize, usize)>,
-    /// First hit in each rolling stream, relative to the start of that stream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub first_hits: Option<[Option<u64>; 2]>,
+    pub live_search: Option<LiveSearchSpans>,
     #[serde(skip)]
     pub omission: Option<TaskOutputOmission>,
 }

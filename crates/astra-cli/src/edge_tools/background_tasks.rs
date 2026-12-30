@@ -1782,12 +1782,20 @@ impl BackgroundTaskHandle {
         let pattern = pattern.to_owned();
         let search = move |stdout: Option<&SafeOutputProjection>,
                            stderr: Option<&SafeOutputProjection>,
+                           starts,
                            check: &dyn Fn() -> Result<(), String>| {
             let _permit = permit;
-            search_projections(stdout, stderr, &pattern, context_lines, max_bytes, check)
+            search_projections(
+                stdout,
+                stderr,
+                &pattern,
+                context_lines,
+                max_bytes,
+                starts,
+                check,
+            )
         };
         let mut warning = None;
-        let mut starts = None;
         let result = if !status.is_terminal()
             && let Some(capture) = &self.capture
         {
@@ -1796,9 +1804,13 @@ impl BackgroundTaskHandle {
                 .live_projection(capture.live_view())
                 .await
                 .map_err(|detail| BackgroundTaskError::output_unavailable(id, detail))?;
-            starts = Some(projection.starts);
             blocking_output_read(move |check| {
-                search(Some(&projection.stdout), Some(&projection.stderr), check)
+                search(
+                    Some(&projection.stdout),
+                    Some(&projection.stderr),
+                    Some(projection.starts),
+                    check,
+                )
             })
             .await
         } else {
@@ -1812,8 +1824,10 @@ impl BackgroundTaskHandle {
             let (stdout, stderr, missing) = separate_stream_results(stdout, stderr)
                 .map_err(|detail| BackgroundTaskError::output_unavailable(id, detail))?;
             warning = missing;
-            blocking_output_read(move |check| search(stdout.as_deref(), stderr.as_deref(), check))
-                .await
+            blocking_output_read(move |check| {
+                search(stdout.as_deref(), stderr.as_deref(), None, check)
+            })
+            .await
         };
         let search = result
             .map_err(|error| BackgroundTaskError::output_unavailable(id, error.to_string()))?
@@ -1824,10 +1838,7 @@ impl BackgroundTaskHandle {
             truncated: search.truncated,
             projection: astra_services::session_journal::TaskOutputProjection {
                 gaps: search.gaps,
-                first_hits: starts.map(|[out, err]| {
-                    let [a, b] = search.first_hits;
-                    [a.map(|at| out + at as u64), b.map(|at| err + at as u64)]
-                }),
+                live_search: search.live_search,
                 ..Default::default()
             },
             status,
@@ -3389,13 +3400,14 @@ fn search_combined_output(
         pattern,
         context_lines,
         max_bytes,
+        None,
         &|| Ok(()),
     )?;
     Ok((search.output, search.matching_lines, search.truncated))
 }
 
 struct SearchOutput {
-    first_hits: [Option<usize>; 2],
+    live_search: Option<astra_services::session_journal::LiveSearchSpans>,
     output: String,
     matching_lines: u64,
     truncated: bool,
@@ -3412,15 +3424,17 @@ fn search_projections(
     pattern: &str,
     context_lines: usize,
     max_bytes: usize,
+    starts: Option<[u64; 2]>,
     check: &dyn Fn() -> Result<(), String>,
 ) -> Result<SearchOutput, String> {
     let mut output = String::new();
     let mut matching_lines = 0;
     let mut full = false;
-    // The unbounded numbered search is the common coordinate space for
-    // every page size. Record only holes, never one entry per match.
+    // Stable logs need only the gaps in the numbered view. Rolling streams
+    // need source locations, bounded by the lines actually rendered.
     let mut gaps = Vec::new();
-    let mut first_hits = [None; 2];
+    let mut live_search =
+        starts.map(|_| astra_services::session_journal::LiveSearchSpans::default());
     for (stream, (label, projection)) in [("stdout", stdout), ("stderr", stderr)]
         .into_iter()
         .enumerate()
@@ -3432,17 +3446,36 @@ fn search_projections(
         let mut prior = VecDeque::with_capacity(context_lines);
         let mut following = 0;
         let stream_start = output.len();
+        let mut rendered_end = 0;
+        let mut source_end = 0;
+        let mut append_line = |output: &mut String, number: usize, line: &str, limit: usize| {
+            if append_utf8_bounded(output, &format!("{number}: "), limit) {
+                return true;
+            }
+            let at = output.len();
+            let clipped = append_utf8_bounded(output, line, limit);
+            let full = clipped || append_utf8_bounded(output, "\n", limit);
+            if let (Some(spans), Some(origins)) = (&mut live_search, starts) {
+                // All lines (including lookbehind and clipped hits) borrow this projection.
+                let offset = line.as_ptr().addr() - projection.text().as_ptr().addr();
+                // Include a real newline so adjacent source ranges coalesce.
+                // Never assign a source byte to a synthetic trailing newline.
+                let newline =
+                    !full && projection.text().as_bytes().get(offset + line.len()) == Some(&b'\n');
+                let len = (output.len() - at).min(line.len() + usize::from(newline));
+                if len > 0 {
+                    let source = origins[stream] + offset as u64;
+                    spans[stream].push((at - rendered_end, len, source - source_end));
+                    rendered_end = at + len;
+                    source_end = source + len as u64;
+                }
+            }
+            full
+        };
         for (index, line) in projection.text().lines().enumerate() {
             check()?;
             let hit = line.find(pattern);
-            if let Some(pos) = hit {
-                // Lines borrow the same sanitized projection. Keep the first
-                // match position independent of the requested display limit.
-                first_hits[stream].get_or_insert_with(|| {
-                    line.as_ptr().addr() - projection.text().as_ptr().addr() + pos
-                });
-                matching_lines += 1;
-            }
+            matching_lines += u64::from(hit.is_some());
             // Count all remaining matches without allocating per line.
             if full {
                 continue;
@@ -3450,7 +3483,7 @@ fn search_projections(
             let number = index + 1;
             let Some(position) = hit else {
                 if following > 0 {
-                    full = append_numbered_search_line(&mut output, number, line, max_bytes);
+                    full = append_line(&mut output, number, line, max_bytes);
                     following -= 1;
                 } else if context_lines > 0 {
                     if prior.len() == context_lines {
@@ -3489,7 +3522,7 @@ fn search_projections(
             for (number, previous) in prior.drain(..) {
                 let bytes = numbered_prefix_len(number) + previous.len() + 1;
                 if bytes <= prior_limit.saturating_sub(output.len()) {
-                    append_numbered_search_line(&mut output, number, previous, prior_limit);
+                    append_line(&mut output, number, previous, prior_limit);
                 } else {
                     gaps.push((output.len(), bytes));
                 }
@@ -3505,29 +3538,17 @@ fn search_projections(
             if start != 0 {
                 gaps.push((output.len() + prefix_len, start));
             }
-            full = append_numbered_search_line(&mut output, number, &line[start..], max_bytes);
+            full = append_line(&mut output, number, &line[start..], max_bytes);
             following = context_lines;
         }
     }
     Ok(SearchOutput {
-        first_hits,
+        live_search,
         output,
         matching_lines,
         truncated: full || !gaps.is_empty(),
-        gaps,
+        gaps: if starts.is_some() { Vec::new() } else { gaps },
     })
-}
-
-fn append_numbered_search_line(
-    output: &mut String,
-    line_number: usize,
-    line: &str,
-    max_bytes: usize,
-) -> bool {
-    let prefix = format!("{line_number}: ");
-    append_utf8_bounded(output, &prefix, max_bytes)
-        || append_utf8_bounded(output, line, max_bytes)
-        || append_utf8_bounded(output, "\n", max_bytes)
 }
 
 /// Append as much UTF-8 text as fits and report whether any bytes were omitted.
@@ -5898,6 +5919,122 @@ mod tests {
     }
 
     #[test]
+    fn live_search_progress_follows_displayed_streams_across_window_changes() {
+        use crate::edge_tools::{
+            BgTaskOutputSearchSnapshot, background_task_output_search_result_fields,
+            format_background_task_output_search,
+        };
+        use astra_runtime::turn::compaction_replay::{
+            CompactionConvergenceAction, CompactionEffectivenessTracker,
+        };
+        use astra_services::session_journal::{ToolCallDisposition, ToolCallRecord};
+        use astra_turn_core::{
+            evaluation::SettledObservations, tool_result_storage::TASK_OUTPUT_PROJECTION_FIELD,
+        };
+
+        // Either stream can change while the first match and count stay fixed.
+        // Only a newly displayed source range should reset the guard.
+        for growing_context in [false, true] {
+            let mut seen = SettledObservations::default();
+            let mut guard = CompactionEffectivenessTracker::default();
+            let mut stdout = if growing_context {
+                "hit start\n".to_owned()
+            } else {
+                "hit stable\n".repeat(450)
+            };
+            for (i, limit) in [4096, 2048, 1024, 512, 4096].into_iter().enumerate() {
+                let detail = format!("任务 {i}");
+                let (stderr, origin) = if growing_context {
+                    stdout.push_str(&format!("{detail}\n"));
+                    ("hit error\n".repeat(500), 0)
+                } else {
+                    (format!("hit {detail}\n"), i as u64 * 65536)
+                };
+                let page = search_projections(
+                    Some(&SafeOutputProjection::new(stdout.clone())),
+                    Some(&SafeOutputProjection::new(stderr)),
+                    "hit",
+                    20,
+                    limit,
+                    Some([0, origin]),
+                    &|| Ok(()),
+                )
+                .unwrap();
+                assert!(page.truncated);
+                let snapshot = BgTaskOutputSearchSnapshot {
+                    output: page.output,
+                    matching_lines: page.matching_lines,
+                    truncated: page.truncated,
+                    projection: astra_services::session_journal::TaskOutputProjection {
+                        live_search: page.live_search,
+                        ..Default::default()
+                    },
+                    status: WorkUnitStatus::Running,
+                    output_complete: None,
+                    warning: None,
+                };
+                let shown = format_background_task_output_search("task", "hit", 20, &snapshot);
+                assert_eq!(shown.contains(&detail), growing_context);
+                let mut fields =
+                    background_task_output_search_result_fields("task", "hit", &snapshot);
+                let args = json!({
+                    "task_id": "task", "pattern": "hit", "context_lines": 20, "max_bytes": limit
+                });
+                let projection = fields.remove(TASK_OUTPUT_PROJECTION_FIELD).unwrap();
+                let record = ToolCallRecord {
+                    name: "task_output".into(),
+                    ok: true,
+                    disposition: Some(ToolCallDisposition::Executed),
+                    runtime_args_full: Some(args.to_string()),
+                    runtime_model_result_full: Some(shown),
+                    runtime_task_output_projection: Some(
+                        serde_json::from_value(projection).unwrap(),
+                    ),
+                    ..Default::default()
+                };
+                let advanced = seen.observe(&record);
+                assert_eq!(advanced, i == 0 || growing_context, "page {i}");
+                if advanced {
+                    guard.record_settled_result_evidence();
+                }
+                assert_eq!(
+                    matches!(
+                        guard.record_pre_turn_summary(),
+                        CompactionConvergenceAction::Stop { .. }
+                    ),
+                    !growing_context && i >= 3
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dense_live_search_fits_the_edge_message_budget() {
+        let stream = SafeOutputProjection::new("x\n".repeat(32768));
+        let page = search_projections(
+            Some(&stream),
+            None,
+            "x",
+            0,
+            65536,
+            Some([1 << 40, 0]),
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.matching_lines, 32768);
+        let wire = json!({
+            "output": json!({"output":page.output}).to_string(),
+            "tool_result_fields": {"task_output_projection":{"live_search":page.live_search}}
+        });
+        // Leave room for the rest of the completion envelope.
+        assert!(
+            wire.to_string().len() + 8192
+                < astra_server_types::edge_ws_protocol::MAX_EDGE_MESSAGE_BYTES
+        );
+    }
+
+    #[test]
     fn search_gaps_locate_retained_bytes_in_the_unbounded_search() {
         let stdout = SafeOutputProjection::new(format!(
             "{}\n{}\n{}\nhit one\nhit two\n",
@@ -5907,19 +6044,17 @@ mod tests {
         ));
         let stderr = SafeOutputProjection::new(format!("{}hit three\n", "长".repeat(800)));
         let search = |limit| {
-            search_projections(Some(&stdout), Some(&stderr), "hit", 3, limit, &|| Ok(())).unwrap()
+            search_projections(Some(&stdout), Some(&stderr), "hit", 3, limit, None, &|| {
+                Ok(())
+            })
+            .unwrap()
         };
         let full = search(65536);
         assert!(full.gaps.is_empty());
-        assert_eq!(
-            full.first_hits,
-            [stdout.text().find("hit"), stderr.text().find("hit")]
-        );
         for limit in [80, 128, 256, 512, 1024] {
             let page = search(limit);
             assert!(page.truncated && !page.gaps.is_empty());
             assert_eq!(page.matching_lines, 3);
-            assert_eq!(page.first_hits, full.first_hits);
             let mut expected = full.output.clone();
             for (offset, skipped) in page.gaps {
                 expected.drain(offset..offset + skipped);

@@ -6184,7 +6184,7 @@ mod tests {
         .enumerate()
         {
             let (record, _) = deliver_task_page(workspace.path(),index,
-                json!({"task_id":"done","offset":start,"max_bytes":end-start}),
+                json!({"task_id":"done","offset":start,"max_bytes":end-start,"context_lines":index}),
                 json!({"task_id":"done","status":"completed","kind":"shell",
                     "offset":start,"next_offset":end,"total_bytes":8192,"output":"x".repeat(end-start)}),
                 Value::Null).await;
@@ -6211,6 +6211,26 @@ mod tests {
             assert_eq!(seen.observe(&record), index < 4, "tail {index}");
         }
 
+        // A changing source range entirely inside the runtime omission is
+        // not new evidence. Delivering that same range inline is.
+        let output = "x\ty\n".repeat(12_000);
+        for (index, origin) in [0, 8192, 8192].into_iter().enumerate() {
+            let (text, at) = if index < 2 {
+                (output.as_str(), 24000)
+            } else {
+                ("x\ty\n", 0)
+            };
+            let (record, shown) = deliver_task_page(
+                workspace.path(), index + 20,
+                json!({"task_id":"sample","pattern":"x","max_bytes":text.len()}),
+                json!({"task_id":"sample","status":"running","kind":"shell","matching_lines":1,"output":text}),
+                json!({"live_search":[[[at,4,origin]],[]]}),
+            ).await;
+            assert_eq!(record.result_artifact.is_some(), index < 2);
+            assert!(!shown.contains("live_search"));
+            assert_eq!(seen.observe(&record), index != 1);
+        }
+
         // The number of hits stays constant as the live source rolls.
         for (index, (hit, cap)) in [
             (1, 4096),
@@ -6230,7 +6250,7 @@ mod tests {
                 json!({"task_id":"live","pattern":"hit","max_bytes":cap}),
                 json!({"task_id":"live","kind":"shell","status":"running","matching_lines":1,
                     "truncated":line.len()>cap,"output":&line[..cap.min(line.len())]}),
-                json!({"first_hits":[hit*65536,null]}),
+                json!({"live_search":[[[0,cap.min(line.len()),hit*65536]],[]]}),
             )
             .await;
             assert_eq!(

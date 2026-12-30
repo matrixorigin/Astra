@@ -428,11 +428,14 @@ stdout. Search uses the same representation for context skipped to fit
 matches. The runtime maps visible ranges through these gaps and excludes
 the hidden middle of a preview. Alternating two old pages adds no evidence.
 
-For live searches, the CLI also records the first match position in each
-sanitized stream. When the tail rolls, those positions can distinguish a
-replacement hit from a smaller view of an earlier result, even if the hit
-count stays constant. These coordinates are transient. They do not enter
-the prompt, journal or retry key.
+Live searches count all matches but track only displayed line bodies and
+context, separately for stdout and stderr. The CLI encodes their positions
+as gaps from the preceding span in each sanitized stream and in the rendered
+page. The runtime excludes bytes hidden by its final preview before merging
+coverage. A rolling match outside the page cannot reset coverage of a visible
+stream. A new visible context line counts even if the match count stays fixed.
+These coordinates do not enter the prompt, session journal or retry key.
+Without a search pattern, context_lines does not affect progress.
 
 New output, a changed task revision, a task transition or a new child
 report can advance the investigation.
