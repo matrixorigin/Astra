@@ -147,22 +147,22 @@ export function isExplainAnalyzeEventV1(
   if (
     value.type !== "explain_analyze" ||
     value.schema_version !== 1 ||
-    !nonEmptyString(value.event_id, 512) ||
-    !nonEmptyString(value.run_id, 512) ||
-    !nonEmptyString(value.turn_id, 512) ||
-    !nonEmptyString(value.node_id, 512) ||
-    !nonEmptyString(value.producer_id, 512) ||
-    !nonEmptyString(value.clock_domain_id, 512) ||
-    !nonEmptyString(value.label, 160) ||
+    !isExplainId(value.event_id) ||
+    !isExplainId(value.run_id) ||
+    !isExplainId(value.turn_id) ||
+    !isExplainId(value.node_id) ||
+    !isExplainId(value.producer_id) ||
+    !isExplainId(value.clock_domain_id) ||
+    !isExplainText(value.label, 160) ||
     (typeof value.kind !== "string" || !nodeKinds.has(value.kind)) ||
     !isNonNegativeInteger(value.elapsed_ms) ||
     (value.round_index !== undefined && !isNonNegativeInteger(value.round_index)) ||
     (value.attempt_index !== undefined && !isNonNegativeInteger(value.attempt_index)) ||
     (value.parent_node_id !== undefined &&
-      (!nonEmptyString(value.parent_node_id, 512) || value.parent_node_id === value.node_id)) ||
+      (!isExplainId(value.parent_node_id) || value.parent_node_id === value.node_id)) ||
     (value.dependency_node_ids !== undefined &&
       (!Array.isArray(value.dependency_node_ids) ||
-        !value.dependency_node_ids.every((id) => nonEmptyString(id, 512) && id !== value.node_id) ||
+        !value.dependency_node_ids.every((id) => isExplainId(id) && id !== value.node_id) ||
         new Set(value.dependency_node_ids).size !== value.dependency_node_ids.length))
   ) {
     return false;
@@ -314,9 +314,14 @@ function isExplainAnalyzeDecisionDetail(
     isNonNegativeInteger(detail.match_count) && detail.match_count !== 1;
 }
 
+function isExplainText(value: unknown, maxBytes: number): value is string {
+  // Each UTF-16 code unit needs at most three UTF-8 bytes. Skip encoding short strings.
+  return nonEmptyString(value, maxBytes) &&
+    (value.length * 3 <= maxBytes || new TextEncoder().encode(value).length <= maxBytes);
+}
+
 function isExplainId(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0 &&
-    new TextEncoder().encode(value).length <= 512;
+  return isExplainText(value, 512);
 }
 
 function isExplainAnalyzeAdmissionSettlement(value: unknown): value is ExplainAnalyzeAdmissionSettlementV1 {

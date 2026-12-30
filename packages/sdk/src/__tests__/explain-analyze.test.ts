@@ -456,6 +456,27 @@ describe("Explain Analyze graph reducer", () => {
 
 
 describe("Explain Analyze integrity", () => {
+  it.each([
+    "event_id", "run_id", "turn_id", "node_id", "producer_id", "clock_domain_id",
+    "parent_node_id", "dependency_node_ids",
+  ])("enforces the 512-byte UTF-8 limit on %s", (field) => {
+    const event = started("tool", "tool_call", 0);
+    const withId = (id: string) => ({
+      ...event,
+      [field]: field === "dependency_node_ids" ? ["prior", id] : id,
+    });
+    const atLimit = "中".repeat(170) + "ab";
+    expect(isExplainAnalyzeEventV1(withId(atLimit))).toBe(true);
+    expect(isExplainAnalyzeEventV1(withId(atLimit + "c"))).toBe(false);
+  });
+
+  it("enforces the 160-byte UTF-8 limit on stage labels", () => {
+    const event = finished("tool", "tool_call", 0, 10);
+    const label = "中".repeat(53) + "a";
+    expect(isExplainAnalyzeEventV1({ ...event, label })).toBe(true);
+    expect(isExplainAnalyzeEventV1({ ...event, label: label + "b" })).toBe(false);
+  });
+
   it("ignores unrelated events but exposes invalid explain facts in a completed report", () => {
     const turn = finished("turn", "turn", 0, 100);
     expect(reduceExplainAnalyzeEvents([turn, { type: "delta", text: "hello" }, null]).integrity).toBe("consistent");
