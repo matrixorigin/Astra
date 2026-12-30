@@ -3508,12 +3508,14 @@ impl Delivery {
         // Use the returned cursor, since the reader can advance past a UTF-8
         // boundary. A returned cursor locates the page independently of the requested offset.
         let end = receipt["next_offset"].as_u64().filter(|_| !search);
+        let fields = args.as_object_mut()?;
         if end.is_some() {
-            let fields = args.as_object_mut()?;
             fields.remove("offset");
-            if let Some(id) = receipt["task_id"].as_str() {
-                fields.insert("task_id".into(), id.into());
-            }
+        }
+        // Every read observes the task resolved by the executor. Only the
+        // progress key uses its ID; retries still compare the original args.
+        if let Some(id) = receipt["task_id"].as_str() {
+            fields.insert("task_id".into(), id.into());
         }
         let output = if let Some(text) = receipt["output"].as_str().or(preview) {
             // Both sources must exclude exactly the same renderer omission.
@@ -4027,6 +4029,14 @@ mod tests {
         let mut seen = SettledObservations::default();
         let first = record(json!({"task_id":"build"}));
         assert!(seen.observe(&first));
+        let mut padded = record(json!({"task_id":" build "}));
+        padded.result_full =
+            Some(json!({"task_id":"build","status":"running","output":"same"}).to_string());
+        assert!(!seen.observe(&padded));
+        assert_ne!(
+            operation_identity_key(&first),
+            operation_identity_key(&padded)
+        );
         let plain = record(json!({"task_id":"build","context_lines":2}));
         assert!(!seen.observe(&plain));
         assert_ne!(

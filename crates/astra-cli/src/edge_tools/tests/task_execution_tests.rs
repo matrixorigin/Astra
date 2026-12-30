@@ -293,15 +293,28 @@ async fn task_output_search_progress_tracks_delivered_lines_across_context_width
     .await;
     terminal(&executor, &id).await;
     let mut seen = SettledObservations::default();
+    // The executor accepts surrounding whitespace but returns the same task.
+    let padded = format!(" {id} ");
     for pattern in ["absent", "isolated", "hit"] {
         let mut guard = CompactionEffectivenessTracker::default();
-        for (i, width) in [0, 1, 3, 0, 20].into_iter().enumerate() {
-            let args =
-                json!({"task_id":id,"pattern":pattern,"context_lines":width,"max_bytes":512+i*32});
+        let polls = [
+            (&id, 0, 512),
+            (&id, 1, 544),
+            (&id, 3, 576),
+            (&id, 0, 608),
+            (&id, 20, 640),
+            (&padded, 20, 640),
+        ];
+        for (i, (task, width, limit)) in polls.into_iter().enumerate() {
+            let args = json!({
+                "task_id": task, "pattern": pattern, "context_lines": width, "max_bytes": limit
+            });
             let reply = call(&executor, "task_output", args.clone()).await;
             assert!(!reply.is_error, "{reply:?}");
+            let receipt: Value = serde_json::from_str(&reply.output).unwrap();
+            assert_eq!(receipt["task_id"], id);
             assert_eq!(
-                output_chunk(&reply).contains("before"),
+                receipt["output"].as_str().unwrap().contains("before"),
                 pattern == "hit" && width > 0
             );
             let mut fields = reply.tool_result_fields.unwrap();
