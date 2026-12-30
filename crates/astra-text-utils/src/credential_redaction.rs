@@ -104,9 +104,31 @@ fn credential_patterns_for_stream(streaming: bool) -> &'static [CredentialPatter
                 Some("secret")
             ),
             pat_stream!(
-                r"gh[pousr]_[A-Za-z0-9_]{36,}",
-                r"gh[pousr]_[A-Za-z0-9_]+",
+                r"(?:gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{20,})",
+                r"(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)",
                 "GITHUB_TOKEN"
+            ),
+            // Provider tokens are secrets on their own: users routinely paste
+            // them into tool output without an assignment or CLI wrapper.
+            pat_stream!(
+                r"sk-proj-[A-Za-z0-9_\-]{20,}",
+                r"sk-proj-[A-Za-z0-9_\-]+",
+                "OPENAI_TOKEN"
+            ),
+            pat_stream!(
+                r"sk-ant-[A-Za-z0-9_\-]{20,}",
+                r"sk-ant-[A-Za-z0-9_\-]+",
+                "ANTHROPIC_TOKEN"
+            ),
+            pat_stream!(
+                r"xox[bpoas]-[A-Za-z0-9-]{10,}",
+                r"xox[bpoas]-[A-Za-z0-9-]+",
+                "SLACK_TOKEN"
+            ),
+            pat_stream!(
+                r"glpat-[A-Za-z0-9_\-]{20,}",
+                r"glpat-[A-Za-z0-9_\-]+",
+                "GITLAB_TOKEN"
             ),
             // Hugging Face user-access tokens are opaque bearer credentials.
             // The public `hf_` prefix is fixed while the body is
@@ -123,6 +145,33 @@ fn credential_patterns_for_stream(streaming: bool) -> &'static [CredentialPatter
                 40,
                 "BEARER_TOKEN",
                 None
+            ),
+            // HTTP Basic carries a base64(user:pass) credential.  Redact only
+            // the encoded value so the auth scheme remains useful context,
+            // including valid credentials shorter than eight characters.
+            pat_min!(
+                r#"(?i)(?:authorization|proxy-authorization)\s*:\s*basic\s+(?P<secret>[A-Za-z0-9+/=._\-]{{{},}})"#,
+                1,
+                "HTTP_BASIC_AUTH",
+                Some("secret")
+            ),
+            // Explicit password/passphrase flags are unambiguous secret
+            // declarations, regardless of length or shell quoting. In the
+            // equals form, a value may start with one dash without being
+            // mistaken for a following option.
+            pat_min!(
+                r#"(?i)--?(?:password|passphrase|passwd)=\s*(?P<secret>(?:'(?:\\.|[^'\\])*'?|"(?:\\.|[^"\\])*"?|-[^\s-][^\s]{{{0},}}|-[^\s-]|[^\s-][^\s]{{{0},}}|[^\s-]))"#,
+                1,
+                "PASSWORD_ARGUMENT",
+                Some("secret")
+            ),
+            // Whitespace-delimited unquoted values may contain punctuation,
+            // but a following option is not consumed when the value is missing.
+            pat_min!(
+                r#"(?i)--?(?:password|passphrase|passwd)\s+(?P<secret>(?:'(?:\\.|[^'\\])*'?|"(?:\\.|[^"\\])*"?|[^\s-][^\s]{{{},}}|[^\s-]))"#,
+                1,
+                "PASSWORD_ARGUMENT",
+                Some("secret")
             ),
             CredentialPattern {
                 // URI userinfo can be empty, contain multiple colons, or be
@@ -289,26 +338,32 @@ const PEM_MAX_BYTES: usize = 64 * 1024;
 fn pem_header_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"-----BEGIN [A-Z ]{0,64}PRIVATE KEY-----").expect("PEM header regex")
+        Regex::new(r"-----BEGIN (?:[A-Z ]{0,64}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
+            .expect("PEM header regex")
     })
 }
 
 fn pem_end_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"-----END [A-Z ]{0,64}PRIVATE KEY-----").expect("PEM end regex"))
+    RE.get_or_init(|| {
+        Regex::new(r"-----END (?:[A-Z ]{0,64}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
+            .expect("PEM end regex")
+    })
 }
 
 fn pem_header_bytes_regex() -> &'static BytesRegex {
     static RE: OnceLock<BytesRegex> = OnceLock::new();
     RE.get_or_init(|| {
-        BytesRegex::new(r"-----BEGIN [A-Z ]{0,64}PRIVATE KEY-----").expect("PEM header bytes regex")
+        BytesRegex::new(r"-----BEGIN (?:[A-Z ]{0,64}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
+            .expect("PEM header bytes regex")
     })
 }
 
 fn pem_end_bytes_regex() -> &'static BytesRegex {
     static RE: OnceLock<BytesRegex> = OnceLock::new();
     RE.get_or_init(|| {
-        BytesRegex::new(r"-----END [A-Z ]{0,64}PRIVATE KEY-----").expect("PEM end bytes regex")
+        BytesRegex::new(r"-----END (?:[A-Z ]{0,64}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
+            .expect("PEM end bytes regex")
     })
 }
 
@@ -390,7 +445,7 @@ fn pem_marker_kind<'a>(marker: &'a str, prefix: &str) -> Option<&'a str> {
                 && value
                     .chars()
                     .all(|character| character.is_ascii_uppercase() || character == ' ')
-                && value.ends_with("PRIVATE KEY")
+                && (value.ends_with("PRIVATE KEY") || *value == "PGP PRIVATE KEY BLOCK")
         })
 }
 
@@ -524,7 +579,8 @@ fn pending_pem_header(text: &str) -> Option<usize> {
             let suffix = &rest[letters..];
             if letters <= 75
                 && (suffix.is_empty()
-                    || (rest[..letters].ends_with("PRIVATE KEY")
+                    || ((rest[..letters].ends_with("PRIVATE KEY")
+                        || &rest[..letters] == "PGP PRIVATE KEY BLOCK")
                         && suffix.len() < 5
                         && suffix.bytes().all(|b| b == b'-')))
             {
@@ -1864,6 +1920,12 @@ fn marker_label_code(label: &str) -> Option<&'static str> {
         "CONNECTION_CREDENTIAL" => Some("C5"),
         "SECRET_ASSIGNMENT" => Some("C6"),
         "TOKEN_ARGUMENT" => Some("C7"),
+        "OPENAI_TOKEN" => Some("C9"),
+        "ANTHROPIC_TOKEN" => Some("C10"),
+        "SLACK_TOKEN" => Some("C11"),
+        "GITLAB_TOKEN" => Some("C12"),
+        "HTTP_BASIC_AUTH" => Some("C13"),
+        "PASSWORD_ARGUMENT" => Some("C14"),
         _ => None,
     }
 }
