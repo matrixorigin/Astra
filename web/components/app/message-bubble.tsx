@@ -55,42 +55,59 @@ const markdownComponents: Components = {
   ),
 };
 
-function CodeBlock({ children }: { children: ReactNode }) {
-  const { addToast } = useToast();
+function useCopyFeedback(text: string, kind: "code" | "response") {
+  const duration = kind === "code" ? 1400 : 1600;
+  const { addToast, dismissToast } = useToast();
+  const responseToast = useRef<string | null>(null);
   const [copied, setCopied] = useState(false);
   const copyAttempt = useRef<symbol | null>(null);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const codeText = extractText(children).replace(/\n$/, "");
-  const language = extractCodeLanguage(children);
 
   useLayoutEffect(() => {
     setCopied(false);
     return () => {
-      // A streaming answer can replace the code while a write is pending.
+      // A streaming answer can replace the text while a write is pending.
       copyAttempt.current = null;
       if (timeoutRef.current) {
         clearTimeout(timeoutRef.current);
       }
     };
-  }, [codeText]);
+  }, [text]);
 
-  const copyCode = async () => {
+  const copy = async () => {
     const attempt = Symbol();
     copyAttempt.current = attempt;
     try {
-      await navigator.clipboard.writeText(codeText);
+      await navigator.clipboard.writeText(text);
       if (attempt !== copyAttempt.current) return;
       setCopied(true);
+      if (kind === "response") {
+        if (responseToast.current) dismissToast(responseToast.current);
+        responseToast.current = addToast("Copied response.", "info", duration);
+      }
       if (timeoutRef.current) {
         clearTimeout(timeoutRef.current);
       }
-      timeoutRef.current = setTimeout(() => setCopied(false), 1400);
+      timeoutRef.current = setTimeout(() => setCopied(false), duration);
     } catch {
       if (attempt !== copyAttempt.current) return;
       setCopied(false);
-      addToast("Unable to copy this code.", "error");
+      if (kind === "response") {
+        if (responseToast.current) dismissToast(responseToast.current);
+        responseToast.current = addToast("Unable to copy this response.", "error");
+      } else {
+        addToast("Unable to copy this code.", "error");
+      }
     }
   };
+
+  return { copied, copy };
+}
+
+function CodeBlock({ children }: { children: ReactNode }) {
+  const codeText = extractText(children).replace(/\n$/, "");
+  const language = extractCodeLanguage(children);
+  const { copied, copy: copyCode } = useCopyFeedback(codeText, "code");
 
   return (
     <div className="my-4 overflow-hidden rounded-[10px] border border-[#1e2329] bg-[#0f1419]">
@@ -214,35 +231,7 @@ export const MessageBubble = memo(function MessageBubble({
     !hasArtifacts &&
     !message.explainAnalyzeEvents?.length &&
     !message.explainAnalyzeDegraded && !contextWarning;
-  const { addToast } = useToast();
-  const [copied, setCopied] = useState(false);
-  const copyResetRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(
-    () => () => {
-      if (copyResetRef.current) {
-        clearTimeout(copyResetRef.current);
-      }
-    },
-    [],
-  );
-
-  const copyResponse = async () => {
-    try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error("Clipboard API is unavailable.");
-      }
-      await navigator.clipboard.writeText(content);
-      setCopied(true);
-      addToast("Copied response.", "info", 1600);
-      if (copyResetRef.current) {
-        clearTimeout(copyResetRef.current);
-      }
-      copyResetRef.current = setTimeout(() => setCopied(false), 1600);
-    } catch {
-      addToast("Unable to copy this response.", "error");
-    }
-  };
+  const { copied, copy: copyResponse } = useCopyFeedback(content, "response");
 
   if (isUser) {
     return (
