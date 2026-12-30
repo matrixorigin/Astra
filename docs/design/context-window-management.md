@@ -432,7 +432,8 @@ prefix in the combined display so a visible stderr tail cannot cover unseen
 stdout. The runtime maps visible ranges through these gaps and excludes
 the hidden middle of a preview. Alternating two old pages adds no evidence.
 
-Live and retained searches share a progress key per task and literal.
+Live and retained searches use the resolved task ID and exact search literal
+as their progress key. Whitespace in the literal remains significant.
 Changing the context width or byte limit alone adds no evidence. Searches
 count all matches but track only displayed line bodies and context, separately
 for stdout and stderr. The CLI encodes their positions

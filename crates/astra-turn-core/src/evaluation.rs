@@ -3201,18 +3201,6 @@ fn progress_query(tool: &str, mut args: Value) -> Option<EvaluationIdentity> {
                 fields.remove(key);
             }
         }
-        ("task_output", _) => {
-            for key in [
-                "context_lines",
-                "block",
-                "timeout_ms",
-                "wake_on_output",
-                "after_output_revision",
-                "max_bytes",
-            ] {
-                fields.remove(key);
-            }
-        }
         ("agent", Some("get_result")) => {
             if let Some(page) = fields
                 .get_mut("tool_outcomes")
@@ -3339,6 +3327,19 @@ impl DeliveredBytes {
     fn include(&mut self, mut page: Range<usize>) -> bool {
         if page.is_empty() {
             return false;
+        }
+        // Search spans arrive in source order. Append or extend the tail in
+        // constant time, reserving the general merge for out-of-order reads.
+        if let Some(last) = self.0.last_mut()
+            && page.start >= last.start
+        {
+            if page.start > last.end {
+                self.0.push(page);
+                return true;
+            }
+            let extended = page.end > last.end;
+            last.end = last.end.max(page.end);
+            return extended;
         }
         let first = self.0.partition_point(|seen| seen.end < page.start);
         if let Some(seen) = self.0.get(first)
@@ -3502,21 +3503,23 @@ impl Delivery {
         let receipt: Value = serde_json::from_str(header).ok()?;
         let status = WorkUnitStatus::parse(receipt["status"].as_str()?)?;
         let matching_lines = receipt["matching_lines"].as_u64();
-        let mut args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
-        let search = matching_lines.is_some();
+        let args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
         let gaps = projection.map_or(&[][..], |p| p.gaps.as_slice());
-        // Use the returned cursor, since the reader can advance past a UTF-8
-        // boundary. A returned cursor locates the page independently of the requested offset.
-        let end = receipt["next_offset"].as_u64().filter(|_| !search);
-        let fields = args.as_object_mut()?;
-        if end.is_some() {
-            fields.remove("offset");
-        }
-        // Every read observes the task resolved by the executor. Only the
-        // progress key uses its ID; retries still compare the original args.
-        if let Some(id) = receipt["task_id"].as_str() {
-            fields.insert("task_id".into(), id.into());
-        }
+
+        // Key evidence by the resolved task and exact literal. A returned cursor
+        // locates the page even when the reader advanced to a UTF-8 boundary.
+        // Without it, keep distinct historical requests separate.
+        let task = receipt["task_id"]
+            .as_str()
+            .or_else(|| args["task_id"].as_str())?
+            .trim();
+        let end = receipt["next_offset"]
+            .as_u64()
+            .filter(|_| matching_lines.is_none());
+        let offset = args["offset"].as_u64().filter(|_| end.is_none());
+        let selector = (task, args["pattern"].as_str(), offset);
+        let query =
+            EvaluationIdentity::from_bytes(b"task_output", &serde_json::to_vec(&selector).ok()?);
         let output = if let Some(text) = receipt["output"].as_str().or(preview) {
             // Both sources must exclude exactly the same renderer omission.
             let (size, hidden) = if let Some(cut) = omission {
@@ -3534,10 +3537,7 @@ impl Delivery {
                 projection.and_then(|p| p.search_spans.as_ref()),
             ) {
                 let visible = DeliveredBytes::search(streams, size, hidden)?;
-                return Some((
-                    progress_query(&record.name, args)?,
-                    Self::Search(status, count, visible),
-                ));
+                return Some((query, Self::Search(status, count, visible)));
             }
             let origin = match end {
                 Some(cursor) => usize::try_from(cursor).ok()?.checked_sub(size)?,
@@ -3561,11 +3561,12 @@ impl Delivery {
             None
         };
         let window = output.map(|page| {
-            let live_poll = (search && !status.is_terminal()).then(|| LiveSearchPoll {
-                limit: astra_tools::tool_engine::task_output_window_bytes(&args),
-                complete: receipt["truncated"] == false && omission.is_none(),
-                content: page.content,
-            });
+            let live_poll =
+                (matching_lines.is_some() && !status.is_terminal()).then(|| LiveSearchPoll {
+                    limit: astra_tools::tool_engine::task_output_window_bytes(&args),
+                    complete: receipt["truncated"] == false && omission.is_none(),
+                    content: page.content,
+                });
             Box::new(TaskWindow {
                 revision: receipt["output_revision"].as_u64(),
                 total_bytes: receipt["total_bytes"].as_u64(),
@@ -3575,10 +3576,7 @@ impl Delivery {
                 page,
             })
         });
-        Some((
-            progress_query(&record.name, args)?,
-            Self::Task(status, window),
-        ))
+        Some((query, Self::Task(status, window)))
     }
 }
 
@@ -3604,6 +3602,9 @@ impl Observation {
                 let mut extended = *hits != *count;
                 *hits = *count;
                 for (seen, page) in covered.iter_mut().zip(streams) {
+                    if seen == page {
+                        continue;
+                    }
                     for range in &page.0 {
                         extended |= seen.include(range.clone());
                     }
@@ -4032,17 +4033,17 @@ mod tests {
         let mut padded = record(json!({"task_id":" build "}));
         padded.result_full =
             Some(json!({"task_id":"build","status":"running","output":"same"}).to_string());
-        assert!(!seen.observe(&padded));
-        assert_ne!(
-            operation_identity_key(&first),
-            operation_identity_key(&padded)
-        );
-        let plain = record(json!({"task_id":"build","context_lines":2}));
-        assert!(!seen.observe(&plain));
-        assert_ne!(
-            operation_identity_key(&first),
-            operation_identity_key(&plain)
-        );
+        for same in [
+            padded,
+            record(json!({"task_id":"build","context_lines":2})),
+            record(json!({"task_id":" build ","max_bytes":128})),
+        ] {
+            assert!(!seen.observe(&same));
+            assert_ne!(
+                operation_identity_key(&first),
+                operation_identity_key(&same)
+            );
+        }
         let mut waiting = record(json!({"task_id":"build","block":true,"timeout_ms":1000,
             "wake_on_output":true,"after_output_revision":1,"max_bytes":64}));
         assert_ne!(
@@ -4077,6 +4078,7 @@ mod tests {
             json!({"task_id":"test","offset":4}),
             json!({"task_id":"test","pattern":"error"}),
             json!({"task_id":"test","pattern":"warning"}),
+            json!({"task_id":"test","pattern":" warning "}),
         ] {
             let query = record(args);
             assert!(seen.observe(&query));
