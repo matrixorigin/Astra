@@ -445,6 +445,47 @@ test("preserves commas in a single freeform answer", async () => {
   ]);
 });
 
+test("numbers only repeated Work questions without changing their submitted text or IDs", async () => {
+  render(
+    <WorkTurnComposer
+      workId="work-1"
+      branchId="branch-1"
+      attachmentId="attachment-1"
+      initialInteractions={{
+        schema_version: 1,
+        work_id: "work-1",
+        branch_id: "branch-1",
+        interactions: [{
+          schema_version: 1,
+          work_id: "work-1",
+          branch_id: "branch-1",
+          run_id: "run-1",
+          request_id: "prompt-1",
+          kind: "user_prompt",
+          prompt: {
+            questions: [
+              { id: "first", question: "Continue?" },
+              { id: "reason", question: "Why?" },
+              { id: "last", question: "Continue? " },
+            ],
+          },
+        }],
+      }}
+    />,
+  );
+
+  fireEvent.change(screen.getByRole("textbox", { name: "Question 1. Continue?" }), { target: { value: "Yes" } });
+  fireEvent.change(screen.getByRole("textbox", { name: "Why?" }), { target: { value: "Ready" } });
+  fireEvent.change(screen.getByRole("textbox", { name: "Question 3. Continue?" }), { target: { value: "No" } });
+  fireEvent.click(screen.getByRole("button", { name: "Submit answer" }));
+  await waitFor(() => expect(respondInteraction).toHaveBeenCalledTimes(1));
+  expect(respondInteraction.mock.calls[0]?.[0].response.answers.answers).toMatchObject([
+    { id: "first", question: "Continue?", answers: ["Yes"] },
+    { id: "reason", question: "Why?", answers: ["Ready"] },
+    { id: "last", question: "Continue? ", answers: ["No"] },
+  ]);
+});
+
 test("does not submit the Other sentinel and requires its freeform value", async () => {
   render(
     <WorkTurnComposer
@@ -489,7 +530,12 @@ test("does not submit the Other sentinel and requires its freeform value", async
 
   const other = screen.getByPlaceholderText("Type your answer");
   expect(other).toHaveAccessibleName("Which environments? (Other answer)");
-  fireEvent.change(other, { target: { value: "preview, canary" } });
+  fireEvent.change(other, { target: { value: " , , " } });
+  fireEvent.click(screen.getByRole("button", { name: "Submit answer" }));
+  expect(respondInteraction).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert")).toHaveTextContent(/Enter an answer for Other/i);
+
+  fireEvent.change(other, { target: { value: " preview, , canary, " } });
   fireEvent.click(screen.getByRole("button", { name: "Submit answer" }));
   await waitFor(() => expect(respondInteraction).toHaveBeenCalledTimes(1));
   expect(respondInteraction.mock.calls[0]?.[0].response.answers.answers[0].answers).toEqual([

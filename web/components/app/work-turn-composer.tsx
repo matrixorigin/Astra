@@ -748,9 +748,14 @@ export function WorkTurnComposer({
     return typeof option === "string" ? option : option.label ?? "Option";
   }
 
+  const questions = pendingInteraction?.kind === "user_prompt" ? promptQuestions(pendingInteraction) : [];
+  const questionLabels = questions.map(({ question, header }) =>
+    (question?.trim() || header?.trim() || "Your answer").replace(/\s+/g, " "),
+  );
+
   function submitPrompt() {
     if (!pendingInteraction || pendingInteraction.kind !== "user_prompt") return;
-    const answers = promptQuestions(pendingInteraction).map((question, index) => {
+    const answers = questions.map((question, index) => {
       const key = promptQuestionKey(question, index);
       const raw = promptAnswers[key];
       const other = promptAnswers[`${key}:other`];
@@ -762,14 +767,12 @@ export function WorkTurnComposer({
         const freeform = otherSelected
           ? typeof other === "string" ? other : ""
           : !question.options?.length && typeof raw === "string" ? raw : "";
-        if (otherSelected && !freeform.trim()) {
+        const freeformAnswers = freeform.split(",").map((value) => value.trim()).filter(Boolean);
+        if (otherSelected && freeformAnswers.length === 0) {
           setError("Enter an answer for Other before submitting the Work request.");
           return;
         }
-        values = [
-          ...selected,
-          ...freeform.split(",").map((value) => value.trim()).filter(Boolean),
-        ];
+        values = [...selected, ...freeformAnswers];
       } else {
         const selected = typeof raw === "string" ? raw : "";
         values = [
@@ -1078,9 +1081,12 @@ export function WorkTurnComposer({
             </div>
           ) : (
             <div className="mt-3 space-y-3">
-              {promptQuestions(pendingInteraction).map((question, index) => {
+              {questions.map((question, index) => {
                 const key = promptQuestionKey(question, index);
-                const questionLabel = question.question ?? question.header ?? "Your answer";
+                const label = questionLabels[index];
+                const questionLabel = questionLabels.indexOf(label) === questionLabels.lastIndexOf(label)
+                  ? label
+                  : `Question ${index + 1}. ${label}`;
                 const options = question.options ?? [];
                 const value = promptAnswers[key];
                 const freeformKey = `${key}:other`;
@@ -1198,7 +1204,7 @@ export function WorkTurnComposer({
                 <Button
                   size="sm"
                   onClick={submitPrompt}
-                  disabled={interactionSubmitting || !attachmentId || promptQuestions(pendingInteraction).length === 0}
+                  disabled={interactionSubmitting || !attachmentId || questions.length === 0}
                 >
                   Submit answer
                 </Button>
