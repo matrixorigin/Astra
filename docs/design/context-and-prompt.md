@@ -150,14 +150,18 @@ Do not silently reinterpret an explicitly selected `TailSuffix` capability.
 
 Models registered with provider `openai` and no declared cache capability
 default to `TailAfterUser` with `All` delivery and no inferred reuse scope.
-On a human-message tail, runtime context follows the human message so the
-latter remains in the next request's reusable prefix. Tool results stay
-contiguous with their assistant calls, and other tail shapes keep the existing
-suffix boundary. Marked user-role runtime context is evidence, not a new human
-request; deployments should validate this behavior with the maintained live
-probe. Explicit `TailSuffix` and all other declared capabilities remain
-unchanged. This changes provider message order, not canonical conversation
-history or runtime authority, and is never inferred from a model name.
+Whether selected explicitly or by default, `TailAfterUser` checks the last
+non-system message. If it is human input, Astra places ordinary runtime
+context immediately after that input and before any trailing system frames.
+This lets the next request reuse the human input as part of its prefix.
+Other tails keep the existing suffix boundary, including the pairing of
+assistant calls and tool results. New semantic input still follows the
+observations it supersedes. Explicit `TailSuffix` keeps its previous ordering.
+
+Use the maintained live probe to verify that the deployment treats marked
+user-role context as runtime evidence. This placement affects provider
+message order only. Canonical history and runtime authority are unchanged.
+Model names never determine cache policy.
 
 Repeated states within one typed authority kind must not create a new system
 instruction for every changing value. The stable leading turn-focus policy

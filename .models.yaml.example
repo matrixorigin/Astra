@@ -76,13 +76,12 @@
 # human turn, and expire on supersession or a new human turn;
 # they are excluded from human speech and display.
 # Models registered with provider `openai` and no prompt-cache declaration
-# default to `openai_auto_prefix` + `tail_after_user` + `all`. A sent human
-# message then stays in the common prefix on the next request; only the short
-# trailing runtime context changes. The deployment must treat that marked
-# user-role context as evidence, not a new human request. Validate this behavior
-# with the maintained live probe. No conversation-turn reuse scope is inferred.
-# Explicit capabilities retain their configured behavior, including the legacy
-# `tail_suffix` order; no model-name heuristic selects a cache policy.
+# default to `openai_auto_prefix` + `tail_after_user` + `all` with no inferred
+# reuse scope. With default or explicit `tail_after_user`, if the last
+# non-system message is human input, ordinary runtime context follows it and
+# precedes any trailing system frames. Explicit `tail_suffix` keeps its previous order.
+# Use the maintained live probe to verify that the deployment treats marked
+# user-role context as runtime evidence. Model names never select cache policy.
 # Tail replacement does not provide complete-history reuse on strict gateways.
 # Reload with: astra admin model load .models.yaml --update-existing
 #
