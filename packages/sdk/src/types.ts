@@ -1669,6 +1669,8 @@ export type RuntimeTranscriptItemResponse = {
   session_id: string;
   item_seq: number;
   run_id?: string | null;
+  /** Provider item identity when available; may be absent on older rows. */
+  model_item_id?: string | null;
   role: string;
   content: string;
   reasoning?: string | null;

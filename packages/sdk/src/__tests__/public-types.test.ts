@@ -7,6 +7,8 @@ import type {
   RunErrorEvent,
   RunFinishedEvent,
   RunInterruptedEvent,
+  RuntimeConversationResponse,
+  RuntimeTranscriptItemResponse,
   ToolCallEvent,
   WorkspaceState,
 } from '../index';
@@ -38,6 +40,34 @@ describe('public SDK types', () => {
     expectTypeOf(error.provider_diagnostic?.fingerprint).toEqualTypeOf<number | undefined>();
     expectTypeOf(finished.provider_diagnostic?.fingerprint).toEqualTypeOf<number | undefined>();
     expect(finished.provider_diagnostic?.fingerprint).toBe(2 ** 52 - 1);
+  });
+
+  test('transcript and raw conversation rows expose optional model item identity', () => {
+    const olderRow: RuntimeTranscriptItemResponse = {
+      session_id: 'session-1',
+      item_seq: 1,
+      role: 'assistant',
+      content: 'hello',
+    };
+    const rowWithId: RuntimeTranscriptItemResponse = {
+      ...olderRow,
+      model_item_id: 'accepted-A',
+    };
+    const rowWithNullId: RuntimeTranscriptItemResponse = {
+      ...olderRow,
+      model_item_id: null,
+    };
+    type RawConversationItem = Extract<
+      RuntimeConversationResponse['items'][number],
+      { kind: 'raw' }
+    >;
+
+    expectTypeOf(olderRow.model_item_id).toEqualTypeOf<string | null | undefined>();
+    expectTypeOf(rowWithId.model_item_id).toEqualTypeOf<string | null | undefined>();
+    expectTypeOf(rowWithNullId.model_item_id).toEqualTypeOf<string | null | undefined>();
+    expectTypeOf<RawConversationItem['model_item_id']>().toEqualTypeOf<
+      string | null | undefined
+    >();
   });
 
   test('export execution-boundary run, tool, agent, and workspace state types', () => {
