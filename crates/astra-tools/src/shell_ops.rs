@@ -26,6 +26,32 @@ const GREP_TIMEOUT: Duration = Duration::from_secs(20);
 const GREP_MAX_RENDERED_LINE_CHARS: usize = 1_200;
 pub(crate) const MAX_GREP_CONTEXT_LINES: u64 = 10;
 
+/// A transient retrieval handle is presentation, not command output.
+#[must_use]
+pub fn capture_notice(task_id: &str) -> String {
+    format!(
+        "[Captured output: task_output(task_id=\"{task_id}\") while retained. Use pattern for one literal with context or offset=0 to page. Select task_output if deferred.]\n"
+    )
+}
+
+/// Only discount the exact notice produced for this capture. Never infer
+/// ownership from command output or discard a similar-looking user line.
+pub fn capture_notice_len(
+    text: &str,
+    fields: Option<&serde_json::Map<String, Value>>,
+) -> Option<usize> {
+    let fields = fields?;
+    if !fields.get("task_output_retained")?.as_bool()? {
+        return None;
+    }
+    let id = fields
+        .get("task_id")?
+        .as_str()
+        .filter(|id| !id.is_empty())?;
+    let notice = capture_notice(id);
+    text.starts_with(&notice).then_some(notice.len())
+}
+
 pub fn background_task_tool_pseudo_call_error(command: &str) -> Option<String> {
     if !command.to_ascii_lowercase().contains("task_") {
         return None;

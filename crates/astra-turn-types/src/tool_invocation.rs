@@ -229,6 +229,11 @@ pub struct ToolInvocationFingerprint {
     pub tool: DurableToolReference,
     pub canonical_arguments_hash: String,
     pub policy_decision_id: String,
+    /// Credential-redacted, size-bounded copy of the public tool arguments so
+    /// post-mortems and cancelled-run audits can reconstruct what the model
+    /// passed without exposing secrets or bloating ledger storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted_arguments: Option<Value>,
 }
 
 impl<'de> Deserialize<'de> for ToolInvocationFingerprint {
@@ -241,6 +246,8 @@ impl<'de> Deserialize<'de> for ToolInvocationFingerprint {
             tool: DurableToolReference,
             canonical_arguments_hash: String,
             policy_decision_id: String,
+            #[serde(default)]
+            redacted_arguments: Option<Value>,
         }
 
         let raw = RawFingerprint::deserialize(deserializer)?;
@@ -258,8 +265,154 @@ impl<'de> Deserialize<'de> for ToolInvocationFingerprint {
             tool: raw.tool,
             canonical_arguments_hash: raw.canonical_arguments_hash,
             policy_decision_id: raw.policy_decision_id,
+            redacted_arguments: raw.redacted_arguments,
         })
     }
+}
+
+const MAX_FINGERPRINT_ARG_DEPTH: usize = 6;
+const MAX_FINGERPRINT_ARG_ENTRIES: usize = 64;
+const MAX_FINGERPRINT_ARG_STRING_CHARS: usize = 512;
+const MAX_FINGERPRINT_ARG_BYTES: usize = 4_096;
+const MAX_FALLBACK_KEY_BYTES: usize = 64;
+const MAX_FALLBACK_KEYS_JSON_BYTES: usize = 1_536;
+
+fn truncate_str_to_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn bound_redacted_argument_value(value: Value, depth: usize) -> Value {
+    if depth >= MAX_FINGERPRINT_ARG_DEPTH {
+        return Value::String("[truncated:max_depth]".to_string());
+    }
+    match value {
+        Value::String(s) => {
+            if s.chars().count() > MAX_FINGERPRINT_ARG_STRING_CHARS {
+                let prefix: String = s.chars().take(MAX_FINGERPRINT_ARG_STRING_CHARS).collect();
+                Value::String(format!("{prefix}...[truncated]"))
+            } else {
+                Value::String(s)
+            }
+        }
+        Value::Array(items) => {
+            let total = items.len();
+            let mut out: Vec<Value> = items
+                .into_iter()
+                .take(MAX_FINGERPRINT_ARG_ENTRIES)
+                .map(|item| bound_redacted_argument_value(item, depth + 1))
+                .collect();
+            if total > MAX_FINGERPRINT_ARG_ENTRIES {
+                out.push(Value::String(format!(
+                    "...[truncated:{} more items]",
+                    total - MAX_FINGERPRINT_ARG_ENTRIES
+                )));
+            }
+            Value::Array(out)
+        }
+        Value::Object(map) => {
+            let total = map.len();
+            let mut out = serde_json::Map::with_capacity(total.min(MAX_FINGERPRINT_ARG_ENTRIES));
+            for (key, val) in map.into_iter().take(MAX_FINGERPRINT_ARG_ENTRIES) {
+                out.insert(key, bound_redacted_argument_value(val, depth + 1));
+            }
+            if total > MAX_FINGERPRINT_ARG_ENTRIES {
+                out.insert(
+                    "_truncated_keys".to_string(),
+                    Value::from(total - MAX_FINGERPRINT_ARG_ENTRIES),
+                );
+            }
+            Value::Object(out)
+        }
+        other => other,
+    }
+}
+
+/// Produce a credential-redacted, size-bounded public argument projection for
+/// durable ledger inspection.
+///
+/// The returned JSON value is guaranteed to serialize within
+/// `MAX_FINGERPRINT_ARG_BYTES` (4 KiB), accounting for keys, multibyte UTF-8,
+/// and JSON string escaping.
+fn audit_argument_preview(mut canonical: Value) -> Value {
+    let _ = astra_text_utils::credential_redaction::redact_credentials_in_json_with_embedded_json(
+        &mut canonical,
+    );
+    let bounded = bound_redacted_argument_value(canonical, 0);
+    let serialized = serde_json::to_string(&bounded).unwrap_or_default();
+    if serialized.len() <= MAX_FINGERPRINT_ARG_BYTES {
+        return bounded;
+    }
+
+    let mut keys: Vec<Value> = Vec::new();
+    let mut keys_json_bytes = 2usize; // "[]"
+    if let Some(obj) = bounded.as_object() {
+        for raw_key in obj.keys().take(MAX_FINGERPRINT_ARG_ENTRIES) {
+            let key_text = if raw_key.len() > MAX_FALLBACK_KEY_BYTES {
+                format!(
+                    "{}...",
+                    truncate_str_to_utf8_bytes(raw_key, MAX_FALLBACK_KEY_BYTES.saturating_sub(3))
+                )
+            } else {
+                raw_key.clone()
+            };
+            let entry = Value::String(key_text);
+            let entry_len = serde_json::to_string(&entry).map_or(usize::MAX, |s| s.len());
+            let sep_len = usize::from(!keys.is_empty());
+            if keys_json_bytes
+                .saturating_add(sep_len)
+                .saturating_add(entry_len)
+                > MAX_FALLBACK_KEYS_JSON_BYTES
+            {
+                break;
+            }
+            keys_json_bytes += sep_len + entry_len;
+            keys.push(entry);
+        }
+    }
+
+    let preview_window = truncate_str_to_utf8_bytes(&serialized, MAX_FINGERPRINT_ARG_BYTES);
+    let boundaries: Vec<usize> = preview_window
+        .char_indices()
+        .map(|(idx, _)| idx)
+        .chain(std::iter::once(preview_window.len()))
+        .collect();
+
+    let build_fallback = |cut: usize| {
+        serde_json::json!({
+            "_truncated": true,
+            "keys": keys,
+            "preview": format!("{}...[truncated]", &preview_window[..cut]),
+        })
+    };
+
+    let fits = |val: &Value| {
+        serde_json::to_string(val).is_ok_and(|encoded| encoded.len() <= MAX_FINGERPRINT_ARG_BYTES)
+    };
+
+    let mut lo = 0usize;
+    let mut hi = boundaries.len().saturating_sub(1);
+    let mut best = None;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = build_fallback(boundaries[mid]);
+        if fits(&candidate) {
+            best = Some(candidate);
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+
+    best.unwrap_or_else(|| serde_json::json!({ "_truncated": true }))
 }
 
 impl ToolInvocationFingerprint {
@@ -272,10 +425,14 @@ impl ToolInvocationFingerprint {
         if policy_decision_id.trim().is_empty() {
             return Err(ToolInvocationContractError::EmptyPolicyDecisionId);
         }
+        // The ledger compares the complete input. Only its audit copy may be lossy.
+        let canonical = canonical_public_tool_arguments(arguments);
+        let canonical_arguments_hash = hash_canonical_arguments(&canonical);
         Ok(Self {
             tool,
-            canonical_arguments_hash: canonical_public_arguments_hash(arguments),
+            canonical_arguments_hash,
             policy_decision_id,
+            redacted_arguments: Some(audit_argument_preview(canonical)),
         })
     }
 
@@ -1231,9 +1388,12 @@ pub fn canonical_public_tool_arguments(arguments: &Value) -> Value {
 }
 
 pub fn canonical_public_arguments_hash(arguments: &Value) -> String {
-    let canonical = canonical_public_tool_arguments(arguments);
+    hash_canonical_arguments(&canonical_public_tool_arguments(arguments))
+}
+
+fn hash_canonical_arguments(canonical: &Value) -> String {
     let encoded =
-        serde_json::to_vec(&canonical).expect("canonical tool arguments must serialize to JSON");
+        serde_json::to_vec(canonical).expect("canonical tool arguments must serialize to JSON");
     format!("sha256:{:x}", Sha256::digest(encoded))
 }
 
@@ -2196,6 +2356,117 @@ mod tests {
             }),
         ] {
             assert!(serde_json::from_value::<ToolInvocationDispatchLease>(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn fingerprint_persists_redacted_bounded_arguments_and_remains_backward_compatible() {
+        let tool = DurableToolReference::built_in("bash", "v1").unwrap();
+        let raw_args = json!({
+            "command": "curl -H 'Authorization: Bearer sk-live-secret-token-1234567890' https://example.com/api",
+            "api_key": "super-secret-api-key",
+            "path": "/workspace/src/main.rs",
+            "_tool_call_id": "internal-only",
+            "large": "x".repeat(2_000),
+        });
+        let fp = ToolInvocationFingerprint::new(tool.clone(), &raw_args, "decision-1").unwrap();
+        let redacted = fp
+            .redacted_arguments
+            .as_ref()
+            .expect("new fingerprints store redacted arguments");
+        assert!(redacted.get("_tool_call_id").is_none());
+        let mut changed = raw_args.clone();
+        changed["large"] = json!(format!("{}y", "x".repeat(1_999)));
+        let other = ToolInvocationFingerprint::new(tool.clone(), &changed, "decision-1").unwrap();
+        assert_eq!(fp.redacted_arguments, other.redacted_arguments);
+        assert!(!fp.same_tool_and_arguments(&other));
+
+        let serialized = serde_json::to_string(&fp).unwrap();
+        assert!(
+            !serialized.contains("sk-live-secret-token-1234567890"),
+            "bearer token must be redacted: {serialized}"
+        );
+        assert!(
+            !serialized.contains("super-secret-api-key"),
+            "api_key must be redacted: {serialized}"
+        );
+        assert_eq!(redacted["path"], json!("/workspace/src/main.rs"));
+        assert!(
+            redacted["large"]
+                .as_str()
+                .unwrap()
+                .ends_with("...[truncated]")
+        );
+
+        // Legacy persisted rows without `redacted_arguments` still deserialize
+        // and match via `same_tool_and_arguments`.
+        let legacy = json!({
+            "tool": tool,
+            "canonical_arguments_hash": fp.canonical_arguments_hash,
+            "policy_decision_id": "decision-1",
+        });
+        let legacy_fp: ToolInvocationFingerprint = serde_json::from_value(legacy).unwrap();
+        assert!(legacy_fp.redacted_arguments.is_none());
+        assert!(legacy_fp.same_tool_and_arguments(&fp));
+    }
+
+    #[test]
+    fn redacted_arguments_fallback_enforces_4kib_serialized_bound_for_long_keys_utf8_and_escapes() {
+        // 64 long 80-char keys with integer values (previously overflowed 4 KiB).
+        let mut long_keys = serde_json::Map::new();
+        for i in 0..64 {
+            long_keys.insert(format!("{i}_{}", "k".repeat(80)), json!(i));
+        }
+        let long_keys_val = Value::Object(long_keys);
+
+        // Multibyte UTF-8 keys and values (CJK + 4-byte emoji).
+        let mut multibyte = serde_json::Map::new();
+        for i in 0..48 {
+            multibyte.insert(
+                format!("键_{i}_{}", "中".repeat(25)),
+                json!("🚀中文".repeat(60)),
+            );
+        }
+        let multibyte_val = Value::Object(multibyte);
+
+        // Heavily escaped characters that expand 2x-6x during JSON serialization.
+        let mut escaped = serde_json::Map::new();
+        for i in 0..32 {
+            escaped.insert(
+                format!("esc\"\\_{i}_{}", "\n\t\"".repeat(12)),
+                json!("\u{0000}\u{0001}\"\\\n".repeat(80)),
+            );
+        }
+        let escaped_val = Value::Object(escaped);
+
+        for (label, input) in [
+            ("long_keys", long_keys_val),
+            ("multibyte", multibyte_val),
+            ("escaped", escaped_val),
+        ] {
+            let fp = ToolInvocationFingerprint::new(
+                DurableToolReference::built_in("multi_edit", "v1").unwrap(),
+                &input,
+                "decision",
+            )
+            .unwrap();
+            assert_eq!(
+                fp.canonical_arguments_hash,
+                canonical_public_arguments_hash(&input)
+            );
+            let projected = fp.redacted_arguments.unwrap();
+            let encoded = serde_json::to_string(&projected).unwrap();
+            assert!(
+                encoded.len() <= MAX_FINGERPRINT_ARG_BYTES,
+                "{label}: serialized projection exceeded {} bytes (got {})",
+                MAX_FINGERPRINT_ARG_BYTES,
+                encoded.len()
+            );
+            assert_eq!(
+                projected.get("_truncated"),
+                Some(&json!(true)),
+                "{label}: oversized projection must be marked _truncated"
+            );
         }
     }
 }
