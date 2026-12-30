@@ -877,6 +877,7 @@ pub struct BgTaskOutputSnapshot {
     pub output_ref: String,
     /// Producer activity observed before reading the live capture, not a byte cursor.
     pub output_revision: Option<u64>,
+    pub projection: astra_services::session_journal::TaskOutputProjection,
     pub output_complete: Option<bool>,
 }
 
@@ -892,7 +893,7 @@ struct BgTaskOutputSearchSnapshot {
     output: String,
     matching_lines: u64,
     truncated: bool,
-    gaps: Vec<(usize, usize)>,
+    projection: astra_services::session_journal::TaskOutputProjection,
     status: BgTaskOutputStatus,
     output_complete: Option<bool>,
     warning: Option<String>,
@@ -1340,7 +1341,7 @@ fn background_task_output_result_fields(
     if let Some(complete) = snapshot.output_complete {
         observation["output_complete"] = json!(complete);
     }
-    serde_json::Map::from_iter([("background_task_observation".to_string(), observation)])
+    task_observation_fields(observation, &snapshot.projection)
 }
 
 fn background_task_output_search_result_fields(
@@ -1348,25 +1349,31 @@ fn background_task_output_search_result_fields(
     pattern: &str,
     snapshot: &BgTaskOutputSearchSnapshot,
 ) -> serde_json::Map<String, Value> {
-    let mut fields = serde_json::Map::from_iter([(
-        "background_task_observation".to_string(),
-        serde_json::json!({
-            "task_id": task_id,
-            "task_kind": "shell",
-            "status": snapshot.status.as_str(),
-            "terminal": snapshot.status.is_terminal(),
-            "mode": "diagnostic",
-            "search_warning": snapshot.warning,
-            "pattern": pattern,
-            "matching_lines": snapshot.matching_lines,
-            "truncated": snapshot.truncated,
-            "output_complete": snapshot.output_complete,
-        }),
-    )]);
-    if !snapshot.gaps.is_empty() {
+    let observation = serde_json::json!({
+        "task_id": task_id,
+        "task_kind": "shell",
+        "status": snapshot.status.as_str(),
+        "terminal": snapshot.status.is_terminal(),
+        "mode": "diagnostic",
+        "search_warning": snapshot.warning,
+        "pattern": pattern,
+        "matching_lines": snapshot.matching_lines,
+        "truncated": snapshot.truncated,
+        "output_complete": snapshot.output_complete,
+    });
+    task_observation_fields(observation, &snapshot.projection)
+}
+
+fn task_observation_fields(
+    observation: Value,
+    projection: &astra_services::session_journal::TaskOutputProjection,
+) -> serde_json::Map<String, Value> {
+    let mut fields =
+        serde_json::Map::from_iter([("background_task_observation".into(), observation)]);
+    if !projection.gaps.is_empty() || projection.first_hits.is_some() {
         fields.insert(
-            astra_turn_core::tool_result_storage::TASK_SEARCH_GAPS_FIELD.into(),
-            json!(snapshot.gaps),
+            astra_turn_core::tool_result_storage::TASK_OUTPUT_PROJECTION_FIELD.into(),
+            json!(projection),
         );
     }
     fields
@@ -4125,6 +4132,7 @@ impl ToolExecutor {
                 status,
                 output_ref: format!("agent_fanout:{}", group.group_id),
                 output_revision: None,
+                projection: Default::default(),
                 output_complete: None,
             },
         }))
@@ -9789,6 +9797,7 @@ pub(crate) mod tests {
             output_ref: "stdout: /tmp/bg-shell-1.stdout · stderr: /tmp/bg-shell-1.stderr"
                 .to_string(),
             output_revision: None,
+            projection: Default::default(),
             output_complete: None,
         }
     }
@@ -9836,6 +9845,7 @@ pub(crate) mod tests {
                 status: BgTaskOutputStatus::Running,
                 output_ref: "producer-owned".to_string(),
                 output_revision: None,
+                projection: Default::default(),
                 output_complete: None,
             };
             let fields = background_task_output_result_fields(
@@ -9865,6 +9875,7 @@ pub(crate) mod tests {
             status: BgTaskOutputStatus::Failed,
             output_ref: String::new(),
             output_revision: None,
+            projection: Default::default(),
             output_complete: Some(true),
         };
         let output =

@@ -1318,7 +1318,7 @@ fn build_compact_replacement(tool_call_id: &str, tool_name: &str, artifact_uri: 
 }
 
 /// Private Edge result metadata. Consumed before journal or model projection.
-pub const TASK_SEARCH_GAPS_FIELD: &str = "task_search_gaps";
+pub const TASK_OUTPUT_PROJECTION_FIELD: &str = "task_output_projection";
 
 pub(crate) const TASK_OUTPUT_PREVIEW_SEPARATOR: &str = "\nOutput preview:\n";
 

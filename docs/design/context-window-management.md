@@ -415,18 +415,24 @@ filling a gap adds evidence. Moving the search start to return the same hit
 or searching a suffix already known to have no match does not. When a retry
 produces the same bytes in the same run for the same operation, its new handle
 shares that coverage. Each read still requires its own verified handle.
-For the same task or child result and offset, changing a wait policy or byte
-limit alone adds no evidence. A narrower child report preserves prior coverage
-even when a partial report shrinks to whitespace.
+Changing a wait policy or byte limit alone adds no evidence. For completed
+shell output, the returned end cursor and the sanitized page length locate
+the delivered bytes in the log. Moving the cursor within covered bytes does
+not reset the guard. A read that crosses a gap or extends coverage does.
+A narrower child report at the same offset preserves prior coverage even
+when a partial report shrinks to whitespace.
 
-A task search can show more hits in a smaller window by dropping surrounding
-lines. The CLI records where it skipped bytes in the numbered search output.
-The runtime excludes both those gaps and the hidden middle of a model preview
-when tracking delivered ranges. A newly visible hit counts even on a shorter
-page. Alternating two previously seen previews adds no evidence. These
-coordinates stay out of the prompt and journal. A live search can replace
-its hits as the tail rolls forward. At the same effective limit, or when both
-results are complete, a change in visible hits starts fresh coverage.
+Live stdout and stderr are clipped separately. The CLI records each skipped
+prefix in the combined display so a visible stderr tail cannot cover unseen
+stdout. Search uses the same representation for context skipped to fit
+matches. The runtime maps visible ranges through these gaps and excludes
+the hidden middle of a preview. Alternating two old pages adds no evidence.
+
+For live searches, the CLI also records the first match position in each
+sanitized stream. When the tail rolls, those positions can distinguish a
+replacement hit from a smaller view of an earlier result, even if the hit
+count stays constant. These coordinates are transient. They do not enter
+the prompt, journal or retry key.
 
 New output, a changed task revision, a task transition or a new child
 report can advance the investigation.

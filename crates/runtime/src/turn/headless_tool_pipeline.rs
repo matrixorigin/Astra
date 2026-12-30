@@ -6062,7 +6062,7 @@ mod tests {
             json!({"task_id":"build","offset":0,"max_bytes":output.len()}),
             json!({"task_id":"build","kind":"shell","status":"completed",
                 "total_bytes":131072,"offset":0,"next_offset":output.len(),"output":output}),
-            &[],
+            Value::Null,
         )
         .await
     }
@@ -6072,7 +6072,7 @@ mod tests {
         index: usize,
         args: Value,
         receipt: Value,
-        gaps: &[(usize, usize)],
+        projection: Value,
     ) -> (ToolCallRecord, String) {
         let mut harness = PipelineHarness::new();
         let executor = server_executor_for_test_workspace(workspace, &harness.session_id);
@@ -6084,10 +6084,10 @@ mod tests {
         edge.tool = "task_output".into();
         edge.args = args;
         edge.output = receipt.to_string();
-        if !gaps.is_empty() {
+        if !projection.is_null() {
             edge.tool_result_fields.as_mut().unwrap().insert(
-                astra_turn_core::tool_result_storage::TASK_SEARCH_GAPS_FIELD.into(),
-                json!(gaps),
+                astra_turn_core::tool_result_storage::TASK_OUTPUT_PROJECTION_FIELD.into(),
+                projection,
             );
         }
         let mut pipeline = harness.pipeline_with_server_executor(0, Some(&executor));
@@ -6137,10 +6137,12 @@ mod tests {
                 json!({"task_id":"build","pattern":"hit","max_bytes":limit}),
                 json!({"task_id":"build","kind":"shell","status":"completed","context_lines":1,
                     "matching_lines":6000,"pattern":"hit","truncated":true,"output":output}),
-                &gaps,
+                json!({"gaps":gaps}),
             )
             .await;
-            assert!(!shown.contains(astra_turn_core::tool_result_storage::TASK_SEARCH_GAPS_FIELD));
+            assert!(
+                !shown.contains(astra_turn_core::tool_result_storage::TASK_OUTPUT_PROJECTION_FIELD)
+            );
             assert_eq!(record.result_artifact.is_some(), index >= 2);
             if index <= 1 {
                 assert_eq!(shown.contains("hit 0020"), index == 1);
@@ -6156,6 +6158,85 @@ mod tests {
                     CompactionConvergenceAction::Stop { .. }
                 ),
                 index == 6,
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn task_output_progress_uses_source_locations_across_page_sizes() {
+        use astra_turn_core::evaluation::SettledObservations;
+
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
+        let workspace = tempfile::tempdir().unwrap();
+        let mut seen = SettledObservations::default();
+
+        // Same bytes at a new location count. A different cursor within
+        // a previously delivered interval does not.
+        for (index, (start, end, fresh)) in [
+            (0, 4096, true),
+            (48, 560, false),
+            (512, 1024, false),
+            (4096, 8192, true),
+            (2048, 6144, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (record, _) = deliver_task_page(workspace.path(),index,
+                json!({"task_id":"done","offset":start,"max_bytes":end-start}),
+                json!({"task_id":"done","status":"completed","kind":"shell",
+                    "offset":start,"next_offset":end,"total_bytes":8192,"output":"x".repeat(end-start)}),
+                Value::Null).await;
+            assert_eq!(seen.observe(&record), fresh, "{start}..{end}");
+        }
+
+        // A wide head/tail preview hides the end of stdout. Smaller reads
+        // reveal it while returning only previously seen stderr bytes.
+        let out = "a\tb\tc\td\n".repeat(4096);
+        let err = "e\tf\tg\th\n".repeat(4096);
+        for (index, width) in [32768, 256, 512, 768, 256].into_iter().enumerate() {
+            let start = out.len() - width;
+            let output = format!("{}{}", &out[start..], &err[start..]);
+            let (record, _) = deliver_task_page(
+                workspace.path(),
+                index + 5,
+                json!({"task_id":"live","max_bytes":output.len()}),
+                json!({"task_id":"live","kind":"shell","status":"running","output_revision":42,
+                    "total_bytes":out.len()+err.len(),"output":output}),
+                json!({"gaps":[[0,start],[width,start]]}),
+            )
+            .await;
+            assert_eq!(record.result_artifact.is_some(), index == 0);
+            assert_eq!(seen.observe(&record), index < 4, "tail {index}");
+        }
+
+        // The number of hits stays constant as the live source rolls.
+        for (index, (hit, cap)) in [
+            (1, 4096),
+            (1, 1024),
+            (2, 4096),
+            (3, 1024),
+            (4, 4096),
+            (4, 1024),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let line = format!("hit {hit} {}", "a".repeat(3000 - hit * 100));
+            let (record, _) = deliver_task_page(
+                workspace.path(),
+                index + 10,
+                json!({"task_id":"live","pattern":"hit","max_bytes":cap}),
+                json!({"task_id":"live","kind":"shell","status":"running","matching_lines":1,
+                    "truncated":line.len()>cap,"output":&line[..cap.min(line.len())]}),
+                json!({"first_hits":[hit*65536,null]}),
+            )
+            .await;
+            assert_eq!(
+                seen.observe(&record),
+                matches!(index, 0 | 2 | 3 | 4),
+                "search {index}"
             );
         }
     }
@@ -6209,25 +6290,32 @@ mod tests {
         let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
         let workspace = tempfile::tempdir().unwrap();
         let mut seen = SettledObservations::default();
-        for (index, cap) in [65536, 32768, 65536, 32768, 32768, 32768]
-            .into_iter()
-            .enumerate()
+        // The shorter page reveals a tail hidden in the larger preview.
+        let mut log = "a\tb\n".repeat(16384);
+        let middle = "previously hidden";
+        log.replace_range(32000..32000 + middle.len(), middle);
+        for (index, (cap, progress)) in [
+            (65536, true),
+            (32768, true),
+            (65536, false),
+            (32768, false),
+            (32768, true),
+            (32768, true),
+        ]
+        .into_iter()
+        .enumerate()
         {
             let marker = if index < 4 { 123 } else { 456 };
-            let mut output = "a\tb\n".repeat(cap / 4);
-            let log = format!("日志\n\n[… truncated {marker} characters …]\n\n");
-            output.replace_range(..log.len(), &log);
+            let literal = format!("日志\n\n[… truncated {marker} characters …]\n\n");
+            log.replace_range(..literal.len(), &literal);
             if index == 5 {
-                output.replace_range(cap - 1.., "Z");
+                log.replace_range(cap - 1..cap, "Z");
             }
-            let (record, shown) = read_completed_log(workspace.path(), index, &output).await;
+            let (record, shown) = read_completed_log(workspace.path(), index, &log[..cap]).await;
             assert!(record.result_artifact.is_some());
-            assert!(shown.contains(&log));
-            assert_eq!(
-                seen.observe(&record),
-                index == 0 || index >= 4,
-                "read {index}"
-            );
+            assert!(shown.contains(&literal));
+            assert_eq!(shown.contains(middle), cap == 32768);
+            assert_eq!(seen.observe(&record), progress, "read {index}");
         }
     }
 

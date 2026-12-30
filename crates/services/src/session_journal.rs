@@ -979,12 +979,17 @@ pub struct TaskOutputOmission {
     pub output_bytes: usize,
 }
 
-/// Live coordinates for a task page. A search can skip context before a
-/// hit, then the model preview can remove another span from that page.
-#[derive(Clone, Debug, Default)]
+/// Private source coordinates for live progress evaluation. The CLI supplies
+/// gaps and match locations. Only the runtime can mark a preview omission.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TaskOutputProjection {
-    /// Pairs of (offset in the rendered search, omitted bytes at that offset).
-    pub search_gaps: Vec<(usize, usize)>,
+    /// (rendered byte offset, skipped bytes) in the sanitized projection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<(usize, usize)>,
+    /// First hit in each rolling stream, relative to the start of that stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_hits: Option<[Option<u64>; 2]>,
+    #[serde(skip)]
     pub omission: Option<TaskOutputOmission>,
 }
 

@@ -719,6 +719,7 @@ impl ToolExecutor {
                     status: group.status,
                     output_ref: format!("agent_fanout:{group_id}"),
                     output_revision: None,
+                    projection: Default::default(),
                     output_complete: None,
                 },
             }

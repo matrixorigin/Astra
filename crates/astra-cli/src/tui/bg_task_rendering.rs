@@ -184,6 +184,7 @@ pub(crate) fn background_task_output_snapshot_for_rejected_fanout_slot(
             )
         }),
         output_revision: None,
+        projection: Default::default(),
         output_complete: None,
     })
 }

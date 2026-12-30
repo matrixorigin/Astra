@@ -3348,9 +3348,11 @@ struct TaskWindow {
 }
 
 /// A rolling tail can replace hits without changing the match count.
-/// Compare the last poll at the same limit, or two complete result sets.
+/// Compare source positions across different limits. For a stable origin,
+/// compare content only when changing the limit cannot explain the change.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 struct LiveSearchPoll {
+    first_hits: Option<[Option<u64>; 2]>,
     limit: usize,
     complete: bool,
     content: EvaluationIdentity,
@@ -3358,8 +3360,10 @@ struct LiveSearchPoll {
 
 impl LiveSearchPoll {
     fn changed(self, next: Self) -> bool {
-        (self.limit == next.limit || (self.complete && next.complete))
-            && self.content != next.content
+        self.content != next.content
+            && (self.first_hits != next.first_hits
+                || self.limit == next.limit
+                || (self.complete && next.complete))
     }
 }
 
@@ -3370,10 +3374,10 @@ struct LogPage {
 }
 
 impl LogPage {
-    /// Translate a delivered slice through any context skipped by the search
-    /// renderer. Only visible bytes enter coverage, including when both the
-    /// search and the model preview omitted parts of the same page.
+    /// Map delivered slices back to the source. Producer gaps and a hidden
+    /// preview middle can overlap, so translate both visible slices separately.
     fn visible_ranges(
+        origin: usize,
         size: usize,
         hidden: Range<usize>,
         gaps: &[(usize, usize)],
@@ -3388,7 +3392,7 @@ impl LogPage {
         let mut ranges = Vec::with_capacity(gaps.len() + 1 + usize::from(!hidden.is_empty()));
         for slice in [0..hidden.start, hidden.end..size] {
             let mut start = slice.start;
-            let mut shift = 0usize;
+            let mut shift = origin;
             for &(at, skipped) in gaps {
                 if at >= slice.end {
                     break;
@@ -3466,9 +3470,22 @@ impl Delivery {
         let matching_lines = receipt["matching_lines"].as_u64();
         let mut args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
         let search = matching_lines.is_some();
-        let gaps = projection
-            .filter(|_| search)
-            .map_or(&[][..], |p| p.search_gaps.as_slice());
+        let gaps = projection.map_or(&[][..], |p| p.gaps.as_slice());
+        // Use the returned cursor, since the reader can advance past a UTF-8
+        // boundary. Only completed shell pages with a cursor share this axis.
+        let end = receipt["next_offset"]
+            .as_u64()
+            .filter(|_| !search && status.is_terminal() && receipt["kind"] == "shell");
+        if end.is_some() {
+            args.as_object_mut()?.remove("offset");
+        }
+        let ranges = |size, hidden| {
+            let origin = match end {
+                Some(cursor) => usize::try_from(cursor).ok()?.checked_sub(size)?,
+                None => 0,
+            };
+            LogPage::visible_ranges(origin, size, hidden, gaps)
+        };
         if search && let Some(lines) = receipt["context_lines"].as_u64() {
             args.as_object_mut()?
                 .insert("context_lines".into(), lines.into());
@@ -3477,22 +3494,14 @@ impl Delivery {
             let head = sample.get(..omission.marker.start)?;
             let tail = sample.get(omission.marker.end..)?;
             let size = omission.output_bytes;
-            // Only the default shell tail is end-relative. A literal search
-            // always scans forwards, even though it has no offset argument.
-            let from_tail = !search && receipt["kind"] == "shell" && !args["offset"].is_u64();
-            let (first, last) = if from_tail {
-                (tail.len(), head.len())
-            } else {
-                (head.len(), tail.len())
-            };
             let sampled = format!("{}:{head}{tail}", head.len());
             Some(LogPage {
-                visible: LogPage::visible_ranges(size, first..size.checked_sub(last)?, gaps)?,
+                visible: ranges(size, head.len()..size.checked_sub(tail.len())?)?,
                 content: EvaluationIdentity::new(b"task_output_sample", &sampled),
             })
         } else if let Some(text) = receipt["output"].as_str().or(preview) {
             Some(LogPage {
-                visible: LogPage::visible_ranges(text.len(), 0..0, gaps)?,
+                visible: ranges(text.len(), 0..0)?,
                 content: EvaluationIdentity::new(b"task_output", text),
             })
         } else {
@@ -3500,6 +3509,7 @@ impl Delivery {
         };
         let window = output.map(|page| {
             let live_poll = (search && !status.is_terminal()).then(|| LiveSearchPoll {
+                first_hits: projection.and_then(|p| p.first_hits),
                 limit: astra_tools::tool_engine::task_output_window_bytes(&args),
                 complete: receipt["truncated"] == false && omission.is_none(),
                 content: page.content,
@@ -3582,12 +3592,13 @@ impl TaskWindow {
         }
         self.live_poll = new.live_poll;
         let extended = new.page.record(covered);
-        if !extended && self.page.visible != new.page.visible {
-            return false;
+        let changed =
+            self.page.visible == new.page.visible && self.page.content != new.page.content;
+        if extended || changed {
+            self.page.clone_from(&new.page);
+            return true;
         }
-        let changed = self.page.content != new.page.content;
-        self.page.clone_from(&new.page);
-        changed
+        false
     }
 }
 
