@@ -205,6 +205,19 @@ fn runtime_env_builtin_registry() -> &'static astra_runtime_env::ToolRegistry {
     REGISTRY.get_or_init(astra_runtime_env::ToolRegistry::builtins)
 }
 
+pub(crate) fn tool_requires_workspace_coordination(name: &str) -> bool {
+    // Native foreground PowerShell serializes under a Windows kernel lease.
+    // Other shells and typed writers still require the Unix observation host.
+    #[cfg(windows)]
+    if name == "powershell" {
+        return false;
+    }
+    runtime_env_builtin_registry()
+        .get(name)
+        .is_some_and(|spec| spec.effect.writes_workspace || spec.required.shell)
+        || astra_tools::executor::may_require_workspace_serialization(name)
+}
+
 fn local_runtime_tool_schemas(raw_schemas: Vec<Value>) -> Vec<Value> {
     let registry = runtime_env_builtin_registry();
     let binding = astra_runtime_env::RunBinding::local_developer(".", registry);
@@ -2441,7 +2454,6 @@ impl ToolExecutor {
     /// Inspect the current admitted surface and discovered provider policies.
     /// This reads existing snapshots; it does not discover or invoke providers.
     pub(crate) async fn current_surface_requires_workspace_coordination(&self) -> bool {
-        let registry = runtime_env_builtin_registry();
         let visible = self.current_visible_tool_schemas_snapshot();
         let deferred = self.current_activatable_tool_names_snapshot();
         for name in visible
@@ -2449,11 +2461,7 @@ impl ToolExecutor {
             .filter_map(astra_turn_core::tool::schema::tool_schema_name)
             .chain(deferred.iter().map(String::as_str))
         {
-            if registry
-                .get(name)
-                .is_some_and(|spec| spec.effect.writes_workspace || spec.required.shell)
-                || astra_tools::executor::may_require_workspace_serialization(name)
-            {
+            if tool_requires_workspace_coordination(name) {
                 return true;
             }
             if astra_runtime_env::is_mcp_namespaced_tool_name(name)

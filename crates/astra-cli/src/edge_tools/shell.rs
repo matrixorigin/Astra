@@ -3133,6 +3133,10 @@ fn prepare_shell_process(
     Ok((child_cmd, invocation_owner))
 }
 
+#[cfg(windows)]
+#[path = "shell/windows_powershell.rs"]
+mod windows_powershell;
+
 fn run_shell_output_with_config(
     config: ShellRunConfig,
     admission_deadline: Option<std::time::Instant>,
@@ -4518,53 +4522,71 @@ impl ToolExecutor {
                 ..ShellRunError::new("Error: invalid shell timeout; no process was started")
             });
         };
-        let mut last_missing = None;
-        for program in ["pwsh", "powershell"] {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return powershell_execution_error(ShellRunError {
-                    kind: astra_core::ErrorKind::ToolTimeout,
-                    ..ShellRunError::new(
-                        "Error: the command timeout expired; no process was started",
-                    )
-                });
-            }
+        #[cfg(windows)]
+        {
             let config = self.shell_run_config(
-                program,
+                "powershell",
                 "-Command",
                 command,
                 timeout_secs,
                 false,
                 cancel_token,
             );
-            match run_shell_output_with_config(
-                config,
-                invocation.admission_deadline,
-                Some(deadline),
-            ) {
-                Ok(scoped) => return self.render_powershell_output(command, scoped),
-                Err(error)
-                    if error.kind == astra_core::ErrorKind::ToolNotFound
-                        && !error.execution_started =>
-                {
-                    last_missing = Some(error.message);
-                    continue;
-                }
-                Err(error) => {
-                    if error.kind == astra_core::ErrorKind::BudgetExhausted
-                        && let Some(outcome) =
-                            bash_admission_deadline_outcome(invocation.admission_deadline)
-                    {
-                        return outcome;
-                    }
-                    return powershell_execution_error(error);
-                }
+            match windows_powershell::run(config, invocation.admission_deadline, deadline) {
+                Ok(output) => self.render_powershell_output(command, output),
+                Err(error) => powershell_execution_error(error),
             }
         }
-        powershell_execution_error(ShellRunError::new(format!(
-            "Error: unable to start PowerShell. Check that 'pwsh' or 'powershell' and the working directory are available. {}",
-            last_missing.unwrap_or_default()
-        )))
+        #[cfg(not(windows))]
+        {
+            let mut last_missing = None;
+            for program in ["pwsh", "powershell"] {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return powershell_execution_error(ShellRunError {
+                        kind: astra_core::ErrorKind::ToolTimeout,
+                        ..ShellRunError::new(
+                            "Error: the command timeout expired; no process was started",
+                        )
+                    });
+                }
+                let config = self.shell_run_config(
+                    program,
+                    "-Command",
+                    command,
+                    timeout_secs,
+                    false,
+                    cancel_token,
+                );
+                match run_shell_output_with_config(
+                    config,
+                    invocation.admission_deadline,
+                    Some(deadline),
+                ) {
+                    Ok(scoped) => return self.render_powershell_output(command, scoped),
+                    Err(error)
+                        if error.kind == astra_core::ErrorKind::ToolNotFound
+                            && !error.execution_started =>
+                    {
+                        last_missing = Some(error.message);
+                        continue;
+                    }
+                    Err(error) => {
+                        if error.kind == astra_core::ErrorKind::BudgetExhausted
+                            && let Some(outcome) =
+                                bash_admission_deadline_outcome(invocation.admission_deadline)
+                        {
+                            return outcome;
+                        }
+                        return powershell_execution_error(error);
+                    }
+                }
+            }
+            powershell_execution_error(ShellRunError::new(format!(
+                "Error: unable to start PowerShell. Check that 'pwsh' or 'powershell' and the working directory are available. {}",
+                last_missing.unwrap_or_default()
+            )))
+        }
     }
 
     fn render_powershell_output(
@@ -7316,27 +7338,46 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn powershell_echo_returns_output_when_available() {
+    fn native_powershell_runs_and_reaps_foreground_commands() {
         let dir = tempfile::tempdir().unwrap();
         let executor = test_executor_in(dir.path());
-        let result = executor.powershell_with_cancel(
-            &serde_json::json!({
-                "command": "Write-Output hello"
-            }),
-            None,
+        let run = |cmd: &str, timeout: f64| {
+            executor.powershell_with_cancel(
+                &serde_json::json!({"command": cmd, "timeout": timeout}),
+                None,
+                Default::default(),
+            )
+        };
+        let echo = run("Write-Output 'hello 中文'", 20.);
+        assert!(!echo.is_error, "{echo:?}");
+        assert!(echo.output.contains("hello 中文"));
+        let failed = run("[Console]::Error.WriteLine('diagnostic'); exit 7", 20.);
+        assert!(failed.is_error);
+        assert!(failed.output.contains("diagnostic"));
+        assert_eq!(failed.tool_result_fields.unwrap()["exit_code"], 7);
+        let large = run(
+            "[Console]::Error.Write('x' * 131072); Write-Output 'drained'",
+            20.,
+        );
+        assert!(!large.is_error && large.output.contains("drained"));
+        let timed = run("Start-Sleep -Seconds 30", 0.4);
+        assert!(timed.is_error);
+        assert_eq!(timed.tool_result_fields.unwrap()["timed_out"], true);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let signal = cancel.clone();
+        let interrupter = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            signal.cancel();
+        });
+        let interrupted = executor.powershell_with_cancel(
+            &serde_json::json!({"command": "Start-Sleep -Seconds 30","timeout":10}),
+            Some(&cancel),
             Default::default(),
         );
-        if result.is_error
-            && result
-                .tool_result_fields
-                .as_ref()
-                .and_then(|fields| fields.get("error_kind"))
-                == Some(&serde_json::json!("tool_unavailable"))
-        {
-            return;
-        }
-        assert!(!result.is_error, "got: {result:?}");
-        assert!(result.output.contains("hello"), "got: {result:?}");
+        interrupter.join().unwrap();
+        assert!(interrupted.is_error);
+        assert_eq!(interrupted.tool_result_fields.unwrap()["cancelled"], true);
+        assert!(!run("Write-Output 'released'", 20.).is_error);
     }
 
     #[test]

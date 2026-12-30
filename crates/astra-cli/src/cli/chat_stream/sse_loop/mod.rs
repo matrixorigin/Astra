@@ -68,6 +68,27 @@ fn non_tty_output_failure(
 
 type RootPermissionContextHandle = astra_runtime::orchestration::PermissionSyncHandle;
 
+fn extend_default_platform_restricted_tools(
+    restricted: &mut HashSet<String>,
+    runtime_tool_names: &HashSet<String>,
+    has_explicit_allowed_tools: bool,
+) {
+    #[cfg(windows)]
+    if !has_explicit_allowed_tools {
+        // Windows currently has no equivalent writer-coordination tamper watch.
+        // Keep native PowerShell and read-only tools available without weakening
+        // the existing refusal for other explicitly requested writer surfaces.
+        restricted.extend(
+            runtime_tool_names
+                .iter()
+                .filter(|name| edge_tools::tool_requires_workspace_coordination(name))
+                .cloned(),
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = (restricted, runtime_tool_names, has_explicit_allowed_tools);
+}
+
 fn root_permission_context_handle(
     perm_manager: &crate::cli::permission_manager::PermissionManager,
 ) -> RootPermissionContextHandle {
@@ -532,8 +553,20 @@ async fn stream_chat_sse_inner(
     if let Some(ref mgr) = p.mcp_manager {
         executor.install_mcp_bundle(mgr.clone(), mcp_runtime_schemas);
     }
+    let runtime_config = p.runtime_config.clone();
+    #[cfg(windows)]
+    let runtime_config = {
+        // PowerShell is the local foreground shell on Windows. Keep explicit
+        // pin/defer preferences and all permissions and deny lists intact.
+        let mut local = runtime_config;
+        std::sync::Arc::make_mut(&mut local)
+            .tool_surface
+            .pinned_tools
+            .insert(0, "powershell".into());
+        local
+    };
     let registry =
-        ToolRegistry::new_with_tool_surface(all_schemas.clone(), &p.runtime_config.tool_surface);
+        ToolRegistry::new_with_tool_surface(all_schemas.clone(), &runtime_config.tool_surface);
     // Full runtime inventory is used only for static allow/deny policy
     // calculations. The headless validator's admitted tool set is populated
     // per round from the final `edge_tools` payload actually sent to the model.
@@ -573,6 +606,15 @@ async fn stream_chat_sse_inner(
     } else {
         HashSet::new()
     };
+    let has_explicit_allowed_tools = p
+        .cli_context
+        .is_some_and(|context| !context.allowed_tools.is_empty())
+        || std::env::var("ASTRA_CLI_ALLOWED_TOOLS").is_ok_and(|value| !value.trim().is_empty());
+    extend_default_platform_restricted_tools(
+        &mut initial_restricted,
+        &runtime_tool_names,
+        has_explicit_allowed_tools,
+    );
 
     // --disallowed-tools: directly add to restricted set
     if let Some(cli_context) = p.cli_context {
@@ -614,7 +656,7 @@ async fn stream_chat_sse_inner(
         attached_session_cursor: p.attached_session_cursor.take(),
         server_admission_dispatched,
         prior_admission_ambiguous: false,
-        runtime_config: p.runtime_config.clone(),
+        runtime_config,
         api: p.api,
         token: p.token.to_string(),
         auth_owner: p.auth_owner.clone(),
@@ -1303,6 +1345,40 @@ fn load_turn_messages(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_surface_keeps_native_powershell_and_filters_unix_writers() {
+        let pool = astra_runtime::capabilities::cli_local_tool_schemas(
+            crate::edge_tools::local_tool_schemas(),
+            Vec::new(),
+            &crate::edge_tools::cli_default_capabilities(false, false),
+        );
+        assert!(
+            pool.iter()
+                .any(|schema| schema["function"]["name"] == "powershell")
+        );
+        let names = std::collections::HashSet::from([
+            "bash".to_string(),
+            "powershell".to_string(),
+            "write_file".to_string(),
+            "read_file".to_string(),
+            "list_dir".to_string(),
+            "grep".to_string(),
+        ]);
+        let mut restricted = std::collections::HashSet::new();
+        super::extend_default_platform_restricted_tools(&mut restricted, &names, false);
+        assert!(!restricted.contains("powershell"));
+        assert!(restricted.contains("bash"));
+        assert!(restricted.contains("write_file"));
+        assert!(!restricted.contains("read_file"));
+        assert!(!restricted.contains("list_dir"));
+        assert!(!restricted.contains("grep"));
+
+        let mut explicit = std::collections::HashSet::new();
+        super::extend_default_platform_restricted_tools(&mut explicit, &names, true);
+        assert!(explicit.is_empty());
+    }
+
     #[test]
     fn ordinary_executor_observer_rejects_a_second_factory_before_admission() {
         let root = tempfile::tempdir().unwrap();

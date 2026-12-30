@@ -344,7 +344,7 @@ pub fn stabilize_event_order(events: &mut [JournalEvent]) {
 }
 
 fn journal_needs_session_start_for_path(path: &Path) -> std::io::Result<bool> {
-    journal_needs_session_start_impl(path, /*skip_cache=*/ false)
+    journal_needs_session_start_impl(path, false, None)
 }
 
 /// Core implementation shared by cached and uncached callers.
@@ -355,7 +355,11 @@ fn journal_needs_session_start_for_path(path: &Path) -> std::io::Result<bool> {
 /// another process (e.g. edge-cloud sync) may have written to the file and
 /// updated *its* cache — but our process-local cache still holds the old value.
 /// See `ensure_session_start_event` for the lock-protected call site.
-fn journal_needs_session_start_impl(path: &Path, skip_cache: bool) -> std::io::Result<bool> {
+fn journal_needs_session_start_impl(
+    path: &Path,
+    skip_cache: bool,
+    locked: Option<&std::fs::File>,
+) -> std::io::Result<bool> {
     let is_missing_or_empty = match std::fs::metadata(path) {
         Ok(metadata) => metadata.len() == 0,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
@@ -379,8 +383,11 @@ fn journal_needs_session_start_impl(path: &Path, skip_cache: bool) -> std::io::R
     // Reading the entire file just to find one event is O(file size) on
     // every invocation; for long-running multi-megabyte journals it
     // dominates per-append latency.  We instead read only the tail.
-    let needs_session_start = read_last_event_type(path)?
-        .is_none_or(|event_type| event_type == JournalEventType::SessionEnd);
+    let needs_session_start = match locked {
+        Some(file) => read_locked_last_event_type(file)?,
+        None => read_last_event_type(path)?,
+    }
+    .is_none_or(|event_type| event_type == JournalEventType::SessionEnd);
     set_cached_session_start_state(path, !needs_session_start);
     Ok(needs_session_start)
 }
@@ -404,7 +411,13 @@ struct LastEventScan {
 /// Returns `None` if the file is empty or no line in the tail window is a
 /// parseable JournalEvent.
 fn read_last_event_type(path: &Path) -> std::io::Result<Option<JournalEventType>> {
-    let scan = read_last_event_type_with_bytes(path)?;
+    read_locked_last_event_type(&std::fs::File::open(path)?)
+}
+
+// Windows byte-range locks also exclude reads through a second handle
+// in the same process. Scan the writer's handle while its lock is held.
+fn read_locked_last_event_type(file: &std::fs::File) -> std::io::Result<Option<JournalEventType>> {
+    let scan = scan_journal_tail(file)?;
     debug_assert!(scan.bytes_read <= RECOVERY_TAIL_MAX_BYTES as u64);
     record_journal_read(
         astra_core::history_work::HistoryWorkSite::SessionJournalTailRead,
@@ -414,9 +427,13 @@ fn read_last_event_type(path: &Path) -> std::io::Result<Option<JournalEventType>
     Ok(scan.event_type)
 }
 
+#[cfg(test)]
 fn read_last_event_type_with_bytes(path: &Path) -> std::io::Result<LastEventScan> {
+    scan_journal_tail(&std::fs::File::open(path)?)
+}
+
+fn scan_journal_tail(mut file: &std::fs::File) -> std::io::Result<LastEventScan> {
     use std::io::{Read as _, Seek as _};
-    let mut file = std::fs::File::open(path)?;
     let total = file.seek(std::io::SeekFrom::End(0))?;
     if total == 0 {
         return Ok(LastEventScan {
@@ -505,10 +522,11 @@ fn peek_event_type(line: &str) -> Option<JournalEventType> {
 }
 
 fn prepend_session_start_if_needed<'a>(
+    locked: Option<&std::fs::File>,
     path: &Path,
     events: &'a [JournalEvent],
 ) -> std::io::Result<Cow<'a, [JournalEvent]>> {
-    let needs_session_start = journal_needs_session_start_for_path(path)?;
+    let needs_session_start = journal_needs_session_start_impl(path, false, locked)?;
     Ok(prepend_session_start_for_known_state(
         events,
         needs_session_start,
@@ -754,12 +772,30 @@ fn sync_directory(path: &Path) -> std::io::Result<()> {
             "injected journal directory sync failure",
         ));
     }
+    #[cfg(windows)]
+    {
+        // NTFS rejects FlushFileBuffers on directory handles even when they
+        // were opened with FILE_FLAG_BACKUP_SEMANTICS. The journal file itself
+        // is still synced with sync_data; no directory-level flush is exposed
+        // by this platform, so do not turn every successful turn into a
+        // persistence failure by opening the directory as an ordinary file.
+        let _ = path;
+        Ok(())
+    }
+    #[cfg(not(windows))]
     std::fs::File::open(path)?.sync_all()
 }
 
 #[cfg(test)]
 fn fail_next_journal_directory_sync() {
     JOURNAL_DIRECTORY_SYNC_FAILURE_ONCE.with(|fail| fail.set(true));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_directory_sync_uses_ntfs_file_durability_contract() {
+    let root = tempfile::tempdir().unwrap();
+    sync_directory(root.path()).expect("NTFS has no directory-level FlushFileBuffers operation");
 }
 
 fn record_journal_read(site: astra_core::history_work::HistoryWorkSite, bytes: usize, rows: usize) {
@@ -1923,7 +1959,9 @@ pub enum SessionExecutionLeaseError {
 /// cooperating processes in other network namespaces and on shared filesystems.
 /// macOS has no abstract Unix socket namespace, so it uses the stable owner-local
 /// lock file after rejecting symlinks and verifying that the opened inode still
-/// owns the canonical path. Dropping the token releases every held authority.
+/// owns the canonical path. Windows uses its owner-local lock file without
+/// delete-sharing, preventing replacement while the authority is held.
+/// Dropping the token releases every held authority.
 #[derive(Debug)]
 pub struct SessionExecutionLease {
     #[cfg(target_os = "linux")]
@@ -1953,7 +1991,7 @@ impl SessionExecutionLease {
             })?;
         let lock_path = execution_lease_path(&journal_path, session_id);
         // Linux binds a kernel-held guard that must live for the whole lease;
-        // macOS relies on the stable owner-local file fence and returns unit.
+        // macOS and Windows rely on the stable owner-local file fence.
         #[allow(clippy::let_unit_value)]
         let _kernel_authority =
             acquire_execution_kernel_authority(owner_scope, &journal_path, session_id)?;
@@ -1978,7 +2016,12 @@ impl SessionExecutionLease {
         use fs2::FileExt;
         match file.try_lock_exclusive() {
             Ok(()) => {}
-            Err(source) if source.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(source)
+                if source.kind() == std::io::ErrorKind::WouldBlock
+                    || (cfg!(windows) && source.raw_os_error() == Some(33)) =>
+            {
+                // Windows LockFileEx reports ERROR_LOCK_VIOLATION (33) rather
+                // than mapping contention to ErrorKind::WouldBlock.
                 return Err(SessionExecutionLeaseError::Conflict {
                     session_id: session_id.to_string(),
                 });
@@ -2075,7 +2118,7 @@ fn acquire_execution_kernel_authority(
     })
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn acquire_execution_kernel_authority(
     _owner_scope: &OwnerScope,
     _journal_path: &Path,
@@ -2084,7 +2127,7 @@ fn acquire_execution_kernel_authority(
     Ok(())
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 fn acquire_execution_kernel_authority(
     _owner_scope: &OwnerScope,
     _journal_path: &Path,
@@ -2102,6 +2145,13 @@ fn acquire_execution_kernel_authority(
 fn open_execution_lease_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // LockFileEx provides mutual exclusion, while denying delete-sharing
+        // keeps another process from renaming or removing the open authority.
+        options.share_mode(0x0001 | 0x0002);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -2380,7 +2430,8 @@ impl JournalWriter {
 
     fn append_locked(&self, event: &JournalEvent) -> std::io::Result<std::fs::File> {
         let mut file = open_locked_journal_file(&self.path)?;
-        let events = prepend_session_start_if_needed(&self.path, std::slice::from_ref(event))?;
+        let events =
+            prepend_session_start_if_needed(Some(&file), &self.path, std::slice::from_ref(event))?;
         let buf = serialize_journal_events(events.as_ref())?;
         if let Err(e) = write_journal_batch(&mut file, &buf) {
             if e.kind() == std::io::ErrorKind::StorageFull {
@@ -2428,9 +2479,13 @@ impl JournalWriter {
         } else {
             open_locked_journal_file(&self.path)?
         };
-        if read_last_event_type(&self.path)? != Some(JournalEventType::SessionEnd) {
+        if read_locked_last_event_type(&file)? != Some(JournalEventType::SessionEnd) {
             let event = JournalEvent::session_end(Some(&self.session_id), turn);
-            let events = prepend_session_start_if_needed(&self.path, std::slice::from_ref(&event))?;
+            let events = prepend_session_start_if_needed(
+                Some(&file),
+                &self.path,
+                std::slice::from_ref(&event),
+            )?;
             let bytes = serialize_journal_events(events.as_ref())?;
             write_journal_batch(&mut file, &bytes).map_err(SessionEndWriteError::Unconfirmed)?;
             sync(&file).map_err(SessionEndWriteError::Unconfirmed)?;
@@ -3032,7 +3087,7 @@ impl JournalWriter {
         let mut file = open_locked_journal_file(&self.path)?;
         let start = session_start_for_known_state(
             events,
-            journal_needs_session_start_for_path(&self.path)?,
+            journal_needs_session_start_impl(&self.path, false, Some(&file))?,
         );
         let buf = serialize_journal_events(start.iter().chain(events.iter()))?;
         write_journal_batch(&mut file, &buf)?;
@@ -4240,7 +4295,7 @@ pub fn ensure_session_start_event(session_id: &str, model: Option<&str>) -> std:
     // Under lock, bypass the process-local cache to avoid TOCTOU:
     // another process may have written SessionEnd between our last
     // cache update and this lock acquisition.
-    if journal_needs_session_start_impl(&path, /*skip_cache=*/ true)? {
+    if journal_needs_session_start_impl(&path, true, Some(&file))? {
         let events = vec![JournalEvent::session_start(Some(session_id), model)];
         let buf = serialize_journal_events(&events)?;
         write_journal_batch(&mut file, &buf)?;
@@ -4481,7 +4536,8 @@ fn append_approval_decision_for_run_if_absent_at_path(
             decision,
             reason,
         );
-        let events = prepend_session_start_if_needed(path, std::slice::from_ref(&event))?;
+        let events =
+            prepend_session_start_if_needed(Some(&file), path, std::slice::from_ref(&event))?;
         let buf = serialize_journal_events(events.as_ref())?;
         write_journal_batch(&mut file, &buf)?;
         file.sync_data()?;
@@ -13330,6 +13386,35 @@ mod turn_event_buffer_tests {
             .expect("dropping the macOS file authority must admit the next turn");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_session_execution_lease_is_rename_resistant_and_releases() {
+        let tmp = tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let session_id = "sess-windows-execution-lease";
+
+        let first = SessionExecutionLease::try_acquire(session_id)
+            .expect("the documented Windows client must be able to start a turn");
+        let replacement = first.lock_path.with_extension("replacement");
+        assert!(
+            std::fs::rename(&first.lock_path, &replacement).is_err(),
+            "an open Windows authority must not be renamed"
+        );
+        assert!(
+            std::fs::remove_file(&first.lock_path).is_err(),
+            "an open Windows authority must not be deleted"
+        );
+        assert!(matches!(
+            SessionExecutionLease::try_acquire(session_id),
+            Err(SessionExecutionLeaseError::Conflict { session_id: conflict })
+                if conflict == session_id
+        ));
+
+        drop(first);
+        SessionExecutionLease::try_acquire(session_id)
+            .expect("dropping the Windows file authority must admit the next turn");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_session_execution_lease_rejects_a_competing_process() {
@@ -14059,6 +14144,22 @@ mod turn_event_buffer_tests {
     }
 
     #[test]
+    fn locked_session_end_is_idempotent_and_can_resume() {
+        let tmp = tempdir().unwrap();
+        let _guard = JournalDirGuard::new(tmp.path());
+        let sid = "locked-session-end";
+        let writer = JournalWriter::new(sid).unwrap();
+        ensure_session_start_event(sid, None).unwrap();
+        writer.try_append_session_end(1, true).unwrap();
+        writer.try_append_session_end(1, true).unwrap();
+        ensure_session_start_event(sid, None).unwrap();
+        let events = read_journal(sid).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[1].event_type, JournalEventType::SessionEnd);
+        assert_eq!(events[2].event_type, JournalEventType::SessionStart);
+    }
+
+    #[test]
     fn writer_auto_prepends_session_start_for_first_non_start_event() {
         let tmp = tempdir().unwrap();
         let _guard = JournalDirGuard::new(tmp.path());
@@ -14093,7 +14194,7 @@ mod turn_event_buffer_tests {
         interruption.ts = "2026-01-01T00:00:02Z".to_string();
 
         let batch = [interruption];
-        let prefixed = prepend_session_start_if_needed(&path, &batch).unwrap();
+        let prefixed = prepend_session_start_if_needed(None, &path, &batch).unwrap();
         assert_eq!(prefixed[0].event_type, JournalEventType::SessionStart);
         assert!(prefixed[0].ts < prefixed[1].ts);
     }
@@ -14109,7 +14210,7 @@ mod turn_event_buffer_tests {
         interruption.ts = "not-a-valid-timestamp-2026".to_string();
 
         let batch = [interruption.clone()];
-        let prefixed = prepend_session_start_if_needed(&path, &batch).unwrap();
+        let prefixed = prepend_session_start_if_needed(None, &path, &batch).unwrap();
         assert_eq!(prefixed[0].event_type, JournalEventType::SessionStart);
         // on parse failure, the SessionStart ts should match the seed ts rather
         // than Utc::now(), so the prepended event never ends up after the seed
@@ -14346,7 +14447,7 @@ mod session_start_detection_tests {
             scan.bytes_read
         );
 
-        let needs = journal_needs_session_start_impl(&path, /*skip_cache=*/ true).unwrap();
+        let needs = journal_needs_session_start_impl(&path, true, None).unwrap();
         assert!(!needs, "open session must not need another SessionStart");
     }
 

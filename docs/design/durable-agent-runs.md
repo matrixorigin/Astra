@@ -213,8 +213,12 @@ or evidence that same-run recovery is implemented.
   authority in the owner-local state directory. Linux adds a kernel-named
   abstract Unix socket so path replacement cannot admit a second executor;
   macOS rejects symlink authorities and verifies path-to-inode continuity
-  around its advisory lock. Unsupported platforms fail closed rather than
-  running without an execution owner.
+  around its advisory lock. Windows uses the same owner-local stable file and
+  denies delete-sharing while its lock is held, preventing rename/deletion and
+  concurrent execution. NTFS does not expose the Unix directory-fsync
+  operation, so Windows durability fences sync the journal file rather than
+  attempting to open and flush its parent directory. Other unsupported
+  platforms fail closed rather than running without an execution owner.
 
 ## Terminal outcomes
 

@@ -62,6 +62,12 @@ jobs:
       - name: Test UC login
         run: python scripts/ci/run_cargo_test_filter.py 'cli::auth_flow::uc::' --locked -p astra-cli --lib --no-default-features --features release-vendored-openssl
 
+      - name: Test native PowerShell and CLI admission
+        run: python scripts/ci/run_cargo_test_filter.py native_powershell --locked -p astra-cli --lib --no-default-features --features release-vendored-openssl
+
+      - name: Test Windows session execution lease
+        run: python scripts/ci/run_cargo_test_filter.py windows_session_execution_lease --locked -p astra-services --lib --no-default-features --features openssl-vendored
+
       - name: Test foreground Edge
         run: python scripts/ci/run_cargo_test_filter.py windows_foreground_edge_ --locked -p astra-cli -p astra-edge --bin astra-edge --no-default-features --features astra-cli/release-vendored-openssl
 
