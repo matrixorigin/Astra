@@ -6163,6 +6163,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn task_output_progress_distinguishes_identical_tail_and_history_at_the_capture_limit() {
+        use crate::turn::compaction_replay::{
+            CompactionConvergenceAction, CompactionEffectivenessTracker,
+        };
+        use astra_turn_core::evaluation::SettledObservations;
+
+        let journal = tempfile::tempdir().unwrap();
+        let _guard = astra_services::session_journal::JournalDirGuard::new(journal.path());
+        let workspace = tempfile::tempdir().unwrap();
+        // Identical content, length and byte positions. Only the returned
+        // cursor tells us whether the implicit read used retained history.
+        for complete in [true, false] {
+            let mut seen = SettledObservations::default();
+            let mut guard = CompactionEffectivenessTracker::default();
+            for (index, explicit) in [false, true, false, true, false].into_iter().enumerate() {
+                let mut args = json!({"task_id":"done"});
+                let mut receipt = json!({"task_id":"done","kind":"shell","status":"completed",
+                    "output_complete":complete,"total_bytes":4,"output":"same"});
+                if explicit {
+                    args["offset"] = json!(0);
+                }
+                if complete || explicit {
+                    receipt["offset"] = json!(0);
+                    receipt["next_offset"] = json!(4);
+                }
+                let (record, _) =
+                    deliver_task_page(workspace.path(), index, args, receipt, Value::Null).await;
+                let advanced = seen.observe(&record);
+                let last_new = usize::from(!complete);
+                assert_eq!(
+                    advanced,
+                    index <= last_new,
+                    "complete={complete}, request={index}"
+                );
+                if advanced {
+                    guard.record_settled_result_evidence();
+                }
+                assert_eq!(
+                    matches!(
+                        guard.record_pre_turn_summary(),
+                        CompactionConvergenceAction::Stop { .. }
+                    ),
+                    index >= last_new + 3,
+                    "complete={complete}, request={index}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn task_output_progress_uses_source_locations_across_page_sizes() {
         use astra_turn_core::evaluation::SettledObservations;
 
