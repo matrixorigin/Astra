@@ -179,6 +179,24 @@ mod tests {
     }
 
     #[test]
+    fn oversized_trace_preserves_the_terminal_without_packing_a_withheld_body() {
+        let (mut sender, mut rx) = IngestionSender::for_tests(8);
+        sender.trace_bodies = true;
+        let n = super::super::TRACE_BODY_MAX_BYTES;
+        let event = event_with_result("\u{1}".repeat(n));
+        assert!(
+            serialized_bytes(&event).unwrap() > super::super::DEFAULT_INGESTION_MAX_EVENT_BYTES
+        );
+        sender.enqueue(event);
+        let accepted = rx.try_recv().unwrap();
+        assert!(accepted.packed_result().is_none());
+        let result = &accepted.tool_call_detail.as_ref().unwrap().result;
+        assert_eq!(result.status, super::super::TraceBodyStatus::Truncated);
+        assert_eq!(result.bytes, Some(n as u64));
+        assert!(result.text.is_none());
+    }
+
+    #[test]
     fn compressible_text_cannot_bypass_the_original_event_limit() {
         let (mut sender, mut rx) = IngestionSender::for_tests(8);
         sender.trace_bodies = true;

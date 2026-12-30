@@ -115,7 +115,7 @@ impl Coverage {
 }
 
 impl TurnEventBuffer {
-    pub(super) fn enqueue_call(&self, sender: &IngestionSender, event: IngestionEvent) {
+    pub(super) fn enqueue_call(&self, sender: &IngestionSender, event: IngestionEvent) -> bool {
         let mut c = recover_mutex_lock(&self.trace_coverage);
         c.bind_run(event.run_id.as_deref());
         if event.model_call_detail.is_some() {
@@ -136,10 +136,7 @@ impl TurnEventBuffer {
         c.reports = Some((sink, reports));
         c.unresolved += 1;
         drop(c);
-        match token {
-            Ok((token, _)) => sender.enqueue_observed(event, token),
-            Err(_) => sender.enqueue(event),
-        }
+        sender.enqueue_call(event, token.ok().map(|(token, _)| token))
     }
 
     /// Called only by the owner after durable Run settlement. A missing
@@ -167,6 +164,7 @@ impl TurnEventBuffer {
                 let mut coverage = recover_mutex_lock(&self.trace_coverage);
                 (coverage.run.as_deref() == Some(run)).then(|| {
                     (
+                        sender.coverage_tasks.token(),
                         sender.clone(),
                         std::mem::take(&mut *coverage),
                         pool.clone(),
@@ -177,7 +175,7 @@ impl TurnEventBuffer {
                 })
             });
         async move {
-            let Some((sender, mut c, pool, user, session, run)) = receipt else {
+            let Some((_task, sender, mut c, pool, user, session, run)) = receipt else {
                 return Ok(());
             };
             c.settle(&sender, &user, &session).await;

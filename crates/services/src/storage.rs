@@ -2253,7 +2253,7 @@ pub async fn expire_agent_model_call_bodies(
 ) -> Result<u64, sqlx::Error> {
     let invocations = query(
         "UPDATE agent_model_call_details SET \
-             input_delta = NULL, input_status = CASE WHEN input_status IN ('available','redacted','truncated') THEN 'expired' ELSE input_status END, \
+             input_delta = NULL, input_status = CASE WHEN input_status = 'available' THEN 'expired' ELSE input_status END, \
              output_text = NULL, \
              error_message = NULL, \
              output_status = CASE WHEN output_status IN ('available', 'truncated') \

@@ -237,6 +237,9 @@ async fn escaped_bodies_and_provider_widths_preserve_call_facts_and_next_generat
         &owner.session_id,
     );
     let mut tool = tool_call();
+    tool.name = "工".repeat(256);
+    tool.provider_tool_call_id = Some("界".repeat(513));
+    tool.batch_id = Some("b".repeat(129));
     tool.args_full = Some("\"".repeat(256 * 1024));
     tool.result_full = Some("\\".repeat(256 * 1024));
     tool.runtime_model_result_full = Some("\n".repeat(256 * 1024));
@@ -263,7 +266,7 @@ async fn escaped_bodies_and_provider_widths_preserve_call_facts_and_next_generat
     );
     assert_eq!(model.get::<String, _>("output_status"), "truncated");
     let row = sqlx::query(
-        "SELECT e.parent_event_id, d.arguments_status, d.result_status, d.model_result_status
+        "SELECT e.parent_event_id, e.skill_name, e.meta_tool_name, d.provider_tool_call_id, d.batch_id, d.arguments_status, d.result_status, d.model_result_status
          FROM agent_tool_call_details d JOIN agent_events e
          ON d.user_id=e.user_id AND d.event_id=e.event_id WHERE e.user_id=?",
     )
@@ -272,6 +275,12 @@ async fn escaped_bodies_and_provider_widths_preserve_call_facts_and_next_generat
     .await
     .unwrap();
     assert_eq!(row.get::<String, _>("parent_event_id"), parent);
+    for key in ["skill_name", "meta_tool_name"] {
+        assert_eq!(row.get::<String, _>(key), "工".repeat(255));
+    }
+    for key in ["provider_tool_call_id", "batch_id"] {
+        assert!(row.get::<Option<String>, _>(key).is_none());
+    }
     for key in ["arguments_status", "result_status", "model_result_status"] {
         assert_eq!(row.get::<String, _>(key), "truncated");
     }
@@ -628,6 +637,54 @@ async fn trace_coverage_distinguishes_a_committed_retry_from_a_rejected_delivery
         delete_session(&shared, &owner).await;
         assert_eq!(owner.count(pool, "agent_run_trace_coverage").await, 0);
     }
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn oversized_envelope_preserves_reply_and_resets_input_chain() {
+    use astra_services::event_ingestion::{IngestionEvent, TraceBodyStatus};
+    use serde_json::json;
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let owner = Owner::create(pool, "trace-input").await;
+    let (sender, shutdown, _, worker) = EventIngestionWorker::spawn(
+        pool.clone(),
+        IngestionConfig {
+            trace_bodies: true,
+            ..Default::default()
+        },
+    );
+    let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
+    buffer
+        .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
+        .unwrap();
+    let mut record = owner.invocation(0, retried_attempts());
+    let id = IngestionEvent::model_invocation_event_id(&record, &owner.session_id);
+    let mut request =
+        json!({"messages":[{"role":"user","content":"\\".repeat(120*1024)}],"tools":[]});
+    let input = buffer.capture_model_input(&owner.run_id, &id, request.clone());
+    assert_eq!(input.status, TraceBodyStatus::Available);
+    record.input = Some(input);
+    let reply = "\u{1}".repeat(110 * 1024);
+    record.output = Some(TraceBody::captured(&reply, true));
+    buffer.record_model_invocation(record);
+    request["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role":"assistant","content":"reply"}));
+    let next = buffer.capture_model_input(&owner.run_id, "next", request.clone());
+    let delta: serde_json::Value = serde_json::from_str(&next.text.unwrap()).unwrap();
+    assert!(delta["parent"].is_null());
+    assert_eq!(delta["request"]["messages"], request["messages"]);
+    shutdown.signal();
+    sender.shutdown();
+    worker.await.unwrap();
+    let (status, input, output):(String,Option<String>,String)=sqlx::query_as("SELECT input_status,input_delta,output_text FROM agent_model_call_details WHERE user_id=? AND event_id=?")
+        .bind(&owner.user_id).bind(&id).fetch_one(pool).await.unwrap();
+    assert_eq!(status, "truncated");
+    assert!(input.is_none());
+    assert_eq!(output, reply);
+    delete_session(&shared, &owner).await;
 }
 
 #[tokio::test]

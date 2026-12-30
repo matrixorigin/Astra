@@ -538,6 +538,21 @@ impl ToolCallFailureStage {
     }
 }
 
+fn bounded_id(value: &mut Option<String>, width: usize) {
+    if value
+        .as_ref()
+        .is_some_and(|v| v.chars().nth(width).is_some())
+    {
+        *value = None;
+    }
+}
+
+fn bound_label(value: &mut String, width: usize) {
+    if let Some((end, _)) = value.char_indices().nth(width) {
+        value.truncate(end);
+    }
+}
+
 impl ToolCallDetail {
     /// Whether this row stores any body text that the retention window must
     /// later clear.
@@ -624,14 +639,18 @@ impl ToolCallDetail {
                 .invocation_identity
                 .as_ref()
                 .map(astra_turn_types::ToolInvocationIdentity::storage_key),
-            provider_tool_call_id: record.provider_tool_call_id.clone(),
+            provider_tool_call_id: record
+                .provider_tool_call_id
+                .as_ref()
+                .filter(|v| v.chars().nth(512).is_none())
+                .cloned(),
             disposition,
             execution_ok,
             failure_stage,
             error_kind: record
                 .error_kind
                 .and_then(|kind| serde_json::to_value(kind).ok())
-                .and_then(|kind| kind.as_str().map(str::to_owned)),
+                .and_then(|kind| kind.as_str().map(|label| label.chars().take(64).collect())),
             error_message: record
                 .error
                 .as_deref()
@@ -640,7 +659,11 @@ impl ToolCallDetail {
             arguments,
             result,
             model_result,
-            batch_id: record.batch_id.clone(),
+            batch_id: record
+                .batch_id
+                .as_ref()
+                .filter(|v| v.chars().nth(128).is_none())
+                .cloned(),
             dispatched_in_parallel: record.parallel,
         }
     }
@@ -853,8 +876,12 @@ pub struct ModelInvocationRecord {
 impl IngestionEvent {
     // Size the actual JSON envelope. Individually bounded text can still
     // exceed admission after escaping. Preserve call identity and outcomes.
-    fn fit_trace_payload(&mut self, limit: u64) -> Result<u64, serde_json::Error> {
+    fn fit_trace_payload(&mut self) -> Result<u64, serde_json::Error> {
         use astra_core::history_work::serialized_bytes;
+        // Project to one canonical storage envelope, independent of the
+        // queue configuration. Stricter per-deployment limits apply to
+        // that exact projection before any resident compression.
+        let limit = DEFAULT_INGESTION_MAX_EVENT_BYTES;
         let size = serialized_bytes(self)?;
         if size <= limit {
             return Ok(size);
@@ -871,10 +898,24 @@ impl IngestionEvent {
                 withhold(body);
             }
         } else if let Some(detail) = self.model_call_detail.as_mut() {
-            withhold(&mut detail.output);
-            let size = serialized_bytes(self)?;
-            if size <= limit {
-                return Ok(size);
+            // Preserve the answer when the optional context caused overflow.
+            let input = detail.input.text.take();
+            let input_status = detail.input.status;
+            if input.is_some() {
+                detail.input.status = TraceBodyStatus::Truncated;
+            }
+            let output_size = serialized_bytes(self)?;
+            if output_size <= limit {
+                return Ok(output_size);
+            }
+            if let Some(detail) = self.model_call_detail.as_mut() {
+                withhold(&mut detail.output);
+                detail.input.text = input;
+                detail.input.status = input_status;
+            }
+            let input_size = serialized_bytes(self)?;
+            if input_size <= limit {
+                return Ok(input_size);
             }
             if let Some(detail) = self.model_call_detail.as_mut() {
                 withhold(&mut detail.input);
@@ -913,21 +954,8 @@ impl IngestionEvent {
         let event_id = Self::model_invocation_event_id(&record, session_id);
         // Bound provider-controlled fields before sizing, hashing or enqueueing.
         // An overlong opaque ID must not alias a different response.
-        fn bounded_id(value: &mut Option<String>, width: usize) {
-            if value
-                .as_ref()
-                .is_some_and(|v| v.chars().nth(width).is_some())
-            {
-                *value = None;
-            }
-        }
-        fn bound(value: &mut String, width: usize) {
-            if let Some((end, _)) = value.char_indices().nth(width) {
-                value.truncate(end);
-            }
-        }
-        bound(&mut record.model, 255);
-        bound(&mut record.provider, 64);
+        bound_label(&mut record.model, 255);
+        bound_label(&mut record.provider, 64);
         for reason in [
             &mut record.finish_reason,
             &mut record.effective_finish_reason,
@@ -936,14 +964,14 @@ impl IngestionEvent {
         .into_iter()
         .flatten()
         {
-            bound(reason, 64);
+            bound_label(reason, 64);
         }
         bounded_id(&mut record.provider_response_id, 255);
         for attempt in &mut record.attempts {
             bounded_id(&mut attempt.provider_response_id, 255);
             bounded_id(&mut attempt.upstream_request_id, 512);
             if let Some(kind) = &mut attempt.error_kind {
-                bound(kind, 64);
+                bound_label(kind, 64);
             }
         }
         let content = format!(
@@ -1359,7 +1387,10 @@ impl IngestionEvent {
             event_type,
             content,
             token_usage,
-            llm_model_used: event.model.clone(),
+            llm_model_used: event.model.clone().map(|mut name| {
+                bound_label(&mut name, 255);
+                name
+            }),
             skill_name: None,
             metadata: merged_metadata_from_journal_event(event),
             created_at: event.ts.clone(),
@@ -1422,7 +1453,7 @@ impl IngestionEvent {
         // so synthesizing a second `started` event would be inaccurate.
         if let Some(ref tool_calls) = event.tool_calls {
             for (i, tc) in tool_calls.iter().enumerate() {
-                let Some(tool_name) = normalize_optional_name(Some(tc.name.clone())) else {
+                let Some(mut tool_name) = normalize_optional_name(Some(tc.name.clone())) else {
                     continue;
                 };
                 let disposition = tc.effective_disposition();
@@ -1452,6 +1483,8 @@ impl IngestionEvent {
                         stable_event_id(&[event_type, scope, &index, &tool_name]),
                     )
                 };
+                // Derive identity from the original name before bounding display columns.
+                bound_label(&mut tool_name, 255);
                 let parent = tc.model_invocation_event_id.as_deref().or(journal_id);
                 let raw_content = match disposition {
                     crate::session_journal::ToolCallDisposition::Executed
@@ -1644,6 +1677,7 @@ impl IngestionEvent {
 /// Handle for sending events to the ingestion worker.
 #[derive(Clone)]
 pub struct IngestionSender {
+    pub(crate) coverage_tasks: tokio_util::task::TaskTracker,
     tx: mpsc::Sender<IngestionEvent>,
     flush_tx: mpsc::Sender<IngestionSessionKey>,
     admission: Arc<IngestionAdmission>,
@@ -1735,6 +1769,7 @@ impl IngestionSender {
             scheduler_notify: Arc::new(tokio::sync::Notify::new()),
             redact_content: config.redact_content,
             trace_bodies: config.trace_bodies,
+            coverage_tasks: tokio_util::task::TaskTracker::new(),
             trace_all_runs: config.trace_all_runs,
         }
     }
@@ -1765,6 +1800,7 @@ impl IngestionSender {
                 scheduler_notify: Arc::new(tokio::sync::Notify::new()),
                 redact_content: config.redact_content,
                 trace_bodies: config.trace_bodies,
+                coverage_tasks: tokio_util::task::TaskTracker::new(),
                 trace_all_runs: config.trace_all_runs,
             },
             rx,
@@ -1788,7 +1824,20 @@ impl IngestionSender {
         self.enqueue_inner(event, Some(token.into_observation()));
     }
 
-    fn enqueue_inner(&self, mut event: IngestionEvent, observation: Option<Arc<DeliveryGuard>>) {
+    /// A projected request can be a delta parent only after admission.
+    pub(crate) fn enqueue_call(
+        &self,
+        event: IngestionEvent,
+        token: Option<IngestionDeliveryToken>,
+    ) -> bool {
+        self.enqueue_inner(event, token.map(IngestionDeliveryToken::into_observation))
+    }
+
+    fn enqueue_inner(
+        &self,
+        mut event: IngestionEvent,
+        observation: Option<Arc<DeliveryGuard>>,
+    ) -> bool {
         if let Some(observation) = &observation {
             observation.mark(IngestionMeasurementPhase::Submitted);
         }
@@ -1803,7 +1852,7 @@ impl IngestionSender {
                 IngestionRejectionReason::IdentityCollision,
             );
             self.record_drop_before_acceptance(priority);
-            return;
+            return false;
         }
         if priority == IngestionEventPriority::Telemetry {
             let reserve_slots = telemetry_channel_reserve_slots(self.tx.max_capacity());
@@ -1822,10 +1871,10 @@ impl IngestionSender {
                     dropped_before_acceptance_count = dropped,
                     "ingestion telemetry event shed to reserve capacity for critical audit events"
                 );
-                return;
+                return false;
             }
         }
-        let bytes = match event.fit_trace_payload(self.admission.limits.max_event_bytes) {
+        let bytes = match event.fit_trace_payload() {
             Ok(bytes) => bytes,
             Err(error) => {
                 reject_observation(
@@ -1840,9 +1889,12 @@ impl IngestionSender {
                     error = %error,
                     "ingestion event could not be sized and was rejected before acceptance"
                 );
-                return;
+                return false;
             }
         };
+        let retained_input = event.model_call_detail.as_ref().is_some_and(|d| {
+            d.input.status == TraceBodyStatus::Available && d.input.text.is_some()
+        });
         // Never admit an oversized event just because it compresses well.
         let packed = if self.trace_bodies && bytes <= self.admission.limits.max_event_bytes {
             packed_result::PackedResult::take(&mut event, bytes)
@@ -1870,7 +1922,7 @@ impl IngestionSender {
                     dropped_before_acceptance_count = dropped,
                     "ingestion event rejected before acceptance"
                 );
-                return;
+                return false;
             }
         };
         let mut reservation = ingestion_queue_reservation(resident, lease);
@@ -1890,6 +1942,7 @@ impl IngestionSender {
                     observation.mark(IngestionMeasurementPhase::ChannelAccepted);
                 }
                 permit.send(event);
+                retained_input
             }
             Err(mpsc::error::TrySendError::Full(())) => {
                 let priority = event.priority();
@@ -1928,7 +1981,7 @@ impl IngestionSender {
                                 observation.as_deref(),
                                 IngestionRejectionReason::DeferredLimit,
                             );
-                            return;
+                            return false;
                         }
                         if let Some(observation) = &observation {
                             observation.mark(IngestionMeasurementPhase::Deferred);
@@ -1966,6 +2019,7 @@ impl IngestionSender {
                                 }
                             };
                         }));
+                        retained_input
                     }
                     Err(_) => {
                         reject_observation(
@@ -1979,6 +2033,7 @@ impl IngestionSender {
                             "ingestion channel full outside a Tokio runtime; event dropped"
                         );
                         self.record_drop_before_acceptance(priority);
+                        false
                     }
                 }
             }
@@ -1996,6 +2051,7 @@ impl IngestionSender {
                     priority = priority.as_label(),
                     "ingestion channel closed; event dropped"
                 );
+                false
             }
         }
     }
@@ -2630,7 +2686,8 @@ impl<'a> IngestionEventInsertValues<'a> {
         };
         let token_fields = canonical_token_usage_db_fields_or_null(usage);
         let metadata = event.metadata.as_ref();
-        let tool_call_id = metadata_tool_call_id(metadata);
+        let mut tool_call_id = metadata_tool_call_id(metadata);
+        bounded_id(&mut tool_call_id, 128);
         let meta_tool_name = metadata_tool_name(metadata).or_else(|| {
             event
                 .event_type
@@ -3078,9 +3135,18 @@ impl EventIngestionWorker {
             notify: Arc::clone(&notify),
         };
 
-        let handle = tokio::spawn(worker.run_with_shutdown(notify));
+        // Flush the workers before awaiting receipts. Receipts themselves
+        // need the delivery notifications emitted by that flush.
+        let coverage_tasks = tokio_util::task::TaskTracker::new();
+        let drain = coverage_tasks.clone();
+        let handle = tokio::spawn(async move {
+            worker.run_with_shutdown(notify).await;
+            drain.close();
+            drain.wait().await;
+        });
 
         let sender = IngestionSender {
+            coverage_tasks,
             tx,
             flush_tx,
             admission,
@@ -4259,6 +4325,7 @@ mod tests {
         }
         .normalized();
         IngestionSender {
+            coverage_tasks: tokio_util::task::TaskTracker::new(),
             tx,
             flush_tx: mpsc::channel(1).0,
             admission: IngestionAdmission::new(
@@ -5023,6 +5090,7 @@ mod tests {
         let admission = IngestionAdmission::new(&config, Arc::clone(&stats));
         let (tx, mut rx) = mpsc::channel(4);
         let sender = IngestionSender {
+            coverage_tasks: tokio_util::task::TaskTracker::new(),
             tx,
             flush_tx: mpsc::channel(1).0,
             admission,
@@ -6675,6 +6743,7 @@ mod tests {
             db_limiter: IngestionDbLimiter::new(1),
         };
         let sender = IngestionSender {
+            coverage_tasks: tokio_util::task::TaskTracker::new(),
             tx,
             flush_tx: mpsc::channel(1).0,
             admission: IngestionAdmission::new(&config, Arc::clone(&stats)),

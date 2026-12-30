@@ -3638,14 +3638,14 @@ impl TurnEventBuffer {
         }
     }
 
-    fn enqueue_model_invocation(&self, record: crate::event_ingestion::ModelInvocationRecord) {
+    fn enqueue_model_invocation(&mut self, record: crate::event_ingestion::ModelInvocationRecord) {
         let Some((user, session, _, sender)) = &self.trace_ingestion else {
             return;
         };
         if self.scope_rejected {
             return;
         }
-        self.enqueue_call(
+        let retained_input = self.enqueue_call(
             sender,
             crate::event_ingestion::IngestionEvent::model_invocation(
                 record,
@@ -3654,6 +3654,9 @@ impl TurnEventBuffer {
                 sender.trace_bodies(),
             ),
         );
+        if !retained_input {
+            self.input_prefix = Default::default();
+        }
     }
 
     /// Persist the round's tool terminals as soon as the round is recorded,

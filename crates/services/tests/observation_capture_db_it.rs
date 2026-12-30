@@ -30,6 +30,7 @@ async fn schema_rejects_missing_capture_columns_in_existing_table() {
             event_id VARCHAR(128) NOT NULL,
             session_id VARCHAR(64) NOT NULL,
             tenant_id VARCHAR(36) NULL,
+            llm_model_used VARCHAR(255) NULL,
             created_at DATETIME(6) NOT NULL,
             UNIQUE KEY uq_agent_events_owner_event (user_id, event_id)
         ) CLUSTER BY (tenant_id, created_at)",
