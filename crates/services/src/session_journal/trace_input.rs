@@ -24,6 +24,8 @@ fn digest(value: &Value) -> [u8; 32] {
 fn filter_private(value: &mut Value) -> bool {
     match value {
         Value::Object(object) => {
+            // Client-only bookkeeping is outside the request projection.
+            object.retain(|key, _| !key.starts_with("_astra_"));
             let before = object.len();
             object.retain(|key, _| {
                 !key.starts_with("_astra")
@@ -83,6 +85,10 @@ impl TurnEventBuffer {
         }
         let redacted = filter_private(&mut request)
             | (redact_credentials_in_json_with_embedded_json(&mut request) > 0);
+        if redacted {
+            self.input_prefix = Prefix::default();
+            return TraceBody::of(TraceBodyStatus::Redacted, None);
+        }
         let Some(messages) = request["messages"].as_array() else {
             return TraceBody::of(TraceBodyStatus::NotCaptured, None);
         };
@@ -130,11 +136,7 @@ impl TurnEventBuffer {
         };
         TraceBody {
             text: Some(delta),
-            status: if redacted {
-                TraceBodyStatus::Redacted
-            } else {
-                TraceBodyStatus::Available
-            },
+            status: TraceBodyStatus::Available,
             bytes,
         }
     }

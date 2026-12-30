@@ -77,12 +77,21 @@ impl Owner {
         };
         let (sender, shutdown, _stats, handle) = EventIngestionWorker::spawn(pool.clone(), config);
         let mut buffer = TurnEventBuffer::begin_turn(Some(&self.session_id), 1);
+        let generation = invocations
+            .first()
+            .map_or(1, |invocation| invocation.run_generation);
         for invocation in invocations {
             buffer.record_model_invocation(invocation);
         }
         // A late binding still owns invocations recorded before it.
         buffer
-            .bind_trace_ingestion(&self.user_id, &self.session_id, 1, sender.clone(), false)
+            .bind_trace_ingestion(
+                &self.user_id,
+                &self.session_id,
+                generation,
+                sender.clone(),
+                false,
+            )
             .expect("bind trace ingestion");
         if !tool_calls.is_empty() {
             let mut round = LlmRoundRecord::new(InferencePurpose::PrimaryAgent);
@@ -102,6 +111,7 @@ impl Owner {
         attempts: Vec<ModelAttemptDetail>,
     ) -> ModelInvocationRecord {
         ModelInvocationRecord {
+            run_generation: 1,
             run_id: Some(self.run_id.clone()),
             turn: Some(1),
             round: 0,
@@ -204,6 +214,68 @@ fn tool_call() -> ToolCallRecord {
         round: Some(0),
         ..Default::default()
     }
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn escaped_bodies_and_provider_widths_preserve_call_facts_and_next_generation() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let owner = Owner::create(pool, "bounded").await;
+    let mut first = owner.invocation(0, retried_attempts());
+    first.model = "界".repeat(256);
+    first.finish_reason = Some("s".repeat(65));
+    first.effective_finish_reason = Some("t".repeat(65));
+    first.provider_response_id = Some("r".repeat(256));
+    first.attempts[0].provider_response_id = first.provider_response_id.clone();
+    first.output = Some(TraceBody::captured(&"\u{1}".repeat(256 * 1024), true));
+    let mut next = owner.invocation(0, retried_attempts());
+    next.run_generation = 2;
+
+    let parent = astra_services::event_ingestion::IngestionEvent::model_invocation_event_id(
+        &next,
+        &owner.session_id,
+    );
+    let mut tool = tool_call();
+    tool.args_full = Some("\"".repeat(256 * 1024));
+    tool.result_full = Some("\\".repeat(256 * 1024));
+    tool.runtime_model_result_full = Some("\n".repeat(256 * 1024));
+    owner.ingest(pool, true, vec![first], vec![]).await;
+    owner.ingest(pool, true, vec![next], vec![tool]).await;
+    let model = sqlx::query(
+        "SELECT model, finish_reason, effective_finish_reason, provider_response_id, output_status
+         FROM agent_model_call_details WHERE user_id=? AND model<>'qwen3'",
+    )
+    .bind(&owner.user_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(model.get::<String, _>("model"), "界".repeat(255));
+    assert_eq!(model.get::<String, _>("finish_reason"), "s".repeat(64));
+    assert_eq!(
+        model.get::<String, _>("effective_finish_reason"),
+        "t".repeat(64)
+    );
+    assert!(
+        model
+            .get::<Option<String>, _>("provider_response_id")
+            .is_none()
+    );
+    assert_eq!(model.get::<String, _>("output_status"), "truncated");
+    let row = sqlx::query(
+        "SELECT e.parent_event_id, d.arguments_status, d.result_status, d.model_result_status
+         FROM agent_tool_call_details d JOIN agent_events e
+         ON d.user_id=e.user_id AND d.event_id=e.event_id WHERE e.user_id=?",
+    )
+    .bind(&owner.user_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(row.get::<String, _>("parent_event_id"), parent);
+    for key in ["arguments_status", "result_status", "model_result_status"] {
+        assert_eq!(row.get::<String, _>(key), "truncated");
+    }
+    delete_session(&shared, &owner).await;
 }
 
 async fn delete_session(shared: &astra_core::SharedPool, owner: &Owner) {
@@ -611,7 +683,15 @@ async fn authorized_input_deltas_round_trip_and_missing_or_expired_ancestors_fai
     }
     let private=buffer.capture_model_input(&owner.run_id,"redacted",json!({"messages":[{"role":"assistant","content":"visible","reasoning_content":"withheld"}],"tools":[]}));
     assert_eq!(private.status, TraceBodyStatus::Redacted);
-    assert!(!private.text.unwrap().contains("withheld"));
+    assert!(private.text.is_none());
+    let safe=buffer.capture_model_input(&owner.run_id,"safe",json!({"messages":[{"role":"assistant","content":"visible","_astra_tag":"local"}],"tools":[]}));
+    assert_eq!(safe.status, TraceBodyStatus::Available);
+    let delta: serde_json::Value = serde_json::from_str(&safe.text.unwrap()).unwrap();
+    assert!(delta["parent"].is_null());
+    assert_eq!(
+        delta["request"]["messages"][0],
+        json!({"role":"assistant","content":"visible"})
+    );
     let oversized = buffer.capture_model_input(
         &owner.run_id,
         "large",

@@ -371,7 +371,7 @@ pub enum TraceBodyStatus {
     Redacted,
     /// The complete body is stored.
     Available,
-    /// A prefix is stored; `bytes` is the original length.
+    /// A prefix or no text is stored. `bytes` is the original length.
     Truncated,
     /// The body lives in an out-of-line tool result artifact.
     Artifact,
@@ -824,6 +824,7 @@ impl ModelCallDetail {
 /// Producer facts of one logical model invocation, before the body policy.
 #[derive(Debug, Clone)]
 pub struct ModelInvocationRecord {
+    pub run_generation: u64,
     pub run_id: Option<String>,
     pub turn: Option<u32>,
     pub round: u32,
@@ -850,6 +851,40 @@ pub struct ModelInvocationRecord {
 }
 
 impl IngestionEvent {
+    // Size the actual JSON envelope. Individually bounded text can still
+    // exceed admission after escaping. Preserve call identity and outcomes.
+    fn fit_trace_payload(&mut self, limit: u64) -> Result<u64, serde_json::Error> {
+        use astra_core::history_work::serialized_bytes;
+        let size = serialized_bytes(self)?;
+        if size <= limit {
+            return Ok(size);
+        }
+        fn withhold(body: &mut TraceBody) {
+            if body.text.take().is_some() {
+                body.status = TraceBodyStatus::Truncated;
+            }
+        }
+        if let Some(detail) = self.tool_call_detail.as_mut() {
+            withhold(&mut detail.arguments);
+            withhold(&mut detail.result);
+            if let Some(ModelToolResult::Projection(body)) = &mut detail.model_result {
+                withhold(body);
+            }
+        } else if let Some(detail) = self.model_call_detail.as_mut() {
+            withhold(&mut detail.output);
+            let size = serialized_bytes(self)?;
+            if size <= limit {
+                return Ok(size);
+            }
+            if let Some(detail) = self.model_call_detail.as_mut() {
+                withhold(&mut detail.input);
+            }
+        } else {
+            return Ok(size);
+        }
+        serialized_bytes(self)
+    }
+
     /// The id is derived from the Run-scoped invocation coordinates, so a
     /// replay of the same invocation resolves to the same row.
     pub fn model_invocation_event_id(record: &ModelInvocationRecord, session_id: &str) -> String {
@@ -861,6 +896,7 @@ impl IngestionEvent {
             session_id,
             record.run_id.as_deref().unwrap_or_default(),
             &record.operation_id,
+            &record.run_generation.to_string(),
             &turn,
             &round,
             &logical_attempt,
@@ -869,12 +905,47 @@ impl IngestionEvent {
 
     /// The `model_invocation` event of one logical model request.
     pub fn model_invocation(
-        record: ModelInvocationRecord,
+        mut record: ModelInvocationRecord,
         user_id: &str,
         session_id: &str,
         capture_bodies: bool,
     ) -> Self {
         let event_id = Self::model_invocation_event_id(&record, session_id);
+        // Bound provider-controlled fields before sizing, hashing or enqueueing.
+        // An overlong opaque ID must not alias a different response.
+        fn bounded_id(value: &mut Option<String>, width: usize) {
+            if value
+                .as_ref()
+                .is_some_and(|v| v.chars().nth(width).is_some())
+            {
+                *value = None;
+            }
+        }
+        fn bound(value: &mut String, width: usize) {
+            if let Some((end, _)) = value.char_indices().nth(width) {
+                value.truncate(end);
+            }
+        }
+        bound(&mut record.model, 255);
+        bound(&mut record.provider, 64);
+        for reason in [
+            &mut record.finish_reason,
+            &mut record.effective_finish_reason,
+            &mut record.error_kind,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            bound(reason, 64);
+        }
+        bounded_id(&mut record.provider_response_id, 255);
+        for attempt in &mut record.attempts {
+            bounded_id(&mut attempt.provider_response_id, 255);
+            bounded_id(&mut attempt.upstream_request_id, 512);
+            if let Some(kind) = &mut attempt.error_kind {
+                bound(kind, 64);
+            }
+        }
         let content = format!(
             "{} {} in {}ms",
             record.model,
@@ -1754,7 +1825,7 @@ impl IngestionSender {
                 return;
             }
         }
-        let bytes = match astra_core::history_work::serialized_bytes(&event) {
+        let bytes = match event.fit_trace_payload(self.admission.limits.max_event_bytes) {
             Ok(bytes) => bytes,
             Err(error) => {
                 reject_observation(

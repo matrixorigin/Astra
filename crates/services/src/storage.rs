@@ -106,7 +106,7 @@ pub const AGENT_ID_LEN: usize = 255;
 pub const AGENT_EVENT_ID_LEN: usize = 128;
 static CORE_SCHEMA_INIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-29-v143";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-30-v144";
 
 const AGENT_TOOL_CALL_DETAILS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_tool_call_details (
             user_id VARCHAR(128) NOT NULL,
@@ -602,7 +602,7 @@ fn agent_events_create_sql() -> String {
             parent_agent_id VARCHAR(255) NULL,
             trace_kind VARCHAR(64) NULL,
             token_usage JSON NULL,
-            llm_model_used VARCHAR(128) NULL,
+            llm_model_used VARCHAR(255) NULL,
             llm_params JSON NULL,
             metadata JSON NULL,
             skill_name VARCHAR(255) NULL,
@@ -3670,6 +3670,7 @@ async fn ensure_core_schema_while_leased(
         pool,
         "agent_sessions",
         "CREATE TABLE IF NOT EXISTS agent_sessions (
+            trace_scope_id UUID NOT NULL DEFAULT UUID(),
             session_id VARCHAR(64) NOT NULL,
             user_id VARCHAR(128) NOT NULL,
             tenant_id VARCHAR(36) NULL,
@@ -5035,6 +5036,28 @@ async fn verify_core_schema_shape(
             table.as_str(),
             "agent_sessions" | "agent_runs" | "agent_events"
         ) {
+            if table == "agent_sessions"
+                && column == "trace_scope_id"
+                && (!row
+                    .try_get::<String, _>("DATA_TYPE")?
+                    .eq_ignore_ascii_case("uuid")
+                    || row.try_get::<String, _>("IS_NULLABLE")? != "NO")
+            {
+                return Err(sqlx::Error::Protocol(
+                    "agent_sessions.trace_scope_id must be a non-null UUID".into(),
+                ));
+            }
+            if table == "agent_events"
+                && column == "llm_model_used"
+                && (!row
+                    .try_get::<String, _>("DATA_TYPE")?
+                    .eq_ignore_ascii_case("varchar")
+                    || row.try_get::<Option<i64>, _>("CHARACTER_MAXIMUM_LENGTH")? != Some(255))
+            {
+                return Err(sqlx::Error::Protocol(
+                    "agent_events.llm_model_used must be VARCHAR(255)".into(),
+                ));
+            }
             if column == "tenant_id"
                 && (!row
                     .try_get::<String, _>("DATA_TYPE")?
@@ -5152,13 +5175,17 @@ async fn verify_core_schema_shape(
             "agent_sessions",
             &[
                 "tenant_id",
+                "trace_scope_id",
                 "delete_requested_at",
                 "provider_creation_hash",
                 "project_id",
                 "project_retention_policy",
             ][..],
         ),
-        ("agent_events", &["tenant_id", "session_id"][..]),
+        (
+            "agent_events",
+            &["tenant_id", "session_id", "llm_model_used"][..],
+        ),
         (
             "agent_tool_call_details",
             &[

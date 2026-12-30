@@ -146,14 +146,14 @@ impl TurnEventBuffer {
     /// receipt (including a process crash) is never proof of completeness.
     /// Detach the small delivery counters so the caller can drop the resident
     /// loop state and its stream senders before waiting for persistence.
-    pub fn persist_trace_coverage<'a>(
+    pub fn persist_trace_coverage(
         &mut self,
-        pool: &'a sqlx::MySqlPool,
-        user: &'a str,
-        session: &'a str,
-        run: &'a str,
+        pool: &sqlx::MySqlPool,
+        user: &str,
+        session: &str,
+        run: &str,
         generation: u64,
-    ) -> impl std::future::Future<Output = Result<(), sqlx::Error>> + Send + use<'a> {
+    ) -> impl std::future::Future<Output = Result<(), sqlx::Error>> + Send + 'static + use<> {
         let receipt = self
             .trace_ingestion
             .as_ref()
@@ -165,19 +165,27 @@ impl TurnEventBuffer {
             })
             .and_then(|(_, _, _, sender)| {
                 let mut coverage = recover_mutex_lock(&self.trace_coverage);
-                (coverage.run.as_deref() == Some(run))
-                    .then(|| (sender.clone(), std::mem::take(&mut *coverage)))
+                (coverage.run.as_deref() == Some(run)).then(|| {
+                    (
+                        sender.clone(),
+                        std::mem::take(&mut *coverage),
+                        pool.clone(),
+                        user.to_owned(),
+                        session.to_owned(),
+                        run.to_owned(),
+                    )
+                })
             });
         async move {
-            let Some((sender, mut c)) = receipt else {
+            let Some((sender, mut c, pool, user, session, run)) = receipt else {
                 return Ok(());
             };
-            c.settle(&sender, user, session).await;
+            c.settle(&sender, &user, &session).await;
             // Bound checkout, row lock, insert and commit together. On cancellation
             // the checkout closes rather than returning an in-flight query to SQLx.
             tokio::time::timeout(
                 Duration::from_secs(3),
-                c.write(pool, user, session, run, generation),
+                c.write(&pool, &user, &session, &run, generation),
             )
             .await
             .map_err(|_| {

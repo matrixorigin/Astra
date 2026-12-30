@@ -1455,6 +1455,15 @@ fn model_invocation_record(
         })
         .collect::<Vec<_>>();
     astra_services::event_ingestion::ModelInvocationRecord {
+        run_generation: state
+            .current_run_owner_generation
+            .or_else(|| {
+                state
+                    .turn_event_buffer
+                    .as_ref()
+                    .and_then(|buffer| buffer.trace_generation())
+            })
+            .unwrap_or_default(),
         run_id: state.current_run_id.clone(),
         turn: Some(state.session_turn),
         round: coordinates.round,

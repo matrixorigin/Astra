@@ -801,6 +801,7 @@ impl AgenticRunLifecycleService {
             &runtime,
             None,
         );
+        executor.set_provider_run_owner(trace_owner.clone());
         executor.set_execution_binding_snapshot(bindings.clone());
         host.set_execution_metadata(executor.binding_metadata());
         let _fanout = entry.spawner.fanout_parent(&run.run_id);
@@ -844,7 +845,7 @@ impl AgenticRunLifecycleService {
                 },
             )),
             execution_metadata: None,
-            provider_run_owner: None,
+            provider_run_owner: trace_owner,
             spawner: Arc::downgrade(&entry.spawner),
             pause_flag: Some(pause.clone()),
             cancel_token: Some(token.clone()),

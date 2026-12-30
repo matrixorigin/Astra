@@ -3142,6 +3142,7 @@ const TURN_EVENT_DROPPED_META_KEY: &str = "dropped_events_before";
 const TURN_EVENTS_OMITTED_META_KEY: &str = "turn_events_omitted";
 
 struct RequestedTools {
+    round: u32,
     run_id: String,
     invocation: String,
     provider_ids: std::collections::HashSet<String>,
@@ -3427,10 +3428,11 @@ impl TurnEventBuffer {
             for tool in &mut tool_calls {
                 tool.model_invocation_event_id = requested.as_mut().and_then(|batch| {
                     let id = tool.provider_tool_call_id.as_ref()?;
-                    batch
-                        .provider_ids
-                        .remove(id)
-                        .then(|| batch.invocation.clone())
+                    if !batch.provider_ids.remove(id) {
+                        return None;
+                    }
+                    tool.round = Some(batch.round);
+                    Some(batch.invocation.clone())
                 });
             }
             // Journal normalization omits unnamed records. Count the rejected
@@ -3525,6 +3527,13 @@ impl TurnEventBuffer {
         self.early_events.is_empty() && self.events.is_empty()
     }
 
+    /// The bound run generation when tracing outside the server owner state.
+    pub fn trace_generation(&self) -> Option<u64> {
+        self.trace_ingestion
+            .as_ref()
+            .map(|(_, _, generation, _)| *generation)
+    }
+
     /// Skip constructing call records when the Run has no active sink.
     pub fn trace_ingestion_bound(&self) -> bool {
         self.trace_ingestion.is_some() && !self.scope_rejected
@@ -3611,6 +3620,7 @@ impl TurnEventBuffer {
             .as_ref()
             .filter(|_| !record.tool_calls.is_empty())
             .map(|run| RequestedTools {
+                round: record.round,
                 run_id: run.clone(),
                 invocation: crate::event_ingestion::IngestionEvent::model_invocation_event_id(
                     &record, session,

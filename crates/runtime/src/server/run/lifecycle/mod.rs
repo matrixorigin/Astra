@@ -27528,11 +27528,17 @@ impl ServerSubRunExecutor {
             && let (Some(pool), Some(buffer), Some(generation)) = (
                 self.shared_pool.as_ref(), loop_state.turn_event_buffer.as_mut(), execution_owner_generation,
             )
-            && let Err(error) = buffer.persist_trace_coverage(
-                pool.get(), &config.user_id, &config.session_id, &config.run_id, generation,
-            ).await
+            && buffer.trace_ingestion_bound()
         {
-            tracing::warn!(target:"astra_runtime::run_lifecycle",run_id=%config.run_id,%error,"subrun trace coverage unavailable");
+            let run_id=config.run_id.clone();
+            let persist=buffer.persist_trace_coverage(
+                pool.get(), &config.user_id, &config.session_id, &run_id, generation,
+            );
+            spawn_observed(async move {
+                if let Err(error)=persist.await {
+                    tracing::warn!(target:"astra_runtime::run_lifecycle",%run_id,%error,"subrun trace coverage unavailable");
+                }
+            }, "subrun_trace_coverage");
         }
         if let Some(authority) = control_authority {
             return Ok(astra_services::coordination::AgentResult {

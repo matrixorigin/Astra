@@ -264,7 +264,11 @@ canonical owners; no replacement Agent metadata projection is stored.
 
 ### Trace 调用记录
 
-新库契约 `2026-12-29-v143` 在首次建库时创建四张表。
+新库契约 `2026-12-30-v144` 在首次建库时创建四张调用记录表。
+`agent_sessions.trace_scope_id` 由数据库为每个会话生成独立 UUID。MOI 订阅用它区分同名会话，源端仍以用户 ID 校验归属。
+`agent_events.llm_model_used` 与模型明细的 `model` 均为 VARCHAR(255)。结束原因保留前 64 个字符，超长的响应 ID 不落库。
+模型事件 ID 包含 Run 的执行代次。同一次执行重放仍可去重，续跑的同轮调用单独记录。
+转义后的事件超过写入上限时先舍弃正文，保留原字节数、截断状态和调用事实。
 `agent_tool_call_details` 同行保存工具日志结果和模型侧工具文本，两者内容相同时只保留一份。
 `agent_model_call_details` 记录逻辑模型调用，`agent_model_attempts` 记录每次物理请求。
 两表的 `measured_input_tokens` 单独保存包含缓存的输入量，未观测时为 NULL。
