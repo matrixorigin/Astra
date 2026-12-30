@@ -12,6 +12,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from urllib.parse import urlparse
 
 
@@ -86,6 +87,22 @@ class MockOpenAiServerTests(unittest.TestCase):
         }
         values.update(overrides)
         return mock.MockConfig(**values)
+
+    def test_non_streaming_completion_ids_are_unique_with_a_frozen_clock(self) -> None:
+        with patch.object(mock.time, "time", return_value=1_700_000_000.123):
+            first = mock.build_completion_payload(self.config(), {})
+            second = mock.build_completion_payload(self.config(), {})
+
+        self.assertNotEqual(first["id"], second["id"])
+
+    def test_streaming_completion_ids_are_unique_per_response_and_shared_by_chunks(self) -> None:
+        with patch.object(mock.time, "time", return_value=1_700_000_000.123):
+            first = mock.build_stream_payloads(self.config(), {})
+            second = mock.build_stream_payloads(self.config(), {})
+
+        self.assertNotEqual(first[0]["id"], second[0]["id"])
+        for stream in (first, second):
+            self.assertEqual(len({chunk["id"] for chunk in stream}), 1)
 
     def test_completed_post_waits_for_request_accounting(self) -> None:
         server = RunningServer(self.config(status=429))
