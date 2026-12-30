@@ -12426,6 +12426,9 @@ impl OwnerRenewalDiagnostic {
 }
 const RUN_START_TIMEOUT_RECEIPT_TIMEOUT: Duration = Duration::from_secs(2);
 const RUN_CONTROL_LOCK_WAIT_TIMEOUT_SECS: i64 = 3;
+// MatrixOne reports this variable as text or an unsigned integer depending
+// on the server build. Keep the wire type stable and validate before SET.
+const READ_RUN_CONTROL_LOCK_WAIT_TIMEOUT: &str = "SELECT CAST(@@session.lock_wait_timeout AS CHAR)";
 
 #[derive(Clone, Copy)]
 struct RunControlDeadline {
@@ -12480,7 +12483,7 @@ impl BoundedRunControlConnection {
             acquire_cancellation_safe_connection(pool, deadline, operation, entity).await?;
         let original_lock_wait_timeout = match tokio::time::timeout_at(
             deadline.at,
-            sqlx::query_scalar::<_, String>("SELECT @@session.lock_wait_timeout")
+            sqlx::query_scalar::<_, String>(READ_RUN_CONTROL_LOCK_WAIT_TIMEOUT)
                 .fetch_one(connection.connection_mut()),
         )
         .await
@@ -34284,7 +34287,7 @@ mod tests {
     }
 
     async fn database_session_lock_wait_timeout(connection: &mut sqlx::MySqlConnection) -> i64 {
-        let raw: String = sqlx::query_scalar("SELECT @@session.lock_wait_timeout")
+        let raw: String = sqlx::query_scalar(READ_RUN_CONTROL_LOCK_WAIT_TIMEOUT)
             .fetch_one(connection)
             .await
             .expect("read MatrixOne session lock timeout");
