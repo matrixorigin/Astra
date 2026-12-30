@@ -54,9 +54,6 @@ export function ExplainAnalyzePanel({
   const [search, setSearch] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_NODES);
-  const [expandedNodeIds, setExpandedNodeIds] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
   const [collapsedNodeIds, setCollapsedNodeIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -81,7 +78,7 @@ export function ExplainAnalyzePanel({
     const groups = clockGroups.map(([clockDomainId, nodes]) =>
       [clockDomainId, nodes.filter((node) => included.has(node.nodeId))] as const,
     );
-    return { included, matches, groups };
+    return { includedCount: included.size, matches, groups };
   }, [graph.nodes, clockGroups, search, graphView]);
   const visibleClockGroups = useMemo(() => {
     let remaining = visibleCount;
@@ -187,23 +184,13 @@ export function ExplainAnalyzePanel({
   };
 
   const toggleNode = useCallback((nodeId: string, currentlyOpen: boolean) => {
-    if (currentlyOpen) {
-      setExpandedNodeIds((current) => {
-        const next = new Set(current);
-        next.delete(nodeId);
-        return next;
-      });
-      setCollapsedNodeIds((current) => new Set(current).add(nodeId));
-      return;
-    }
-    if (!collapsedNodeIds.has(nodeId)) return;
     setCollapsedNodeIds((current) => {
       const next = new Set(current);
-      next.delete(nodeId);
+      if (currentlyOpen) next.add(nodeId);
+      else next.delete(nodeId);
       return next;
     });
-    setExpandedNodeIds((current) => new Set(current).add(nodeId));
-  }, [collapsedNodeIds]);
+  }, []);
 
   const copyTree = async () => {
     try {
@@ -213,10 +200,8 @@ export function ExplainAnalyzePanel({
       setCopyStatus("Could not access the clipboard. Save the report instead.");
     }
   };
-  const setAllExpanded = (open: boolean) => {
-    const parents = new Set(graph.nodes.flatMap((node) => node.parentNodeId ? [node.parentNodeId] : []));
-    setExpandedNodeIds(open ? parents : new Set());
-    setCollapsedNodeIds(open ? new Set() : parents);
+  const collapseAll = () => {
+    setCollapsedNodeIds(new Set(graph.nodes.flatMap((node) => node.parentNodeId ? [node.parentNodeId] : [])));
   };
 
   if (graph.nodes.length === 0 && !hasGap) return null;
@@ -359,8 +344,10 @@ export function ExplainAnalyzePanel({
         </div>
         {graphView === "tree" ? <>
           <input type="search" aria-label="Search execution stages" placeholder="Find a stage…" value={search} onChange={(event) => setSearch(event.target.value)} className="explain-analyze-search" />
-          <button type="button" className="explain-analyze-text-action" onClick={() => setAllExpanded(true)}>Expand all</button>
-          <button type="button" className="explain-analyze-text-action" onClick={() => setAllExpanded(false)}>Collapse all</button>
+          <button type="button" className="explain-analyze-text-action disabled:pointer-events-none disabled:opacity-50"
+            disabled={searchMatches !== null} onClick={() => setCollapsedNodeIds(new Set())}>Expand all</button>
+          <button type="button" className="explain-analyze-text-action disabled:pointer-events-none disabled:opacity-50"
+            disabled={searchMatches !== null} onClick={collapseAll}>Collapse all</button>
         </> : null}
         </div>
         {searchMatches ? <p role="status" className="py-2 text-xs text-text-muted">{searchMatches.matches} matching {searchMatches.matches === 1 ? "stage" : "stages"} · ancestors shown <button type="button" className="ml-2 text-accent" onClick={() => setSearch("")}>Clear search</button></p> : null}
@@ -392,12 +379,11 @@ export function ExplainAnalyzePanel({
                 isLive={live && !closedClockDomains.has(clockDomainId)}
                 missingEndNodeIds={missingEndNodeIds}
                 visibleLimit={limit}
-                expandedNodeIds={searchMatches ? searchMatches.included : expandedNodeIds}
-                collapsedNodeIds={collapsedNodeIds}
+                collapsedNodeIds={searchMatches ? null : collapsedNodeIds}
                 onToggleNode={toggleNode}
               />
             ))}
-            {(searchMatches?.included.size ?? graph.nodes.length) > visibleCount ? (
+            {(searchMatches?.includedCount ?? graph.nodes.length) > visibleCount ? (
               <button type="button" onClick={() => setVisibleCount((count) => count + INITIAL_VISIBLE_NODES)}
                 className="rounded-control border border-border px-3 py-1.5 text-[10px] font-medium text-text-secondary transition hover:bg-surface-muted">
                 Show more stages
@@ -410,7 +396,9 @@ export function ExplainAnalyzePanel({
             ) : null}
           </div>
         ) : null}
-        {graphView === "tree" ? <p className="explain-analyze-tree-help">↑ ↓ navigate · ← → collapse / expand · Enter inspect · ~ live estimates</p> : null}
+        {graphView === "tree" ? <p className="explain-analyze-tree-help">
+          ↑ ↓ navigate · ← → {searchMatches ? "parent / child" : "collapse / expand"} · Enter inspect · ~ live estimates
+        </p> : null}
       </section>
     </section>
   );
@@ -439,7 +427,6 @@ const TimelineDomain = memo(function TimelineDomain({
   isLive,
   missingEndNodeIds,
   visibleLimit,
-  expandedNodeIds,
   collapsedNodeIds,
   onToggleNode,
 }: {
@@ -450,8 +437,8 @@ const TimelineDomain = memo(function TimelineDomain({
   isLive: boolean;
   missingEndNodeIds: ReadonlySet<string>;
   visibleLimit: number;
-  expandedNodeIds: ReadonlySet<string>;
-  collapsedNodeIds: ReadonlySet<string>;
+  // Search always shows matching paths without changing the user's collapsed branches.
+  collapsedNodeIds: ReadonlySet<string> | null;
   onToggleNode: (nodeId: string, currentlyOpen: boolean) => void;
 }) {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
@@ -523,11 +510,12 @@ const TimelineDomain = memo(function TimelineDomain({
   // second graph reducer or a source of terminal duration/usage facts.
   const inspect = (nodeId: string) => {
     setSelectedNodeId(nodeId);
+    if (!collapsedNodeIds?.size) return;
     const seen = new Set<string>();
     let parent = nodeById.get(nodeId)?.parentNodeId;
     while (parent && !seen.has(parent)) {
       seen.add(parent);
-      onToggleNode(parent, false);
+      if (collapsedNodeIds.has(parent)) onToggleNode(parent, false);
       parent = nodeById.get(parent)?.parentNodeId;
     }
   };
@@ -610,7 +598,6 @@ const TimelineDomain = memo(function TimelineDomain({
     childrenByParent,
     visited,
     budget,
-    expandedNodeIds,
     collapsedNodeIds,
     onToggleNode,
     depth: 0,
@@ -907,7 +894,6 @@ function renderTimelineNode({
   childrenByParent,
   visited,
   budget,
-  expandedNodeIds,
   collapsedNodeIds,
   onToggleNode,
   depth,
@@ -926,8 +912,7 @@ function renderTimelineNode({
   childrenByParent: ReadonlyMap<string, readonly ExplainAnalyzeNodeV1[]>;
   visited: Set<string>;
   budget: TimelineBudget;
-  expandedNodeIds: ReadonlySet<string>;
-  collapsedNodeIds: ReadonlySet<string>;
+  collapsedNodeIds: ReadonlySet<string> | null;
   onToggleNode: (nodeId: string, currentlyOpen: boolean) => void;
   depth: number;
 }): ReactNode {
@@ -935,10 +920,7 @@ function renderTimelineNode({
   visited.add(node.nodeId);
   budget.rendered += 1;
   const children = childrenByParent.get(node.nodeId) ?? [];
-  const isOpen = children.length > 0 && (
-    expandedNodeIds.has(node.nodeId) ||
-    !collapsedNodeIds.has(node.nodeId)
-  );
+  const isOpen = children.length > 0 && !collapsedNodeIds?.has(node.nodeId);
   const nodeIsLive = isLive && !missingEndNodeIds.has(node.nodeId);
   const missingEnd = !node.terminalObserved && !nodeIsLive;
   const canEstimate = !node.terminalObserved && nodeIsLive;
@@ -974,7 +956,7 @@ function renderTimelineNode({
             depth > 0 && "explain-analyze-node-copy-nested",
           )}
         >
-          {children.length > 0 ? (
+          {children.length > 0 && collapsedNodeIds ? (
             <button
               type="button"
               aria-label={`${isOpen ? "Collapse" : "Expand"} ${node.label}`}
@@ -1091,7 +1073,6 @@ function renderTimelineNode({
             childrenByParent,
             visited,
             budget,
-            expandedNodeIds,
             collapsedNodeIds,
             onToggleNode,
             depth: depth + 1,
@@ -1189,7 +1170,9 @@ function navigateExplainTree(event: KeyboardEvent<HTMLDivElement>) {
     case "End": next = stages[stages.length - 1]; break;
     case "ArrowRight":
       if (toggle?.getAttribute("aria-expanded") === "false") toggle.click();
-      else next = stages[index + 1];
+      else if (stages[index + 1]?.closest<HTMLElement>("[data-tree-node-id]")?.dataset.treeParentId === row.dataset.treeNodeId) {
+        next = stages[index + 1];
+      }
       break;
     case "ArrowLeft":
       if (toggle?.getAttribute("aria-expanded") === "true") toggle.click();

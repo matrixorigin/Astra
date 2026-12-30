@@ -512,6 +512,24 @@ describe("Explain Analyze tree view", () => {
     expect(within(details).getByText("700 ms")).toBeTruthy();
   });
 
+  it("skips the other clock when inspecting a child of an open branch", () => {
+    const formatMs = vi.spyOn(sdk, "formatMs");
+    try {
+      render(<ExplainAnalyzePanel events={[
+        ...facts,
+        ...recordedStage("other", "Other worker", 13, 150, { clock_domain_id: "clock-2" }),
+      ]} />);
+      // Only the other worker's row has a duration of 137 ms.
+      expect(formatMs).toHaveBeenCalledWith(137);
+      formatMs.mockClear();
+      fireEvent.click(screen.getByRole("button", { name: /Inspect Read project configuration/ }));
+      expect(screen.getByRole("complementary", { name: "Stage details: Read project configuration" })).toBeVisible();
+      expect(formatMs).not.toHaveBeenCalledWith(137);
+    } finally {
+      formatMs.mockRestore();
+    }
+  });
+
   it("preserves selection and collapsed branches when switching views", () => {
     render(<ExplainAnalyzePanel live events={facts} />);
     selectView("Tree");
@@ -736,14 +754,27 @@ describe("Text tree navigation and sharing", () => {
     ...recordedStage("lint", "Check formatting", 900, 1_600, { parent_node_id: "batch" }),
   ];
 
-  it("preserves collapsed branches across search and incoming facts", () => {
+  it("preserves collapsed branches across search, inspection and incoming facts", () => {
     const { rerender } = render(<ExplainAnalyzePanel events={facts} />);
     fireEvent.click(screen.getByRole("button", { name: "Collapse Verify changes" }));
     expect(screen.queryByRole("button", { name: /Inspect Run unit tests/ })).toBeNull();
     fireEvent.change(screen.getByRole("searchbox"), { target: { value: "unit tests" } });
-    expect(screen.getByRole("button", { name: /Inspect Run unit tests/ })).toBeTruthy();
+    const match = screen.getByRole("button", { name: /Inspect Run unit tests/ });
     expect(screen.queryByRole("button", { name: /Inspect Check formatting/ })).toBeNull();
+    expect(screen.getByRole("button", { name: "Expand all" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Collapse all" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Collapse Verify changes" })).toBeNull();
+    const batch = screen.getByRole("button", { name: /Inspect Verify changes/ });
+    batch.focus();
+    fireEvent.keyDown(batch, { key: "ArrowLeft" });
+    const root = screen.getByRole("button", { name: /Inspect Review project/ });
+    expect(root).toHaveFocus();
+    fireEvent.keyDown(root, { key: "ArrowRight" });
+    expect(batch).toHaveFocus();
+    fireEvent.click(match);
+    expect(screen.getByRole("complementary", { name: "Stage details: Run unit tests" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(screen.getByRole("button", { name: "Expand Verify changes" })).toBeEnabled();
     expect(screen.queryByRole("button", { name: /Inspect Run unit tests/ })).toBeNull();
     rerender(<ExplainAnalyzePanel events={[...facts, ...recordedStage("later", "Prepare final answer", 1800, 1900, { parent_node_id: "turn" })]} />);
     expect(screen.queryByRole("button", { name: /Inspect Run unit tests/ })).toBeNull();
@@ -761,9 +792,17 @@ describe("Text tree navigation and sharing", () => {
     expect(screen.queryByRole("button", { name: /Inspect Run unit tests/ })).toBeNull();
     expect(document.activeElement).toBe(batch);
     fireEvent.keyDown(batch, { key: "ArrowRight" });
-    expect(screen.getByRole("button", { name: /Inspect Run unit tests/ })).toBeTruthy();
+    const leaf = screen.getByRole("button", { name: /Inspect Run unit tests/ });
     expect(document.activeElement).toBe(batch);
-    fireEvent.keyDown(batch, { key: "End" });
+    fireEvent.keyDown(batch, { key: "ArrowRight" });
+    expect(leaf).toHaveFocus();
+    fireEvent.keyDown(leaf, { key: "ArrowRight" });
+    expect(leaf).toHaveFocus();
+    fireEvent.keyDown(leaf, { key: "ArrowDown" });
+    expect(screen.getByRole("button", { name: /Inspect Check formatting/ })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    expect(root).toHaveFocus();
+    fireEvent.keyDown(root, { key: "End" });
     expect(document.activeElement).toBe(screen.getByRole("button", { name: /Inspect Check formatting/ }));
   });
 
