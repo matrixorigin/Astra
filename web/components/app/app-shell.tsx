@@ -32,6 +32,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     ),
     useCallback((event) => {
       event.preventDefault();
+      if (event.repeat) return;
       setSearchOpen((value) => !value);
     }, []),
   );
