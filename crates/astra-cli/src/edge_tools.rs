@@ -884,7 +884,6 @@ pub struct BgTaskOutputSnapshot {
 #[derive(Debug, Clone)]
 struct FanoutTaskOutputProjection {
     group_id: String,
-    live_revision: Option<u64>,
     snapshot: BgTaskOutputSnapshot,
 }
 
@@ -1160,10 +1159,12 @@ fn format_background_task_output(
             "This is only part of the retained output; other output may not be shown, and retained output may expire."
         );
     }
+    if let Some(revision) = snapshot.output_revision {
+        result["output_revision"] = json!(revision);
+    }
     if live_shell {
         let wait = "Live snapshot may omit earlier or sensitive output. For completion use block=true without wake_on_output.";
         result["note"] = if let Some(revision) = snapshot.output_revision {
-            result["output_revision"] = json!(revision);
             json!(format!(
                 "{wait} For new output use block=true, wake_on_output=true, after_output_revision={revision}."
             ))
@@ -3970,15 +3971,15 @@ impl ToolExecutor {
         block: bool,
         tool_result_fields: &mut Option<serde_json::Map<String, Value>>,
     ) -> String {
+        let id = &projection.group_id;
+        let snapshot = &projection.snapshot;
         // Journal evidence has no producer revision or live wake contract.
-        let read_mode = if projection.live_revision.is_some() {
+        let read_mode = if snapshot.output_revision.is_some() {
             read_mode
         } else {
             BgTaskOutputReadMode::Historical
         };
-        let waiting = block && projection.live_revision.is_some();
-        let id = &projection.group_id;
-        let snapshot = &projection.snapshot;
+        let waiting = block && snapshot.output_revision.is_some();
         let output = if waiting {
             format_background_task_wait(
                 id,
@@ -3995,7 +3996,7 @@ impl ToolExecutor {
             format_background_task_output(id, offset, snapshot, read_mode).to_string()
         };
         let fields = tool_result_fields.get_or_insert_default();
-        if let Some(revision) = projection.live_revision {
+        if let Some(revision) = snapshot.output_revision {
             let observation_mode = match read_mode {
                 BgTaskOutputReadMode::Current if waiting => WorkUnitObservationMode::Wait,
                 BgTaskOutputReadMode::Current => WorkUnitObservationMode::Current,
@@ -4052,22 +4053,11 @@ impl ToolExecutor {
         };
         let summary = group.summary();
         let status = group.work_unit_status();
-        // Estimate ~150 bytes per slot JSON entry. Cap serialized slots to avoid
-        // allocating hundreds of KB for large fanout groups when the caller only
-        // needs a small window.
-        const BYTES_PER_SLOT: usize = 150;
-        let overhead = 512; // fixed JSON overhead (keys, summary, hint, etc.)
-        let max_slots = if max_bytes > overhead {
-            ((max_bytes - overhead) / BYTES_PER_SLOT).max(1)
-        } else {
-            1
-        };
-        let total_slots = group.slots.len();
-        let truncated = total_slots > max_slots;
+        // The group is bounded by fanout admission. Page one stable document:
+        // changing the byte budget must not change the slot list or cursors.
         let slots_json: Vec<_> = group
             .slots
             .iter()
-            .take(max_slots)
             .map(|slot| {
                 json!({
                     "slot_index": slot.slot_index,
@@ -4098,7 +4088,6 @@ impl ToolExecutor {
             "collected": summary.collected,
             "uncollected": summary.uncollected,
             "slots": slots_json,
-            "slots_truncated": if truncated { Some(total_slots) } else { None },
             "recovery": {
                 "result_ref": format!("agent_fanout:{}", group.group_id),
                 "get_results_call": format!("agent_fanout(action='get_results', group_id={})", json!(group.group_id)),
@@ -4121,7 +4110,6 @@ impl ToolExecutor {
         let revision = group.revision;
         Ok(Some(FanoutTaskOutputProjection {
             group_id,
-            live_revision: Some(revision),
             snapshot: BgTaskOutputSnapshot {
                 kind: "agent fanout".to_string(),
                 title: Some(group.title),
@@ -4131,7 +4119,7 @@ impl ToolExecutor {
                 total_lines: total_lines as u64,
                 status,
                 output_ref: format!("agent_fanout:{}", group.group_id),
-                output_revision: None,
+                output_revision: Some(revision),
                 projection: Default::default(),
                 output_complete: None,
             },
@@ -9133,6 +9121,65 @@ pub(crate) mod tests {
     // the default executor's built-in dispatch instead of the CLI's
     // local-tool catalog + plugin schemas. That broke deferred activation
     // for plugin tools on CLI.
+
+    #[tokio::test]
+    async fn task_output_fanout_pages_share_one_document_across_budgets() {
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let spawner = gated_test_spawner(release.clone());
+        let executor = test_executor().with_spawn_context(fanout_test_context(spawner));
+        let slots = (0..3)
+            .map(|i| {
+                json!({
+                    "id":format!("worker-{i}"),"description":format!("Review area {i}"),
+                    "prompt":"Return a short result."
+                })
+            })
+            .collect::<Vec<_>>();
+        let started = executor
+            .execute(
+                "agent_fanout",
+                &json!({
+                    "action":"start","group_id":"pages","title":"Review",
+                    "target_count":slots.len(),"slots":slots
+                }),
+            )
+            .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&started).unwrap()["status"],
+            "started",
+            "{started}"
+        );
+        let read = async |offset, limit| {
+            let text = executor
+                .execute(
+                    "task_output",
+                    &json!({
+                        "task_id":"pages","offset":offset,"max_bytes":limit
+                    }),
+                )
+                .await;
+            serde_json::from_str::<Value>(&text).unwrap()
+        };
+        let full = read(0, 8192).await;
+        let first = read(0, 512).await;
+        let rest = read(first["next_offset"].as_u64().unwrap(), 4096).await;
+        release.add_permits(3);
+        assert!(full["output_revision"].is_u64());
+        for part in [&first, &rest] {
+            assert_eq!(part["output_revision"], full["output_revision"]);
+            assert_eq!(part["total_bytes"], full["total_bytes"]);
+        }
+        let mut joined = first["output"].as_str().unwrap().to_owned();
+        joined.push_str(rest["output"].as_str().unwrap());
+        assert_eq!(joined, full["output"]);
+        assert_eq!(
+            serde_json::from_str::<Value>(&joined).unwrap()["slots"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+    }
 
     #[tokio::test]
     async fn task_output_projects_fanout_group_when_registry_does_not_answer() {

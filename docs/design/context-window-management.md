@@ -415,12 +415,17 @@ filling a gap adds evidence. Moving the search start to return the same hit
 or searching a suffix already known to have no match does not. When a retry
 produces the same bytes in the same run for the same operation, its new handle
 shares that coverage. Each read still requires its own verified handle.
-Changing a wait policy or byte limit alone adds no evidence. For completed
-shell output, the returned end cursor and the sanitized page length locate
-the delivered bytes in the log. Moving the cursor within covered bytes does
-not reset the guard. A read that crosses a gap or extends coverage does.
-A narrower child report at the same offset preserves prior coverage even
-when a partial report shrinks to whitespace.
+Changing a wait policy or byte limit alone adds no evidence. For a paged
+task result, the returned end cursor and sanitized page length locate the
+delivered bytes. A live fanout group exposes one document per revision.
+Changing the window cannot add or remove slots from that document.
+
+Aggregate and individual child reads share coverage for each slot and report
+version. Exact tool-outcome reads track the selected child invocation and
+returned byte ranges. Moving a cursor within covered bytes does not reset
+the guard. Filling a gap or extending coverage does, even if the new bytes
+repeat earlier text. This accounting does not acknowledge result collection
+or certify a child's completion.
 
 Live stdout and stderr are clipped separately. The CLI records each skipped
 prefix in the combined display so a visible stderr tail cannot cover unseen
@@ -434,7 +439,9 @@ as gaps from the preceding span in each sanitized stream and in the rendered
 page. The runtime excludes bytes hidden by its final preview before merging
 coverage. A rolling match outside the page cannot reset coverage of a visible
 stream. A new visible context line counts even if the match count stays fixed.
-These coordinates do not enter the prompt, session journal or retry key.
+The runtime drops the per-line coordinates after settling the round. Only
+merged coverage is needed for later comparisons. These coordinates do not
+enter the prompt, session journal or retry key.
 Without a search pattern, context_lines does not affect progress.
 
 New output, a changed task revision, a task transition or a new child

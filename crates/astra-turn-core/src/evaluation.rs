@@ -2,9 +2,10 @@
 
 use crate::orchestration::agent_result_wire::{
     AGENT_RESULT_CLASS_AGENT_INCOMPLETE as RESULT_CLASS_AGENT_INCOMPLETE,
-    AGENT_RESULT_CLASS_FANOUT_INCOMPLETE as RESULT_CLASS_FANOUT_INCOMPLETE,
-    agent_fanout_result_looks_like, agent_fanout_structured_result_class,
-    agent_tool_result_looks_like, agent_tool_structured_result_class,
+    AGENT_RESULT_CLASS_FANOUT_INCOMPLETE as RESULT_CLASS_FANOUT_INCOMPLETE, AgentControlReceipt,
+    DecodedAgentToolResult, agent_control_result_value, agent_fanout_result_looks_like,
+    agent_fanout_structured_result_class, agent_tool_result_looks_like,
+    agent_tool_structured_result_class, decode_agent_tool_result, fanout_result_version,
 };
 use astra_services::session_journal::{JournalEvent, ToolCallRecord};
 use serde::Deserialize;
@@ -829,12 +830,16 @@ pub struct EvaluationIdentity {
 
 impl EvaluationIdentity {
     fn new(domain: &[u8], value: &str) -> Self {
+        Self::from_bytes(domain, value.as_bytes())
+    }
+
+    fn from_bytes(domain: &[u8], value: &[u8]) -> Self {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
         hash.update(b"astra.evaluation.identity.v1\0");
         hash.update((domain.len() as u64).to_be_bytes());
         hash.update(domain);
-        hash.update(value.as_bytes());
+        hash.update(value);
         Self {
             digest: hash.finalize().into(),
         }
@@ -1016,7 +1021,7 @@ fn observation_evidence_identities(
     if record.name == "agent" {
         return (
             Some(request),
-            agent_delivery(result).map(|(identity, _)| identity),
+            agent_delivery(result, false).map(|(identity, _)| identity),
         );
     }
     let result_key = match record.name.as_str() {
@@ -3094,104 +3099,90 @@ fn opaque_execution(record: &ToolCallRecord) -> bool {
         || record.name.starts_with("mcp_")
 }
 
-/// For an exact child outcome the request already selects one immutable
-/// report. For a group, compare widths only across the same reporting children.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ChildWindow {
-    reporters: Option<EvaluationIdentity>,
-    bytes: usize,
+/// The renderer supplies a version for partial reports. A full report can
+/// derive the same identity locally, including on aggregate reads.
+fn fanout_page(group: &str, row: &Value) -> Option<(EvaluationIdentity, Range<usize>)> {
+    let child = &row["result"];
+    let DecodedAgentToolResult::ChildResult(status) = decode_agent_tool_result(child)? else {
+        return None;
+    };
+    let text = status.report_text(child)?;
+    let (start, version) = if row["result_truncated"] == true {
+        let start = usize::try_from(row["result_start_offset"].as_u64()?).ok()?;
+        let end = row["result_end_offset"].as_u64()?;
+        if end > row["result_bytes"].as_u64()? || start.checked_add(text.len())? as u64 != end {
+            return None;
+        }
+        (start, row["result_version"].as_str()?.to_owned())
+    } else {
+        (0, fanout_result_version(row, text).as_str()?.to_owned())
+    };
+    let source = (
+        group,
+        row["slot_index"].as_u64()?,
+        child["agent_id"].as_str()?,
+        status.as_str(),
+        version,
+    );
+    Some((
+        EvaluationIdentity::new(b"child_report", &serde_json::to_string(&source).ok()?),
+        start..start + text.len(),
+    ))
 }
 
-/// Compare delivered observations and reports without treating polling clocks,
-/// display guidance or lifecycle acknowledgements as new work.
-fn agent_delivery(output: &str) -> Option<(EvaluationIdentity, Option<ChildWindow>)> {
-    use crate::orchestration::agent_result_wire::{
-        AgentControlReceipt, DecodedAgentToolResult, agent_control_result_value,
-        decode_agent_tool_result,
-    };
-    use sha2::{Digest, Sha256};
-
+/// Ignore the renderer clock, but keep timestamps inside the execution result.
+/// Only exact inspections select an immutable, independently pageable output.
+fn agent_delivery(output: &str, exact: bool) -> Option<(EvaluationIdentity, Option<Range<usize>>)> {
     let mut value = agent_control_result_value(output)?;
-    if let Some(DecodedAgentToolResult::ControlReceipt(receipt)) = decode_agent_tool_result(&value)
-    {
-        let (domain, rows, page_bytes) = match receipt {
-            AgentControlReceipt::List => ("agents", &value["agents"], None),
-            AgentControlReceipt::ToolOutcomesObserved => {
-                let rows = value.get_mut("tool_outcomes")?.get_mut("observations")?;
-                let observations = rows.as_array_mut()?;
-                if observations.is_empty() {
+    let mut page = None;
+    let (domain, rows) = match decode_agent_tool_result(&value)? {
+        DecodedAgentToolResult::ControlReceipt(AgentControlReceipt::List) => {
+            ("agents", &value["agents"])
+        }
+        DecodedAgentToolResult::ControlReceipt(AgentControlReceipt::ToolOutcomesObserved) => {
+            let rows = value.get_mut("tool_outcomes")?.get_mut("observations")?;
+            let observations = rows.as_array_mut()?;
+            if observations.is_empty() {
+                return None;
+            }
+            for row in observations.iter_mut() {
+                row.as_object_mut()?.remove("observed_at");
+            }
+            if exact
+                && let [row] = observations.as_mut_slice()
+                && let Some(result) = row.get_mut("result").and_then(Value::as_object_mut)
+                && let Some(text) = result.get("output").and_then(Value::as_str)
+                && let Some(start) = result.get("offset").and_then(Value::as_u64)
+            {
+                let start = usize::try_from(start).ok()?;
+                let end = start.checked_add(text.len())?;
+                if end as u64 > result.get("total_bytes")?.as_u64()? {
                     return None;
                 }
-                // Single-page reads are rendered afresh on each poll. Ignore
-                // only the renderer clock, never timestamps inside the result.
-                for observation in observations.iter_mut() {
-                    observation.as_object_mut()?.remove("observed_at");
+                page = Some(start..end);
+                for key in ["output", "offset", "next_offset"] {
+                    result.remove(key);
                 }
-                let page_bytes = match observations.as_slice() {
-                    [row] => row["result"]["output"].as_str().map(str::len),
-                    _ => None,
-                };
-                ("child_tool_outcomes", &*rows, page_bytes)
             }
-            _ => return None,
-        };
-        let mut hash = Sha256::new();
-        hash.update(domain.as_bytes());
-        let encoded = serde_json::to_vec(rows).ok()?;
-        hash.update(encoded);
-        return Some((
-            EvaluationIdentity {
-                digest: hash.finalize().into(),
-            },
-            page_bytes.map(|bytes| ChildWindow {
-                reporters: None,
-                bytes,
-            }),
-        ));
-    }
-    let slots = value["results"].as_array().map_or(&[][..], Vec::as_slice);
-    let mut hash = Sha256::new();
-    hash.update(b"astra.child_reports.v1");
-    let mut reporters = (!slots.is_empty()).then(Sha256::new);
-    let mut bytes = 0;
-    for child in std::iter::once(&value).chain(slots.iter().filter_map(|slot| slot.get("result"))) {
-        let Some(DecodedAgentToolResult::ChildResult(status)) = decode_agent_tool_result(child)
-        else {
-            continue;
-        };
-        if !status.is_terminal() {
-            continue;
+            ("child_tool_outcomes", &*rows)
         }
-        let agent = child["agent_id"].as_str()?;
-        // Shrinking a partial report to indentation alone hides its text,
-        // but the terminal child still belongs to the same group snapshot.
-        if let Some(ids) = &mut reporters {
-            ids.update((agent.len() as u64).to_be_bytes());
-            ids.update(agent.as_bytes());
-            ids.update(status.as_str().as_bytes());
+        DecodedAgentToolResult::ChildResult(status) => {
+            let report = (
+                value["agent_id"].as_str()?,
+                status.as_str(),
+                status.report_text(&value)?,
+            );
+            return Some((
+                EvaluationIdentity::new(b"child_report", &serde_json::to_string(&report).ok()?),
+                None,
+            ));
         }
-        let Some(text) = status.report_text(child) else {
-            continue;
-        };
-        bytes += text.len();
-        for field in [agent, status.as_str(), text] {
-            hash.update((field.len() as u64).to_be_bytes());
-            hash.update(field.as_bytes());
-        }
-    }
-    (bytes > 0).then(|| {
-        (
-            EvaluationIdentity {
-                digest: hash.finalize().into(),
-            },
-            reporters.map(|ids| ChildWindow {
-                reporters: Some(EvaluationIdentity {
-                    digest: ids.finalize().into(),
-                }),
-                bytes,
-            }),
-        )
-    })
+        _ => return None,
+    };
+    Some((
+        EvaluationIdentity::new(domain.as_bytes(), &rows.to_string()),
+        page,
+    ))
 }
 
 /// Ignore display and polling preferences only for compaction. Retry
@@ -3230,22 +3221,13 @@ fn progress_query(tool: &str, mut args: Value) -> Option<EvaluationIdentity> {
                 .and_then(Value::as_object_mut)
                 && page.contains_key("exact")
             {
-                normalize_child_page(page);
+                page.remove("max_bytes");
+                page.remove("offset");
             }
         }
-        ("agent_fanout", Some("get_results")) => normalize_child_page(fields),
         _ => {}
     }
     Some(EvaluationIdentity::new(tool.as_bytes(), &args.to_string()))
-}
-
-// Child readers default to offset zero. A task_output read without an offset
-// requests the tail, so the same normalization would change the query there.
-fn normalize_child_page(fields: &mut serde_json::Map<String, Value>) {
-    fields.remove("max_bytes");
-    if fields.get("offset").and_then(Value::as_u64) == Some(0) {
-        fields.remove("offset");
-    }
 }
 
 /// The most informative delivery per query in the current observation window.
@@ -3269,9 +3251,25 @@ impl SettledObservations {
 
     /// Record every settled call, even when another call already advanced the round.
     pub fn observe(&mut self, record: &ToolCallRecord) -> bool {
-        use std::collections::btree_map::Entry;
-
-        let Some((query, delivery)) = settled_progress_evidence(record, &self.artifact_sources)
+        let Some(text) = progress_text(record) else {
+            return false;
+        };
+        if record.name == "agent_fanout" {
+            let Some(group) = agent_control_result_value(text) else {
+                return false;
+            };
+            let (Some(id), Some(rows)) = (group["group_id"].as_str(), group["results"].as_array())
+            else {
+                return false;
+            };
+            let mut advanced = false;
+            for (source, range) in rows.iter().filter_map(|row| fanout_page(id, row)) {
+                advanced |= self.include(source, Delivery::ByteRange(range));
+            }
+            return advanced;
+        }
+        let Some((query, delivery)) =
+            settled_progress_evidence(record, text, &self.artifact_sources)
         else {
             return false;
         };
@@ -3288,6 +3286,11 @@ impl SettledObservations {
             );
             self.artifact_sources.insert(handle, source);
         }
+        self.include(query, delivery)
+    }
+
+    fn include(&mut self, query: EvaluationIdentity, delivery: Delivery) -> bool {
+        use std::collections::btree_map::Entry;
         match self.queries.entry(query) {
             Entry::Vacant(entry) => {
                 entry.insert(Observation::new(delivery));
@@ -3366,9 +3369,8 @@ enum Delivery {
         u64,
         [DeliveredBytes; 2],
     ),
-    Artifact(Range<usize>),
+    ByteRange(Range<usize>),
     LiteralMiss(usize),
-    ChildPage(EvaluationIdentity, ChildWindow),
     Result(EvaluationIdentity, Option<Vec<String>>),
     Task(
         astra_core::work_unit::WorkUnitStatus,
@@ -3474,7 +3476,7 @@ impl Delivery {
         if let Some(range) = crate::tool_result_storage::delivered_artifact_range(text) {
             return Some((
                 EvaluationIdentity::new(b"artifact_window", &key),
-                Self::Artifact(range),
+                Self::ByteRange(range),
             ));
         }
         // The native literal readers return a page or a miss. Only a complete
@@ -3506,12 +3508,14 @@ impl Delivery {
         let search = matching_lines.is_some();
         let gaps = projection.map_or(&[][..], |p| p.gaps.as_slice());
         // Use the returned cursor, since the reader can advance past a UTF-8
-        // boundary. Only completed shell pages with a cursor share this axis.
-        let end = receipt["next_offset"]
-            .as_u64()
-            .filter(|_| !search && status.is_terminal() && receipt["kind"] == "shell");
+        // boundary. A returned cursor locates the page independently of the requested offset.
+        let end = receipt["next_offset"].as_u64().filter(|_| !search);
         if end.is_some() {
-            args.as_object_mut()?.remove("offset");
+            let fields = args.as_object_mut()?;
+            fields.remove("offset");
+            if let Some(id) = receipt["task_id"].as_str() {
+                fields.insert("task_id".into(), id.into());
+            }
         }
         if search && let Some(lines) = receipt["context_lines"].as_u64() {
             args.as_object_mut()?
@@ -3587,7 +3591,7 @@ impl Observation {
     fn new(last: Delivery) -> Self {
         let mut covered = DeliveredBytes::default();
         match &last {
-            Delivery::Artifact(range) => {
+            Delivery::ByteRange(range) => {
                 covered.include(range.clone());
             }
             Delivery::Task(_, Some(window)) => {
@@ -3613,13 +3617,8 @@ impl Observation {
                 }
                 return extended;
             }
-            (Artifact(_), Artifact(range)) => return self.covered.include(range.clone()),
+            (ByteRange(_), ByteRange(range)) => return self.covered.include(range.clone()),
             (LiteralMiss(earliest), LiteralMiss(start)) => start < earliest,
-            // A newly completed child can add evidence even when a smaller
-            // page budget reduces the total number of bytes delivered.
-            (ChildPage(prior, old), ChildPage(result, new)) => {
-                result != prior && (new.reporters != old.reporters || new.bytes >= old.bytes)
-            }
             // Unsampled waits report at most a lifecycle transition.
             (Task(prior, _), Task(status, None)) => status != prior,
             (Task(prior, Some(old)), Task(status, Some(new)))
@@ -3667,10 +3666,7 @@ impl TaskWindow {
     }
 }
 
-fn settled_progress_evidence(
-    record: &ToolCallRecord,
-    sources: &BTreeMap<String, EvaluationIdentity>,
-) -> Option<(EvaluationIdentity, Delivery)> {
+fn progress_text(record: &ToolCallRecord) -> Option<&str> {
     if !record.was_executed() || !record.ok || record.outcome_is_unknown() {
         return None;
     }
@@ -3682,9 +3678,14 @@ fn settled_progress_evidence(
             .get(range)?,
         None => delivered_model_result(record)?,
     };
-    if text.is_empty() {
-        return None;
-    }
+    (!text.is_empty()).then_some(text)
+}
+
+fn settled_progress_evidence(
+    record: &ToolCallRecord,
+    text: &str,
+    sources: &BTreeMap<String, EvaluationIdentity>,
+) -> Option<(EvaluationIdentity, Delivery)> {
     let delivery = if opaque_execution(record) {
         Delivery::Result(EvaluationIdentity::new(b"execution_result", text), None)
     } else if record.name == "agent"
@@ -3694,11 +3695,19 @@ fn settled_progress_evidence(
         // This range contains only the renderer's child identity and report
         // slices. Neither the rotating artifact handle nor hidden bytes count.
         Delivery::Result(EvaluationIdentity::new(b"partial_child_report", text), None)
-    } else if astra_turn_types::agent_tool_contract::is_agent_runtime_tool(&record.name) {
-        match agent_delivery(text)? {
-            (identity, Some(window)) => Delivery::ChildPage(identity, window),
-            (identity, None) => Delivery::Result(identity, None),
-        }
+    } else if record.name == "agent" {
+        let args: Value = serde_json::from_str(record.authoritative_args_full()?).ok()?;
+        let exact = args.pointer("/tool_outcomes/exact").is_some();
+        let query = progress_query(&record.name, args)?;
+        let (identity, page) = agent_delivery(text, exact)?;
+        return Some(if let Some(range) = page {
+            (
+                EvaluationIdentity::from_bytes(&query.digest, &identity.digest),
+                Delivery::ByteRange(range),
+            )
+        } else {
+            (query, Delivery::Result(identity, None))
+        });
     } else if invalidates_workspace_evidence(record) {
         return None;
     } else if record.name == "task_output" {
@@ -4077,44 +4086,23 @@ mod tests {
 
     #[test]
     fn child_page_identity_preserves_the_selector_and_exact_retry_arguments() {
-        for (name, args, path) in [
-            (
-                "agent",
-                json!({"action":"get_result","agent_id":"worker","tool_outcomes":{
-                "exact":{"turn_chain_id":"chain","request_id":"req"}}}),
-                "/tool_outcomes",
-            ),
-            (
-                "agent_fanout",
-                json!({"action":"get_results","group_id":"g","slot_index":0}),
-                "",
-            ),
-        ] {
-            let record = |args: &Value| ToolCallRecord {
-                args_full: Some(args.to_string()),
-                ..journal_ok_call(name)
-            };
-            let first = record(&args);
-            let mut resized = args;
-            let page = resized.pointer_mut(path).unwrap();
-            page["max_bytes"] = json!(256);
-            page["offset"] = json!(0);
-            let query = progress_request_identity(&first).unwrap();
-            assert_eq!(progress_request_identity(&record(&resized)), Some(query));
-            assert_ne!(
-                operation_identity_key(&first),
-                operation_identity_key(&record(&resized))
-            );
-            let mut next = resized.clone();
-            next.pointer_mut(path).unwrap()["offset"] = json!(256);
-            assert_ne!(progress_request_identity(&record(&next)).unwrap(), query);
-            if name == "agent" {
-                resized["tool_outcomes"]["exact"]["request_id"] = json!("other");
-            } else {
-                resized["slot_index"] = json!(1);
-            }
-            assert_ne!(progress_request_identity(&record(&resized)).unwrap(), query);
+        let record = |id: &str, offset: usize| {
+            ToolCallRecord {
+            args_full: Some(json!({"action":"get_result","agent_id":"worker","tool_outcomes":{
+                "exact":{"turn_chain_id":"chain","request_id":id},"offset":offset,"max_bytes":256
+            }}).to_string()),
+            ..journal_ok_call("agent")
         }
+        };
+        let first = record("req", 0);
+        let next = record("req", 256);
+        let query = progress_request_identity(&first).unwrap();
+        assert_eq!(progress_request_identity(&next), Some(query));
+        assert_ne!(
+            operation_identity_key(&first),
+            operation_identity_key(&next)
+        );
+        assert_ne!(progress_request_identity(&record("other", 0)), Some(query));
     }
 
     #[test]
@@ -4130,7 +4118,12 @@ mod tests {
             let slots = children
                 .iter()
                 .enumerate()
-                .map(|(index, child)| json!({"slot_index":index,"result":child}))
+                .map(|(index, child)| {
+                    let len = child["result"].as_str().unwrap().len();
+                    json!({"slot_index":index,"result":child,"result_version":"fixed",
+                        "result_start_offset":0,"result_end_offset":len,"result_bytes":512,
+                        "result_truncated":true})
+                })
                 .collect::<Vec<_>>();
             let args = json!({"action":"get_results","group_id":"g","max_bytes":cap});
             seen.observe(&ToolCallRecord {
@@ -4158,7 +4151,8 @@ mod tests {
         let finished = report("a", "done");
         assert!(observe(64, &[&finished, &narrow]));
         assert!(!observe(64, &[&finished, &narrow]));
-        assert!(observe(256, &[&finished, &wide]));
+        // Adding a sibling must not discard already observed ranges.
+        assert!(!observe(256, &[&finished, &wide]));
         let mut indent = interrupted(4);
         indent["result"] = json!("    ");
         assert!(!observe(4, &[&finished, &indent]));
@@ -4191,7 +4185,7 @@ mod tests {
             let range = stored.preview_range.unwrap();
             let sample = &stored.replacement[range.clone()];
             assert!(sample.contains(head) && sample.contains(tail) && !sample.contains(middle));
-            assert!(agent_delivery(sample).is_none());
+            assert!(agent_delivery(sample, false).is_none());
             seen.observe(&ToolCallRecord {
                 name: "agent".into(),
                 ok: true,

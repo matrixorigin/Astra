@@ -5937,28 +5937,30 @@ pub(crate) fn observe_settled_tool_round(state: &mut AgenticLoopState, records_s
     // Require execution-owner applied/changed evidence (retaining trusted
     // partial writes) so successful previews (`dry_run: true`) and no-op writes
     // never reset compaction convergence counters.
-    let confirmed_mutation = state
+    let records = state
         .stall
         .tool_call_records
-        .iter()
-        .skip(records_start)
-        .any(|record| {
-            !record.outcome_is_unknown()
-                && super::verification_frontier::record_reports_workspace_change(record)
-        });
+        .get_mut(records_start..)
+        .unwrap_or_default();
+    let confirmed_mutation = records.iter().any(|record| {
+        !record.outcome_is_unknown()
+            && super::verification_frontier::record_reports_workspace_change(record)
+    });
+    let mut advanced = false;
+    for record in records {
+        if !confirmed_mutation {
+            advanced |= state.stall.settled_observations.observe(record);
+        }
+        // Only merged coverage survives settlement, even on a mutation round.
+        record.runtime_task_output_projection = None;
+    }
     if confirmed_mutation {
         state.stall.settled_observations.clear();
         state.compaction_effectiveness.record_mutation_progress();
-    } else {
-        let mut advanced = false;
-        for record in state.stall.tool_call_records.iter().skip(records_start) {
-            advanced |= state.stall.settled_observations.observe(record);
-        }
-        if advanced {
-            state
-                .compaction_effectiveness
-                .record_settled_result_evidence();
-        }
+    } else if advanced {
+        state
+            .compaction_effectiveness
+            .record_settled_result_evidence();
     }
 
     let signal = build_circuit_breaker_signal(state, records_start);
@@ -17391,7 +17393,17 @@ mod tests {
             "test fixture must exercise trusted partial mutation receipt directly"
         );
         state.stall.tool_call_records.push(partial_record);
+        state.stall.tool_call_records.push(live_search_record());
         observe_settled_tool_round(&mut state, partial_start);
+        assert!(
+            state
+                .stall
+                .tool_call_records
+                .last()
+                .unwrap()
+                .runtime_task_output_projection
+                .is_none()
+        );
         assert_eq!(
             state
                 .compaction_effectiveness
@@ -17399,6 +17411,42 @@ mod tests {
             0,
             "confirmed trusted partial mutation receipt must reset stagnation streak"
         );
+    }
+
+    fn live_search_record() -> astra_services::session_journal::ToolCallRecord {
+        let mut record = executed_record(
+            "task_output",
+            true,
+            Some(r#"{"task_id":"build","pattern":"hit"}"#),
+        );
+        record.runtime_model_result_full =
+            Some(r#"{"status":"running","output":"hit","matching_lines":1}"#.into());
+        record.runtime_task_output_projection = Some(Box::new(
+            astra_services::session_journal::TaskOutputProjection {
+                live_search: Some([vec![(0, 3, 0)], vec![]]),
+                ..Default::default()
+            },
+        ));
+        record
+    }
+
+    #[test]
+    fn settled_search_keeps_coverage_without_retaining_page_projections() {
+        let mut state = make_state();
+        for i in 0..4 {
+            state.stall.tool_call_records.push(live_search_record());
+            observe_settled_tool_round(&mut state, i);
+            assert!(
+                state.stall.tool_call_records[i]
+                    .runtime_task_output_projection
+                    .is_none()
+            );
+            assert_eq!(
+                state.compaction_effectiveness.saw_settled_result_evidence,
+                i == 0
+            );
+            state.compaction_effectiveness.record_pre_turn_summary();
+        }
     }
 
     #[test]
@@ -17528,6 +17576,12 @@ mod tests {
             Action::Stop { .. }
         ));
         for offset in [64, 128] {
+            assert!(matches!(
+                inspect(offset, 64, observed, &output, "updated"),
+                Action::Stop { .. }
+            ));
+        }
+        for offset in [480, 544] {
             assert!(matches!(
                 inspect(offset, 64, observed, &output, "updated"),
                 Action::Escalate {

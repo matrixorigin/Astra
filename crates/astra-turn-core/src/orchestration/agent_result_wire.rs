@@ -8,6 +8,20 @@ use serde_json::{Value, json};
 use std::str::FromStr;
 use std::time::Duration;
 
+/// Delivery counters and the backing store may change between reads. Only
+/// bind a cursor to the child execution and its complete governed result.
+pub fn fanout_result_version(row: &Value, text: &str) -> Value {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    for field in [&row["agent_id"], &row["run_id"], &row["result"]["status"]] {
+        let bytes = field.as_str().unwrap_or_default().as_bytes();
+        digest.update((bytes.len() as u64).to_be_bytes());
+        digest.update(bytes);
+    }
+    digest.update(text.as_bytes());
+    json!(format!("{:x}", digest.finalize()))
+}
+
 /// Wire-level status of an agent tool result.
 ///
 /// Serde round-trips to the lowercase wire strings (e.g. `"completed"`,
