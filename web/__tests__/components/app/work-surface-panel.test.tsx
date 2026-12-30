@@ -27,6 +27,37 @@ vi.mock("lucide-react", () => {
 });
 
 describe("WorkSurfacePanel", () => {
+  it("hands off focus once when reopening the current section from the rail", async () => {
+    const user = userEvent.setup();
+    const panel = (openSignal: number) => (
+      <>
+        <button>Outside the panel</button>
+        <WorkSurfacePanel
+          state={createEmptyWorkSurface("session-1", "run-1")}
+          defaultCollapsed
+          tab="tools"
+          openSignal={openSignal}
+          onTabChange={vi.fn()}
+          onRefresh={vi.fn()}
+          onLoadAgentRun={vi.fn()}
+        />
+      </>
+    );
+
+    const { rerender } = render(panel(0));
+    screen.getByRole("button", { name: "Open tools workspace" }).focus();
+    await user.keyboard(" ");
+    expect(screen.getByRole("button", { name: "Tools" })).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Tasks" })).toHaveAttribute("aria-pressed", "false");
+
+    await user.click(screen.getByRole("button", { name: "Collapse activity panel" }));
+    const outside = screen.getByRole("button", { name: "Outside the panel" });
+    outside.focus();
+    rerender(panel(1));
+    expect(screen.getByRole("button", { name: "Tools" })).toBeInTheDocument();
+    expect(outside).toHaveFocus();
+  });
+
   it("loads durable reflection and decision evidence on demand", async () => {
     const user = userEvent.setup();
     const onLoadInsights = vi.fn().mockResolvedValue({

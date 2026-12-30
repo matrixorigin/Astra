@@ -496,6 +496,30 @@ test('thinking transcript allows manual scrollback while streaming', async ({ pa
   );
 });
 
+test('keyboard focus follows the desktop Workbench controls', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'Only desktop has a collapsed Workbench rail');
+  await mockChatApis(page);
+  await page.goto('/e2e/chat-view?status=idle');
+
+  const surface = workSurfacePanel(page);
+  const expand = surface.getByRole('button', { name: 'Expand run workspace' });
+  const collapse = surface.getByRole('button', { name: 'Collapse activity panel' });
+  await expand.press('Enter');
+  await expect(collapse).toBeFocused();
+  await page.keyboard.press('Space');
+  await expect(expand).toBeFocused();
+
+  for (const name of ['Tools', 'Tasks']) {
+    const shortcut = surface.getByRole('button', { name: `Open ${name.toLowerCase()} workspace` });
+    await shortcut.press('Enter');
+    const selected = surface.getByRole('button', { name, exact: true });
+    await expect(selected).toBeFocused();
+    await expect(selected).toHaveAttribute('aria-pressed', 'true');
+    await collapse.press('Space');
+    await expect(expand).toBeFocused();
+  }
+});
+
 test('conversation activity opens live task, agent, and tool details', async ({ page }) => {
   await mockChatApis(page, {
     activeRunStatus: 'running',
