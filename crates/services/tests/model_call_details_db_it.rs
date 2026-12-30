@@ -704,7 +704,12 @@ async fn authorized_input_deltas_round_trip_and_missing_or_expired_ancestors_fai
         },
     );
     let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
-    let first = json!({"messages":[{"role":"system","content":"synthetic rules"},{"role":"user","content":"turn one"}],"tools":[{"type":"function","function":{"name":"lookup"}}]});
+    let first = json!({
+        "messages":[{"role":"system","content":"synthetic rules"},{"role":"user","content":"turn one"}],
+        "tools":[{"type":"function","function":{"name":"lookup","parameters":{
+            "type":"object","properties":{"reasoning":{"type":"string"},"metadata":{"type":"object"}}
+        }}}]
+    });
     assert_eq!(
         buffer
             .capture_model_input(&owner.run_id, "off", first.clone())

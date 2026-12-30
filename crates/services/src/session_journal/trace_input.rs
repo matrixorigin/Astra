@@ -21,45 +21,47 @@ fn digest(value: &Value) -> [u8; 32] {
     Sha256::digest(value.to_string()).into()
 }
 
-fn filter_private(value: &mut Value) -> bool {
+#[derive(Clone, Copy)]
+enum InputScope {
+    Request,
+    Tools,
+    Tool,
+    Function,
+    Data,
+}
+
+fn contains_private(value: &mut Value, scope: InputScope) -> bool {
+    use InputScope::{Data, Function, Request, Tool, Tools};
     match value {
         Value::Object(object) => {
             // Client-only bookkeeping is outside the request projection.
             object.retain(|key, _| !key.starts_with("_astra_"));
-            let before = object.len();
-            object.retain(|key, _| {
-                !key.starts_with("_astra")
-                    && !matches!(
-                        key.as_str(),
-                        "reasoning"
-                            | "reasoning_content"
-                            | "thinking"
-                            | "encrypted_content"
-                            | "internal"
-                            | "metadata"
-                            | "provider_metadata"
-                            | "signature"
-                    )
-            });
-            let mut changed = before != object.len();
-            for child in object.values_mut() {
-                changed |= filter_private(child);
-            }
-            changed
+            object.iter_mut().any(|(key, child)| {
+                let next = match (scope, key.as_str()) {
+                    (Request, "tools") => Tools,
+                    (Tool, "function") => Function,
+                    // Parameter names describe the schema, not private message
+                    // values. Credentials are still checked on the whole request.
+                    (Function, "parameters") if child.is_object() => return false,
+                    (
+                        _,
+                        "reasoning" | "reasoning_content" | "thinking" | "encrypted_content"
+                        | "internal" | "metadata" | "provider_metadata" | "signature",
+                    ) => return true,
+                    _ if key.starts_with("_astra") => return true,
+                    _ => Data,
+                };
+                contains_private(child, next)
+            })
         }
         Value::Array(items) => {
-            let before = items.len();
-            items.retain(|item| {
-                !matches!(
+            let item_scope = if matches!(scope, Tools) { Tool } else { Data };
+            items.iter_mut().any(|item| {
+                matches!(
                     item["type"].as_str(),
                     Some("reasoning" | "thinking" | "redacted_thinking")
-                )
-            });
-            let mut changed = before != items.len();
-            for item in items {
-                changed |= filter_private(item);
-            }
-            changed
+                ) || contains_private(item, item_scope)
+            })
         }
         _ => false,
     }
@@ -83,9 +85,9 @@ impl TurnEventBuffer {
         if !request["tools"].is_array() {
             return TraceBody::of(TraceBodyStatus::NotCaptured, None);
         }
-        let redacted = filter_private(&mut request)
-            | (redact_credentials_in_json_with_embedded_json(&mut request) > 0);
-        if redacted {
+        if contains_private(&mut request, InputScope::Request)
+            || redact_credentials_in_json_with_embedded_json(&mut request) > 0
+        {
             self.input_prefix = Prefix::default();
             return TraceBody::of(TraceBodyStatus::Redacted, None);
         }

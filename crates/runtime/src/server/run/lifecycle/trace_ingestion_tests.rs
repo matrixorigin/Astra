@@ -768,7 +768,7 @@ async fn db_trace_multi_turn_reconciles_stream_provider_and_storage() {
     );
     for (run, status, delta) in inputs {
         if run == runs[0] {
-            assert!(matches!(status.as_str(), "available" | "redacted"));
+            assert_eq!(status, "available");
             assert!(delta.is_some());
         } else {
             assert_eq!(run, runs[1]);

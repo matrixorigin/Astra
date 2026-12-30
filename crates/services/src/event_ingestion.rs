@@ -4028,6 +4028,69 @@ mod tests {
     }
 
     #[test]
+    fn trace_input_preserves_schema_properties_but_withholds_private_values() {
+        use crate::session_journal::{TurnEventBuffer, reconstruct_model_input};
+        use serde_json::json;
+
+        let mut sender = IngestionSender::disconnected();
+        sender.trace_bodies = true;
+        let mut buffer = TurnEventBuffer::begin_turn(Some("session"), 1);
+        buffer
+            .bind_trace_ingestion("owner", "session", 1, sender, false)
+            .unwrap();
+        let request = json!({
+            "messages": [{"role":"user","content":"hello"}],
+            "tools": [{"type":"function","function":{"name":"agent","parameters":{
+                "type":"object","properties":{
+                    "reasoning":{"type":"object","properties":{"mode":{"type":"string"}}},
+                    "metadata":{"type":"object","properties":{"internal":{"type":"boolean"}}}
+                }
+            }}}]
+        });
+        let first = buffer.capture_model_input("run", "first", request.clone());
+        assert_eq!(first.status, TraceBodyStatus::Available);
+        let records = std::collections::HashMap::from([("first".to_owned(), first.text.unwrap())]);
+        assert_eq!(
+            reconstruct_model_input("first", &records),
+            Ok(request.clone())
+        );
+
+        for (path, value) in [
+            (
+                "/messages/0",
+                json!({"role":"assistant","reasoning_content":"private"}),
+            ),
+            (
+                "/messages/0/content",
+                json!([{"type":"thinking","thinking":"private"}]),
+            ),
+            (
+                "/messages/0/content",
+                json!({"tools":[{"function":{"parameters":{"reasoning":"private"}}}]}),
+            ),
+            (
+                "/messages/0/content",
+                json!({"password":"synthetic-only"}).to_string().into(),
+            ),
+            (
+                "/tools/0/function/parameters/properties/metadata",
+                json!({"default":{"password":"synthetic-only"}}),
+            ),
+        ] {
+            let mut sensitive = request.clone();
+            *sensitive.pointer_mut(path).unwrap() = value;
+            let body = buffer.capture_model_input("run", "withheld", sensitive);
+            assert_eq!(body.status, TraceBodyStatus::Redacted);
+            assert!(body.text.is_none());
+            let clean = buffer.capture_model_input("run", "clean", request.clone());
+            assert_eq!(clean.status, TraceBodyStatus::Available);
+            let delta: Value = serde_json::from_str(clean.text.as_deref().unwrap()).unwrap();
+            assert!(delta["parent"].is_null());
+            assert_eq!(delta["request"], request);
+        }
+    }
+
+    #[test]
     fn ordinary_error_preview_preserves_complete_characters() {
         let prefix = "x".repeat(MODEL_ERROR_MESSAGE_MAX_BYTES - 1);
         assert_eq!(bounded_error_message(&format!("{prefix}界")), prefix);

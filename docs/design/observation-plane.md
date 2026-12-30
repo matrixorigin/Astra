@@ -591,7 +591,10 @@ and the digest of the reconstructed projection. Each sixteenth record ends
 a chain. A missing or inconsistent parent invalidates reconstruction.
 `input_bytes` measures the projected request before delta encoding. A delta
 over 256 KiB has status `truncated`, no partial JSON and no reusable prefix.
-Filtered fields give status `redacted`. Only `available` is eligible for
+Tool parameter schemas retain property names such as `reasoning` and
+`metadata`. Credential checks include schema descriptions and defaults.
+Private message content or a credential match gives status `redacted`,
+with no body or reusable prefix. Only `available` is eligible for
 exact reconstruction of the projection. Retention clears input, output
 and error bodies. Do not join expired references to another owner or Run.
 
