@@ -490,9 +490,14 @@ fn supports_truecolor(stream: supports_color::Stream) -> bool {
         return true;
     }
 
+    // Apple_Terminal is intentionally absent. Legacy Terminal.app supports
+    // only the 256-colour palette and misrenders RGB themes as stray ANSI
+    // green/grey colours. Versions that support truecolor advertise it via
+    // COLORTERM, handled above; otherwise let `supports-color` keep
+    // TERM_PROGRAM=Apple_Terminal on its existing Ansi256 fallback.
     matches!(
         std::env::var("TERM_PROGRAM").ok().as_deref(),
-        Some("iTerm.app" | "WezTerm" | "Apple_Terminal" | "vscode")
+        Some("iTerm.app" | "WezTerm" | "vscode")
     )
 }
 
@@ -896,6 +901,49 @@ mod tests {
             output.status.success(),
             "stderr capability test failed: {}",
             String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn apple_terminal_uses_256_colour_palette_not_truecolor() {
+        const CASE: &str = "ASTRA_TEST_APPLE_TERMINAL_COLOUR";
+        if std::env::var_os(CASE).is_some() {
+            use super::super::terminal_palette::{StdoutColorLevel, color_level};
+            let level = color_level(supports_color::Stream::Stdout);
+            assert_eq!(
+                level,
+                StdoutColorLevel::Ansi256,
+                "fixture must model Terminal.app as 256-colour"
+            );
+            assert!(
+                !super::supports_truecolor(supports_color::Stream::Stdout),
+                "TERM_PROGRAM=Apple_Terminal must not be promoted to truecolor"
+            );
+            return;
+        }
+
+        let test = format!(
+            "{}::apple_terminal_uses_256_colour_palette_not_truecolor",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CASE, "1")
+            .env("TERM", "xterm-256color")
+            .env("TERM_PROGRAM", "Apple_Terminal")
+            .env("IGNORE_IS_TERMINAL", "1")
+            .env_remove("COLORTERM")
+            .env_remove("NO_COLOR")
+            .env_remove("FORCE_COLOR")
+            .env_remove("CLICOLOR_FORCE")
+            .env_remove("CLICOLOR")
+            .output()
+            .expect("isolated theme colour test");
+        assert!(
+            output.status.success(),
+            "Apple Terminal truecolor test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 
