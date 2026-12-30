@@ -239,6 +239,12 @@ async fn escaped_bodies_and_provider_widths_preserve_call_facts_and_next_generat
     let mut tool = tool_call();
     tool.name = "工".repeat(256);
     tool.provider_tool_call_id = Some("界".repeat(513));
+    // Reuse the same provider request across generations. Link against the
+    // full ID in memory before the terminal drops its over-width SQL field.
+    for request in [&mut first, &mut next] {
+        request.tool_calls[0].provider_tool_call_id = tool.provider_tool_call_id.clone();
+        request.tool_calls[0].name = tool.name.clone();
+    }
     tool.batch_id = Some("b".repeat(129));
     tool.args_full = Some("\"".repeat(256 * 1024));
     tool.result_full = Some("\\".repeat(256 * 1024));
@@ -997,6 +1003,29 @@ async fn run_settlement_flushes_a_sparse_call_before_the_normal_batch_deadline()
     delete_session(&shared, &owner).await;
     assert_eq!(result, ("complete".into(), 1, 0));
     assert_eq!(model, 1);
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn long_provider_ids_with_a_shared_prefix_do_not_link_unrelated_tools() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let owner = Owner::create(pool, "distinct-provider-ids").await;
+    let prefix = "界".repeat(512);
+    let mut invocation = owner.invocation(0, retried_attempts());
+    invocation.tool_calls[0].provider_tool_call_id = Some(format!("{prefix}A"));
+    let mut tool = tool_call();
+    tool.provider_tool_call_id = Some(format!("{prefix}B"));
+    owner.ingest(pool, true, vec![invocation], vec![tool]).await;
+    let parent: Option<String> = sqlx::query_scalar(
+        "SELECT parent_event_id FROM agent_events WHERE user_id=? AND event_type='tool_call_completed'",
+    )
+    .bind(&owner.user_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(parent, None);
+    delete_session(&shared, &owner).await;
 }
 
 #[tokio::test]
