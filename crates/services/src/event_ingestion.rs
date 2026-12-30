@@ -876,12 +876,16 @@ pub struct ModelInvocationRecord {
 impl IngestionEvent {
     // Size the actual JSON envelope. Individually bounded text can still
     // exceed admission after escaping. Preserve call identity and outcomes.
-    fn fit_trace_payload(&mut self) -> Result<u64, serde_json::Error> {
+    fn fit_trace_payload(&mut self, queue_limit: u64) -> Result<u64, serde_json::Error> {
         use astra_core::history_work::serialized_bytes;
-        // Project to one canonical storage envelope, independent of the
-        // queue configuration. Stricter per-deployment limits apply to
-        // that exact projection before any resident compression.
-        let limit = DEFAULT_INGESTION_MAX_EVENT_BYTES;
+        // Only combine individually admissible bodies. A single raw body
+        // that consumes the whole queue limit still fails before packing.
+        let limit = queue_limit.min(DEFAULT_INGESTION_MAX_EVENT_BYTES);
+        let oversized = |body: &TraceBody| {
+            body.text
+                .as_ref()
+                .is_some_and(|text| text.len() as u64 >= queue_limit)
+        };
         let size = serialized_bytes(self)?;
         if size <= limit {
             return Ok(size);
@@ -892,12 +896,21 @@ impl IngestionEvent {
             }
         }
         if let Some(detail) = self.tool_call_detail.as_mut() {
+            if oversized(&detail.arguments)
+                || oversized(&detail.result)
+                || matches!(&detail.model_result, Some(ModelToolResult::Projection(body)) if oversized(body))
+            {
+                return Ok(size);
+            }
             withhold(&mut detail.arguments);
             withhold(&mut detail.result);
             if let Some(ModelToolResult::Projection(body)) = &mut detail.model_result {
                 withhold(body);
             }
         } else if let Some(detail) = self.model_call_detail.as_mut() {
+            if oversized(&detail.input) || oversized(&detail.output) {
+                return Ok(size);
+            }
             // Preserve the answer when the optional context caused overflow.
             let input = detail.input.text.take();
             let input_status = detail.input.status;
@@ -1874,7 +1887,7 @@ impl IngestionSender {
                 return false;
             }
         }
-        let bytes = match event.fit_trace_payload() {
+        let bytes = match event.fit_trace_payload(self.admission.limits.max_event_bytes) {
             Ok(bytes) => bytes,
             Err(error) => {
                 reject_observation(

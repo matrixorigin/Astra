@@ -6190,6 +6190,41 @@ fn only_work_item_children_receive_the_typed_settlement_contract() {
     assert!(prompt.contains("Do not use `delivered` merely because most components work"));
 }
 
+#[test]
+fn resumed_provider_owner_admits_dynamic_child_trace_without_explain() {
+    let user = "provider_authorized:moi:chat";
+    let owner = astra_services::runs::ProviderRunOwner {
+        provider_id: "moi".into(),
+        provider_scope_id: Uuid::new_v4().to_string(),
+    };
+    let opening = astra_services::runs::DurableRunOpening::new(vec![json!({
+        "event_type":"run_started", "data":{"provider_run_owner":owner}
+    })])
+    .unwrap();
+    let sender = astra_services::event_ingestion::IngestionSender::disconnected();
+    let mut parent = test_spawn_runtime_context("resumed-root", user);
+    let mut child = HashMap::new();
+    parent.inherit_provider_owner(&mut child);
+    assert!(
+        sender
+            .for_admitted_run(
+                user,
+                inherited_provider_run_owner(&child).unwrap().as_ref(),
+                false
+            )
+            .is_none()
+    );
+    parent.provider_run_owner = opening.provider_run_owner().unwrap();
+    parent.inherit_provider_owner(&mut child);
+    let inherited = inherited_provider_run_owner(&child).unwrap();
+    assert_eq!(inherited.as_ref(), Some(&owner));
+    assert!(
+        sender
+            .for_admitted_run(user, inherited.as_ref(), false)
+            .is_some()
+    );
+}
+
 fn test_spawn_runtime_context(parent_run_id: &str, user_id: &str) -> ServerSpawnRuntimeContext {
     let execution_owner_generation = Arc::new(ExecutionOwnerGenerationSink::preparing(0));
     execution_owner_generation.publish(0);

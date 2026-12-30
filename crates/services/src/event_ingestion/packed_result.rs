@@ -197,6 +197,30 @@ mod tests {
     }
 
     #[test]
+    fn escaped_body_exceeding_custom_queue_limit_retains_terminal() {
+        let (mut sender, mut rx) = IngestionSender::for_tests(8);
+        sender.trace_bodies = true;
+        let config = IngestionConfig {
+            max_event_bytes: 512 * 1024,
+            ..Default::default()
+        };
+        sender.admission =
+            super::super::IngestionAdmission::new(&config, sender.admission.stats.clone());
+        let event = event_with_result("\u{1}".repeat(100 * 1024));
+        let size = serialized_bytes(&event).unwrap();
+        assert!(
+            size > config.max_event_bytes && size < super::super::DEFAULT_INGESTION_MAX_EVENT_BYTES
+        );
+        sender.enqueue(event);
+        let accepted = rx.try_recv().unwrap();
+        assert_eq!(accepted.event_type, "tool_call_completed");
+        let result = &accepted.tool_call_detail.as_ref().unwrap().result;
+        assert_eq!(result.status, super::super::TraceBodyStatus::Truncated);
+        assert_eq!(result.bytes, Some(100 * 1024));
+        assert!(result.text.is_none());
+    }
+
+    #[test]
     fn compressible_text_cannot_bypass_the_original_event_limit() {
         let (mut sender, mut rx) = IngestionSender::for_tests(8);
         sender.trace_bodies = true;

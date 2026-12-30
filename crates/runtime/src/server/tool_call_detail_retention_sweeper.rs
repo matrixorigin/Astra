@@ -51,6 +51,18 @@ pub struct ToolCallBodyRetentionOutcome {
     pub backlog_remaining: bool,
 }
 
+impl ToolCallBodyRetentionOutcome {
+    /// Only a full table-specific batch can indicate another page.
+    fn record_batch(&mut self, counts: [u64; 3], limit: u32) -> bool {
+        for count in counts {
+            self.rows_cleared = self.rows_cleared.saturating_add(count);
+        }
+        counts
+            .into_iter()
+            .any(|count| count >= u64::from(limit.max(1)))
+    }
+}
+
 /// Clear bodies captured more than `retention_days` ago.
 pub async fn run_tool_call_body_retention_once(
     pool: &SharedPool,
@@ -67,18 +79,13 @@ pub async fn run_tool_call_body_retention_once(
             batch_rows,
         )
         .await?;
-        let models = astra_services::storage::expire_agent_model_call_bodies(
+        let (models, attempts) = astra_services::storage::expire_agent_model_call_bodies(
             pool.get(),
             retention_days,
             batch_rows,
         )
         .await?;
-        let cleared = tools.max(models);
-        outcome.rows_cleared = outcome
-            .rows_cleared
-            .saturating_add(tools)
-            .saturating_add(models);
-        if cleared < u64::from(batch_rows) {
+        if !outcome.record_batch([tools, models, attempts], batch_rows) {
             return Ok(outcome);
         }
     }
@@ -147,6 +154,16 @@ pub(crate) fn spawn_tool_call_detail_retention_sweeper(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_tables_do_not_report_a_backlog_when_their_sum_exceeds_one_page() {
+        let mut outcome = ToolCallBodyRetentionOutcome::default();
+        assert!(!outcome.record_batch([1, 3, 4], 5));
+        assert_eq!(outcome.rows_cleared, 8);
+        for counts in [[5, 0, 0], [0, 5, 0], [0, 0, 5]] {
+            assert!(outcome.record_batch(counts, 5));
+        }
+    }
 
     #[test]
     fn retention_days_default_to_fifteen_and_reject_non_positive_values() {

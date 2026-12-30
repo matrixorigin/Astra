@@ -23654,9 +23654,7 @@ impl ServerSpawnAgentExecutor {
             "trace_causal_chain_id".to_string(),
             json!(context.trace_context.causal_chain_id.clone()),
         );
-        if let Some(owner) = context.provider_run_owner.as_ref() {
-            subrun_context.insert("provider_run_owner".to_string(), json!(owner));
-        }
+        context.inherit_provider_owner(&mut subrun_context);
         subrun_context.insert(
             "trace_parent_event_id".to_string(),
             json!(context.trace_context.root_event_id.clone()),
@@ -23835,6 +23833,14 @@ impl ServerSpawnAgentExecutor {
 
 fn uses_client_tool_delivery(bindings: Option<&ExecutionBindingSnapshot>) -> bool {
     bindings.is_some_and(|snapshot| snapshot.executor.transport == ToolTransportKind::EdgeLedger)
+}
+
+impl ServerSpawnRuntimeContext {
+    fn inherit_provider_owner(&self, child: &mut HashMap<String, Value>) {
+        if let Some(owner) = &self.provider_run_owner {
+            child.insert("provider_run_owner".to_string(), json!(owner));
+        }
+    }
 }
 
 fn inherited_provider_run_owner(

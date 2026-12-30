@@ -2245,12 +2245,13 @@ pub async fn expire_agent_tool_call_detail_bodies(
 
 /// Clear model invocation output and error text, and attempt error text,
 /// captured more than `retention_days` ago; at most `limit` rows per table,
-/// oldest first. Execution facts and usage stay. Returns rows cleared.
+/// oldest first. Execution facts and usage stay. Return separate invocation
+/// and attempt counts because each UPDATE has an independent limit.
 pub async fn expire_agent_model_call_bodies(
     pool: &sqlx::Pool<MySql>,
     retention_days: u32,
     limit: u32,
-) -> Result<u64, sqlx::Error> {
+) -> Result<(u64, u64), sqlx::Error> {
     let invocations = query(
         "UPDATE agent_model_call_details SET \
              input_delta = NULL, input_status = CASE WHEN input_status = 'available' THEN 'expired' ELSE input_status END, \
@@ -2279,7 +2280,7 @@ pub async fn expire_agent_model_call_bodies(
     .execute(pool)
     .await?
     .rows_affected();
-    Ok(invocations.saturating_add(attempts))
+    Ok((invocations, attempts))
 }
 
 pub async fn insert_agent_event_edges_batch<T>(

@@ -21917,7 +21917,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             .completion_settlement
             .canonical_work_establishment_retries;
         let mut result = loop {
-            let repeated_provider_output_cap;
             // A retry begins a new physical provider attempt.  Its preparation
             // receipt must not inherit the elapsed inference time of the
             // preceding attempt; the first attempt starts after semantic
@@ -22451,7 +22450,12 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             }
             // A Step terminal describes this invocation only. The outer error
             // projection may also include earlier logical continuations.
-            let r = r.map_err(|error| attach_qualified_error_usage(error, qualified_invocation_usage));
+            let mut r = r.map_err(|error| attach_qualified_error_usage(error, qualified_invocation_usage));
+            // Trace and retry decisions must see the same effective finish
+            // reason. The raw provider reason remains unchanged.
+            let repeated_provider_output_cap = r.as_mut().is_ok_and(|result| {
+                reconcile_repeated_provider_output_cap(result, last_length_output_tokens)
+            });
             if state.turn_event_buffer.as_ref().is_some_and(|buffer| {
                 buffer.trace_ingestion_bound() || state.telemetry.trace_ingestion.is_some()
             }) {
@@ -22823,15 +22827,6 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 physical_attempt_usage.output_tokens = physical_attempt_usage
                     .output_tokens
                     .saturating_add(u.output_tokens);
-                // Preserve the provider's raw SSE reason in durable capture,
-                // but reconcile lifecycle semantics from typed saturation
-                // evidence. Some compatible endpoints acknowledge a larger
-                // retry cap while repeatedly enforcing the earlier ceiling,
-                // then report `stop` (or no reason) on the regenerated text.
-                // The same non-zero output count after an explicit length
-                // boundary proves that the retry did not gain capacity.
-                repeated_provider_output_cap =
-                    reconcile_repeated_provider_output_cap(&mut r, last_length_output_tokens);
                 if repeated_provider_output_cap {
                     tracing::warn!(
                         output_tokens = u.output_tokens,

@@ -565,11 +565,15 @@ async fn bodies_are_disabled_by_default_and_expire_after_the_window() {
         .unwrap();
     }
     // Other suites share the database; clear every due row, then inspect ours.
-    while astra_services::storage::expire_agent_model_call_bodies(&pool, 15, 1_000)
-        .await
-        .unwrap()
-        >= 1_000
-    {}
+    loop {
+        let (calls, attempts) =
+            astra_services::storage::expire_agent_model_call_bodies(&pool, 15, 1_000)
+                .await
+                .unwrap();
+        if calls.max(attempts) < 1_000 {
+            break;
+        }
+    }
     let row = sqlx::query(
         "SELECT output_text, output_status, output_bytes, status, input_tokens \
          FROM agent_model_call_details WHERE user_id = ? AND session_id = ?",

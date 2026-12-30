@@ -1692,8 +1692,9 @@ impl EventService for DatabaseEventService {
         // check below rolls back this cleanup if the event was replaced.
         let detail_deletes: &[&str] = match event_type.as_str() {
             "model_invocation" => &[
-                "DELETE FROM agent_model_attempts WHERE user_id = ? AND invocation_event_id = ?",
+                // Match the session cleanup and invocation writer lock order.
                 "DELETE FROM agent_model_call_details WHERE user_id = ? AND event_id = ?",
+                "DELETE FROM agent_model_attempts WHERE user_id = ? AND invocation_event_id = ?",
             ],
             kind if crate::session_journal::ToolCallDisposition::is_terminal_event_type(kind) => {
                 &["DELETE FROM agent_tool_call_details WHERE user_id = ? AND event_id = ?"]
