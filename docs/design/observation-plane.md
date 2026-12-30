@@ -570,13 +570,20 @@ never linked by guessing from proximity, session order or equal text.
 
 ### Optional model input
 
-The server requires both the resolved session `full_llm_capture` decision
-and the deployment's `ASTRA_TRACE_BODIES` opt-in. The default produces no
-input. The source column `agent_model_call_details.input_delta` contains
-only the pre-client projection. It does not represent the exact provider
-wire bytes. The original diagnostic capture retains its existing behavior
-and separate access controls. Enabling it can still write complete snapshots
-to its own journal and artifacts. Include those costs in a rollout decision.
+For a newly admitted independent root Run, input projection requires an
+eligible Trace sender, `ASTRA_TRACE_BODIES=true` and the JSON boolean
+`trace_model_input: true` in Session metadata. The server reads the setting
+under the existing Session lock at Run start. Missing, false and non-boolean
+values disable projection. Changes apply to the next Run. Child and resumed
+hosts do not inherit the opt-in. The source column
+`agent_model_call_details.input_delta` contains only the pre-client
+projection. It does not represent the exact provider wire bytes.
+
+The diagnostic `full_llm_capture` setting and its deployment default remain
+independent, with separate access controls. To collect only projected input,
+use `{"trace_model_input":true,"full_llm_capture":false}` in Session metadata.
+Diagnostics alone no longer enable projection. Enabling both retains the
+projection and the complete diagnostic snapshots in the journal and artifacts.
 
 A projection stores the changed suffix of messages, a reference to the
 previous invocation in the same Run when a prefix or the tool list is reused,
@@ -624,7 +631,9 @@ under the platform's process time and peak RSS tool. Use 100 or more samples
 per cell on a dedicated machine, alternate tier order and repeat with the
 same provider and database versions. The `off` control disconnects ingestion
 from the lifecycle. Compare a production baseline build separately before
-changing defaults. The local provider returns deterministic SSE data.
+changing defaults. The `input` tier collects projected input and Trace bodies
+with diagnostics off. The `full` tier preserves the combined workload for
+comparison by enabling both explicitly. The local provider returns deterministic SSE data.
 The concurrent scenario runs up to four sessions. The large-result probe
 measures ingestion separately and does not report provider latency. The
 repeated-tool scenario also checks each terminal against the issuing model
@@ -633,7 +642,7 @@ that the model linkage survived suppression.
 
 ```sh
 export ASTRA_TEST_DB_IT=1 ASTRA_TRACE_SAMPLES=100
-for tier in off facts full; do
+for tier in off facts input full; do
     ASTRA_TRACE_BENCH="$tier" cargo test --locked -p astra-runtime --lib \
         db_call_capture_capacity -- --ignored --nocapture --test-threads=1
 done

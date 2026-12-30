@@ -13869,6 +13869,7 @@ async fn db_root_start_owns_input_without_controller_state_and_rolls_back_failur
             prepared: None,
             rejection: None,
             full_llm_capture: None,
+            trace_model_input: false,
         };
         let mut participant = RejectAfterInput(make_participant());
         let result = service
@@ -40509,6 +40510,7 @@ async fn db_early_terminal_openings_remain_visible_without_transcript_writes() {
             prepared: None,
             rejection: None,
             full_llm_capture: None,
+            trace_model_input: false,
         };
         assert!(matches!(
             service

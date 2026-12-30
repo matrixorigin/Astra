@@ -277,6 +277,7 @@ async fn db_interrupted_input_reaches_next_provider_and_is_committed_once() {
             prepared: None,
             rejection: None,
             full_llm_capture: None,
+            trace_model_input: false,
         };
         assert!(matches!(
             service
@@ -661,6 +662,7 @@ async fn abandon_input(
         prepared: None,
         rejection: None,
         full_llm_capture: None,
+        trace_model_input: false,
     };
     assert!(matches!(
         service

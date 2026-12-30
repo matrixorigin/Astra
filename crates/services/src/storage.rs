@@ -1398,7 +1398,7 @@ impl SessionExecutionActivity {
 
 pub(crate) enum RunSessionAdmission {
     Active(
-        Option<bool>,
+        Option<crate::runs::SessionCaptureOptions>,
         Option<crate::session_fork_coordinator::ProviderSessionScopeFacts>,
     ),
     Busy,
@@ -1411,7 +1411,7 @@ impl RunSessionAdmission {
         user_id: &str,
         session_id: &str,
         include_scope: bool,
-        capture: Option<bool>,
+        capture: Option<crate::runs::SessionCaptureOptions>,
     ) -> Result<Self, sqlx::Error> {
         let scope = include_scope
             .then(|| {
@@ -1464,7 +1464,11 @@ where
           AND JSON_TYPE(JSON_EXTRACT(session.metadata, '$.full_llm_capture')) = 'BOOLEAN' \
          THEN CASE JSON_UNQUOTE(JSON_EXTRACT(session.metadata, '$.full_llm_capture')) \
           WHEN 'true' THEN 1 WHEN 'false' THEN 0 ELSE -1 END \
-         ELSE NULL END AS SIGNED) AS full_llm_capture_override, ",
+         ELSE NULL END AS SIGNED) AS full_llm_capture_override, \
+         CAST(CASE WHEN JSON_TYPE(session.metadata) = 'OBJECT' \
+          AND JSON_TYPE(JSON_EXTRACT(session.metadata, '$.trace_model_input')) = 'BOOLEAN' \
+          AND JSON_UNQUOTE(JSON_EXTRACT(session.metadata, '$.trace_model_input')) = 'true' \
+         THEN 1 ELSE 0 END AS SIGNED) AS trace_model_input, ",
     );
     let include_scope = crate::session_fork_coordinator::provider_session_namespace(user_id);
     if include_scope {
@@ -1496,7 +1500,7 @@ where
     if row.try_get::<i64, _>("execution_active")? != 0 {
         return Ok(RunSessionAdmission::Busy);
     }
-    let capture = match row.try_get::<Option<i64>, _>("full_llm_capture_override")? {
+    let full_llm_capture = match row.try_get::<Option<i64>, _>("full_llm_capture_override")? {
         None => None,
         Some(0) => Some(false),
         Some(1) => Some(true),
@@ -1506,7 +1510,11 @@ where
             ));
         }
     };
-    RunSessionAdmission::from_locked_row(&row, user_id, session_id, include_scope, capture)
+    let capture = crate::runs::SessionCaptureOptions {
+        full_llm_capture,
+        trace_model_input: row.try_get::<i64, _>("trace_model_input")? == 1,
+    };
+    RunSessionAdmission::from_locked_row(&row, user_id, session_id, include_scope, Some(capture))
 }
 
 /// Read live Run owners under an existing Session fence. Old unknown tool

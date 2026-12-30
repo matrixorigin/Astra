@@ -4022,6 +4022,8 @@ pub struct ServerAgenticLoopHost {
     work_admission_capabilities: Vec<astra_services::WorkAdmissionCapability>,
     /// `true` when this session explicitly requests full LLM request/response capture.
     full_llm_capture: bool,
+    /// Only set by the root host from its locked Session admission.
+    pub(super) trace_model_input: bool,
     /// `true` only when this root run explicitly requested the Explain Analyze
     /// graph. Ordinary runs retain lifecycle events but do not create a second
     /// product graph stream.
@@ -6998,6 +7000,7 @@ impl ServerAgenticLoopHostBuilder {
             work_admission_conflict: None,
             work_admission_capabilities: Vec::new(),
             full_llm_capture: self.full_llm_capture,
+            trace_model_input: false,
             explain_analyze_requested: self.explain_analyze_requested,
             static_tool_catalog_admissible: self.static_tool_catalog_admissible,
             always_load_tool_names,
@@ -22469,7 +22472,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                     });
                 }
                 if let Some(buffer) = state.turn_event_buffer.as_mut() {
-                    if self.full_llm_capture && buffer.trace_bodies_enabled()
+                    if self.trace_model_input && buffer.trace_bodies_enabled()
                         && let Some(run) = invocation.run_id.as_deref()
                     {
                         let id = astra_services::event_ingestion::IngestionEvent::model_invocation_event_id(

@@ -64,7 +64,7 @@ fn filter_private(value: &mut Value) -> bool {
 }
 
 impl TurnEventBuffer {
-    /// The caller must also have explicit full capture consent. Ordinary
+    /// The caller must also have explicit model input consent. Ordinary
     /// body capture alone cannot activate the request projection.
     pub fn trace_bodies_enabled(&self) -> bool {
         !self.scope_rejected

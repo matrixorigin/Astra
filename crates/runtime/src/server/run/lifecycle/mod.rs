@@ -6221,6 +6221,7 @@ struct RootTurnStartParticipant<'a> {
     prepared: Option<PreparedRootContextAdmission>,
     rejection: Option<(StatusCode, Json<ErrorResponse>)>,
     full_llm_capture: Option<bool>,
+    trace_model_input: bool,
 }
 
 #[async_trait]
@@ -6293,6 +6294,7 @@ impl astra_services::runs::RunStartTransactionParticipant for RootTurnStartParti
             admission.authority.clone(),
             run_opening_user_input(self.request),
         )?;
+        self.trace_model_input = run_admission.trace_model_input_enabled();
         self.full_llm_capture = run_admission
             .session_capture_override()
             .map(crate::turn::llm::exchange_capture::session_full_llm_capture_override_enabled);
@@ -16673,6 +16675,7 @@ impl AgenticRunLifecycleService {
             prepared: None,
             rejection: None,
             full_llm_capture: None,
+            trace_model_input: false,
         });
         // Win the durable session slot before provisioning any resources.
         // Exact retries attach to the winner instead of repeating preparation.
@@ -16708,6 +16711,7 @@ impl AgenticRunLifecycleService {
             }
         };
         let mut canonical_turn = root_start.as_mut().and_then(|p| p.admission.take());
+        let trace_model_input = root_start.as_ref().is_some_and(|p| p.trace_model_input);
         let full_llm_capture = root_start.as_ref().and_then(|p| p.full_llm_capture);
         drop(root_start);
         if let Some(enabled) = full_llm_capture {
@@ -17236,6 +17240,7 @@ impl AgenticRunLifecycleService {
                 false,
                 work_runtime_binding.as_ref(),
             );
+            host.trace_model_input = trace_model_input;
             if Self::admits_memory_index(
                 &request,
                 &request_constraints,

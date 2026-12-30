@@ -6409,6 +6409,13 @@ pub trait RunStartTransactionParticipant: Send + Sync {
     ) -> Result<(), String>;
 }
 
+/// Independent settings from the locked Session at Run start.
+#[derive(Clone, Copy)]
+pub(crate) struct SessionCaptureOptions {
+    pub full_llm_capture: Option<bool>,
+    pub trace_model_input: bool,
+}
+
 /// Exact run facts read under session/execution/run locks. This value may only
 /// be consumed in its admitting transaction, before that transaction changes
 /// run metadata or appends run events. It is not a cache or execution grant.
@@ -6420,7 +6427,7 @@ pub struct RunMutationAdmission {
     opening_hash: Option<String>,
     context_admission_hash: Option<String>,
     operation: RunMutationOperation,
-    session_capture_override: Option<Option<bool>>,
+    session_capture: Option<SessionCaptureOptions>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -6440,7 +6447,7 @@ impl RunMutationAdmission {
             opening_hash: run.opening_hash.clone(),
             context_admission_hash: run.context_admission_hash.clone(),
             operation,
-            session_capture_override: None,
+            session_capture: None,
         }
     }
 
@@ -6451,7 +6458,13 @@ impl RunMutationAdmission {
     /// The outer option proves a Session was read under the opening fence;
     /// the inner option is its explicit capture override, if any.
     pub fn session_capture_override(&self) -> Option<Option<bool>> {
-        self.session_capture_override
+        self.session_capture.map(|capture| capture.full_llm_capture)
+    }
+
+    /// Independent of the diagnostic override and its deployment default.
+    pub fn trace_model_input_enabled(&self) -> bool {
+        self.session_capture
+            .is_some_and(|capture| capture.trace_model_input)
     }
 
     /// Only a freshly claimed terminal can skip raw-history membership reads.
@@ -16622,7 +16635,7 @@ impl DatabaseRunStateStore {
                 db_error("insert_run_session_admission", &record.run_id, source).into()
             }
         })?;
-        let (session_capture_override, provider_scope) = match session_admission {
+        let (session_capture, provider_scope) = match session_admission {
             RunSessionAdmission::Active(capture, scope) => (capture, scope),
             RunSessionAdmission::Busy => return Err(RunAdmissionError::SessionBusy),
             RunSessionAdmission::Inactive => {
@@ -16710,9 +16723,7 @@ impl DatabaseRunStateStore {
         if let Some(participant) = participant.as_mut() {
             let mut admission =
                 RunMutationAdmission::from_record(&record, RunMutationOperation::Opening);
-            if independent {
-                admission.session_capture_override = Some(session_capture_override);
-            }
+            admission.session_capture = session_capture;
             participant
                 .stage(&mut tx, &admission, record.opening.loaded_mut()?)
                 .await

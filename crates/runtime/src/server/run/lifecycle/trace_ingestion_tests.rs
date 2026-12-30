@@ -649,7 +649,13 @@ async fn db_trace_multi_turn_reconciles_stream_provider_and_storage() {
     .bind(&owner)
     .bind(&session)
     .bind(&tenant)
-    .bind(json!({(astra_services::auth::session::PROVIDER_SCOPE_PROOF_KEY):proof}).to_string())
+    .bind(
+        json!({
+            (astra_services::auth::session::PROVIDER_SCOPE_PROOF_KEY):proof,
+            "trace_model_input": true,
+        })
+        .to_string(),
+    )
     .execute(pool.get())
     .await
     .unwrap();
@@ -678,6 +684,22 @@ async fn db_trace_multi_turn_reconciles_stream_provider_and_storage() {
         "Look up introspect and reflect.",
         "Confirm the preceding results.",
     ] {
+        if !runs.is_empty() {
+            // Revoke projection for the follow-up without changing the workspace binding.
+            sqlx::query("UPDATE agent_sessions SET metadata=? WHERE user_id=? AND session_id=?")
+                .bind(
+                    json!({
+                        (astra_services::auth::session::PROVIDER_SCOPE_PROOF_KEY):proof,
+                        "trace_model_input": false,
+                    })
+                    .to_string(),
+                )
+                .bind(&owner)
+                .bind(&session)
+                .execute(pool.get())
+                .await
+                .unwrap();
+        }
         let mut request = prepared_test_request(prompt);
         request.session_id = Some(session.clone());
         request.provider_runtime_authorized = true;
@@ -729,6 +751,31 @@ async fn db_trace_multi_turn_reconciles_stream_provider_and_storage() {
         runs.iter().all(|id| scoped.contains(id)),
         "model events inherit the admitted workspace"
     );
+    let inputs: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT e.run_id,m.input_status,m.input_delta
+         FROM agent_model_call_details m JOIN agent_events e
+           ON e.user_id=m.user_id AND e.session_id=m.session_id AND e.event_id=m.event_id
+         WHERE e.user_id=? AND e.session_id=?",
+    )
+    .bind(&owner)
+    .bind(&session)
+    .fetch_all(pool.get())
+    .await
+    .unwrap();
+    assert!(
+        runs.iter()
+            .all(|id| inputs.iter().any(|(run, _, _)| run == id))
+    );
+    for (run, status, delta) in inputs {
+        if run == runs[0] {
+            assert!(matches!(status.as_str(), "available" | "redacted"));
+            assert!(delta.is_some());
+        } else {
+            assert_eq!(run, runs[1]);
+            assert_eq!(status, "disabled");
+            assert!(delta.is_none());
+        }
+    }
     let coverage:Vec<(String,String,i64,i64)>=sqlx::query_as("SELECT run_id,delivery_status,expected_models,expected_tools FROM agent_run_trace_coverage WHERE user_id=? AND session_id=? ORDER BY expected_tools DESC")
         .bind(&owner).bind(&session).fetch_all(pool.get()).await.unwrap();
     assert_eq!(
@@ -785,7 +832,7 @@ async fn db_call_capture_capacity() {
     let Ok(tier) = std::env::var("ASTRA_TRACE_BENCH") else {
         return;
     };
-    assert!(matches!(tier.as_str(), "off" | "facts" | "full"));
+    assert!(matches!(tier.as_str(), "off" | "facts" | "input" | "full"));
     let samples: usize = std::env::var("ASTRA_TRACE_SAMPLES")
         .unwrap_or_else(|_| "100".into())
         .parse()
@@ -809,6 +856,22 @@ async fn db_call_capture_capacity() {
 #[serial_test::serial(session_journal_dir)]
 async fn db_repeated_tool_terminals_keep_the_issuing_model() {
     exercise_call_capture("facts", 1, &[("tools", 6, 1, 1)]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires disposable MatrixOne and ASTRA_TEST_DB_IT=1"]
+#[serial_test::serial(session_journal_dir)]
+async fn db_trace_model_input_is_independent_of_diagnostic_capture() {
+    for tier in [
+        "input",
+        "diagnostic",
+        "full",
+        "bodies",
+        "malformed",
+        "blocked",
+    ] {
+        exercise_call_capture(tier, 1, &[("short", 0, 1, 1)]).await;
+    }
 }
 
 async fn exercise_call_capture(
@@ -843,6 +906,15 @@ async fn exercise_call_capture(
     let dir = tempfile::tempdir().unwrap();
     let _journal = astra_services::session_journal::JournalDirGuard::new(dir.path());
     let pool = setup_lifecycle_run_db_it().await;
+    let metadata = match tier {
+        "off" | "facts" | "bodies" => None,
+        "input" | "blocked" => Some(json!({"trace_model_input":true,"full_llm_capture":false})),
+        "diagnostic" => Some(json!({"full_llm_capture":true})),
+        "full" => Some(json!({"trace_model_input":true,"full_llm_capture":true})),
+        "malformed" => Some(json!({"trace_model_input":"true"})),
+        _ => panic!("unknown capture tier"),
+    };
+    let bodies = !matches!(tier, "off" | "facts" | "blocked");
     for &(scenario, tools, parallel, repeats) in scenarios {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let router = Router::new()
@@ -860,7 +932,7 @@ async fn exercise_call_capture(
             pool.get().clone(),
             IngestionConfig {
                 trace_all_runs: tier != "off",
-                trace_bodies: tier == "full",
+                trace_bodies: bodies,
                 ..Default::default()
             },
         );
@@ -874,11 +946,11 @@ async fn exercise_call_capture(
         for _ in 0..samples {
             let session = uuid::Uuid::new_v4().to_string();
             crate::server::run::insert_active_run_session_fixture(&pool, &owner, &session).await;
-            if tier == "full" {
+            if let Some(metadata) = &metadata {
                 sqlx::query(
                     "UPDATE agent_sessions SET metadata=? WHERE user_id=? AND session_id=?",
                 )
-                .bind(json!({"full_llm_capture":true}).to_string())
+                .bind(metadata.to_string())
                 .bind(&owner)
                 .bind(&session)
                 .execute(pool.get())
@@ -994,7 +1066,36 @@ async fn exercise_call_capture(
                 }
             }
         }
-        assert_eq!(inputs, if tier == "full" { models } else { 0 });
+        let project_input = matches!(tier, "input" | "full");
+        assert_eq!(inputs, if project_input { models } else { 0 }, "{tier}");
+        if scenario == "short" && tier != "off" {
+            let (input, output): (Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT input_delta, output_text FROM agent_model_call_details WHERE user_id=?",
+            )
+            .bind(&owner)
+            .fetch_one(pool.get())
+            .await
+            .unwrap();
+            assert_eq!(output.as_deref(), bodies.then_some("Complete."), "{tier}");
+            if let Some(input) = input {
+                let delta: Value = serde_json::from_str(&input).unwrap();
+                assert_eq!(delta["projection"], "pre_client_v1");
+                assert!(delta["request"]["messages"].is_array());
+            }
+            let diagnostic: Option<String> = sqlx::query_scalar(
+                "SELECT artifact_kind FROM session_artifacts
+                 WHERE user_id=? AND artifact_kind='llm_capture' LIMIT 1",
+            )
+            .bind(&owner)
+            .fetch_optional(pool.get())
+            .await
+            .unwrap();
+            assert_eq!(
+                diagnostic.as_deref(),
+                matches!(tier, "diagnostic" | "full").then_some("llm_capture"),
+                "{tier}"
+            );
+        }
     }
 }
 

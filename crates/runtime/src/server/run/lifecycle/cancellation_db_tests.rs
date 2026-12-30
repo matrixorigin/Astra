@@ -222,6 +222,7 @@ async fn db_previous_unknown_preserves_evidence_without_blocking_a_new_run() {
         prepared: None,
         rejection: None,
         full_llm_capture: None,
+        trace_model_input: false,
     };
     fixture
         .service
