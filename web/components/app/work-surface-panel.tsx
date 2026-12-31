@@ -36,6 +36,7 @@ import type {
 } from "@/lib/api/types";
 import { WORKSPACE_EXECUTION_BLOCKED_MESSAGE } from "@/lib/run-status-messages";
 import { cn } from "@/lib/utils/cn";
+import { graphemePrefix } from "@/lib/utils/graphemes";
 import { useVisiblePoll } from "@/lib/use-visible-poll";
 import { workTaskCounts } from "@/lib/work-task-presentation";
 
@@ -2927,7 +2928,7 @@ function firstNonEmptyLine(text: string) {
   if (!line) {
     return "No details yet";
   }
-  return line.length > 96 ? `${line.slice(0, 93)}...` : line;
+  return line.length > 96 ? `${graphemePrefix(line, 93)}...` : line;
 }
 
 function eventType(event: Record<string, unknown>) {
