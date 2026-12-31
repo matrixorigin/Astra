@@ -577,15 +577,19 @@ pub(crate) async fn background_task_output_snapshot(
             .output_activity(task_id)
             .map(|activity| *activity.borrow())
     };
+    let mut projection = astra_services::session_journal::TaskOutputProjection::default();
     let (output, end_offset, total_bytes, total_lines) =
         if status.is_terminal() && !(latest_if_incomplete && output_complete == Some(false)) {
             background_registry
                 .get_combined_output_since_async(task_id, offset, max_bytes)
                 .await?
         } else {
-            background_registry
+            let tail = background_registry
                 .get_live_output_async(task_id, max_bytes)
-                .await?
+                .await?;
+            projection.gaps = tail.gaps;
+            let end = tail.output.len() as u64;
+            (tail.output, end, tail.total_bytes, tail.total_lines)
         };
 
     Ok(crate::edge_tools::BgTaskOutputSnapshot {
@@ -598,6 +602,7 @@ pub(crate) async fn background_task_output_snapshot(
         status,
         output_ref,
         output_revision,
+        projection,
         output_complete: background_registry
             .get(task_id)
             .and_then(|handle| handle.output_complete())
@@ -659,6 +664,7 @@ pub(crate) fn background_task_output_snapshot_for_local_agent(
         status,
         output_ref: format!("agent_state: {}", agent.agent_id),
         output_revision: None,
+        projection: Default::default(),
         output_complete: None,
     }
 }
@@ -702,6 +708,7 @@ pub(crate) fn background_task_output_snapshot_for_local_agent_projection(
         status,
         output_ref: format!("workspace_projection: {}", projection.id),
         output_revision: None,
+        projection: Default::default(),
         output_complete: None,
     }
 }

@@ -1,5 +1,5 @@
-import type { StreamEvent, SSEClientOptions } from './types';
-import { headersInitToRecord } from './http';
+import type { StreamErrorEvent, StreamEvent, SSEClientOptions } from './types';
+import { decodeAstraError, headersInitToRecord } from './http';
 
 /** Astra's Chat and Work streams send a heartbeat during idle execution. */
 export const ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS = 300_000;
@@ -21,15 +21,6 @@ export function startSseIdleTimeout(timeoutMs: number, onIdle: () => void) {
 
 function allowsObservationRetry(status: number): boolean {
   return status < 400 || status >= 500 || status === 408 || status === 429;
-}
-
-/** Read Axum-style `{ detail }` or common `{ message, error }` from a failed fetch body. */
-export async function readHttpErrorMessage(response: Response): Promise<string> {
-  try {
-    return decodeHttpErrorMessage(response, await response.text());
-  } catch {
-    return decodeHttpErrorMessage(response, '');
-  }
 }
 
 /** A custom transport may ignore cancellation before it returns a response. */
@@ -93,22 +84,6 @@ function cancelReaderOnAbort(reader: ReadableStreamDefaultReader<Uint8Array>, si
   if (signal.aborted) cancel();
   else signal.addEventListener('abort', cancel, { once: true });
   return cancel;
-}
-
-function decodeHttpErrorMessage(response: Response, text: string): string {
-  if (!text?.trim()) return `${response.status} ${response.statusText}`.trim();
-  try {
-    const json = JSON.parse(text) as { detail?: string; message?: string; error?: string | { message?: string } };
-    if (typeof json.detail === 'string' && json.detail) return json.detail;
-    if (typeof json.message === 'string' && json.message) return json.message;
-    if (typeof json.error === 'string' && json.error) return json.error;
-    if (json.error && typeof json.error === 'object' && typeof json.error.message === 'string') {
-      return json.error.message;
-    }
-  } catch {
-    // A completed response can have a plain text or malformed JSON body.
-  }
-  return text;
 }
 
 /** Parse buffered SSE using the same framing as the HTTP stream. */
@@ -361,6 +336,7 @@ export class SSEClient {
     const fetchSignal = combineSignals(linkedSignal, heartbeatController.signal);
     let retry = false;
     let response: Response | undefined;
+    let diagnostic: Pick<StreamErrorEvent, 'error_code' | 'request_id'> | undefined;
 
     try {
       let headers = headersInitToRecord({
@@ -412,13 +388,17 @@ export class SSEClient {
           this.options.onEvent(error);
           return;
         }
-        const detail = decodeHttpErrorMessage(response, error);
+        const { detail, code, requestId } = decodeAstraError(response, error, 'stream');
+        diagnostic = {
+          ...(code && { error_code: code }),
+          ...(requestId && { request_id: requestId }),
+        };
         if (!allowsObservationRetry(response.status)
           || (this.options.method === 'POST' && response.status === 429)) {
           this.options.onStateChange?.('error');
           if (this.closed || linkedSignal.aborted) return;
           this.options.onEvent({
-            type: 'error', message: detail, http_status: response.status, retryable: false,
+            type: 'error', message: detail, http_status: response.status, ...diagnostic, retryable: false,
           });
           return;
         }
@@ -451,6 +431,7 @@ export class SSEClient {
       this.options.onEvent({
         type: 'error',
         ...(response && !response.ok ? { http_status: response.status } : {}),
+        ...diagnostic,
         message: heartbeatController.signal.aborted
           ? `Connection timed out after ${this.options.heartbeatTimeoutMs}ms ${timeoutPhase}`
           : `Connection error: ${message}`,

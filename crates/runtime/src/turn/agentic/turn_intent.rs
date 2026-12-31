@@ -16,12 +16,23 @@ pub(crate) fn message_preview(value: &str) -> (String, bool) {
 pub(crate) struct PreviousExchange {
     pub(crate) user: Option<String>,
     pub(crate) assistant: Option<(usize, String)>,
+    retained_assistant: Option<String>,
+}
+
+impl PreviousExchange {
+    pub(crate) fn assistant_text(&self) -> Option<&str> {
+        self.assistant
+            .as_ref()
+            .map(|(_, text)| text.as_str())
+            .or(self.retained_assistant.as_deref())
+    }
 }
 
 /// The nearest human input bounds the exchange even without text or a reply.
 /// Keep the original assistant index so feedback can reference its canonical prefix.
 pub(crate) fn previous_exchange(history: &[Value]) -> PreviousExchange {
     let mut exchange = PreviousExchange::default();
+    let mut saw_assistant = false;
     for (index, entry) in history.iter().enumerate().rev() {
         if astra_turn_types::is_runtime_owned_message(entry) {
             continue;
@@ -32,10 +43,18 @@ pub(crate) fn previous_exchange(history: &[Value]) -> PreviousExchange {
         };
         if astra_turn_types::is_human_user_message(entry) {
             exchange.user = text();
+            if !saw_assistant {
+                exchange.retained_assistant =
+                    astra_turn_core::cloud::answered_history::retained_answer(entry)
+                        .map(str::to_owned);
+            }
             break;
         }
-        if exchange.assistant.is_none() && entry["role"] == "assistant" {
-            exchange.assistant = text().map(|text| (index, text));
+        if entry["role"] == "assistant" {
+            saw_assistant = true;
+            if exchange.assistant.is_none() {
+                exchange.assistant = text().map(|text| (index, text));
+            }
         }
     }
     exchange
@@ -81,9 +100,8 @@ pub(crate) fn build_turn_intent_judge_context(
     // Keep both sides of the reference. A short reply leaves more of the
     // existing exchange budget for the request, without displacing the reply.
     let prior_assistant_message = previous
-        .assistant
-        .as_ref()
-        .map(|(_, text)| message_preview(text.trim()).0);
+        .assistant_text()
+        .map(|text| message_preview(text.trim()).0);
     let reply_chars = prior_assistant_message
         .as_deref()
         .map_or(0, |s| s.chars().count());

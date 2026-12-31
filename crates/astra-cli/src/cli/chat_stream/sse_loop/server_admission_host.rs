@@ -338,6 +338,7 @@ pub(crate) struct CliServerAdmissionHost<'a> {
     /// Latest immutable physical SSE owner, retained through final-output
     /// delivery and durable cancellation.
     pub last_physical_run_id: Option<String>,
+    pub projected_compactions: astra_turn_core::chat_turn_sse_dispatch::ProjectedCompactions,
     pub observed_run_terminal: Option<astra_turn_core::chat_turn_sse_dispatch::DurableRunTerminal>,
     pub turn_diagnostics: Option<astra_services::session_journal::JournalEvent>,
     /// Structured admission failure metadata retained after the accumulator is
@@ -1233,6 +1234,7 @@ impl CliServerAdmissionHost<'_> {
                 turn_result.core.turn_diagnostics.take()
             };
         self.last_physical_run_id = turn_result.core.run_id.clone();
+        self.projected_compactions = std::mem::take(&mut turn_result.core.projected_compactions);
         self.last_error_code = turn_result.core.error_code.clone();
         self.last_error_metadata = turn_result.core.error_metadata.clone();
         if self.output_transport_failure.is_none()

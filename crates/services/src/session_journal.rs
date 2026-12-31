@@ -971,6 +971,32 @@ pub enum RuntimeWorkEstablishmentReceipt {
     },
 }
 
+/// Coordinates in a sanitized task log and its rendered preview. Neither
+/// is an offset into the original, potentially redacted file.
+#[derive(Clone, Debug)]
+pub struct TaskOutputOmission {
+    pub marker: std::ops::Range<usize>,
+    pub output_bytes: usize,
+}
+
+/// Per stdout/stderr span: rendered gap, byte length, sanitized source gap.
+/// Both gaps start at the previous span's end (zero for the first span).
+/// Only displayed line bodies have coordinates. Labels and hidden matches do not.
+pub type SearchSpans = [Vec<(usize, usize, u64)>; 2];
+
+/// Private source coordinates for progress evaluation. Only the runtime
+/// can mark a preview omission.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TaskOutputProjection {
+    /// (rendered byte offset, skipped bytes) in the sanitized projection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gaps: Vec<(usize, usize)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_spans: Option<SearchSpans>,
+    #[serde(skip)]
+    pub omission: Option<TaskOutputOmission>,
+}
+
 /// Per-tool-call audit record, embedded in turn events for granular tracking.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ToolCallRecord {
@@ -1077,6 +1103,14 @@ pub struct ToolCallRecord {
     /// feedback.
     #[serde(skip)]
     pub runtime_model_result_full: Option<String>,
+    /// Producer-verified content for compaction only. Indexes the live result
+    /// or, for an artifact preview, its identical journal projection. Never
+    /// upgrades a partial delivery into a complete observation.
+    #[serde(skip)]
+    pub runtime_progress_range: Option<std::ops::Range<usize>>,
+    /// Producer and renderer coordinates used only to assess visible progress.
+    #[serde(skip)]
+    pub runtime_task_output_projection: Option<Box<TaskOutputProjection>>,
     /// Semantic `start_work` outcome captured before artifact presentation.
     /// This is live reconciliation authority, not journal data or model
     /// context; the exact call identity and executed disposition are checked

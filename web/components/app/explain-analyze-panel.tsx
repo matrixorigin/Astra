@@ -1,7 +1,7 @@
 "use client";
 
 import { AlertTriangle, ChevronRight, Clock3, Cpu, Download, GitBranch, Layers, Pause, Play, RotateCcw, Wrench } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, ReactNode } from "react";
 import {
   explainAnalyzeMaxConcurrency,
@@ -21,6 +21,7 @@ import {
   renderExplainAnalyzeText,
 } from "@astra/sdk";
 import type {
+  ExplainAnalyzeGraphV1,
   ExplainAnalyzeLayoutDomainV1,
   ExplainAnalyzeLayoutNodeV1,
   ExplainAnalyzeNodeV1,
@@ -54,14 +55,16 @@ export function ExplainAnalyzePanel({
   const [search, setSearch] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
   const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_NODES);
-  const [expandedNodeIds, setExpandedNodeIds] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
   const [collapsedNodeIds, setCollapsedNodeIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
   const graph = useMemo(() => reduceExplainAnalyzeEvents(events), [events]);
-  const auxiliaryDetailsLines = useMemo(() => explainAnalyzeAuxiliaryDetailsLines(graph), [graph]);
+  const {
+    activeClocks, activeCount, allExact, auxiliaryDetailsLines, auxiliaryUsageLines,
+    lanes, latestElapsedByClockDomain, longestTurnMs, maxConcurrency, measuredWaitMs,
+    missingEndNodeIds, observedCount, openWaitCount, outcome, reportedCount,
+    showWarning, slowestRequest, turnNodes,
+  } = useMemo(() => summarizeGraph(graph, degraded), [graph, degraded]);
   const clockGroups = useMemo(() => groupByClockDomain(graph.nodes), [graph.nodes]);
   const searchMatches = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
@@ -78,12 +81,14 @@ export function ExplainAnalyzePanel({
         current = current.parentNodeId ? nodeById.get(current.parentNodeId) : undefined;
       }
     }
-    return { included, matches };
-  }, [graph.nodes, search, graphView]);
+    const groups = clockGroups.map(([clockDomainId, nodes]) =>
+      [clockDomainId, nodes.filter((node) => included.has(node.nodeId))] as const,
+    );
+    return { includedCount: included.size, matches, groups };
+  }, [graph.nodes, clockGroups, search, graphView]);
   const visibleClockGroups = useMemo(() => {
     let remaining = visibleCount;
-    return clockGroups.flatMap(([clockDomainId, allNodes], index) => {
-      const nodes = searchMatches ? allNodes.filter((node) => searchMatches.included.has(node.nodeId)) : allNodes;
+    return (searchMatches?.groups ?? clockGroups).flatMap(([clockDomainId, nodes], index) => {
       if (nodes.length === 0) return [];
       if (remaining <= 0) return [];
       const limit = Math.min(nodes.length, remaining);
@@ -91,38 +96,9 @@ export function ExplainAnalyzePanel({
       return [{ clockDomainId, nodes, domainNumber: index + 1, limit }];
     });
   }, [clockGroups, visibleCount, searchMatches]);
-  const turnNodes = graph.nodes.filter((node) => node.kind === "turn");
-  const finishedTurns = turnNodes.filter((node) => node.durationMs !== undefined);
-  const turnTime = finishedTurns.length > 0
-    ? formatMs(Math.max(...finishedTurns.map((node) => node.durationMs ?? 0)))
-    : live && turnNodes.length > 0 ? "In progress" : "Not recorded";
-  const observedAttempts = graph.nodes.filter((node) => node.kind === "provider_attempt");
-  const completedAttempts = graph.nodes.filter(
-    (node) => node.kind === "provider_attempt" && node.terminalObserved && !node.conflicted,
-  );
-  const slowestRequest = [...completedAttempts]
-    .filter((node) => node.durationMs !== undefined)
-    .sort((left, right) => (right.durationMs ?? 0) - (left.durationMs ?? 0))[0];
-  const measuredWaitMs = graph.nodes
-    .filter((node) => node.kind === "wait" && node.terminalObserved && !node.conflicted && node.durationMs !== undefined)
-    .reduce((total, node) => total + (node.durationMs ?? 0), 0);
-  const openWaitCount = graph.nodes.filter((node) => node.kind === "wait" && !node.terminalObserved).length;
-  const missingEndNodeIds = useMemo(() => new Set(graph.diagnostics
-    .filter((item) => item.code === "unresolved_terminal_node").flatMap((item) => item.nodeId ? [item.nodeId] : [])), [graph.diagnostics]);
-  const closedClockDomains = useMemo(() => new Set(clockGroups
-    .filter(([, nodes]) => nodes.every((node) => node.terminalObserved || missingEndNodeIds.has(node.nodeId)))
-    .map(([clock]) => clock)), [clockGroups, missingEndNodeIds]);
-  const unresolvedTerminalNodes = missingEndNodeIds.size > 0;
-  const activeCount = graph.nodes.filter((node) => !node.terminalObserved && !missingEndNodeIds.has(node.nodeId)).length;
-  const hasActiveNodes = live && activeCount > 0;
-  const latestElapsedByClockDomain = useMemo(() => {
-    const latest = new Map<string, number>();
-    for (const node of graph.nodes) {
-      const observed = Math.max(node.startElapsedMs, node.endElapsedMs ?? node.startElapsedMs);
-      latest.set(node.clockDomainId, Math.max(latest.get(node.clockDomainId) ?? 0, observed));
-    }
-    return latest;
-  }, [graph.nodes]);
+  const clockRunning = live && activeCount > 0;
+  const runState = showWarning ? "Incomplete"
+    : activeCount > 0 || !outcome ? (live ? "Live" : "Snapshot") : outcome;
   const clockAnchors = useRef(new Map<string, { elapsedMs: number; wallMs: number }>());
   const [clockPulse, setClockPulse] = useState(() => performance.now());
   useEffect(() => {
@@ -135,10 +111,10 @@ export function ExplainAnalyzePanel({
     }
   }, [latestElapsedByClockDomain]);
   useEffect(() => {
-    if (!hasActiveNodes) return;
+    if (!clockRunning || !timelineOpen) return;
     const interval = window.setInterval(() => setClockPulse(performance.now()), 250);
     return () => window.clearInterval(interval);
-  }, [hasActiveNodes]);
+  }, [clockRunning, timelineOpen]);
   const clockNowByDomain = useMemo(() => {
     const wallMs = clockPulse;
     return new Map(
@@ -146,28 +122,11 @@ export function ExplainAnalyzePanel({
         const anchor = clockAnchors.current.get(clockDomainId) ?? { elapsedMs, wallMs };
         return [
           clockDomainId,
-          closedClockDomains.has(clockDomainId) ? elapsedMs : Math.max(elapsedMs, anchor.elapsedMs + Math.max(0, wallMs - anchor.wallMs)),
+          !activeClocks.has(clockDomainId) ? elapsedMs : Math.max(elapsedMs, anchor.elapsedMs + Math.max(0, wallMs - anchor.wallMs)),
         ] as const;
       }),
     );
-  }, [clockPulse, latestElapsedByClockDomain, closedClockDomains]);
-  const reportedAttempts = completedAttempts.filter((node) => node.usage && node.usage.basis !== "runtime_estimated");
-  const lanes = summarizeTokenLanes(reportedAttempts, observedAttempts.length);
-  const hasConflict = graph.conflictedNodeIds.length > 0;
-  const hasGap = degraded || hasConflict || graph.integrity === "unknown";
-  const terminalTurn = [...turnNodes].reverse().find((node) => node.terminalObserved);
-  const hasTerminalTurn = terminalTurn !== undefined;
-  const showWarning = hasGap || unresolvedTerminalNodes;
-  const maxConcurrency = showWarning ? null : explainAnalyzeMaxConcurrency(graph);
-  const allExact = !hasGap && observedAttempts.length === completedAttempts.length && completedAttempts.length > 0 && completedAttempts.every(
-    (node) => node.usage?.basis === "provider_exact",
-  );
-  const runState = hasGap || unresolvedTerminalNodes
-    ? "Incomplete"
-    : activeCount > 0 || !hasTerminalTurn
-      ? live ? "Live" : "Snapshot"
-      : explainAnalyzeTurnOutcome(graph.nodes) ?? "Snapshot";
-
+  }, [clockPulse, latestElapsedByClockDomain, activeClocks]);
   const downloadHtml = () => {
     const html = renderExplainAnalyzeHtml(events, {
       degraded: showWarning,
@@ -184,23 +143,16 @@ export function ExplainAnalyzePanel({
     window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
   };
 
-  const toggleNode = (nodeId: string, currentlyOpen: boolean) => {
-    if (currentlyOpen) {
-      setExpandedNodeIds((current) => {
-        const next = new Set(current);
-        next.delete(nodeId);
-        return next;
-      });
-      setCollapsedNodeIds((current) => new Set(current).add(nodeId));
-      return;
-    }
+  const setCollapsed = useCallback((ids: readonly string[], collapsed: boolean) => {
     setCollapsedNodeIds((current) => {
       const next = new Set(current);
-      next.delete(nodeId);
+      for (const id of ids) {
+        if (collapsed) next.add(id);
+        else next.delete(id);
+      }
       return next;
     });
-    setExpandedNodeIds((current) => new Set(current).add(nodeId));
-  };
+  }, []);
 
   const copyTree = async () => {
     try {
@@ -210,13 +162,11 @@ export function ExplainAnalyzePanel({
       setCopyStatus("Could not access the clipboard. Save the report instead.");
     }
   };
-  const setAllExpanded = (open: boolean) => {
-    const parents = new Set(graph.nodes.flatMap((node) => node.parentNodeId ? [node.parentNodeId] : []));
-    setExpandedNodeIds(open ? parents : new Set());
-    setCollapsedNodeIds(open ? new Set() : parents);
+  const collapseAll = () => {
+    setCollapsedNodeIds(new Set(graph.nodes.flatMap((node) => node.parentNodeId ? [node.parentNodeId] : [])));
   };
 
-  if (graph.nodes.length === 0 && !hasGap) return null;
+  if (graph.nodes.length === 0 && !showWarning) return null;
 
   return (
     <section
@@ -286,7 +236,7 @@ export function ExplainAnalyzePanel({
       ) : null}
 
       <div className="explain-analyze-summary" aria-label="Execution summary">
-        {finishedTurns.length > 0 ? <Metric label={turnNodes.length > 1 ? "Longest turn" : "Turn time"} value={turnTime} detail="Runtime measured" /> : null}
+        {longestTurnMs !== undefined ? <Metric label={turnNodes.length > 1 ? "Longest turn" : "Turn time"} value={formatMs(longestTurnMs)} detail="Runtime measured" /> : null}
         {slowestRequest?.durationMs !== undefined ? <Metric label="Slowest model request" value={formatMs(slowestRequest.durationMs)} detail={requestIdentity(slowestRequest)} /> : null}
         {maxConcurrency !== null ? <Metric
           label={graph.coverageGaps.length > 0 ? "Observed overlap" : "Peak parallel work"}
@@ -308,13 +258,13 @@ export function ExplainAnalyzePanel({
         {lanes.some((lane) => lane.value === null)
           ? <span>{lanes.every((lane) => lane.value === null) ? "Token usage not reported" : "Token usage partly reported"}</span>
           : allExact ? <span>Provider reported</span> : null}
-        {observedAttempts.length > 0 && (!allExact || lanes.some((lane) => lane.value === null)) ?
-          <span>Reported subtotal · {reportedAttempts.length}/{observedAttempts.length} requests · partial or estimated</span> : null}
+        {observedCount > 0 && (!allExact || lanes.some((lane) => lane.value === null)) ?
+          <span>Reported subtotal · {reportedCount}/{observedCount} requests · partial or estimated</span> : null}
       </div>
 
-      {explainAnalyzeAuxiliaryUsageLines(graph).length > 0 ? (
+      {auxiliaryUsageLines.length > 0 ? (
         <div aria-label="Auxiliary model token usage" className="space-y-1 border-b border-border px-5 py-2 text-xs text-text-muted">
-          {explainAnalyzeAuxiliaryUsageLines(graph).map((line, index) => <p key={index}>{line}</p>)}
+          {auxiliaryUsageLines.map((line, index) => <p key={index}>{line}</p>)}
         </div>
       ) : null}
       {auxiliaryDetailsLines.length > 0 ? (
@@ -327,7 +277,10 @@ export function ExplainAnalyzePanel({
         <button
           type="button"
           aria-expanded={timelineOpen}
-          onClick={() => setTimelineOpen((open) => !open)}
+          onClick={() => {
+            if (!timelineOpen && clockRunning) setClockPulse(performance.now());
+            setTimelineOpen(!timelineOpen);
+          }}
           className="flex w-full items-center justify-between gap-3 text-left"
         >
           <span>
@@ -356,8 +309,10 @@ export function ExplainAnalyzePanel({
         </div>
         {graphView === "tree" ? <>
           <input type="search" aria-label="Search execution stages" placeholder="Find a stage…" value={search} onChange={(event) => setSearch(event.target.value)} className="explain-analyze-search" />
-          <button type="button" className="explain-analyze-text-action" onClick={() => setAllExpanded(true)}>Expand all</button>
-          <button type="button" className="explain-analyze-text-action" onClick={() => setAllExpanded(false)}>Collapse all</button>
+          <button type="button" className="explain-analyze-text-action disabled:pointer-events-none disabled:opacity-50"
+            disabled={searchMatches !== null} onClick={() => setCollapsedNodeIds(new Set())}>Expand all</button>
+          <button type="button" className="explain-analyze-text-action disabled:pointer-events-none disabled:opacity-50"
+            disabled={searchMatches !== null} onClick={collapseAll}>Collapse all</button>
         </> : null}
         </div>
         {searchMatches ? <p role="status" className="py-2 text-xs text-text-muted">{searchMatches.matches} matching {searchMatches.matches === 1 ? "stage" : "stages"} · ancestors shown <button type="button" className="ml-2 text-accent" onClick={() => setSearch("")}>Clear search</button></p> : null}
@@ -386,15 +341,14 @@ export function ExplainAnalyzePanel({
                 domainNumber={domainNumber}
                 nodes={nodes}
                 nowElapsedMs={clockNowByDomain.get(clockDomainId) ?? 0}
-                isLive={live && !closedClockDomains.has(clockDomainId)}
+                isLive={live && activeClocks.has(clockDomainId)}
                 missingEndNodeIds={missingEndNodeIds}
                 visibleLimit={limit}
-                expandedNodeIds={searchMatches ? searchMatches.included : expandedNodeIds}
-                collapsedNodeIds={searchMatches ? new Set() : collapsedNodeIds}
-                onToggleNode={toggleNode}
+                collapsedNodeIds={searchMatches ? null : collapsedNodeIds}
+                onSetCollapsed={setCollapsed}
               />
             ))}
-            {graph.nodes.length > visibleCount ? (
+            {(searchMatches?.includedCount ?? graph.nodes.length) > visibleCount ? (
               <button type="button" onClick={() => setVisibleCount((count) => count + INITIAL_VISIBLE_NODES)}
                 className="rounded-control border border-border px-3 py-1.5 text-[10px] font-medium text-text-secondary transition hover:bg-surface-muted">
                 Show more stages
@@ -407,7 +361,9 @@ export function ExplainAnalyzePanel({
             ) : null}
           </div>
         ) : null}
-        {graphView === "tree" ? <p className="explain-analyze-tree-help">↑ ↓ navigate · ← → collapse / expand · Enter inspect · ~ live estimates</p> : null}
+        {graphView === "tree" ? <p className="explain-analyze-tree-help">
+          ↑ ↓ navigate · ← → {searchMatches ? "parent / child" : "collapse / expand"} · Enter inspect · ~ live estimates
+        </p> : null}
       </section>
     </section>
   );
@@ -428,7 +384,7 @@ function StatusLegend({ colorClass, label }: { colorClass: string; label: string
   );
 }
 
-function TimelineDomain({
+const TimelineDomain = memo(function TimelineDomain({
   graphView,
   domainNumber,
   nodes,
@@ -436,9 +392,8 @@ function TimelineDomain({
   isLive,
   missingEndNodeIds,
   visibleLimit,
-  expandedNodeIds,
   collapsedNodeIds,
-  onToggleNode,
+  onSetCollapsed,
 }: {
   graphView: GraphView;
   domainNumber: number;
@@ -447,9 +402,9 @@ function TimelineDomain({
   isLive: boolean;
   missingEndNodeIds: ReadonlySet<string>;
   visibleLimit: number;
-  expandedNodeIds: ReadonlySet<string>;
-  collapsedNodeIds: ReadonlySet<string>;
-  onToggleNode: (nodeId: string, currentlyOpen: boolean) => void;
+  // Search always shows matching paths without changing the user's collapsed branches.
+  collapsedNodeIds: ReadonlySet<string> | null;
+  onSetCollapsed: (ids: readonly string[], collapsed: boolean) => void;
 }) {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const overflowInspectorRef = useRef<HTMLDivElement>(null);
@@ -520,13 +475,15 @@ function TimelineDomain({
   // second graph reducer or a source of terminal duration/usage facts.
   const inspect = (nodeId: string) => {
     setSelectedNodeId(nodeId);
+    if (!collapsedNodeIds?.size) return;
     const seen = new Set<string>();
     let parent = nodeById.get(nodeId)?.parentNodeId;
     while (parent && !seen.has(parent)) {
       seen.add(parent);
-      onToggleNode(parent, false);
       parent = nodeById.get(parent)?.parentNodeId;
     }
+    const hidden = [...seen].filter((id) => collapsedNodeIds.has(id));
+    if (hidden.length) onSetCollapsed(hidden, false);
   };
   const ticks = [0, 25, 50, 75, 100];
   const budget: TimelineBudget = { rendered: 0, limit: visibleLimit };
@@ -602,14 +559,13 @@ function TimelineDomain({
     domainEnd,
     nowElapsedMs,
     isLive,
-  missingEndNodeIds,
+    missingEndNodeIds,
     nodeById,
     childrenByParent,
     visited,
     budget,
-    expandedNodeIds,
     collapsedNodeIds,
-    onToggleNode,
+    onSetCollapsed,
     depth: 0,
   }));
 
@@ -686,7 +642,7 @@ function TimelineDomain({
 
     </div>
   );
-}
+});
 
 function GraphCanvas({
   domain,
@@ -904,9 +860,8 @@ function renderTimelineNode({
   childrenByParent,
   visited,
   budget,
-  expandedNodeIds,
   collapsedNodeIds,
-  onToggleNode,
+  onSetCollapsed,
   depth,
 }: {
   node: ExplainAnalyzeNodeV1;
@@ -923,19 +878,15 @@ function renderTimelineNode({
   childrenByParent: ReadonlyMap<string, readonly ExplainAnalyzeNodeV1[]>;
   visited: Set<string>;
   budget: TimelineBudget;
-  expandedNodeIds: ReadonlySet<string>;
-  collapsedNodeIds: ReadonlySet<string>;
-  onToggleNode: (nodeId: string, currentlyOpen: boolean) => void;
+  collapsedNodeIds: ReadonlySet<string> | null;
+  onSetCollapsed: (ids: readonly string[], collapsed: boolean) => void;
   depth: number;
 }): ReactNode {
   if (visited.has(node.nodeId) || budget.rendered >= budget.limit) return null;
   visited.add(node.nodeId);
   budget.rendered += 1;
   const children = childrenByParent.get(node.nodeId) ?? [];
-  const isOpen = children.length > 0 && (
-    expandedNodeIds.has(node.nodeId) ||
-    !collapsedNodeIds.has(node.nodeId)
-  );
+  const isOpen = children.length > 0 && !collapsedNodeIds?.has(node.nodeId);
   const nodeIsLive = isLive && !missingEndNodeIds.has(node.nodeId);
   const missingEnd = !node.terminalObserved && !nodeIsLive;
   const canEstimate = !node.terminalObserved && nodeIsLive;
@@ -952,8 +903,7 @@ function renderTimelineNode({
   );
   const request = node.kind === "provider_attempt" ? requestIdentity(node) : "";
   const usage = node.usage ? formatUsage(node.usage) : node.context ? formatExplainAnalyzeContext(node.context) : "";
-  const treeDepth = Math.min(depth, 8);
-  const indent = treeDepth * (graphView === "tree" ? 20 : 12);
+  const indentStep = graphView === "tree" ? 20 : 12;
 
   return (
     <div key={node.nodeId} className="explain-analyze-tree-node">
@@ -971,17 +921,13 @@ function renderTimelineNode({
             "explain-analyze-node-copy flex min-w-0 items-start gap-2",
             depth > 0 && "explain-analyze-node-copy-nested",
           )}
-          style={{
-            paddingLeft: `${indent}px`,
-            "--explain-tree-indent": `${indent}px`,
-          } as CSSProperties}
         >
-          {children.length > 0 ? (
+          {children.length > 0 && collapsedNodeIds ? (
             <button
               type="button"
               aria-label={`${isOpen ? "Collapse" : "Expand"} ${node.label}`}
               aria-expanded={isOpen}
-              onClick={() => onToggleNode(node.nodeId, isOpen)}
+              onClick={() => onSetCollapsed([node.nodeId], isOpen)}
               className="mt-0.5 grid size-4 shrink-0 place-items-center rounded border border-border bg-bg text-text-muted transition hover:bg-surface-muted"
             >
               <ChevronRight className={cn("size-3 transition-transform", isOpen && "rotate-90")} aria-hidden="true" />
@@ -1018,7 +964,7 @@ function renderTimelineNode({
                 </span>
               ) : null}
             </div> : null}
-            {graphView === "tree" ? (
+            {graphView === "tree" && (node.usage || node.context || node.kind === "provider_attempt") ? (
           <span className="explain-analyze-tree-usage" title={node.usage ? formatUsageDetail(node.usage) : undefined}>
             {node.usage ? <>
               <span>{[
@@ -1030,7 +976,7 @@ function renderTimelineNode({
                 node.usage.cache_creation_tokens ? `write ${node.usage.cache_creation_tokens.toLocaleString()}` : null,
                 node.usage.basis === "runtime_estimated" ? "estimated" : node.usage.basis === "provider_partial" ? "partial" : null,
               ].filter(Boolean).join(" · ")}</span>
-            </> : node.context ? usage : node.kind === "provider_attempt" ? "Unreported" : ""}
+            </> : node.context ? usage : "Unreported"}
           </span>
             ) : null}
             {graphView === "timeline" && dependencies.length > 0 ? (
@@ -1048,11 +994,7 @@ function renderTimelineNode({
           <span className={cn("explain-analyze-tree-status", status.textClass)}>{status.label}</span>
         </> : null}
         {graphView === "timeline" ? <><div
-          className="relative h-8 rounded"
-          style={{
-            backgroundImage:
-              "linear-gradient(90deg, transparent 24.8%, rgba(120,130,150,.22) 25%, transparent 25.2%, transparent 49.8%, rgba(120,130,150,.22) 50%, transparent 50.2%, transparent 74.8%, rgba(120,130,150,.22) 75%, transparent 75.2%)",
-          }}
+          className="explain-analyze-track relative h-8 rounded"
         >
           <button
             type="button"
@@ -1077,7 +1019,10 @@ function renderTimelineNode({
       {isOpen && children.length > 0 ? (
         <div
           className="explain-analyze-tree-children"
-          style={{ "--explain-tree-parent-indent": `${indent}px` } as CSSProperties}
+          style={{
+            "--explain-tree-parent-indent": `${Math.min(depth, 8) * indentStep}px`,
+            "--explain-tree-indent": `${Math.min(depth + 1, 8) * indentStep}px`,
+          } as CSSProperties}
         >
           {children.map((child) => renderTimelineNode({
             node: child,
@@ -1089,20 +1034,77 @@ function renderTimelineNode({
             domainEnd,
             nowElapsedMs,
             isLive,
-  missingEndNodeIds,
+            missingEndNodeIds,
             nodeById,
             childrenByParent,
             visited,
             budget,
-            expandedNodeIds,
             collapsedNodeIds,
-            onToggleNode,
+            onSetCollapsed,
             depth: depth + 1,
           }))}
         </div>
       ) : null}
     </div>
   );
+}
+
+// Recorded metrics change with the facts, never with the 250 ms display clock.
+function summarizeGraph(graph: ExplainAnalyzeGraphV1, degraded: boolean) {
+  const missingEndNodeIds = new Set<string>();
+  for (const diagnostic of graph.diagnostics) {
+    if (diagnostic.code === "unresolved_terminal_node" && diagnostic.nodeId) {
+      missingEndNodeIds.add(diagnostic.nodeId);
+    }
+  }
+  const activeClocks = new Set<string>();
+  const latestElapsedByClockDomain = new Map<string, number>();
+  const turnNodes: ExplainAnalyzeNodeV1[] = [];
+  const reported: ExplainAnalyzeNodeV1[] = [];
+  let activeCount = 0;
+  let observedCount = 0;
+  let measuredWaitMs = 0;
+  let openWaitCount = 0;
+  let longestTurnMs: number | undefined;
+  let slowestRequest: ExplainAnalyzeNodeV1 | undefined;
+
+  for (const node of graph.nodes) {
+    const clock = node.clockDomainId;
+    const elapsed = Math.max(node.startElapsedMs, node.endElapsedMs ?? 0);
+    latestElapsedByClockDomain.set(clock, Math.max(elapsed, latestElapsedByClockDomain.get(clock) ?? 0));
+    if (!node.terminalObserved && !missingEndNodeIds.has(node.nodeId)) {
+      activeClocks.add(clock);
+      activeCount++;
+    }
+    if (node.kind === "turn") {
+      turnNodes.push(node);
+      if (node.durationMs !== undefined) longestTurnMs = Math.max(longestTurnMs ?? 0, node.durationMs);
+    } else if (node.kind === "wait") {
+      if (!node.terminalObserved) openWaitCount++;
+      else if (!node.conflicted) measuredWaitMs += node.durationMs ?? 0;
+    } else if (node.kind === "provider_attempt") {
+      observedCount++;
+      if (!node.terminalObserved || node.conflicted) continue;
+      if (node.usage && node.usage.basis !== "runtime_estimated") reported.push(node);
+      if (node.durationMs !== undefined && node.durationMs > (slowestRequest?.durationMs ?? -1)) {
+        slowestRequest = node;
+      }
+    }
+  }
+  const showWarning = degraded || graph.integrity === "unknown" ||
+    graph.conflictedNodeIds.length > 0 || missingEndNodeIds.size > 0;
+  return {
+    activeClocks, activeCount, latestElapsedByClockDomain, longestTurnMs, measuredWaitMs,
+    missingEndNodeIds, observedCount, openWaitCount, showWarning, slowestRequest, turnNodes,
+    outcome: explainAnalyzeTurnOutcome(turnNodes),
+    maxConcurrency: showWarning ? null : explainAnalyzeMaxConcurrency(graph),
+    reportedCount: reported.length,
+    allExact: !showWarning && observedCount > 0 && reported.length === observedCount &&
+      reported.every((node) => node.usage?.basis === "provider_exact"),
+    lanes: summarizeTokenLanes(reported, observedCount),
+    auxiliaryUsageLines: explainAnalyzeAuxiliaryUsageLines(graph),
+    auxiliaryDetailsLines: explainAnalyzeAuxiliaryDetailsLines(graph),
+  };
 }
 
 function groupByClockDomain(nodes: readonly ExplainAnalyzeNodeV1[]) {
@@ -1117,9 +1119,14 @@ function groupByClockDomain(nodes: readonly ExplainAnalyzeNodeV1[]) {
 
 function summarizeTokenLanes(nodes: readonly ExplainAnalyzeNodeV1[], observed: number) {
   return TOKEN_LANES.map(([label, key]) => {
-    const values = nodes.map((node) => node.usage?.[key]);
-    const total = values.reduce<number>((sum, lane) => sum + (lane ?? 0), 0);
-    const reported = values.filter((lane) => lane !== undefined).length;
+    let total = 0;
+    let reported = 0;
+    for (const node of nodes) {
+      const lane = node.usage?.[key];
+      if (lane === undefined) continue;
+      total += lane;
+      reported++;
+    }
     const value = reported > 0
       ? Number.isSafeInteger(total) ? total.toLocaleString() : "Exceeds precise range"
       : null;
@@ -1192,7 +1199,9 @@ function navigateExplainTree(event: KeyboardEvent<HTMLDivElement>) {
     case "End": next = stages[stages.length - 1]; break;
     case "ArrowRight":
       if (toggle?.getAttribute("aria-expanded") === "false") toggle.click();
-      else next = stages[index + 1];
+      else if (stages[index + 1]?.closest<HTMLElement>("[data-tree-node-id]")?.dataset.treeParentId === row.dataset.treeNodeId) {
+        next = stages[index + 1];
+      }
       break;
     case "ArrowLeft":
       if (toggle?.getAttribute("aria-expanded") === "true") toggle.click();

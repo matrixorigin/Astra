@@ -62,6 +62,33 @@ impl CompactionReplayResult {
     }
 }
 
+/// Consecutive `PreTurnSummary` cycles without forward progress before
+/// escalating with a factual loop-guard advisory.
+pub(crate) const PRE_TURN_SUMMARY_NO_PROGRESS_ESCALATE_THRESHOLD: u32 = 2;
+
+/// Consecutive `PreTurnSummary` cycles without forward progress before
+/// stopping the run with an explicit terminal interruption reason.
+pub(crate) const PRE_TURN_SUMMARY_NO_PROGRESS_STOP_THRESHOLD: u32 = 3;
+
+/// Consecutive `PreTurnSummary` cycles without any workspace mutation or
+/// user intent before emitting an advisory escalation (never stops on its own
+/// so productive read-only investigations/reviews can continue).
+pub(crate) const PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD: u32 = 5;
+
+/// Convergence decision after observing a `PreTurnSummary` compaction cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionConvergenceAction {
+    Continue,
+    Escalate {
+        no_progress_cycles: u32,
+        no_mutation_cycles: u32,
+    },
+    Stop {
+        no_progress_cycles: u32,
+        no_mutation_cycles: u32,
+    },
+}
+
 /// Outcome of a compaction-replay attempt.
 ///
 /// When compaction frees tokens but the next LLM call still fails with a
@@ -69,8 +96,8 @@ impl CompactionReplayResult {
 /// amount wasn't enough. Tracking this enables escalation to more aggressive
 /// tiers and telemetry for diagnosing chronic context pressure.
 ///
-/// The tracker retains diagnostic history only. Retry admission is bounded
-/// by the current turn, so changed context or model capacity can recover later.
+/// The tracker also records consecutive `PreTurnSummary` cycles without
+/// forward progress so runs cannot loop indefinitely across repeated summaries.
 #[derive(Debug, Default)]
 pub struct CompactionEffectivenessTracker {
     /// Tokens freed by the last compaction attempt.
@@ -85,6 +112,21 @@ pub struct CompactionEffectivenessTracker {
     /// nothing) OR refused to run (preconditions failed). Reset on any
     /// attempt that freed tokens. Crosses turn boundaries within a session.
     pub consecutive_futile_attempts: u32,
+    /// Consecutive `PreTurnSummary` compactions where neither a confirmed
+    /// workspace mutation nor new settled observation evidence occurred.
+    pub consecutive_pre_turn_summaries_without_progress: u32,
+    /// Consecutive `PreTurnSummary` compactions without a confirmed workspace
+    /// mutation or new user intent in the current turn.
+    pub consecutive_pre_turn_summaries_without_mutation: u32,
+    /// Whether a confirmed workspace mutation occurred since the last
+    /// `PreTurnSummary` compaction.
+    pub saw_mutation_since_last_pre_turn_summary: bool,
+    /// Whether at least one successful executed read-only/consultative tool
+    /// call delivered new or changed observation evidence since the last
+    /// `PreTurnSummary` compaction.
+    pub saw_settled_result_evidence: bool,
+    /// One-shot latch so the escalation advisory is emitted once per streak.
+    pub pre_turn_summary_escalation_emitted: bool,
 }
 
 impl CompactionEffectivenessTracker {
@@ -117,6 +159,117 @@ impl CompactionEffectivenessTracker {
                 .unwrap_or(0),
             attempt_count: u32_field(value, "attempt_count"),
             consecutive_futile_attempts: u32_field(value, "consecutive_futile_attempts"),
+            consecutive_pre_turn_summaries_without_progress: u32_field(
+                value,
+                "consecutive_pre_turn_summaries_without_progress",
+            ),
+            consecutive_pre_turn_summaries_without_mutation: u32_field(
+                value,
+                "consecutive_pre_turn_summaries_without_mutation",
+            ),
+            saw_mutation_since_last_pre_turn_summary: false,
+            saw_settled_result_evidence: false,
+            pre_turn_summary_escalation_emitted: value
+                .get("pre_turn_summary_escalation_emitted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        }
+    }
+
+    /// Reset execution-scoped convergence counters and the advisory latch
+    /// while preserving cumulative session compaction diagnostics
+    /// (`last_tokens_freed`, `last_was_insufficient`, `cumulative_tokens_freed`,
+    /// `attempt_count`, `consecutive_futile_attempts`).
+    ///
+    /// Called at session warm-start and turn boundaries so a previous run's
+    /// convergence stop cannot interrupt a fresh request before its first
+    /// provider call.
+    pub fn reset_execution_convergence_state(&mut self) {
+        self.consecutive_pre_turn_summaries_without_progress = 0;
+        self.consecutive_pre_turn_summaries_without_mutation = 0;
+        self.saw_mutation_since_last_pre_turn_summary = false;
+        self.saw_settled_result_evidence = false;
+        self.pre_turn_summary_escalation_emitted = false;
+    }
+
+    /// Record a confirmed workspace mutation. Resets non-convergence streaks.
+    pub fn record_mutation_progress(&mut self) {
+        self.saw_mutation_since_last_pre_turn_summary = true;
+        self.consecutive_pre_turn_summaries_without_progress = 0;
+        self.consecutive_pre_turn_summaries_without_mutation = 0;
+        self.pre_turn_summary_escalation_emitted = false;
+    }
+
+    /// Record settled forward evidence from a successful tool
+    /// call that delivered new or changed model-visible evidence (including
+    /// polling/paging calls that reuse a request while returning updated
+    /// results). Immediately reconciles any pending no-progress streak armed
+    /// before settlement.
+    pub fn record_settled_result_evidence(&mut self) {
+        self.saw_settled_result_evidence = true;
+        self.consecutive_pre_turn_summaries_without_progress = 0;
+        if self.consecutive_pre_turn_summaries_without_mutation
+            < PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD
+        {
+            self.pre_turn_summary_escalation_emitted = false;
+        }
+    }
+
+    /// Record an accepted `PreTurnSummary` compaction cycle and evaluate
+    /// whether the run is converging or stuck in a compaction loop.
+    pub fn record_pre_turn_summary(&mut self) -> CompactionConvergenceAction {
+        if self.saw_mutation_since_last_pre_turn_summary {
+            self.consecutive_pre_turn_summaries_without_progress = 0;
+            self.consecutive_pre_turn_summaries_without_mutation = 0;
+            self.pre_turn_summary_escalation_emitted = false;
+        } else {
+            self.consecutive_pre_turn_summaries_without_mutation = self
+                .consecutive_pre_turn_summaries_without_mutation
+                .saturating_add(1);
+            if self.saw_settled_result_evidence {
+                self.consecutive_pre_turn_summaries_without_progress = 0;
+            } else {
+                self.consecutive_pre_turn_summaries_without_progress = self
+                    .consecutive_pre_turn_summaries_without_progress
+                    .saturating_add(1);
+                // An imminent stop supersedes an earlier read-only reminder.
+                if self.consecutive_pre_turn_summaries_without_progress
+                    == PRE_TURN_SUMMARY_NO_PROGRESS_ESCALATE_THRESHOLD
+                {
+                    self.pre_turn_summary_escalation_emitted = false;
+                }
+            }
+        }
+        self.saw_mutation_since_last_pre_turn_summary = false;
+        self.saw_settled_result_evidence = false;
+        self.convergence_action()
+    }
+
+    /// Current convergence state based on accumulated `PreTurnSummary` streaks.
+    ///
+    /// Only sustained stagnation (`no_progress_cycles` — repeated summaries with
+    /// no new settled evidence or confirmed mutations) can stop a run.
+    /// Reaching `PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD` without
+    /// stagnation stays advisory (`Escalate`) so productive read-only tasks are
+    /// not terminated merely because they do not write workspace files.
+    #[must_use]
+    pub fn convergence_action(&self) -> CompactionConvergenceAction {
+        let no_progress_cycles = self.consecutive_pre_turn_summaries_without_progress;
+        let no_mutation_cycles = self.consecutive_pre_turn_summaries_without_mutation;
+        if no_progress_cycles >= PRE_TURN_SUMMARY_NO_PROGRESS_STOP_THRESHOLD {
+            CompactionConvergenceAction::Stop {
+                no_progress_cycles,
+                no_mutation_cycles,
+            }
+        } else if no_progress_cycles >= PRE_TURN_SUMMARY_NO_PROGRESS_ESCALATE_THRESHOLD
+            || no_mutation_cycles >= PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD
+        {
+            CompactionConvergenceAction::Escalate {
+                no_progress_cycles,
+                no_mutation_cycles,
+            }
+        } else {
+            CompactionConvergenceAction::Continue
         }
     }
 
@@ -163,6 +316,9 @@ impl CompactionEffectivenessTracker {
             "last_tokens_freed": self.last_tokens_freed,
             "last_was_insufficient": self.last_was_insufficient,
             "consecutive_futile_attempts": self.consecutive_futile_attempts,
+            "consecutive_pre_turn_summaries_without_progress": self.consecutive_pre_turn_summaries_without_progress,
+            "consecutive_pre_turn_summaries_without_mutation": self.consecutive_pre_turn_summaries_without_mutation,
+            "pre_turn_summary_escalation_emitted": self.pre_turn_summary_escalation_emitted,
         })
     }
 }
@@ -514,5 +670,119 @@ mod tests {
         let original = msgs.clone();
         assert!(try_compact_for_retry(&mut msgs, None, 15_000).is_none());
         assert_eq!(msgs, original);
+    }
+
+    #[test]
+    fn pre_turn_summary_convergence_escalates_and_stops_without_progress() {
+        let mut tracker = CompactionEffectivenessTracker::default();
+        assert_eq!(
+            tracker.record_pre_turn_summary(),
+            CompactionConvergenceAction::Continue
+        );
+        assert_eq!(
+            tracker.record_pre_turn_summary(),
+            CompactionConvergenceAction::Escalate {
+                no_progress_cycles: 2,
+                no_mutation_cycles: 2,
+            }
+        );
+        assert_eq!(
+            tracker.record_pre_turn_summary(),
+            CompactionConvergenceAction::Stop {
+                no_progress_cycles: 3,
+                no_mutation_cycles: 3,
+            }
+        );
+
+        // Workspace mutation resets both counters.
+        tracker.record_mutation_progress();
+        assert_eq!(
+            tracker.convergence_action(),
+            CompactionConvergenceAction::Continue
+        );
+        assert_eq!(
+            tracker.record_pre_turn_summary(),
+            CompactionConvergenceAction::Continue
+        );
+
+        // Settled observation evidence keeps no_progress at 0. Even past the
+        // no-mutation advisory threshold (6+ cycles), a productive read-only
+        // task stays advisory (`Escalate`) and never stops.
+        let mut settled_tracker = CompactionEffectivenessTracker::default();
+        for cycle in 1..PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD {
+            settled_tracker.record_settled_result_evidence();
+            assert_eq!(
+                settled_tracker.record_pre_turn_summary(),
+                CompactionConvergenceAction::Continue,
+                "cycle {cycle}"
+            );
+        }
+        for cycle in PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD
+            ..=PRE_TURN_SUMMARY_NO_MUTATION_ESCALATE_THRESHOLD + 3
+        {
+            settled_tracker.record_settled_result_evidence();
+            assert_eq!(
+                settled_tracker.record_pre_turn_summary(),
+                CompactionConvergenceAction::Escalate {
+                    no_progress_cycles: 0,
+                    no_mutation_cycles: cycle,
+                },
+                "productive read-only cycle {cycle} must stay advisory and never stop"
+            );
+        }
+
+        // Without new settled observation evidence, repeated summaries escalate
+        // and stop at the no-progress threshold; settling fresh evidence before
+        // enforcement immediately reconciles a pending stop.
+        let mut stagnant = CompactionEffectivenessTracker::default();
+        stagnant.record_compaction(15_000);
+        assert_eq!(
+            stagnant.record_pre_turn_summary(),
+            CompactionConvergenceAction::Continue
+        );
+        assert_eq!(
+            stagnant.record_pre_turn_summary(),
+            CompactionConvergenceAction::Escalate {
+                no_progress_cycles: 2,
+                no_mutation_cycles: 2,
+            }
+        );
+        stagnant.pre_turn_summary_escalation_emitted = true;
+        assert_eq!(
+            stagnant.record_pre_turn_summary(),
+            CompactionConvergenceAction::Stop {
+                no_progress_cycles: 3,
+                no_mutation_cycles: 3,
+            }
+        );
+        let mut reconciled = CompactionEffectivenessTracker::from_json_lossy(&stagnant.to_json());
+        reconciled.record_settled_result_evidence();
+        assert_eq!(
+            reconciled.convergence_action(),
+            CompactionConvergenceAction::Continue
+        );
+
+        // Checkpoint JSON roundtrip preserves convergence counters for same-run
+        // inspection, while `reset_execution_convergence_state` clears execution
+        // streaks/latch for warm-start without losing cumulative diagnostics.
+        let mut restored = CompactionEffectivenessTracker::from_json_lossy(&stagnant.to_json());
+        assert_eq!(
+            restored.consecutive_pre_turn_summaries_without_progress,
+            stagnant.consecutive_pre_turn_summaries_without_progress
+        );
+        assert_eq!(
+            restored.consecutive_pre_turn_summaries_without_mutation,
+            stagnant.consecutive_pre_turn_summaries_without_mutation
+        );
+        restored.reset_execution_convergence_state();
+        assert_eq!(restored.consecutive_pre_turn_summaries_without_progress, 0);
+        assert_eq!(restored.consecutive_pre_turn_summaries_without_mutation, 0);
+        assert!(!restored.pre_turn_summary_escalation_emitted);
+        assert_eq!(
+            restored.convergence_action(),
+            CompactionConvergenceAction::Continue
+        );
+        assert_eq!(restored.cumulative_tokens_freed, 15_000);
+        assert_eq!(restored.attempt_count, 1);
     }
 }

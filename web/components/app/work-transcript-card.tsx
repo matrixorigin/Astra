@@ -62,17 +62,7 @@ export function WorkTranscriptCard({
   // wrong branch.
   useEffect(() => {
     pageGeneration.current += 1;
-    setPage((current) => {
-      if (!initial || !current || !sameTranscriptIdentity(current, initial)) {
-        return initial ?? null;
-      }
-      // A server refresh may arrive while the user has opened older turns.
-      // Keep that already-read prefix, merge the new committed window, and
-      // retain its earlier cursor. A stale response must never move the
-      // visible conversation backwards.
-      if (compareTranscriptProgress(initial, current) < 0) return current;
-      return mergeTranscriptPages(current, initial);
-    });
+    setPage((current) => initial ? mergeTranscriptPages(current, initial, "refresh") : null);
     setLoading(false);
     setError(null);
   }, [initial, workId, branchId]);
@@ -97,20 +87,8 @@ export function WorkTranscriptCard({
         );
         return;
       }
-      if (
-        generation !== pageGeneration.current ||
-        result.page.work_id !== workId ||
-        result.page.branch_id !== branchId
-      ) {
-        return;
-      }
-      setPage((current) => {
-        if (!current) return result.page;
-        return {
-          ...result.page,
-          items: [...result.page.items, ...current.items],
-        };
-      });
+      if (result.page.work_id !== workId || result.page.branch_id !== branchId) return;
+      setPage((current) => mergeTranscriptPages(current, result.page, "earlier"));
     } catch {
       if (generation !== pageGeneration.current) return;
       setError(
@@ -179,11 +157,13 @@ export function WorkTranscriptCard({
           Conversation history is temporarily unavailable. You can still inspect
           activity and Work facts.
         </p>
-      ) : page.items.length === 0 && page.sync !== "corrupt" ? (
+      ) : page.items.length === 0 && page.sync === "current" ? (
         <p className="border-t border-border/70 px-5 py-5 text-sm text-text-muted">
-          No committed turns yet.
+          {page.canonical_head
+            ? "No messages are available for these turns."
+            : "No committed turns yet."}
         </p>
-      ) : (
+      ) : page.items.length > 0 ? (
         <div className="divide-y divide-border/60 border-t border-border/70">
           {page.items.map((item) => (
             <article key={item.item_seq} className="px-5 py-4">
@@ -227,7 +207,7 @@ export function WorkTranscriptCard({
             </article>
           ))}
         </div>
-      )}
+      ) : null}
     </Card>
   );
 }
@@ -267,10 +247,24 @@ function compareConversationHeads(
 }
 
 function mergeTranscriptPages(
-  current: WorkTranscriptPageV1,
+  current: WorkTranscriptPageV1 | null,
   incoming: WorkTranscriptPageV1,
+  source: "refresh" | "earlier",
 ): WorkTranscriptPageV1 {
-  if (incoming.sync === "corrupt") return incoming;
+  if (!current || !sameTranscriptIdentity(current, incoming)) return incoming;
+  if (incoming.sync === "corrupt" || current.sync === "corrupt") return incoming;
+
+  // Sync health can change without a newer transcript. Preserve the last safe
+  // window and its pagination cursor when the projection is unavailable.
+  const older = source === "refresh" && compareTranscriptProgress(incoming, current) < 0;
+  const unavailable = incoming.sync === "offline" || incoming.sync === "degraded";
+  if (unavailable && (older || !incoming.transcript_cursor)) {
+    return { ...current, sync: incoming.sync };
+  }
+  if (older) return current;
+  if (source === "earlier") {
+    return { ...incoming, items: [...incoming.items, ...current.items] };
+  }
   if (!transcriptWindowsConnect(current, incoming)) {
     // A bounded refresh can jump forward while the user has already loaded
     // the beginning. Do not render two islands with an invisible gap; the

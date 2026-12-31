@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import ChatsPage from "@/app/(workspace)/chats/page";
 import { ChatsList } from "@/components/app/chats-list";
 import { listChats } from "@/lib/api/chats";
 import type { ChatListResponse } from "@/lib/api/types";
@@ -97,10 +98,11 @@ it("does not append old rows or restore an old cursor after a new search", async
   const older = Promise.withResolvers<ChatListResponse>();
   list.mockResolvedValueOnce(page("original", "50"))
     .mockReturnValueOnce(older.promise).mockResolvedValueOnce(page("fresh"));
-  render(<ChatsList />);
+  render(<ChatsPage />);
   fireEvent.click(await screen.findByText("Load more"));
   fireEvent.change(screen.getByPlaceholderText("Search chats..."), { target: { value: "fresh" } });
   await screen.findByText("fresh");
+  expect(screen.getByRole("textbox", { name: "Search chats" })).toHaveValue("fresh");
 
   await act(async () => older.resolve(page("stale", "100")));
   expect(screen.queryByText("stale")).toBeNull();

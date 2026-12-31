@@ -52,6 +52,9 @@ pub struct SessionEventFieldMatch {
 #[serde(deny_unknown_fields)]
 pub struct SessionEventRunIdMatch {
     pub event_type: String,
+    /// A count floor alone can hide a missing link on another matching event.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_all: bool,
     /// JSON pointer to the related event's run ID (for example,
     /// `/metadata/run_id` on `agent_spawned`).
     pub run_id_path: String,
@@ -294,6 +297,13 @@ pub enum Criterion {
         /// Ordinary messages and incomplete observations never qualify.
         #[serde(default)]
         allow_get_result: bool,
+    },
+
+    /// A confirmed remember receipt and its excerpt in the following user turn.
+    SessionMemoryAdmission {
+        project_scope: String,
+        memory_type: String,
+        content_contains: String,
     },
 
     /// Requires complete durable session evidence and rejects asynchronous
@@ -1127,6 +1137,7 @@ pub fn criterion_severity(c: &Criterion) -> CriterionSeverity {
         | Criterion::JournalArtifactConsumed { .. }
         | Criterion::JournalToolValueFlow { .. }
         | Criterion::JournalToolValueFlowBound { .. }
+        | Criterion::SessionMemoryAdmission { .. }
         | Criterion::SessionSubsystemHealthy { .. }
         | Criterion::PromptCacheReuseScope { .. }
         | Criterion::AnyOf { .. }
@@ -1928,6 +1939,7 @@ fn criterion_requires_session_capture(c: &Criterion) -> bool {
         | Criterion::ExecutionToolSequence { .. }
         | Criterion::ExecutionChildResultsAdopted { .. }
         | Criterion::SessionChildResultAdopted { .. }
+        | Criterion::SessionMemoryAdmission { .. }
         | Criterion::SessionSubsystemHealthy { .. }
         | Criterion::JournalToolCalled { .. }
         | Criterion::JournalChildToolCallCount { .. }
@@ -3345,82 +3357,70 @@ fn evaluate_one_with_primary_cache(
             let Some(sess) = session else {
                 return missing_session(c, &format!("session_event_count {event_type}"));
             };
-            let matching_events = sess
-                .events
-                .iter()
-                .filter(|event| event.event_type == *event_type)
-                .filter(|event| {
-                    json_match.as_ref().is_none_or(|predicate| {
-                        event.raw.pointer(&predicate.path) == Some(&predicate.equals)
+            let link = json_match.as_ref().and_then(|p| p.same_run_as.as_ref());
+            // A run may produce multiple events but only one settlement trace.
+            // Build this index once, independently of journal merge order.
+            let related_runs = link.map(|link| {
+                sess.events
+                    .iter()
+                    .filter(|e| e.event_type == link.event_type)
+                    .filter(|e| {
+                        link.related_match
+                            .as_ref()
+                            .is_none_or(|p| e.raw.pointer(&p.path) == Some(&p.equals))
                     })
-                })
-                .filter(|event| {
-                    let Some(link) = json_match
-                        .as_ref()
-                        .and_then(|predicate| predicate.same_run_as.as_ref())
-                    else {
-                        return true;
-                    };
-                    let Some(run_id) = event
+                    .filter_map(|e| e.raw.pointer(&link.run_id_path)?.as_str())
+                    .filter(|id| !id.trim().is_empty())
+                    .collect::<std::collections::HashSet<_>>()
+            });
+            let unique_by = json_match.as_ref().and_then(|p| p.unique_by.as_deref());
+            let mut distinct = std::collections::HashSet::new();
+            let mut unlinked = 0;
+            let mut n = 0;
+            for event in sess.events.iter().filter(|e| e.event_type == *event_type) {
+                if let Some(predicate) = json_match
+                    && event.raw.pointer(&predicate.path) != Some(&predicate.equals)
+                {
+                    continue;
+                }
+                if let Some(runs) = &related_runs
+                    && !event
                         .raw
                         .get("run_id")
                         .or_else(|| event.raw.pointer("/metadata/run_id"))
                         .and_then(serde_json::Value::as_str)
-                    else {
-                        return false;
-                    };
-                    if run_id.trim().is_empty() {
-                        return false;
-                    }
-                    sess.events.iter().any(|related| {
-                        related.event_type == link.event_type
-                            && related
-                                .raw
-                                .pointer(&link.run_id_path)
-                                .and_then(serde_json::Value::as_str)
-                                .is_some_and(|related_id| {
-                                    !related_id.trim().is_empty()
-                                        && related_id == run_id
-                                        && link.related_match.as_ref().is_none_or(|predicate| {
-                                            related.raw.pointer(&predicate.path)
-                                                == Some(&predicate.equals)
-                                        })
-                                })
-                    })
-                })
-                .collect::<Vec<_>>();
-            let n = matching_events.len();
-            let unique_count = json_match
-                .as_ref()
-                .and_then(|predicate| predicate.unique_by.as_ref())
-                .map(|path| {
-                    matching_events
-                        .iter()
-                        .filter_map(|event| {
-                            event.raw.pointer(path).and_then(serde_json::Value::as_str)
-                        })
-                        .filter(|value| !value.trim().is_empty())
-                        .collect::<std::collections::HashSet<_>>()
-                        .len()
-                });
-            let pass = n as u32 >= *min
-                && max.is_none_or(|max| n as u32 <= max)
-                && unique_count.is_none_or(|unique_count| unique_count == n);
+                        .is_some_and(|id| runs.contains(id))
+                {
+                    unlinked += 1;
+                    continue;
+                }
+                n += 1;
+                if let Some(path) = unique_by
+                    && let Some(value) = event.raw.pointer(path).and_then(serde_json::Value::as_str)
+                    && !value.trim().is_empty()
+                {
+                    distinct.insert(value);
+                }
+            }
+            let pass = n >= *min as usize
+                && max.is_none_or(|max| n <= max as usize)
+                && link.is_none_or(|l| !l.require_all || unlinked == 0)
+                && (unique_by.is_none() || distinct.len() == n);
             let predicate = json_match.as_ref().map_or_else(String::new, |predicate| {
                 let unique_by = predicate
                     .unique_by
                     .as_ref()
                     .map_or_else(String::new, |path| {
-                        format!(
-                            ", unique_by={path} distinct={}",
-                            unique_count.unwrap_or_default()
-                        )
+                        format!(", unique_by={path} distinct={}", distinct.len())
                     });
                 let run_link = predicate
                     .same_run_as
                     .as_ref()
                     .map_or_else(String::new, |link| {
-                        format!(", same_run_as={}", link.event_type)
+                        format!(
+                            ", same_run_as={} unlinked={unlinked} require_all={}",
+                            link.event_type, link.require_all
+                        )
                     });
                 format!(
                     ", {}={}{}{}",
@@ -3459,6 +3459,28 @@ fn evaluate_one_with_primary_cache(
                     .as_ref()
                     .err()
                     .map(|reason| reason.diagnostic().to_string()),
+                score: None,
+            }
+        }
+        Criterion::SessionMemoryAdmission {
+            project_scope,
+            memory_type,
+            content_contains,
+        } => {
+            let Some(session) = session else {
+                return missing_session(c, "session_memory_admission");
+            };
+            let result =
+                session.verify_memory_admission(project_scope, memory_type, content_contains);
+            CriterionResult {
+                criterion: c.clone(),
+                severity: criterion_severity(c),
+                passed: result.is_ok(),
+                detail: result
+                    .err()
+                    .unwrap_or("saved memory admitted on the next turn")
+                    .into(),
+                full_detail: None,
                 score: None,
             }
         }
@@ -5962,6 +5984,19 @@ pub fn validate_criterion(c: &Criterion) -> Result<(), String> {
 
 fn validate_criterion_at_depth(c: &Criterion, composite_depth: usize) -> Result<(), String> {
     match c {
+        Criterion::SessionMemoryAdmission {
+            project_scope,
+            memory_type,
+            content_contains,
+        } => {
+            if project_scope.trim().is_empty()
+                || memory_type.trim().is_empty()
+                || content_contains.trim().is_empty()
+            {
+                return Err("SessionMemoryAdmission requires a scope, memory type and nonempty content marker".into());
+            }
+            Ok(())
+        }
         Criterion::ExecutionToolCount {
             name,
             min,
@@ -10410,6 +10445,7 @@ all_consumers: true
                 equals: serde_json::json!("glm-5.2"),
                 unique_by: None,
                 same_run_as: Some(SessionEventRunIdMatch {
+                    require_all: false,
                     event_type: "agent_spawned".into(),
                     run_id_path: "/metadata/run_id".into(),
                     related_match: None,
@@ -10483,6 +10519,7 @@ all_consumers: true
                 equals: serde_json::json!("completed"),
                 unique_by: None,
                 same_run_as: Some(SessionEventRunIdMatch {
+                    require_all: false,
                     event_type: "agent_spawned".into(),
                     run_id_path: "/metadata/run_id".into(),
                     related_match: None,
@@ -10528,6 +10565,7 @@ all_consumers: true
                 equals: serde_json::json!("glm-5.2"),
                 unique_by: None,
                 same_run_as: Some(SessionEventRunIdMatch {
+                    require_all: false,
                     event_type: "agent_spawned".into(),
                     run_id_path: "/metadata/run_id".into(),
                     related_match: Some(SessionEventFieldMatch {

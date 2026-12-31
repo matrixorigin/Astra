@@ -15,6 +15,17 @@ struct CorrelationState {
     answers: VecDeque<([u8; 32], Arc<str>)>,
 }
 
+impl CorrelationState {
+    fn matching_response(&self, run: &str, request: &str, sender: &AgentAddress) -> Option<usize> {
+        if self.owner_run_id.as_deref() != Some(run) {
+            return None;
+        }
+        self.pending
+            .iter()
+            .position(|entry| entry.request_id == request && matches_responder(entry, sender))
+    }
+}
+
 #[derive(Default)]
 pub struct QuestionCorrelations {
     state: Mutex<CorrelationState>,
@@ -142,6 +153,12 @@ impl QuestionCorrelations {
         self.observe_typed_response(owner_run_id, request_id, &message.from)
     }
 
+    pub(crate) fn expects_response(&self, run: &str, request: &str, sender: &AgentAddress) -> bool {
+        astra_core::sync_poison::recover_mutex_lock(&self.state)
+            .matching_response(run, request, sender)
+            .is_some()
+    }
+
     /// Observation updates correlation only after the existing provider-attempt lease commits.
     pub fn observe_typed_response(
         &self,
@@ -150,12 +167,7 @@ impl QuestionCorrelations {
         responder: &AgentAddress,
     ) -> bool {
         let mut state = astra_core::sync_poison::recover_mutex_lock(&self.state);
-        if state.owner_run_id.as_deref() != Some(owner_run_id) {
-            return false;
-        }
-        let Some(index) = state.pending.iter().position(|entry| {
-            entry.request_id == request_id && matches_responder(entry, responder)
-        }) else {
+        let Some(index) = state.matching_response(owner_run_id, request_id, responder) else {
             return false;
         };
         state.pending.remove(index);

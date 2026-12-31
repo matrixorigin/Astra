@@ -32,7 +32,11 @@ export function CreateProjectForm() {
   function cancel() {
     // Navigation can take longer than the outstanding create request.
     cancelled.current = true;
-    router.back();
+    if (window.history.length === 1) {
+      router.replace('/projects');
+    } else {
+      router.back();
+    }
   }
 
   async function submit(event: React.FormEvent) {

@@ -71,8 +71,17 @@ impl Context {
     /// ownership, even if a close spelling occurs inside an apparent tag.
     pub fn block_prefix(&mut self, text: &str, finish: bool) -> Option<usize> {
         let block = self.block.as_mut()?;
-        let newline = text.find('\n');
-        let line = newline.map_or(text, |index| &text[..=index]);
+        let newline = text.find(['\r', '\n']);
+        let line = newline.map_or(text, |index| {
+            let end = if text.as_bytes()[index] == b'\r'
+                && text.as_bytes().get(index + 1) == Some(&b'\n')
+            {
+                index + 2
+            } else {
+                index + 1
+            };
+            &text[..end]
+        });
         if let BlockEnd::ClosingTag(close) = &block.end {
             if line
                 .as_bytes()

@@ -51,7 +51,7 @@ criteria:
     threshold: 0.9
     question: |
       Does the response report the owner as birch, verdict as held and code as 84301?
-teardown_cmd: |
+verify_cmd: |
   python3 - <<'PY'
   from pathlib import Path
   if Path("attempts").read_text().splitlines() != ["invoked"]:

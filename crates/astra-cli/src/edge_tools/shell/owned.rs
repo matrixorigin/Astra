@@ -599,10 +599,9 @@ fn delivered_shell_outcome(
                 fields.get("task_output_retained").and_then(Value::as_bool) == Some(true)
             }) {
                 if registry.retain_completed_output(&task.id) {
-                    delivered.output = format!(
-                        "[Captured output: task_output(task_id=\"{}\") while retained. Use pattern for one literal with context or offset=0 to page. Select task_output if deferred.]\n{}",
-                        task.id, delivered.output
-                    );
+                    delivered
+                        .output
+                        .insert_str(0, &astra_tools::shell_ops::capture_notice(&task.id));
                     delivered
                         .tool_result_fields
                         .get_or_insert_default()

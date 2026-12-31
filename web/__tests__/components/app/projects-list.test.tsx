@@ -1,12 +1,14 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
+import { Profiler } from 'react';
 import { ProjectsList } from '@/components/app/projects-list';
 import { listProjects } from '@/lib/api/projects';
 import type { ProjectListResponse } from '@/lib/api/types';
 import { createProject, listProjects as readProjects } from '@/lib/api/web-store';
 
+let locationQuery = 'sort=name';
 vi.mock('next/navigation', () => ({
   useRouter: () => ({ replace: vi.fn() }),
-  useSearchParams: () => new URLSearchParams('sort=name'),
+  useSearchParams: () => new URLSearchParams(locationQuery),
 }));
 vi.mock('@/lib/api/projects', () => ({ listProjects: vi.fn() }));
 
@@ -14,6 +16,7 @@ const owner = 'projects-list-test';
 const list = vi.mocked(listProjects);
 
 beforeEach(() => {
+  locationQuery = 'sort=name';
   globalThis.__astraWebStores = undefined;
   list.mockReset().mockImplementation(async params => readProjects(owner, params));
 });
@@ -51,25 +54,37 @@ it('retains the first page and retries the same filtered cursor after a failure'
   expect(button).toBeDisabled();
   expect(list).toHaveBeenCalledTimes(3);
   await act(async () => more.reject(new Error('page unavailable')));
-  expect(screen.getByText('page unavailable')).toBeVisible();
+  const alert = screen.getByRole('alert');
+  expect(alert).toBeVisible();
+  expect(alert).toHaveTextContent('page unavailable');
   expect(screen.getByText(first.name)).toBeVisible();
   fireEvent.click(button);
   expect(await screen.findByText(second.name)).toBeVisible();
   expect(screen.getByText(first.name)).toBeVisible();
   expect(screen.queryByText('page unavailable')).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
   expect(list).toHaveBeenLastCalledWith({ q: 'Lake', sort: 'name', cursor: 'next' });
 });
 
-it('does not append results from a previous sort after a reload', async () => {
+it('hides old rows on the first commit of a new sort and ignores their late continuation', async () => {
   const old = createProject(owner, { name: 'Old' });
   const fresh = createProject(owner, { name: 'Fresh' });
   const more = Promise.withResolvers<ProjectListResponse>();
   list.mockResolvedValueOnce({ items: [old], nextCursor: 'next' })
     .mockReturnValueOnce(more.promise)
     .mockResolvedValueOnce({ items: [fresh], nextCursor: null });
-  render(<ProjectsList />);
+  const frames: string[][] = [];
+  const recordRows = () => {
+    frames.push(screen.queryAllByRole('heading', { level: 3 }).map(row => row.textContent ?? ''));
+  };
+  const page = () => <Profiler id="projects" onRender={recordRows}><ProjectsList /></Profiler>;
+  const { rerender } = render(page());
   fireEvent.click(await screen.findByText('Load more'));
-  fireEvent.change(screen.getByRole('combobox'), { target: { value: 'created' } });
+  expect(frames.at(-1)).toEqual([old.name]);
+  frames.length = 0;
+  locationQuery = 'sort=created';
+  rerender(page());
+  expect(frames[0]).toEqual([]);
   await screen.findByText(fresh.name);
   await act(async () => more.resolve({ items: [old], nextCursor: 'stale' }));
   expect(screen.queryByText(old.name)).toBeNull();
@@ -80,14 +95,20 @@ it('does not append results from a previous sort after a reload', async () => {
 it('does not present stale cards or a false empty state when a new search fails', async () => {
   const old = createProject(owner, { name: 'Old' });
   list.mockResolvedValueOnce({ items: [old], nextCursor: 'next' })
-    .mockRejectedValueOnce(new Error('search failed'));
+    .mockRejectedValueOnce(new Error('search failed'))
+    .mockResolvedValueOnce({ items: [], nextCursor: null });
   render(<ProjectsList />);
   await screen.findByText(old.name);
   fireEvent.change(screen.getByPlaceholderText('Search projects...'), { target: { value: 'Lake' } });
-  await screen.findByText('search failed');
+  expect(await screen.findByRole('alert')).toHaveTextContent(/^search failed$/);
   expect(screen.queryByText(old.name)).toBeNull();
   expect(screen.queryByText('Load more')).toBeNull();
   expect(screen.queryByText('No projects yet')).toBeNull();
+  expect(screen.queryByText('No results for "Lake"')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(await screen.findByText('No results for "Lake"')).toBeVisible();
+  expect(screen.queryByText('search failed')).toBeNull();
+  expect(screen.queryByRole('alert')).toBeNull();
 });
 
 it('applies the whole newer row when an overlapping page updates a project', async () => {

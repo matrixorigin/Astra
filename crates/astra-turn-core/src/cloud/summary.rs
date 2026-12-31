@@ -162,7 +162,10 @@ Tie each result to its evidence and revision or scope. Keep earlier outcomes \
 and distinguish resolved failures from untested paths. Copy IDs verbatim from \
 their source or describe where to verify them. \
 Distinguish the latest attempt from cumulative \
-results and process exit from task completion.";
+results and process exit from task completion. For each assistant response \
+starting with [Reply N], include a separate line in Current State starting \
+with that exact label followed by one short sentence summarizing only that \
+answer. Keep the user’s ongoing constraints separate from answered requests.";
 
 /// Which history projection an inline compaction request is allowed to use.
 /// The append-only mode is explicit because retaining runtime user-role frames
@@ -171,6 +174,15 @@ results and process exit from task completion.";
 pub enum InlineSummaryHistoryProjection {
     Semantic,
     AppendOnlyRuntimeAuthorityPrefix,
+}
+
+/// Internal association fact computed before private run metadata is removed.
+/// It never becomes part of the provider request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SummaryOpeningStatus {
+    #[default]
+    Unpaired,
+    Paired,
 }
 
 fn system_has_append_only_runtime_authority_policy(messages: &[Value]) -> bool {
@@ -266,10 +278,19 @@ pub async fn generate_compact_summary(
     messages: &[Value],
     client: &dyn SummaryLlmClient,
 ) -> Option<String> {
-    generate_inline_summary(
+    generate_compact_summary_with_opening(messages, SummaryOpeningStatus::Unpaired, client).await
+}
+
+pub async fn generate_compact_summary_with_opening(
+    messages: &[Value],
+    opening: SummaryOpeningStatus,
+    client: &dyn SummaryLlmClient,
+) -> Option<String> {
+    generate_inline_summary_with_opening(
         &[json!({"role":"system", "content":COMPACT_SYSTEM_PROMPT})],
         messages,
         InlineSummaryHistoryProjection::Semantic,
+        opening,
         client,
     )
     .await
@@ -313,6 +334,23 @@ pub async fn generate_inline_summary(
     system_messages: &[Value],
     history: &[Value],
     history_projection: InlineSummaryHistoryProjection,
+    client: &dyn SummaryLlmClient,
+) -> Result<String, &'static str> {
+    generate_inline_summary_with_opening(
+        system_messages,
+        history,
+        history_projection,
+        SummaryOpeningStatus::Unpaired,
+        client,
+    )
+    .await
+}
+
+pub async fn generate_inline_summary_with_opening(
+    system_messages: &[Value],
+    history: &[Value],
+    history_projection: InlineSummaryHistoryProjection,
+    opening: SummaryOpeningStatus,
     client: &dyn SummaryLlmClient,
 ) -> Result<String, &'static str> {
     let runtime_frames_visible = matches!(
@@ -371,9 +409,19 @@ pub async fn generate_inline_summary(
     // Keep historical evidence in assistant context while satisfying
     // providers that require the first conversation message to be user.
     // This preamble belongs only to the auxiliary request, never history.
+    let first_history_is_assistant = rounds
+        .iter()
+        .find_map(|round| {
+            if runtime_frames_visible {
+                round.messages().first()
+            } else {
+                round.summary_messages().next()
+            }
+        })
+        .is_some_and(|message| message["role"] == "assistant");
     let mut messages: Vec<Value> = Vec::with_capacity(system_messages.len() + history.len() + 2);
     messages.extend(system_messages.iter().cloned());
-    if !summaries.is_empty() {
+    if !summaries.is_empty() || first_history_is_assistant {
         messages.push(json!({
             "role": "user",
             "content": super::history_summary::HISTORY_SUMMARY_EVIDENCE_PREAMBLE,
@@ -426,10 +474,16 @@ pub async fn generate_inline_summary(
         return Err("The model returned no usable summary text.");
     }
     // Only runtime-marked history may supply recovery references.
-    let grounded =
-        super::compact_prompt::ground_summary(&resp.text, compact_request(history).as_deref())
-            .ok_or("The model returned an incomplete or ambiguous handoff.")?;
-    let mut summary = history_preview(&grounded);
+    let request = match opening {
+        SummaryOpeningStatus::Paired => None,
+        SummaryOpeningStatus::Unpaired => compact_request(history),
+    };
+    let grounded = super::compact_prompt::ground_summary(&resp.text, request.as_deref())
+        .ok_or("The model returned an incomplete or ambiguous handoff.")?;
+    // A grounded response is known to have the structured headings. Unwrap only
+    // its outer Markdown fence; examples inside the handoff remain untouched.
+    let grounded = super::compact_prompt::summary_markdown(&grounded);
+    let mut summary = history_preview(grounded);
     carry_history_links(&mut summary, history);
     Ok(summary)
 }
@@ -851,6 +905,62 @@ mod tests {
             client.recorded_purposes(),
             [astra_turn_types::InferencePurpose::RequiredCompaction]
         );
+    }
+
+    #[tokio::test]
+    async fn inline_summary_preserves_answered_evidence_position_and_user_first_wire() {
+        use super::super::answered_history::{ANSWERED, evidence};
+        use super::super::history_summary::{
+            HISTORY_SUMMARY_EVIDENCE_PREAMBLE, history_summary_message, history_summary_text,
+            summary_evidence_message,
+        };
+
+        for with_global_summary in [false, true] {
+            let global = history_summary_message("earlier global summary".into());
+            let mut opening = json!({"role":"user","content":"switch to English"});
+            astra_turn_types::mark_run_user_input(&mut opening, "answered-run", true);
+            opening[ANSWERED] = json!("[Assistant] earlier answer");
+            let answered = evidence(&opening).unwrap();
+            let call = json!({"role":"assistant","content":"decision","tool_calls":[{
+                "id":"call","type":"function","function":{"name":"read_file","arguments":"{}"}
+            }]});
+            let result = json!({"role":"tool","tool_call_id":"call","content":"evidence"});
+            let mut history = Vec::new();
+            if with_global_summary {
+                history.push(global.clone());
+                history.push(json!({"role":"user","content":"legacy: answer in Chinese"}));
+            }
+            history.extend([
+                answered,
+                json!({"role":"user","content":"latest request"}),
+                call,
+                result,
+            ]);
+            let client = MockSummaryClient::success(valid_summary());
+            generate_inline_summary(
+                &[],
+                &history,
+                InlineSummaryHistoryProjection::Semantic,
+                &client,
+            )
+            .await
+            .expect("ordered answered history should summarize");
+
+            let mut expected = vec![json!({
+                "role":"user","content":HISTORY_SUMMARY_EVIDENCE_PREAMBLE
+            })];
+            if with_global_summary {
+                expected.push(summary_evidence_message(&global).unwrap());
+            }
+            expected.extend(
+                history
+                    .iter()
+                    .filter(|message| history_summary_text(message).is_none())
+                    .cloned(),
+            );
+            expected.push(json!({"role":"user","content":INLINE_COMPACT_INSTRUCTION}));
+            assert_eq!(client.recorded_requests().pop().unwrap(), expected);
+        }
     }
 
     #[tokio::test]

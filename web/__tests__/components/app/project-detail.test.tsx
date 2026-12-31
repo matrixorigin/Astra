@@ -171,3 +171,15 @@ it('opens the confirmed instructions if the editor was reopened during a save', 
     confirm.mockRestore();
   }
 });
+
+it('describes the current character count on the project instructions field', async () => {
+  const f = setup();
+  await f.resolveRead(0, 'Draft');
+  fireEvent.click(screen.getByRole('button', { name: 'Edit instructions' }));
+  const field = screen.getByRole('textbox', { name: 'Project instructions' });
+  expect(field).toHaveAccessibleDescription('5/8000');
+  fireEvent.change(field, { target: { value: 'x'.repeat(8000) } });
+  expect(field).toHaveAccessibleDescription('8000/8000');
+  fireEvent.change(field, { target: { value: '' } });
+  expect(field).toHaveAccessibleDescription('0/8000');
+});

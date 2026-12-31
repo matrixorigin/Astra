@@ -84,6 +84,8 @@ pub(crate) fn evaluate_guards(
                 tracing::info!(
                     target: "astra::loop_guard",
                     guard = name,
+                    run_id = state.current_run_id.as_deref().unwrap_or(""),
+                    session_id = state.current_session_id.as_deref().unwrap_or(""),
                     round = state.llm_rounds_completed,
                     "guard fired"
                 );
@@ -245,6 +247,8 @@ fn check_work_evidence_sufficiency(
     tracing::info!(
         target: "astra::loop_guard",
         calls,
+        run_id = state.current_run_id.as_deref().unwrap_or(""),
+        session_id = state.current_session_id.as_deref().unwrap_or(""),
         round = state.llm_rounds_completed,
         "owned WorkItem evidence-sufficiency advisory observed"
     );
@@ -274,6 +278,8 @@ fn check_parallel_batching_advisory(
     tracing::warn!(
         target: "astra::loop_guard",
         tier = "parallel_batching_advisory",
+        run_id = state.current_run_id.as_deref().unwrap_or(""),
+        session_id = state.current_session_id.as_deref().unwrap_or(""),
         streak,
         round = state.llm_rounds_completed,
         "behavior advisory observed"
@@ -463,6 +469,8 @@ fn check_cache_waste(state: &mut AgenticLoopState, cfg: &GuardConfig) -> GuardOu
     tracing::warn!(
         target: "astra::loop_guard",
         tier = "cache_waste_advisory",
+        run_id = state.current_run_id.as_deref().unwrap_or(""),
+        session_id = state.current_session_id.as_deref().unwrap_or(""),
         round = state.llm_rounds_completed,
         tools = ?wasteful,
         threshold = cfg.cache_waste_threshold,

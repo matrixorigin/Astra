@@ -466,6 +466,7 @@ export type TurnCompleteEvent = {
 export type StreamErrorEvent = {
   type: "error";
   run_id?: string;
+  request_id?: string;
   code?: string;
   error_kind?: string;
   error_code?: string;
@@ -1669,6 +1670,8 @@ export type RuntimeTranscriptItemResponse = {
   session_id: string;
   item_seq: number;
   run_id?: string | null;
+  /** Model input item associated with this transcript entry, when recorded. */
+  model_item_id?: string | null;
   role: string;
   content: string;
   reasoning?: string | null;
@@ -1839,10 +1842,20 @@ export type RuntimeArtifactResponse = {
 
 export type RuntimeArtifactListResponse = {
   artifacts?: RuntimeArtifactResponse[];
+  next_cursor?: RuntimeArtifactListCursor | null;
+};
+
+export type RuntimeArtifactListCursor = {
+  created_at: string;
+  artifact_id: string;
 };
 
 export type RuntimeArtifactListParams = {
+  artifact_kind?: string;
   limit?: number;
+  /** Pass next_cursor unchanged to preserve microseconds. Stop when it is null or absent. */
+  cursor?: RuntimeArtifactListCursor | null;
+  /** @deprecated Use cursor. The server does not paginate by offset. */
   offset?: number;
 };
 

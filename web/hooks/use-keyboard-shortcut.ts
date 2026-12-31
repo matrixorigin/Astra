@@ -1,18 +1,20 @@
 'use client';
 
 import { useEffect } from 'react';
+import { isImeConfirmation } from '@/lib/utils/keyboard';
 
 export function useKeyboardShortcut(
   match: (event: KeyboardEvent) => boolean,
-  handler: (event: KeyboardEvent) => void,
+  handler: () => void,
 ) {
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if (match(event)) {
-        handler(event);
-      }
+      if (event.defaultPrevented || isImeConfirmation(event) || !match(event)) return;
+      event.preventDefault();
+      if (!event.repeat) handler();
     }
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    // Claim app shortcuts before a nested command menu uses Ctrl+K for navigation.
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, [handler, match]);
 }

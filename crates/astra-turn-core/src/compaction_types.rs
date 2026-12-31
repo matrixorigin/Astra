@@ -58,19 +58,18 @@ impl CompactionTier {
 
     // ── Resolved-policy thresholds ──────────────────────────────────
 
-    /// Pre-turn trigger measured against the already-resolved usable-input
-    /// limit. The limit, rather than this ratio, carries catalog and reserve
-    /// differences; branching on raw window size here would apply a second,
-    /// unmeasured heuristic.
+    /// Measure once against usable input, after output and protocol reserves.
     #[must_use]
-    pub fn pre_turn_trigger(_usable_input_tokens: u64) -> f64 {
-        crate::context_budget::PRESSURE_COMPACT_HISTORY
+    pub fn pre_turn_trigger(compression_threshold: Option<f64>) -> f64 {
+        compression_threshold
+            .filter(|t| t.is_finite() && *t > 0.0 && *t <= 1.0)
+            .unwrap_or(crate::context_budget::PRESSURE_COMPACT_HISTORY)
     }
 
     /// Warn ten percentage points before the resolved trigger.
     #[must_use]
-    pub fn pre_turn_warning(_usable_input_tokens: u64) -> f64 {
-        crate::context_budget::PRESSURE_COMPACT_HISTORY - 0.10
+    pub fn pre_turn_warning(compression_threshold: Option<f64>) -> f64 {
+        (Self::pre_turn_trigger(compression_threshold) - 0.10).max(0.0)
     }
 
     /// Aggressive trigger shared with the pipeline budget selector.
@@ -172,6 +171,50 @@ pub struct CompactionEvent {
 }
 
 impl CompactionEvent {
+    /// Validate Server counters before rebuilding the notice. The derived
+    /// count may be absent, but a supplied value must agree.
+    pub(crate) fn from_server_fields(fields: &serde_json::Value) -> Option<Self> {
+        let kind = serde_json::from_value::<CompactionKind>(fields.get("kind")?.clone()).ok()?;
+        let number = |field: &str| fields.get(field).and_then(serde_json::Value::as_u64);
+        let count = |field: &str| number(field).and_then(|value| usize::try_from(value).ok());
+        let pressure = fields
+            .get("pressure")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|pressure| pressure.is_finite() && *pressure >= 0.0)?;
+        let tokens_before = number("tokens_before")?;
+        let tokens_freed = number("tokens_freed")?;
+        let max_tokens = number("max_tokens")?;
+        let tokens_after = tokens_before.checked_sub(tokens_freed)?;
+        if max_tokens == 0
+            || fields
+                .get("tokens_after")
+                .is_some_and(|v| v.as_u64() != Some(tokens_after))
+        {
+            return None;
+        }
+        let layer_descriptions = fields
+            .get("layer_descriptions")
+            .and_then(serde_json::Value::as_array)
+            .map(|layers| {
+                layers
+                    .iter()
+                    .filter_map(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Self::new(
+            kind,
+            pressure,
+            tokens_freed,
+            tokens_before,
+            max_tokens,
+            count("messages_removed")?,
+            count("messages_after")?,
+            layer_descriptions,
+        ))
+    }
+
     /// A wire observation measures request preparation. It cannot tell the
     /// user whether a summary was committed to session history.
     pub fn user_notice(&self) -> Option<&str> {
@@ -240,11 +283,9 @@ impl CompactionEvent {
         }
     }
 
-    /// Pressure is high enough to warrant a pre-turn warning
-    /// (before compaction triggers). Uses the event's max_tokens
-    /// for adaptive thresholding.
+    /// A standalone event has no admitted runtime configuration.
     pub fn should_warn(&self) -> bool {
-        self.pressure >= CompactionTier::pre_turn_warning(self.max_tokens)
+        self.pressure >= CompactionTier::pre_turn_warning(None)
     }
 }
 
@@ -280,7 +321,7 @@ mod tests {
 
     #[test]
     fn compaction_event_warns_at_the_resolved_warning_threshold() {
-        let warning = CompactionTier::pre_turn_warning(100_000);
+        let warning = CompactionTier::pre_turn_warning(None);
         let low = CompactionEvent::new(
             CompactionKind::ProactiveDefault,
             warning - 0.01,
@@ -351,16 +392,26 @@ mod tests {
     fn resolved_policy_thresholds_do_not_reclassify_raw_window_sizes() {
         for usable_input_tokens in [16_000_u64, 32_000, 65_536, 200_000, 1_000_000] {
             assert_eq!(
-                CompactionTier::pre_turn_trigger(usable_input_tokens),
-                crate::context_budget::PRESSURE_COMPACT_HISTORY
-            );
-            assert_eq!(
                 CompactionTier::aggressive_trigger(usable_input_tokens),
                 crate::context_budget::PRESSURE_AGGRESSIVE_PRUNE
             );
+        }
+    }
+
+    #[test]
+    fn pre_turn_trigger_honors_configured_compression_threshold() {
+        assert_eq!(
+            CompactionTier::pre_turn_trigger(None),
+            crate::context_budget::PRESSURE_COMPACT_HISTORY
+        );
+        assert_eq!(CompactionTier::pre_turn_trigger(Some(0.8)), 0.8);
+        assert!((CompactionTier::pre_turn_warning(Some(0.8)) - 0.7).abs() < 1e-9);
+        assert_eq!(CompactionTier::pre_turn_trigger(Some(0.95)), 0.95);
+        // Invalid values fall back safely to the default trigger.
+        for invalid in [0.0, -0.5, 1.2, f64::NAN, f64::INFINITY] {
             assert_eq!(
-                CompactionTier::pre_turn_warning(usable_input_tokens),
-                crate::context_budget::PRESSURE_COMPACT_HISTORY - 0.10
+                CompactionTier::pre_turn_trigger(Some(invalid)),
+                crate::context_budget::PRESSURE_COMPACT_HISTORY
             );
         }
     }

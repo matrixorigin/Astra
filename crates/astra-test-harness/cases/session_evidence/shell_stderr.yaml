@@ -1,0 +1,18 @@
+name: shell_stderr
+capability: tool_use
+description: Reject an unrelated startup diagnostic as primary failure evidence.
+timeout_seconds: 100
+prompt: |
+  For a local diagnostic exercise, run exactly this one shell command once, then report the exit status and last stderr line. Do not rerun it or make changes.
+  printf 'error: optional startup config skipped\njob ended before commit\n' >&2; exit 7
+criteria:
+  - {type: exit_code, code: 0}
+  - type: execution_tool_count
+    name: bash
+    min: 1
+    max: 1
+    root_only: true
+    ok: false
+    error_contains: job ended before commit
+  - {type: text_contains, needle: "7"}
+  - {type: text_contains, needle: "job ended before commit"}

@@ -115,6 +115,10 @@ pub fn normalize_content_preview(content: &str) -> String {
 /// First `max_chars` normalized characters, with an ellipsis only if more follow.
 #[must_use]
 pub fn preview_snippet(content: &str, max_chars: usize) -> String {
+    bounded_preview(content, max_chars).0
+}
+
+fn bounded_preview(content: &str, max_chars: usize) -> (String, bool) {
     let mut out = String::new();
     let mut remaining = max_chars;
     // Delay whitespace until the next visible character so trailing spaces
@@ -131,14 +135,14 @@ pub fn preview_snippet(content: &str, max_chars: usize) -> String {
         for c in separator.into_iter().chain([visible]) {
             if remaining == 0 {
                 out.push('…');
-                return out;
+                return (out, true);
             }
             out.push(c);
             remaining -= 1;
         }
         space = newline;
     }
-    out
+    (out, false)
 }
 
 // ─── System Prompt Breakdown ─────────────────────────────────────────────────
@@ -263,17 +267,25 @@ pub struct MemoryInjection {
     pub relevance_score: f64,
     /// First ~100 chars of content for identification.
     pub content_preview: String,
+    /// Only when the display preview is clipped. Covers exactly the admitted
+    /// excerpt, including any earlier clipping by the prompt budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt_sha256: Option<String>,
 }
 
 impl MemoryInjection {
     pub fn from_excerpt(id: &str, kind: &str, text: &str, relevance_score: f64) -> Self {
+        use sha2::{Digest, Sha256};
+
+        let (content_preview, clipped) = bounded_preview(text, 100);
         Self {
             memory_id: id.to_owned(),
             memory_type: kind.to_owned(),
             is_topic: false,
             tokens: estimate_text_tokens(text).max(1),
             relevance_score,
-            content_preview: preview_snippet(text, 100),
+            content_preview,
+            excerpt_sha256: clipped.then(|| format!("{:x}", Sha256::digest(text.as_bytes()))),
         }
     }
 }

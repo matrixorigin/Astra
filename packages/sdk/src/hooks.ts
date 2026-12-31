@@ -804,42 +804,26 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
         break;
 
       case "plan_step_start":
+      case "plan_step_done": {
+        const stepId = event.subtask_id ?? event.step;
+        const status = event.type === "plan_step_start" ? "running" : planStepResultStatus(event.result);
         dispatch({
           type: "SET_PLAN",
-          plan: (prev) =>
-            prev
-              ? {
-                  ...prev,
-                  activeStepId: event.subtask_id ?? event.step,
-                  subtasks: prev.subtasks.map((s) =>
-                    s.id === (event.subtask_id ?? event.step)
-                      ? { ...s, status: "running" as const }
-                      : s,
-                  ),
-                }
-              : null,
+          plan: (prev) => {
+            if (!prev) return null;
+            // An earlier step can finish after a newer step has started.
+            const activeStepId = status === "running"
+              ? stepId
+              : prev.activeStepId === stepId ? undefined : prev.activeStepId;
+            return {
+              ...prev,
+              activeStepId,
+              subtasks: prev.subtasks.map((step) => step.id === stepId ? { ...step, status } : step),
+            };
+          },
         });
         break;
-
-      case "plan_step_done":
-        dispatch({
-          type: "SET_PLAN",
-          plan: (prev) =>
-            prev
-              ? {
-                  ...prev,
-                  subtasks: prev.subtasks.map((s) =>
-                    s.id === (event.subtask_id ?? event.step)
-                      ? {
-                          ...s,
-                          status: planStepResultStatus(event.result),
-                        }
-                      : s,
-                  ),
-                }
-              : null,
-        });
-        break;
+      }
 
       case "error": {
         const unconfirmed = event.code === "stream_observation_interrupted";

@@ -12,6 +12,24 @@ mod tag;
 use markdown::Container;
 use uuid::Uuid;
 
+fn line_break_len(text: &str, offset: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    match bytes.get(offset)? {
+        b'\r' => Some(if bytes.get(offset + 1) == Some(&b'\n') {
+            2
+        } else {
+            1
+        }),
+        b'\n' => Some(1),
+        _ => None,
+    }
+}
+
+fn next_line_break(text: &str) -> Option<usize> {
+    let offset = text.find(['\r', '\n'])?;
+    offset.checked_add(line_break_len(text, offset)?)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Calls,
@@ -44,7 +62,7 @@ impl ParameterEncoding {
 }
 
 #[derive(Debug)]
-struct Tag {
+pub(super) struct Tag {
     kind: Kind,
     family: Family,
     recoverable: bool,
@@ -57,6 +75,17 @@ struct Tag {
     attributes: Option<tag::Attributes>,
 }
 
+impl Tag {
+    fn self_closed(&self) -> bool {
+        self.raw.trim_end_matches('>').trim_end().ends_with('/')
+    }
+
+    // A complete self-closing example left in prose is not a truncated tail.
+    fn projection_literal(&self) -> bool {
+        self.literal || self.self_closed()
+    }
+}
+
 enum Fragment {
     Text {
         text: String,
@@ -67,8 +96,15 @@ enum Fragment {
     Incomplete,
 }
 
+#[derive(Debug)]
+pub(super) struct LexedPiece {
+    pub text: String,
+    pub visible: bool,
+    pub literal: bool,
+}
+
 #[derive(Debug, Default)]
-struct Lexer {
+pub(super) struct Lexer {
     pending: String,
     offset: usize,
     cursor: usize,
@@ -97,6 +133,7 @@ struct Lexer {
     line_has_text: bool,
     escaped: bool,
     open: Scopes,
+    native_example: Option<(&'static str, ScopeBody)>,
 }
 
 /// An inline opener is provisional until an equal run closes it in its block.
@@ -158,14 +195,13 @@ enum ScopeBody {
 impl ScopeBody {
     fn json_prefix(&mut self, text: &str, line_bounded: bool) -> usize {
         let start = if matches!(self, Self::Pending) {
-            let Some((index, first)) = text
-                .char_indices()
-                .find(|(_, ch)| !ch.is_whitespace() || (line_bounded && *ch == '\n'))
-            else {
+            let Some((index, first)) = text.char_indices().find(|(_, ch)| {
+                !ch.is_whitespace() || (line_bounded && matches!(*ch, '\n' | '\r'))
+            }) else {
                 return text.len();
             };
-            if line_bounded && first == '\n' {
-                return index + 1;
+            if line_bounded && matches!(first, '\n' | '\r') {
+                return index + line_break_len(text, index).unwrap_or(1);
             }
             if !matches!(first, '{' | '[' | '"') {
                 *self = Self::Markup;
@@ -218,7 +254,10 @@ impl ScopeBody {
             }
             // Escaped examples belong to a Markdown block. Revisit the
             // next line before granting the example any more JSON ownership.
-            if line_bounded && byte == b'\n' {
+            if line_bounded && matches!(byte, b'\n' | b'\r') {
+                if byte == b'\r' && text.as_bytes().get(index + 1) == Some(&b'\n') {
+                    return index + 2;
+                }
                 return index + 1;
             }
         }
@@ -305,6 +344,64 @@ impl Scopes {
 }
 
 impl Lexer {
+    pub(super) fn new_streaming() -> Self {
+        Self {
+            stream_published: Some(0),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn buffered_tail(&self) -> &str {
+        self.remaining()
+    }
+
+    pub(super) fn push_pieces(
+        &mut self,
+        chunk: &str,
+        finish: bool,
+        mut capture: Option<(&mut Vec<Tag>, usize)>,
+    ) -> Vec<LexedPiece> {
+        self.push(chunk, finish)
+            .into_iter()
+            .filter_map(|fragment| {
+                let piece = match fragment {
+                    Fragment::Text {
+                        text,
+                        visible,
+                        literal,
+                    } => LexedPiece {
+                        text,
+                        visible,
+                        literal,
+                    },
+                    Fragment::Tag(mut tag) => {
+                        let (visible, literal) = (tag.visible, tag.projection_literal());
+                        let text = if let Some((tags, offset)) = &mut capture {
+                            // The outer lexer never consumes Kimi payloads. Rebase
+                            // its tags onto the original provider byte offsets.
+                            tag.span = *offset..*offset + tag.raw.len();
+                            let text = tag.raw.clone();
+                            tags.push(tag);
+                            text
+                        } else {
+                            tag.raw
+                        };
+                        LexedPiece {
+                            text,
+                            visible,
+                            literal,
+                        }
+                    }
+                    Fragment::Incomplete => return None,
+                };
+                if let Some((_, offset)) = &mut capture {
+                    *offset += piece.text.len();
+                }
+                Some(piece)
+            })
+            .collect()
+    }
+
     fn remaining(&self) -> &str {
         &self.pending[self.cursor..]
     }
@@ -361,6 +458,12 @@ impl Lexer {
 
     fn push(&mut self, chunk: &str, finish: bool) -> Vec<Fragment> {
         self.pending.push_str(chunk);
+        // A CR might start a split CRLF. Keep it out of every lookahead
+        // and whitespace scan, but publish the unambiguous prefix now.
+        let defer_cr = !finish && self.pending.ends_with('\r');
+        if defer_cr {
+            self.pending.pop();
+        }
         let mut fragments = Vec::new();
         loop {
             if self.inline.is_some()
@@ -404,7 +507,7 @@ impl Lexer {
                     }
                 }
                 let terminator = self.opaque.as_ref().unwrap().terminator;
-                let line_end = self.remaining().find('\n').map(|at| at + 1);
+                let line_end = next_line_break(self.remaining());
                 let limit = line_end.unwrap_or(self.remaining().len());
                 let end = if let Some(at) = self.remaining()[..limit].find(terminator) {
                     let opaque = self.opaque.take().unwrap();
@@ -509,6 +612,9 @@ impl Lexer {
                         }
                         self.literal = None;
                     }
+                    if interrupts {
+                        self.native_example = None;
+                    }
                     if escaped_scope && interrupts {
                         self.open.clear();
                         self.literal_block += 1;
@@ -528,16 +634,17 @@ impl Lexer {
                     self.indented = prefix.indented
                         && !continuation
                         && !matches!(self.literal, Some((_, _, false)));
-                    self.line_containers = if contextual && prefix.left_context && !interrupts {
-                        self.block_containers.clone()
-                    } else {
-                        prefix.containers.into()
-                    };
-                    self.block_containers = self.line_containers.clone();
+                    // A lazy continuation can inherit a paragraph only if
+                    // this line eventually has content. The prefix may have
+                    // streamed before we can distinguish a blank line.
+                    self.line_containers = prefix.containers.into();
+                    if !contextual || !prefix.left_context || interrupts {
+                        self.block_containers = self.line_containers.clone();
+                    }
                     self.line_opaque_block = false;
                     match boundary.and_then(|boundary| boundary.html) {
                         Some(markdown::HtmlStart::Element(end)) => {
-                            self.html.start_block(end, self.line_containers.clone());
+                            self.html.start_block(end, self.block_containers.clone());
                         }
                         Some(markdown::HtmlStart::Opaque) => self.line_opaque_block = true,
                         None => {}
@@ -583,13 +690,13 @@ impl Lexer {
             // Publish whitespace incrementally instead of rescanning a growing
             // tail while waiting to decide whether the fence really closes.
             if self.fence_close_candidate {
-                if first == '\n' {
+                if matches!(first, '\n' | '\r') {
                     self.literal = None;
-                } else if matches!(first, ' ' | '\t' | '\r') {
+                } else if matches!(first, ' ' | '\t') {
                     let end = self
                         .remaining()
                         .bytes()
-                        .take_while(|ch| matches!(ch, b' ' | b'\t' | b'\r'))
+                        .take_while(|ch| matches!(ch, b' ' | b'\t'))
                         .count();
                     let text = self.projection_text(self.cursor, self.cursor + end);
                     self.consume(end);
@@ -602,6 +709,54 @@ impl Lexer {
                 }
                 self.fence_close_candidate = false;
             }
+            // Resolve Markdown escaping here, before both display and call
+            // recovery. A literal example cannot open nested calls. Reuse the
+            // XML argument scanner so quoted closers remain ordinary data.
+            if self.escaped
+                && first == '<'
+                && self.native_example.is_none()
+                && self.literal.is_none()
+                && !self.indented
+                && !self.html.active()
+                && self.open.is_empty()
+                && let Some((width, close)) = super::kimi::escaped_opener(self.remaining(), finish)
+            {
+                if width == 0 {
+                    break;
+                }
+                self.native_example = Some((close, ScopeBody::Markup));
+            }
+            if let Some((close, body)) = &mut self.native_example {
+                let rest = &self.pending[self.cursor..];
+                if matches!(body, ScopeBody::Markup) && matches!(first, '{' | '[') {
+                    *body = ScopeBody::Pending;
+                }
+                let json = body.json_prefix(rest, true);
+                let end = if json > 0 {
+                    json
+                } else if rest.starts_with(*close) {
+                    let end = close.len();
+                    self.native_example = None;
+                    end
+                } else if !finish && close.starts_with(rest) {
+                    break;
+                } else if matches!(first, '\n' | '\r') {
+                    line_break_len(rest, 0).unwrap_or(1)
+                } else {
+                    rest.char_indices()
+                        .skip(1)
+                        .find(|(_, c)| matches!(c, '<' | '{' | '[' | '\n' | '\r'))
+                        .map_or(rest.len(), |(i, _)| i)
+                };
+                let text = self.projection_text(self.cursor, self.cursor + end);
+                self.consume(end);
+                fragments.push(Fragment::Text {
+                    text,
+                    visible: true,
+                    literal: true,
+                });
+                continue;
+            }
             let json = self.open.frames.last_mut().map_or(0, |scope| {
                 scope
                     .body
@@ -610,12 +765,11 @@ impl Lexer {
             if json != 0 {
                 let text = self.projection_text(self.cursor, self.cursor + json);
                 let visible = self.open.visible();
-                let literal = self.open.literal();
                 self.consume(json);
                 fragments.push(Fragment::Text {
                     text,
                     visible,
-                    literal,
+                    literal: true,
                 });
                 continue;
             }
@@ -653,7 +807,7 @@ impl Lexer {
                         self.consume(end);
                         self.opaque = Some(Opaque {
                             terminator,
-                            containers: self.line_containers.clone(),
+                            containers: self.block_containers.clone(),
                             block: self.line_opaque_block,
                         });
                         fragments.push(Fragment::Text {
@@ -768,7 +922,7 @@ impl Lexer {
                         };
                         if fence {
                             self.literal = Some((first, count, true));
-                            self.fence_containers = self.line_containers.clone();
+                            self.fence_containers = self.block_containers.clone();
                             self.paragraph_open = false;
                         } else if first == '`' {
                             self.open_inline(count);
@@ -798,13 +952,13 @@ impl Lexer {
             // Scan each run once and compact only after the batch. In particular,
             // an ordinary multiline completion must not move its entire suffix
             // for every line. Newlines end a run so prefixes are checked anew.
-            let end = if first == '\n' {
-                1
+            let end = if matches!(first, '\n' | '\r') {
+                line_break_len(self.remaining(), 0).unwrap_or(1)
             } else {
                 self.remaining()
                     .char_indices()
                     .skip(1)
-                    .find(|(_, ch)| matches!(ch, '<' | '`' | '~' | '\n'))
+                    .find(|(_, ch)| matches!(ch, '<' | '`' | '~' | '\n' | '\r'))
                     .map(|(index, _)| index)
                     .unwrap_or(self.remaining().len())
             };
@@ -812,10 +966,12 @@ impl Lexer {
                 .inline
                 .is_none()
                 .then(|| self.projection_text(self.cursor, self.cursor + end));
+            // Bare XML bodies remain visible, but belong to their enclosing
+            // element. Native markers there are data, even if the owner is invalid.
             let literal = self.literal.is_some()
                 || self.indented
                 || self.html.active()
-                || self.open.literal();
+                || !self.open.is_empty();
             self.consume(end);
             if let Some(text) = text {
                 fragments.push(Fragment::Text {
@@ -836,6 +992,9 @@ impl Lexer {
             if let Some(inline) = &mut self.inline {
                 inline.start -= consumed;
             }
+        }
+        if defer_cr {
+            self.pending.push('\r');
         }
         fragments
     }
@@ -911,12 +1070,29 @@ impl Lexer {
     }
 
     fn consume(&mut self, end: usize) {
-        for ch in self.pending[self.cursor..self.cursor + end].chars() {
-            if ch == '\n' {
+        let mut index = self.cursor;
+        let stop = self.cursor + end;
+        while index < stop {
+            let ch = self.pending[index..stop]
+                .chars()
+                .next()
+                .expect("nonempty slice");
+            let next = index + ch.len_utf8();
+            if matches!(ch, '\n' | '\r') {
+                let crlf = ch == '\r' && self.pending[next..stop].starts_with('\n');
+                if crlf {
+                    index += 2;
+                } else {
+                    index = next;
+                }
                 let blank = !self.line_has_text;
+                if blank {
+                    self.block_containers = self.line_containers.clone();
+                }
                 markdown::finish_container_line(&mut self.block_containers, blank);
                 self.html.newline(blank);
                 if blank || !self.line_paragraph {
+                    self.native_example = None;
                     if matches!(self.literal, Some((_, _, false))) {
                         self.literal = None;
                     }
@@ -934,22 +1110,24 @@ impl Lexer {
                 if blank || !self.line_paragraph {
                     self.paragraph_open = false;
                 }
-            } else {
-                if !ch.is_whitespace() {
-                    self.line_has_text = true;
-                    self.line_prefix_done = true;
-                    if self.line_paragraph
-                        && !self.indented
-                        && self.literal.is_none()
-                        && self.open.is_empty()
-                        && !self.html.active()
-                        && self.opaque.is_none()
-                    {
-                        self.paragraph_open = true;
-                    }
+                self.escaped = false;
+                continue;
+            }
+            if !ch.is_whitespace() {
+                self.line_has_text = true;
+                self.line_prefix_done = true;
+                if self.line_paragraph
+                    && !self.indented
+                    && self.literal.is_none()
+                    && self.open.is_empty()
+                    && !self.html.active()
+                    && self.opaque.is_none()
+                {
+                    self.paragraph_open = true;
                 }
             }
             self.escaped = ch == '\\' && !self.escaped;
+            index = next;
         }
         self.cursor += end;
         self.offset += end;
@@ -959,30 +1137,23 @@ impl Lexer {
 /// Streaming projection and final projection use the exact same lexer.
 #[derive(Debug)]
 pub struct DsmlToolCallStreamFilter {
-    lexer: Lexer,
+    engine: super::kimi::KimiStreamEngine,
 }
 
 impl Default for DsmlToolCallStreamFilter {
     fn default() -> Self {
         Self {
-            lexer: Lexer {
-                stream_published: Some(0),
-                ..Lexer::default()
-            },
+            engine: super::kimi::KimiStreamEngine::new_streaming(),
         }
     }
 }
 
 impl DsmlToolCallStreamFilter {
     pub fn push(&mut self, chunk: &str) -> String {
-        self.project(chunk, false)
+        self.engine.push(chunk, false)
     }
     pub fn finish(&mut self) -> String {
-        self.project("", true)
-    }
-
-    fn project(&mut self, chunk: &str, finish: bool) -> String {
-        project_fragments(self.lexer.push(chunk, finish)).text
+        self.engine.push("", true)
     }
 }
 
@@ -1003,7 +1174,10 @@ fn project_fragments(fragments: Vec<Fragment>) -> Projection {
                 visible: true,
                 literal,
             } => (text, literal),
-            Fragment::Tag(tag) if tag.visible => (tag.raw, tag.literal),
+            Fragment::Tag(tag) if tag.visible => {
+                let literal = tag.projection_literal();
+                (tag.raw, literal)
+            }
             _ => continue,
         };
         let start = output.text.len();
@@ -1044,15 +1218,37 @@ pub(super) fn decode(text: &str) -> Decoded {
             }
         })
         .collect::<Vec<_>>();
+    decode_tags(text, &tags)
+}
+
+pub(super) fn decode_tags(text: &str, tags: &[Tag]) -> Decoded {
     let mut decoded = Decoded::default();
     let mut index = 0;
+    let mut container: Option<(Range<usize>, usize)> = None;
     while index < tags.len() {
         let opener = &tags[index];
+        // Include paired protocol delimiters in suffix coverage, never
+        // arbitrary prose or empty containers between adjacent calls.
+        if opener.family == Family::Dsml && opener.kind == Kind::Calls && !opener.literal {
+            if opener.closing {
+                if let Some((start, first)) = container.take() {
+                    super::include_call_delimiters(
+                        text,
+                        &mut decoded.calls[first..],
+                        start.start..opener.span.end,
+                        start.end..opener.span.start,
+                        "",
+                    );
+                }
+            } else if opener.recoverable && !opener.self_closed() {
+                container = Some((opener.span.clone(), decoded.calls.len()));
+            }
+        }
         if !opener.recoverable || !matches!(opener.kind, Kind::Invoke | Kind::ToolCall) {
             index += 1;
             continue;
         }
-        let self_closed = opener.raw.trim_end_matches('>').trim_end().ends_with('/');
+        let self_closed = opener.self_closed();
         let mut open = Scopes::default();
         open.push(
             opener.family,
@@ -1075,7 +1271,7 @@ pub(super) fn decode(text: &str) -> Decoded {
                         }
                         return tag.kind == Kind::Calls;
                     }
-                    if !tag.raw.trim_end_matches('>').trim_end().ends_with('/') {
+                    if !tag.self_closed() {
                         open.push(tag.family, tag.kind, tag.literal, tag.attributes.as_ref());
                     }
                     false
@@ -1117,6 +1313,11 @@ pub(super) fn decode(text: &str) -> Decoded {
                     } else {
                         None
                     };
+                    // Preserve malformed input for argument rejection, but
+                    // never let it validate another, ambiguous invocation.
+                    if arguments.is_none() {
+                        container = None;
+                    }
                     let arguments = arguments
                         .map(|value| value.to_string())
                         .unwrap_or_else(|| text[opener.span.start..span_end].to_owned());
@@ -1131,11 +1332,12 @@ pub(super) fn decode(text: &str) -> Decoded {
             decoded.calls.push(super::ParsedDegradedCall {
                 span: opener.span.start..span_end,
                 call,
-                explicit_dsml: opener.family == Family::Dsml,
                 format: if opener.kind == Kind::ToolCall {
                     super::DegradedCallFormat::ToolCallTag
+                } else if opener.family == Family::Dsml {
+                    super::DegradedCallFormat::DsmlInvoke
                 } else {
-                    super::DegradedCallFormat::Invoke
+                    super::DegradedCallFormat::BareInvoke
                 },
             });
         }

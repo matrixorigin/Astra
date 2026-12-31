@@ -144,16 +144,17 @@ pub fn insert_stderr_diagnostic(
     if observed_failure_code(Some(fields)).is_none() {
         return;
     }
-    let mut lines = stderr
+    // The exit status is authoritative. Quote the end of stderr as evidence,
+    // without ranking a shell startup warning or an English keyword as a cause.
+    let Some(line) = stderr
         .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && line.len() <= 4096);
-    let Some(first) = lines.next() else { return };
-    let line = std::iter::once(first)
-        .chain(lines)
+        .rev()
         .take(64)
-        .find(|line| line.to_ascii_lowercase().contains("error:"))
-        .unwrap_or(first);
+        .map(str::trim)
+        .find(|line| !line.is_empty() && line.len() <= 4096)
+    else {
+        return;
+    };
     let (safe, _) = astra_text_utils::credential_redaction::redact_credentials_for_display(line);
     let diagnostic: String = safe
         .chars()
@@ -192,6 +193,25 @@ pub fn append_shell_exit_hint(output: &mut String, exit_code: i32, limit: usize)
 #[cfg(test)]
 mod tests {
     use super::{CommandResultClass, ExitSemantics, classify_command_result, classify_exit};
+
+    #[test]
+    fn stderr_excerpt_must_be_visible_and_belong_to_a_confirmed_failure() {
+        let stderr = "error: startup warning\n连接超时\n\n";
+        for (code, visible, expected) in [
+            (2, stderr, Some("连接超时")),
+            (2, "error: startup warning", None),
+            (0, stderr, None),
+        ] {
+            let mut fields = serde_json::Map::from_iter([("exit_code".into(), code.into())]);
+            super::insert_stderr_diagnostic(&mut fields, stderr, visible);
+            assert_eq!(
+                fields
+                    .get("stderr_diagnostic")
+                    .and_then(serde_json::Value::as_str),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn only_confirmed_failures_supply_exit_advice() {

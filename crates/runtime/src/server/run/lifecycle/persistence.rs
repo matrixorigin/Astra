@@ -1057,6 +1057,12 @@ pub(crate) fn restore_step_checkpoint_runtime_state(
             crate::turn::compaction_replay::CompactionEffectivenessTracker::from_json_lossy(
                 compaction_state,
             );
+        // Session warm-start retains cumulative compaction diagnostics but must
+        // not carry a previous execution's convergence stop condition or
+        // escalation latch into a fresh run.
+        loop_state
+            .compaction_effectiveness
+            .reset_execution_convergence_state();
     }
     if restored.pipeline_state.is_some() {
         loop_state.pipeline_session = Some(
@@ -4070,6 +4076,7 @@ mod tests {
                 state.canonical_rewrite_proof(),
                 false,
                 completed.then_some((route.as_str(), "model")),
+                completed.then_some(state.final_text.as_str()),
                 &run_id,
             )
             .unwrap()
@@ -4523,6 +4530,7 @@ mod tests {
             &state.messages,
             None,
             false,
+            None,
             None,
             &run_id,
         );
