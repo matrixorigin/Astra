@@ -2,7 +2,7 @@
 
 import { FolderKanban, Star } from 'lucide-react';
 import Link from 'next/link';
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { Card } from '@/components/ui/card';
 import { IconButton } from '@/components/ui/icon-button';
 import { setProjectStar } from '@/lib/api/projects';
@@ -10,6 +10,7 @@ import type { ProjectSummary } from '@/lib/api/types';
 import { relativeTime } from '@/lib/utils/time';
 
 export function ProjectCard({ project }: { project: ProjectSummary }) {
+  const titleId = useId();
   const [saved, setSaved] = useState<Pick<ProjectSummary, 'starred' | 'updatedAt'> | null>(null);
   const [pending, setPending] = useState<boolean | null>(null);
   const [failed, setFailed] = useState(false);
@@ -37,7 +38,7 @@ export function ProjectCard({ project }: { project: ProjectSummary }) {
           <FolderKanban className="size-4" />
         </span>
         <div className="min-w-0">
-          <h3 className="line-clamp-2 text-base font-semibold text-text">
+          <h3 id={titleId} className="line-clamp-2 text-base font-semibold text-text">
             <Link href={`/projects/${project.id}`} className="after:absolute after:inset-0">
               {project.name}
             </Link>
@@ -60,6 +61,7 @@ export function ProjectCard({ project }: { project: ProjectSummary }) {
         <IconButton
           icon={Star}
           label={starred ? 'Unstar project' : 'Star project'}
+          aria-describedby={titleId}
           active={starred}
           disabled={pending !== null}
           onClick={toggleStar}

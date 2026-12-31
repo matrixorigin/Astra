@@ -1,10 +1,12 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { AppShell } from '@/components/app/app-shell';
 import { SearchModal } from '@/components/app/search-modal';
 import { searchWorkspace } from '@/lib/api/search';
 import type { SearchResponse } from '@/lib/api/types';
 
 const push = vi.hoisted(() => vi.fn());
-vi.mock('next/navigation', () => ({ useRouter: () => ({ push }) }));
+vi.mock('@/components/app/sidebar', () => ({ Sidebar: () => null }));
+vi.mock('next/navigation', () => ({ usePathname: () => '/now', useRouter: () => ({ push }) }));
 vi.mock('@/lib/api/search', () => ({ searchWorkspace: vi.fn() }));
 
 const scrollIntoView = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView');
@@ -99,4 +101,23 @@ test('a previously queried term cannot be selected while its newer lookup is pen
   expect(screen.queryByRole('option', { name: /Beta project/ })).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole('option', { name: /New Atlas/ }));
   expect(push).toHaveBeenCalledWith('/projects/new-id');
+});
+
+test.each(['ctrlKey', 'metaKey'])('holding %s+K toggles workspace search only once', async modifier => {
+  vi.mocked(searchWorkspace).mockReset().mockResolvedValue(results('id', 'Atlas'));
+  render(<AppShell>Workspace</AppShell>);
+  const shortcut = { key: 'k', [modifier]: true };
+  expect(fireEvent.keyDown(document.body, { ...shortcut, isComposing: true })).toBe(true);
+  expect(screen.queryByRole('dialog')).toBeNull();
+  fireEvent.keyDown(document.body, shortcut);
+  const input = await screen.findByRole('combobox');
+  expect(await screen.findByRole('option', { name: /Atlas/ })).toBeVisible();
+
+  expect(fireEvent.keyDown(input, { ...shortcut, repeat: true })).toBe(false);
+  expect(input).toBeVisible();
+  expect(searchWorkspace).toHaveBeenCalledTimes(1);
+
+  fireEvent.keyUp(input, shortcut);
+  fireEvent.keyDown(input, shortcut);
+  expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 });

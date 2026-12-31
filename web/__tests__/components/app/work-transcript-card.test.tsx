@@ -40,8 +40,78 @@ const initial: WorkTranscriptPageV1 = {
   next_before_item_seq: 4,
   has_more: true,
 };
+const emptyPage: WorkTranscriptPageV1 = {
+  ...initial,
+  sync: "current",
+  canonical_head: head,
+  items: [],
+  next_before_item_seq: null,
+  has_more: false,
+};
+const newBranch = { ...emptyPage, canonical_head: null, transcript_cursor: null };
 
 beforeEach(() => vi.clearAllMocks());
+
+test("distinguishes a new branch from committed turns with no visible messages", () => {
+  const { rerender } = render(
+    <WorkTranscriptCard workId="work-1" branchId="branch-1" initial={newBranch} />,
+  );
+  expect(screen.getByText("No committed turns yet.")).toBeVisible();
+
+  rerender(
+    <WorkTranscriptCard workId="work-1" branchId="branch-1" initial={emptyPage} />,
+  );
+  expect(screen.queryByText("No committed turns yet.")).not.toBeInTheDocument();
+  expect(screen.getByText("No messages are available for these turns.")).toBeVisible();
+});
+
+test.each([
+  ["projection_stale", "status", /conversation is catching up/i],
+  ["offline", "status", /temporarily unavailable/i],
+  ["degraded", "status", /temporarily unavailable/i],
+  ["corrupt", "alert", /needs repair/i],
+] as const)("shows the %s notice without claiming the branch is empty", (sync, role, message) => {
+  const page = {
+    ...newBranch,
+    sync,
+    canonical_head: sync === "projection_stale" ? initial.canonical_head : null,
+  };
+  render(<WorkTranscriptCard workId="work-1" branchId="branch-1" initial={page} />);
+
+  expect(screen.getByRole(role)).toHaveTextContent(message);
+  expect(screen.queryByText("No committed turns yet.")).not.toBeInTheDocument();
+});
+
+test("refreshing sync health never rolls back the last safe window and clears corrupt history", () => {
+  const card = (page: WorkTranscriptPageV1) =>
+    <WorkTranscriptCard workId="work-1" branchId="branch-1" initial={page} />;
+  const current = { ...initial, sync: "current" as const, canonical_head: head };
+  const { rerender } = render(card(current));
+  rerender(card({ ...newBranch, sync: "offline" }));
+  expect(screen.getByRole("status")).toHaveTextContent(/temporarily unavailable/i);
+  expect(screen.getByText("Recent answer")).toBeVisible();
+
+  const older = { ...head, completed_turn: 1, journal_event_seq: 1, conversation_seq: 1 };
+  rerender(card({ ...emptyPage, sync: "degraded", canonical_head: older, transcript_cursor: older }));
+  expect(screen.getByRole("status")).toHaveTextContent(/temporarily unavailable/i);
+  expect(screen.getByText("Recent answer")).toBeVisible();
+
+  rerender(card(current));
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.getByRole("button", { name: "Earlier" })).toBeEnabled();
+  rerender(card({ ...newBranch, sync: "corrupt" }));
+  expect(screen.getByRole("alert")).toHaveTextContent(/needs repair/i);
+  expect(screen.queryByText("Recent answer")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Earlier" })).toBeNull();
+});
+
+test("a corrupt earlier page cannot be combined with visible messages", async () => {
+  loadEarlier.mockResolvedValueOnce({ ok: true, page: { ...newBranch, sync: "corrupt" } });
+  render(<WorkTranscriptCard workId="work-1" branchId="branch-1" initial={initial} />);
+  fireEvent.click(screen.getByRole("button", { name: "Earlier" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/needs repair/i);
+  expect(screen.queryByRole("article")).toBeNull();
+});
 
 test("shows the last safe committed prefix without hiding projection lag", () => {
   render(<WorkTranscriptCard workId="work-1" branchId="branch-1" initial={initial} />);
@@ -198,13 +268,6 @@ test("keeps the incoming pagination cursor when a refresh fills an empty page", 
     code: "transcript_unavailable",
     retryable: true,
   });
-  const emptyPage = {
-    ...initial,
-    sync: "current" as const,
-    items: [],
-    next_before_item_seq: null,
-    has_more: false,
-  };
   const refreshedPage = {
     ...emptyPage,
     items: Array.from({ length: 50 }, (_, index) => ({

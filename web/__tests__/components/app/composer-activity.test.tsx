@@ -1,5 +1,5 @@
 import { Activity, StrictMode } from 'react';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Composer } from '@/components/app/composer';
 
@@ -64,4 +64,23 @@ it('keeps a successful submission cleared after showing the composer', async () 
   expect(editor).toBeEmptyDOMElement();
   expect(send).toBeDisabled();
   expect(onSubmit).toHaveBeenCalledOnce();
+});
+
+it.each(['ArrowDown', 'ArrowUp', 'Escape'])('leaves %s to the IME while the slash menu is open', async (key) => {
+  const user = userEvent.setup();
+  const onSubmit = vi.fn();
+  render(<Composer onSubmit={onSubmit} />);
+  const editor = screen.getByRole('textbox');
+  await user.type(editor, '/rev');
+  const command = await screen.findByRole('button', { name: /review/i });
+
+  expect(fireEvent.keyDown(editor, { key, isComposing: true })).toBe(true);
+  expect(fireEvent.keyDown(editor, { key, keyCode: 229 })).toBe(true);
+  expect(command).toBeVisible();
+  expect(editor.textContent).toBe('/rev');
+
+  expect(fireEvent.keyDown(editor, { key })).toBe(false);
+  if (key === 'Escape') expect(command).not.toBeInTheDocument();
+  else expect(command).toBeVisible();
+  expect(onSubmit).not.toHaveBeenCalled();
 });

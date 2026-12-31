@@ -35,6 +35,7 @@ export function ChatsList({ projectId = null }: { projectId?: string | null }) {
           action={<Button href="/">New chat</Button>}
         />
         <SearchField
+          aria-label="Search chats"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           placeholder="Search chats..."

@@ -111,6 +111,13 @@ export function WorkSurfacePanel({
     payload: ChatInsightsResponse | null;
   }>({ loading: false, error: null, payload: null });
   const openSignalRef = useRef(openSignal);
+  const focusOnExpand = useRef(false);
+  const focusOpenedTab = useCallback((group: HTMLDivElement | null) => {
+    // Only a collapsed shortcut hands focus to the newly mounted controls.
+    if (!group || !focusOnExpand.current) return;
+    focusOnExpand.current = false;
+    group.querySelector<HTMLButtonElement>('button[aria-pressed="true"]')?.focus();
+  }, []);
   const counts = useMemo(
     () => workTaskCounts(state.taskGraph?.items.entries ?? []),
     [state.taskGraph],
@@ -186,6 +193,7 @@ export function WorkSurfacePanel({
         setMobileOpen(true);
         return;
       }
+      focusOnExpand.current = true;
       setCollapsed(false);
     },
     [desktop, onTabChange],
@@ -353,7 +361,7 @@ export function WorkSurfacePanel({
 
       <RunBlockedBanner blocked={state.blocked} />
 
-      <div className="flex shrink-0 gap-1 border-b border-border/70 bg-bg/45 px-2 py-2">
+      <div ref={focusOpenedTab} className="flex shrink-0 gap-1 border-b border-border/70 bg-bg/45 px-2 py-2">
         <TabButton
           active={tab === "tasks"}
           icon={ClipboardList}
@@ -550,6 +558,7 @@ function TabButton({
     <button
       type="button"
       onClick={onClick}
+      aria-pressed={active}
       className={cn(
         "relative inline-flex flex-1 items-center justify-center gap-1.5 rounded-control px-2.5 py-2 text-xs font-medium transition",
         active

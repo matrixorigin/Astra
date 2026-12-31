@@ -87,6 +87,7 @@ export function SkillPickerPanel({ selected, onChange, onBack }: SkillPickerPane
         <input
           value={query}
           onChange={(event) => setQuery(event.target.value)}
+          aria-label="Search loaded skills"
           placeholder="Search loaded skills..."
           className="min-w-0 flex-1 bg-transparent text-sm text-text outline-none placeholder:text-text-muted"
         />
@@ -98,6 +99,7 @@ export function SkillPickerPanel({ selected, onChange, onBack }: SkillPickerPane
             <button
               key={skill}
               type="button"
+              aria-label={`Remove ${skill}`}
               onClick={() => toggle(skill)}
               className="rounded-full bg-surface-muted px-2 py-1 text-xs text-text-secondary hover:bg-border"
             >
@@ -125,6 +127,7 @@ export function SkillPickerPanel({ selected, onChange, onBack }: SkillPickerPane
             <button
               key={skill.name}
               type="button"
+              aria-pressed={checked}
               onClick={() => toggle(skill.name)}
               className={cn(
                 'flex w-full items-start gap-3 rounded-control px-3 py-2 text-left hover:bg-surface-muted',

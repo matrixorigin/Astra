@@ -984,6 +984,27 @@ describe("AstraClient — Session lifecycle and reflect", () => {
     expect(url).toContain("offset=5");
   });
 
+  test("listSessionArtifacts preserves filters and the full cursor across equal creation times", async () => {
+    const created_at = "2026-10-01T12:34:56.123456";
+    const cursor = { created_at, artifact_id: "a+b" };
+    const fetchPage = vi.fn()
+      .mockResolvedValueOnce(Response.json({ artifacts: [cursor], next_cursor: cursor }))
+      .mockResolvedValueOnce(Response.json({ artifacts: [{ created_at, artifact_id: "a" }], next_cursor: null }));
+    globalThis.fetch = fetchPage;
+    const client = createClient();
+    const params = { limit: 1, artifact_kind: "report" };
+    const first = await client.listSessionArtifacts("sx", params);
+    const last = await client.listSessionArtifacts("sx", { ...params, cursor: first.next_cursor });
+    const queries = fetchPage.mock.calls.map(([url]) => Object.fromEntries(new URL(url).searchParams));
+    const filter = { limit: "1", artifact_kind: "report" };
+    expect(queries).toEqual([
+      filter,
+      { ...filter, after_created_at: created_at, after_artifact_id: "a+b" },
+    ]);
+    expect(last.artifacts?.[0].artifact_id).toBe("a");
+    expect(last.next_cursor).toBeNull();
+  });
+
   test("closeSession", async () => {
     globalThis.fetch = mockFetch(200, sessWire);
     await createClient().closeSession("sx");

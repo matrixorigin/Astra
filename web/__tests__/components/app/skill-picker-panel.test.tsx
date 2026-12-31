@@ -1,21 +1,23 @@
-import { StrictMode } from "react";
+import { StrictMode, useState } from "react";
 import { act, render, renderHook, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useSkillCatalog } from "@/hooks/use-skill-catalog";
 import { ComposerPlusMenu } from "@/components/app/composer-plus-menu";
 
 function openMenu() {
-  render(
-    <StrictMode>
+  function Menu() {
+    const [skills, setSkills] = useState<string[]>([]);
+    return (
       <ComposerPlusMenu
         webSearch={false}
         webAccess={{ available: false, description: "Unavailable" }}
         onWebSearchChange={vi.fn()}
-        activeSkills={[]}
-        onActiveSkillsChange={vi.fn()}
+        activeSkills={skills}
+        onActiveSkillsChange={setSkills}
       />
-    </StrictMode>,
-  );
+    );
+  }
+  render(<StrictMode><Menu /></StrictMode>);
   const user = userEvent.setup();
   return (name: string | RegExp) => user.click(screen.getByRole("button", { name }));
 }
@@ -24,6 +26,22 @@ const charts = { skill_id: "1", skill_name: "charts", version: "1" };
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+it("keeps skill toggles and selected chips in sync through the add menu", async () => {
+  const skills = [charts, { skill_id: "2", skill_name: "reports", version: "1" }];
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(Response.json({ skills, next_cursor: null })));
+  const click = openMenu();
+  await click("Open add menu");
+  await click("Skills");
+  expect(screen.getByRole("textbox", { name: "Search loaded skills" })).toBeVisible();
+  const chartsButton = await screen.findByRole("button", { name: /charts/, pressed: false });
+  await click(/charts/);
+  await click(/reports/);
+  expect(chartsButton).toHaveAttribute("aria-pressed", "true");
+  await click("Remove charts");
+  expect(chartsButton).toHaveAttribute("aria-pressed", "false");
+  expect(screen.getByRole("button", { name: /reports/, pressed: true })).toBeVisible();
 });
 
 it.each(["retry", "reopen"])("waits for the user to %s after an initial failure", async (action) => {
