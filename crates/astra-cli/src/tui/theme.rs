@@ -185,7 +185,7 @@ impl Theme {
         Self::quantize_256(Self::light())
     }
 
-    fn quantize_256(mut theme: Self) -> Self {
+    fn quantize_256(theme: Self) -> Self {
         use super::terminal_palette::{StdoutColorLevel, best_color_for};
 
         let quantize = |color| match color {
@@ -194,32 +194,70 @@ impl Theme {
             }
             color => color,
         };
-        theme.dim = quantize(theme.dim);
-        theme.accent = quantize(theme.accent);
-        theme.selected_bg = quantize(theme.selected_bg);
-        theme.selected_fg = quantize(theme.selected_fg);
-        theme.gutter = quantize(theme.gutter);
-        theme.gutter_frozen = quantize(theme.gutter_frozen);
-        theme.success = quantize(theme.success);
-        theme.warn = quantize(theme.warn);
-        theme.error = quantize(theme.error);
-        theme.quote = quantize(theme.quote);
-        theme.link = quantize(theme.link);
-        theme.path_dim = quantize(theme.path_dim);
-        theme.command = quantize(theme.command);
-        theme.md_heading = quantize(theme.md_heading);
-        theme.md_code = quantize(theme.md_code);
-        theme.md_link = quantize(theme.md_link);
-        theme.md_blockquote = quantize(theme.md_blockquote);
-        theme.md_list_marker = quantize(theme.md_list_marker);
-        theme.diff_add_fg = quantize(theme.diff_add_fg);
-        theme.diff_add_bg = quantize(theme.diff_add_bg);
-        theme.diff_del_fg = quantize(theme.diff_del_fg);
-        theme.diff_del_bg = quantize(theme.diff_del_bg);
-        theme.diff_hunk = quantize(theme.diff_hunk);
-        theme.stall_warn = quantize(theme.stall_warn);
-        theme.stall_error = quantize(theme.stall_error);
-        theme
+        // Destructure without `..` so adding a new colour slot forces a
+        // corresponding update here instead of silently leaking RGB.
+        let Theme {
+            is_light,
+            fg,
+            dim,
+            accent,
+            selected_bg,
+            selected_fg,
+            gutter,
+            gutter_frozen,
+            success,
+            warn,
+            error,
+            quote,
+            link,
+            path_dim,
+            path_file,
+            command,
+            md_heading,
+            md_code,
+            md_link,
+            md_blockquote,
+            md_list_marker,
+            diff_add_fg,
+            diff_add_bg,
+            diff_del_fg,
+            diff_del_bg,
+            diff_hunk,
+            diff_context,
+            stall_warn,
+            stall_error,
+        } = theme;
+        Self {
+            is_light,
+            fg: quantize(fg),
+            dim: quantize(dim),
+            accent: quantize(accent),
+            selected_bg: quantize(selected_bg),
+            selected_fg: quantize(selected_fg),
+            gutter: quantize(gutter),
+            gutter_frozen: quantize(gutter_frozen),
+            success: quantize(success),
+            warn: quantize(warn),
+            error: quantize(error),
+            quote: quantize(quote),
+            link: quantize(link),
+            path_dim: quantize(path_dim),
+            path_file: quantize(path_file),
+            command: quantize(command),
+            md_heading: quantize(md_heading),
+            md_code: quantize(md_code),
+            md_link: quantize(md_link),
+            md_blockquote: quantize(md_blockquote),
+            md_list_marker: quantize(md_list_marker),
+            diff_add_fg: quantize(diff_add_fg),
+            diff_add_bg: quantize(diff_add_bg),
+            diff_del_fg: quantize(diff_del_fg),
+            diff_del_bg: quantize(diff_del_bg),
+            diff_hunk: quantize(diff_hunk),
+            diff_context: quantize(diff_context),
+            stall_warn: quantize(stall_warn),
+            stall_error: quantize(stall_error),
+        }
     }
 
     /// 16-colour dark fallback for terminals that cannot faithfully render
@@ -556,6 +594,75 @@ mod tests {
     use super::{Theme, color_to_rgb, current, perceived_lightness};
     use ratatui::style::Color;
 
+    fn assert_no_rgb_colours(theme: Theme) {
+        let Theme {
+            is_light: _,
+            fg,
+            dim,
+            accent,
+            selected_bg,
+            selected_fg,
+            gutter,
+            gutter_frozen,
+            success,
+            warn,
+            error,
+            quote,
+            link,
+            path_dim,
+            path_file,
+            command,
+            md_heading,
+            md_code,
+            md_link,
+            md_blockquote,
+            md_list_marker,
+            diff_add_fg,
+            diff_add_bg,
+            diff_del_fg,
+            diff_del_bg,
+            diff_hunk,
+            diff_context,
+            stall_warn,
+            stall_error,
+        } = theme;
+        for (slot, color) in [
+            ("fg", fg),
+            ("dim", dim),
+            ("accent", accent),
+            ("selected_bg", selected_bg),
+            ("selected_fg", selected_fg),
+            ("gutter", gutter),
+            ("gutter_frozen", gutter_frozen),
+            ("success", success),
+            ("warn", warn),
+            ("error", error),
+            ("quote", quote),
+            ("link", link),
+            ("path_dim", path_dim),
+            ("path_file", path_file),
+            ("command", command),
+            ("md_heading", md_heading),
+            ("md_code", md_code),
+            ("md_link", md_link),
+            ("md_blockquote", md_blockquote),
+            ("md_list_marker", md_list_marker),
+            ("diff_add_fg", diff_add_fg),
+            ("diff_add_bg", diff_add_bg),
+            ("diff_del_fg", diff_del_fg),
+            ("diff_del_bg", diff_del_bg),
+            ("diff_hunk", diff_hunk),
+            ("diff_context", diff_context),
+            ("stall_warn", stall_warn),
+            ("stall_error", stall_error),
+        ] {
+            assert!(
+                !matches!(color, Color::Rgb(..)),
+                "indexed theme must not contain RGB in {slot}: {theme:?}"
+            );
+        }
+    }
+
     #[test]
     fn dark_and_light_are_distinct() {
         assert!(!Theme::dark().is_light);
@@ -597,6 +704,12 @@ mod tests {
             assert_ne!(theme.diff_del_bg, Color::Reset, "{theme:?}");
             assert_ne!(theme.diff_add_bg, theme.diff_del_bg, "{theme:?}");
         }
+    }
+
+    #[test]
+    fn indexed_themes_quantize_every_colour_slot() {
+        assert_no_rgb_colours(Theme::dark_256());
+        assert_no_rgb_colours(Theme::light_256());
     }
 
     #[test]
@@ -919,6 +1032,14 @@ mod tests {
                 !super::supports_truecolor(supports_color::Stream::Stdout),
                 "TERM_PROGRAM=Apple_Terminal must not be promoted to truecolor"
             );
+            for (background, is_light) in [((255, 255, 255), true), ((17, 22, 28), false)] {
+                let theme = Theme::auto_for(Some(background), level);
+                assert_eq!(theme.is_light, is_light);
+                assert_no_rgb_colours(theme);
+            }
+            let stream_theme = Theme::auto_for_stream(supports_color::Stream::Stdout);
+            assert!(stream_theme.is_light);
+            assert_no_rgb_colours(stream_theme);
             return;
         }
 
@@ -926,7 +1047,10 @@ mod tests {
             "{}::apple_terminal_uses_256_colour_palette_not_truecolor",
             module_path!().split_once("::").unwrap().1
         );
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        let _config =
+            crate::test_utils::configure_terminal(&mut command, "background = \"#ffffff\"");
+        let output = command
             .args(["--exact", &test, "--nocapture"])
             .env(CASE, "1")
             .env("TERM", "xterm-256color")
@@ -939,11 +1063,64 @@ mod tests {
             .env_remove("CLICOLOR")
             .output()
             .expect("isolated theme colour test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             output.status.success(),
-            "Apple Terminal truecolor test failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            "Apple Terminal truecolor test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "isolated Apple Terminal test did not run:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn apple_terminal_with_colorterm_truecolor_remains_truecolor() {
+        const CASE: &str = "ASTRA_TEST_APPLE_TERMINAL_TRUE_COLORTERM";
+        if std::env::var_os(CASE).is_some() {
+            use super::super::terminal_palette::{StdoutColorLevel, color_level};
+            let level = color_level(supports_color::Stream::Stdout);
+            assert_eq!(level, StdoutColorLevel::TrueColor);
+            assert!(super::supports_truecolor(supports_color::Stream::Stdout));
+            let theme = Theme::auto_for_stream(supports_color::Stream::Stdout);
+            assert!(theme.is_light);
+            assert!(
+                matches!(theme.accent, Color::Rgb(..)),
+                "explicit truecolor opt-in must keep the RGB theme: {theme:?}"
+            );
+            return;
+        }
+
+        let test = format!(
+            "{}::apple_terminal_with_colorterm_truecolor_remains_truecolor",
+            module_path!().split_once("::").unwrap().1
+        );
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        let _config =
+            crate::test_utils::configure_terminal(&mut command, "background = \"#ffffff\"");
+        let output = command
+            .args(["--exact", &test, "--nocapture"])
+            .env(CASE, "1")
+            .env("TERM", "xterm-256color")
+            .env("TERM_PROGRAM", "Apple_Terminal")
+            .env("COLORTERM", "truecolor")
+            .env("IGNORE_IS_TERMINAL", "1")
+            .env_remove("NO_COLOR")
+            .env_remove("FORCE_COLOR")
+            .env_remove("CLICOLOR_FORCE")
+            .env_remove("CLICOLOR")
+            .output()
+            .expect("isolated Apple Terminal truecolor opt-in test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "Apple Terminal COLORTERM opt-in test failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "isolated Apple Terminal COLORTERM test did not run:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
     }
 
