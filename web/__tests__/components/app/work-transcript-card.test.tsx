@@ -82,6 +82,37 @@ test.each([
   expect(screen.queryByText("No committed turns yet.")).not.toBeInTheDocument();
 });
 
+test("refreshing sync health never rolls back the last safe window and clears corrupt history", () => {
+  const card = (page: WorkTranscriptPageV1) =>
+    <WorkTranscriptCard workId="work-1" branchId="branch-1" initial={page} />;
+  const current = { ...initial, sync: "current" as const, canonical_head: head };
+  const { rerender } = render(card(current));
+  rerender(card({ ...newBranch, sync: "offline" }));
+  expect(screen.getByRole("status")).toHaveTextContent(/temporarily unavailable/i);
+  expect(screen.getByText("Recent answer")).toBeVisible();
+
+  const older = { ...head, completed_turn: 1, journal_event_seq: 1, conversation_seq: 1 };
+  rerender(card({ ...emptyPage, sync: "degraded", canonical_head: older, transcript_cursor: older }));
+  expect(screen.getByRole("status")).toHaveTextContent(/temporarily unavailable/i);
+  expect(screen.getByText("Recent answer")).toBeVisible();
+
+  rerender(card(current));
+  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.getByRole("button", { name: "Earlier" })).toBeEnabled();
+  rerender(card({ ...newBranch, sync: "corrupt" }));
+  expect(screen.getByRole("alert")).toHaveTextContent(/needs repair/i);
+  expect(screen.queryByText("Recent answer")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Earlier" })).toBeNull();
+});
+
+test("a corrupt earlier page cannot be combined with visible messages", async () => {
+  loadEarlier.mockResolvedValueOnce({ ok: true, page: { ...newBranch, sync: "corrupt" } });
+  render(<WorkTranscriptCard workId="work-1" branchId="branch-1" initial={initial} />);
+  fireEvent.click(screen.getByRole("button", { name: "Earlier" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(/needs repair/i);
+  expect(screen.queryByRole("article")).toBeNull();
+});
+
 test("shows the last safe committed prefix without hiding projection lag", () => {
   render(<WorkTranscriptCard workId="work-1" branchId="branch-1" initial={initial} />);
 

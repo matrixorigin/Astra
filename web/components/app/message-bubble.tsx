@@ -203,6 +203,7 @@ export const MessageBubble = memo(function MessageBubble({
     !splitContent?.hasThinking &&
     isLikelyOrphanStreamingReasoning(rawContent);
   const content = orphanStreamingReasoning ? "" : rawContent;
+  const hasContent = Boolean(content.trim());
   const reasoning = orphanStreamingReasoning ? rawContent : rawReasoning;
   const hasReasoning = Boolean(reasoning.trim());
   const assistantStillStreaming = message.status === "streaming";
@@ -216,8 +217,8 @@ export const MessageBubble = memo(function MessageBubble({
       orphanStreamingReasoning);
   const showReasoning = !isUser && (hasReasoning || reasoningStreaming);
   const isStreamingEmpty =
-    message.status === "streaming" &&
-    !content.trim() &&
+    assistantStillStreaming &&
+    !hasContent &&
     !hasReasoning &&
     !showReasoning;
   const artifacts = message.artifacts ?? [];
@@ -225,8 +226,8 @@ export const MessageBubble = memo(function MessageBubble({
   const contextWarning = contextSaveWarning(message.contextNotSaved);
   const isSettledEmptyAssistant =
     !isUser &&
-    message.status !== "streaming" &&
-    !content.trim() &&
+    !assistantStillStreaming &&
+    !hasContent &&
     !hasReasoning &&
     !hasArtifacts &&
     !message.explainAnalyzeEvents?.length &&
@@ -305,7 +306,7 @@ export const MessageBubble = memo(function MessageBubble({
         </div>
       ) : null}
       {hasArtifacts ? <ArtifactList artifacts={artifacts} /> : null}
-      {message.status !== "streaming" ? (
+      {hasContent && !assistantStillStreaming ? (
         <div className="mt-3 flex gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
           <IconButton
             icon={copied ? CheckCircle2 : Copy}

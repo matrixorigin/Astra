@@ -73,16 +73,19 @@ function promptQuestions(interaction: WorkBranchInteractionV1 | null | undefined
     const text = typeof question.question === "string" ? question.question : undefined;
     const header = typeof question.header === "string" ? question.header : undefined;
     const label = (text?.trim() || header?.trim() || "Your answer").replace(/\s+/g, " ");
+    const title = header?.trim().replace(/\s+/g, " ");
+    const contextual = title && title !== label ? `${title} — ${label}` : label;
     counts.set(label, (counts.get(label) ?? 0) + 1);
-    return { question, key: `${index}:${text ?? header ?? ""}`, label };
+    if (contextual !== label) counts.set(contextual, (counts.get(contextual) ?? 0) + 1);
+    return { question, key: `${index}:${text ?? header ?? ""}`, label, contextual };
   });
 
   // Disambiguate what the user sees without changing the answer payload.
-  return questions.map(({ question, key, label }, index) => ({
-    question,
-    key,
-    questionLabel: counts.get(label) === 1 ? label : `Question ${index + 1}. ${label}`,
-  }));
+  return questions.map(({ question, key, label, contextual }, index) => {
+    const title = counts.get(label) === 1 ? label : contextual;
+    const questionLabel = counts.get(title) === 1 ? title : `Question ${index + 1}. ${title}`;
+    return { question, key, questionLabel };
+  });
 }
 
 function promptOptionLabel(option: PromptOption) {

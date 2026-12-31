@@ -445,7 +445,7 @@ test("preserves commas in a single freeform answer", async () => {
   ]);
 });
 
-test("numbers only repeated Work questions without changing their submitted text or IDs", async () => {
+test("distinguishes repeated questions by header or position without changing submitted text or IDs", async () => {
   render(
     <WorkTurnComposer
       workId="work-1"
@@ -467,6 +467,8 @@ test("numbers only repeated Work questions without changing their submitted text
               { id: "first", question: "Continue?" },
               { id: "reason", question: "Why?" },
               { id: "last", question: "Continue? " },
+              { id: "stage", header: " Staging ", question: "Which region?" },
+              { id: "prod", header: "Production", question: "Which region?" },
             ],
           },
         }],
@@ -477,12 +479,16 @@ test("numbers only repeated Work questions without changing their submitted text
   fireEvent.change(screen.getByRole("textbox", { name: "Question 1. Continue?" }), { target: { value: "Yes" } });
   fireEvent.change(screen.getByRole("textbox", { name: "Why?" }), { target: { value: "Ready" } });
   fireEvent.change(screen.getByRole("textbox", { name: "Question 3. Continue?" }), { target: { value: "No" } });
+  fireEvent.change(screen.getByRole("textbox", { name: "Staging — Which region?" }), { target: { value: "East" } });
+  fireEvent.change(screen.getByRole("textbox", { name: "Production — Which region?" }), { target: { value: "West" } });
   fireEvent.click(screen.getByRole("button", { name: "Submit answer" }));
   await waitFor(() => expect(respondInteraction).toHaveBeenCalledTimes(1));
   expect(respondInteraction.mock.calls[0]?.[0].response.answers.answers).toMatchObject([
     { id: "first", question: "Continue?", answers: ["Yes"] },
     { id: "reason", question: "Why?", answers: ["Ready"] },
     { id: "last", question: "Continue? ", answers: ["No"] },
+    { id: "stage", question: "Which region?", answers: ["East"] },
+    { id: "prod", question: "Which region?", answers: ["West"] },
   ]);
 });
 

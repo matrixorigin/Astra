@@ -96,7 +96,7 @@ export function ExplainAnalyzePanel({
       return [{ clockDomainId, nodes, domainNumber: index + 1, limit }];
     });
   }, [clockGroups, visibleCount, searchMatches]);
-  const hasActiveNodes = live && timelineOpen && activeCount > 0;
+  const clockRunning = live && activeCount > 0;
   const runState = showWarning ? "Incomplete"
     : activeCount > 0 || !outcome ? (live ? "Live" : "Snapshot") : outcome;
   const clockAnchors = useRef(new Map<string, { elapsedMs: number; wallMs: number }>());
@@ -111,10 +111,10 @@ export function ExplainAnalyzePanel({
     }
   }, [latestElapsedByClockDomain]);
   useEffect(() => {
-    if (!hasActiveNodes) return;
+    if (!clockRunning || !timelineOpen) return;
     const interval = window.setInterval(() => setClockPulse(performance.now()), 250);
     return () => window.clearInterval(interval);
-  }, [hasActiveNodes]);
+  }, [clockRunning, timelineOpen]);
   const clockNowByDomain = useMemo(() => {
     const wallMs = clockPulse;
     return new Map(
@@ -277,7 +277,10 @@ export function ExplainAnalyzePanel({
         <button
           type="button"
           aria-expanded={timelineOpen}
-          onClick={() => setTimelineOpen((open) => !open)}
+          onClick={() => {
+            if (!timelineOpen && clockRunning) setClockPulse(performance.now());
+            setTimelineOpen(!timelineOpen);
+          }}
           className="flex w-full items-center justify-between gap-3 text-left"
         >
           <span>

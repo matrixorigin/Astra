@@ -320,6 +320,26 @@ describe("ExplainAnalyzePanel", () => {
     }
   });
 
+  it("pauses hidden graph ticks and shows current elapsed time on the first frame back", () => {
+    vi.useFakeTimers();
+    try {
+      render(<ExplainAnalyzePanel live events={[{
+        ...identity, event_id: "turn:start", node_id: "turn", kind: "turn",
+        label: "User turn", transition: "started", elapsed_ms: 0,
+      }]} />);
+      const toggle = screen.getByRole("button", { name: /Execution graph/ });
+      act(() => vi.advanceTimersByTime(1_000));
+      expect(screen.getByRole("button", { name: /Inspect User turn, ~1\.0 s/ })).toBeVisible();
+      fireEvent.click(toggle);
+      expect(vi.getTimerCount()).toBe(0);
+      act(() => vi.advanceTimersByTime(60_000));
+      fireEvent.click(toggle);
+      expect(screen.getByRole("button", { name: /Inspect User turn, ~1 min 1 s/ })).toBeVisible();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("freezes missing child timing when the turn terminates instead of inventing an end", () => {
     vi.useFakeTimers();
     try {
