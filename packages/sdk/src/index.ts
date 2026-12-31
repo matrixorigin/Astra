@@ -469,7 +469,6 @@ export {
   SSEClient,
   isOwnedRunFinishedEvent, isRunTerminalStatus, requiresRunCompletionProjection, isRunFinalizationHint,
   parseSseDataEvents,
-  readHttpErrorMessage,
   startSseIdleTimeout,
 } from "./sse-client";
 export {
@@ -479,6 +478,7 @@ export {
   methodCanHaveJson,
   readAstraError,
   readAstraErrorDetail,
+  readHttpErrorMessage,
   utf8HeaderByteString,
 } from "./http";
 export { AstraWebSocket } from "./websocket";

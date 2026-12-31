@@ -156,6 +156,12 @@ Heartbeat timeouts abort the stalled fetch and use the same bounded retry
 budget as transport failures. Each timeout emits one error whose `retryable`
 flag reflects the remaining budget; user cancellation still interrupts backoff.
 
+For failed HTTP responses the default stream client reports the server's
+`error_code` and `request_id` when available. A nonblank `x-request-id` header
+takes precedence over the body. An interrupted observation keeps
+`code: "stream_observation_interrupted"` so callers can distinguish transport
+status from the underlying cause. These diagnostics do not authorize retries.
+
 Synchronous exceptions in `onStateChange`, `onRawLine`, `onEvent`, or `onDone`
 do not interrupt delivery, change retry decisions, or prevent cleanup.
 To stop the stream from a callback, call `close()` or abort its signal.

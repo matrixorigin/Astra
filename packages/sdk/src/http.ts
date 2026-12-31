@@ -19,8 +19,8 @@ export type DecodedAstraError = {
   actionHints?: string[];
 };
 
-export function stringField(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() ? value : undefined;
+function stringField(...values: unknown[]): string | undefined {
+  return values.find((value): value is string => typeof value === 'string' && value.trim() !== '');
 }
 
 /** `Headers` or undici/VM instances where `instanceof Headers` is unreliable. */
@@ -88,49 +88,65 @@ export function methodCanHaveJson(method: string): boolean {
   return normalized !== 'GET' && normalized !== 'HEAD';
 }
 
-export async function readAstraError(response: Response): Promise<DecodedAstraError> {
+async function readErrorBody(response: Response): Promise<string> {
   try {
-    return decodeAstraError(response, await response.text());
+    return await response.text();
   } catch {
-    return decodeAstraError(response, '');
+    return '';
   }
 }
 
-export function decodeAstraError(response: Response, text: string): DecodedAstraError {
+export async function readAstraError(response: Response): Promise<DecodedAstraError> {
+  return decodeAstraError(response, await readErrorBody(response));
+}
+
+/** Stream errors can include plain text or JSON sent without a content type. */
+export async function readHttpErrorMessage(response: Response): Promise<string> {
+  return decodeAstraError(response, await readErrorBody(response), 'stream').detail;
+}
+
+export function decodeAstraError(
+  response: Response,
+  text: string,
+  source: 'rest' | 'stream' = 'rest',
+): DecodedAstraError {
   const statusLine = `${response.status} ${response.statusText}`.trim();
   const requestId = stringField(response.headers?.get('x-request-id'));
   const transport = requestId ? { requestId } : {};
-  if (!text.trim()) {
+  if (!text?.trim()) {
     return { detail: statusLine, ...transport };
   }
 
+  const stream = source === 'stream';
+  if (!stream && !response.headers?.get('content-type')?.includes('application/json')) {
+    return { detail: text.trim(), ...transport };
+  }
+  const fallback = stream ? text : statusLine;
   try {
-    const contentType = response.headers.get('content-type') ?? '';
-    if (!contentType.includes('application/json')) {
-      return { detail: text.trim(), ...transport };
-    }
-
     const body = JSON.parse(text) as AstraErrorBody;
-    const code = stringField(body.code) ?? stringField(body.error_code);
-    const traceId = requestId ?? stringField(body.request_id);
+    const nested = stream && body.error && typeof body.error === 'object'
+      ? body.error as AstraErrorBody : undefined;
+    const code = stringField(body.code, body.error_code, nested?.code, nested?.error_code);
+    const traceId = requestId ?? stringField(body.request_id, nested?.request_id);
+    const category = stringField(body.category);
+    const fields = stream
+      ? [body.detail, body.message, body.error, nested?.message]
+      : [body.detail, body.error, body.message];
+    // Preserve unrecognized gateway payloads, but never show a blank diagnostic.
+    const noMessage = fields.some(value => typeof value === 'string') ? statusLine : fallback;
     const actionHints = Array.isArray(body.action_hints)
       ? body.action_hints.filter((value): value is string => typeof value === 'string')
       : undefined;
     return {
-      detail:
-        stringField(body.detail) ??
-        stringField(body.error) ??
-        stringField(body.message) ??
-        code ??
-        statusLine,
+      detail: stringField(...fields) ?? code ?? noMessage,
       ...(code ? { code } : {}),
       ...(traceId ? { requestId: traceId } : {}),
-      ...(stringField(body.category) ? { category: stringField(body.category) } : {}),
+      ...(category ? { category } : {}),
       ...(typeof body.retryable === 'boolean' ? { retryable: body.retryable } : {}),
       ...(actionHints ? { actionHints } : {}),
     };
   } catch {
-    return { detail: statusLine, ...transport };
+    return { detail: fallback, ...transport };
   }
 }
 

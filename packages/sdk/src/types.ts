@@ -466,6 +466,7 @@ export type TurnCompleteEvent = {
 export type StreamErrorEvent = {
   type: "error";
   run_id?: string;
+  request_id?: string;
   code?: string;
   error_kind?: string;
   error_code?: string;
