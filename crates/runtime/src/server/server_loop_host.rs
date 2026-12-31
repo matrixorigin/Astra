@@ -8689,9 +8689,7 @@ impl ServerAgenticLoopHost {
         mut cached: crate::turn::agentic_loop::host::ToolCallAdmission,
         tool_calls: &[Value],
     ) -> Option<crate::turn::agentic_loop::host::ToolCallAdmission> {
-        use crate::turn::agentic::tool_interception::{
-            canonical_rejection_placeholder, validate_provider_tool_call_identities,
-        };
+        use crate::turn::agentic::tool_interception::validate_provider_tool_call_identities;
         use astra_turn_core::tool::args::shape::canonicalize_tool_call_for_execution;
 
         if tool_calls.is_empty() {
@@ -8710,10 +8708,7 @@ impl ServerAgenticLoopHost {
         cached.rejected.retain(|refusal| {
             requests
                 .remove(refusal.provider_call_id())
-                .is_some_and(|call| {
-                    canonical_rejection_placeholder(call)
-                        == *refusal.invocation.physical_provider_call()
-                })
+                .is_some_and(|call| refusal.invocation.matches_rejected_request(call))
         });
         (cached.admitted.len() + cached.rejected.len() == tool_calls.len()).then_some(cached)
     }

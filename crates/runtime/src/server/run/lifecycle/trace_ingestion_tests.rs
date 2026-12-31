@@ -608,6 +608,7 @@ async fn db_trace_multi_turn_reconciles_stream_provider_and_storage() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    const MALFORMED: &str = r#"{"names":["incomplete"#;
     async fn respond(
         State(calls): State<Arc<AtomicUsize>>,
         Json(request): Json<Value>,
@@ -615,7 +616,9 @@ async fn db_trace_multi_turn_reconciles_stream_provider_and_storage() {
         let message = match calls.fetch_add(1, Ordering::SeqCst) {
             0 => json!({"role":"assistant","content":"Checking tools.","tool_calls":[
                 {"id":"lookup-a","type":"function","function":{"name":"tool_search","arguments":r#"{"names":["introspect"]}"#}},
-                {"id":"lookup-b","type":"function","function":{"name":"tool_search","arguments":r#"{"names":["reflect"]}"#}}
+                {"id":"lookup-b","type":"function","function":{"name":"tool_search","arguments":r#"{"names":["reflect"]}"#}},
+                {"id":"lookup-c","type":"function","function":{"name":"tool_search","arguments":MALFORMED}},
+                {"id":"lookup-d","type":"function","function":{"name":"tool_search","arguments":"{}"}}
             ]}),
             1 => json!({"role":"assistant","content":"Both lookups returned."}),
             _ => json!({"role":"assistant","content":"Follow-up complete."}),
@@ -781,7 +784,7 @@ async fn db_trace_multi_turn_reconciles_stream_provider_and_storage() {
     assert_eq!(
         coverage,
         vec![
-            (runs[0].clone(), "complete".into(), 2, 2),
+            (runs[0].clone(), "complete".into(), 2, 4),
             (runs[1].clone(), "complete".into(), 1, 0)
         ],
         "stream event types: {kinds:?}"
@@ -797,30 +800,62 @@ async fn db_trace_multi_turn_reconciles_stream_provider_and_storage() {
             (runs[1].clone(), 0, 200)
         ]
     );
-    let tools:Vec<(String,String,String,String)>=sqlx::query_as("SELECT t.provider_tool_call_id,t.arguments,t.result_status,m.finish_reason FROM agent_tool_call_details t JOIN agent_events e ON e.user_id=t.user_id AND e.session_id=t.session_id AND e.event_id=t.event_id JOIN agent_model_call_details m ON m.user_id=e.user_id AND m.session_id=e.session_id AND m.event_id=e.parent_event_id WHERE e.user_id=? AND e.session_id=? ORDER BY t.provider_tool_call_id")
-        .bind(&owner).bind(&session).fetch_all(pool.get()).await.unwrap();
-    assert_eq!(
-        tools
-            .iter()
-            .map(|(id, _, _, _)| id.as_str())
-            .collect::<Vec<_>>(),
-        ["lookup-a", "lookup-b"]
-    );
-    for ((_, args, status, finish), name) in tools.iter().zip(["introspect", "reflect"]) {
+    use sqlx::Row;
+    let tools = sqlx::query(
+        "SELECT t.provider_tool_call_id, t.arguments, t.arguments_status, t.arguments_bytes,
+                t.failure_stage, t.result_status, m.finish_reason
+         FROM agent_tool_call_details t JOIN agent_events e
+           ON e.user_id=t.user_id AND e.session_id=t.session_id AND e.event_id=t.event_id
+         JOIN agent_model_call_details m
+           ON m.user_id=e.user_id AND m.session_id=e.session_id AND m.event_id=e.parent_event_id
+         WHERE e.user_id=? AND e.session_id=? ORDER BY t.provider_tool_call_id",
+    )
+    .bind(&owner)
+    .bind(&session)
+    .fetch_all(pool.get())
+    .await
+    .unwrap();
+    assert_eq!(tools.len(), 4);
+    for (row, id) in tools
+        .iter()
+        .zip(["lookup-a", "lookup-b", "lookup-c", "lookup-d"])
+    {
+        assert_eq!(row.get::<String, _>("provider_tool_call_id"), id);
+        assert_eq!(row.get::<String, _>("result_status"), "available");
+        assert_eq!(row.get::<String, _>("finish_reason"), "tool_calls");
+    }
+    for (row, name) in tools.iter().zip(["introspect", "reflect"]) {
+        let args = row.get::<String, _>("arguments");
         assert_eq!(
-            serde_json::from_str::<Value>(args).unwrap()["names"],
+            serde_json::from_str::<Value>(&args).unwrap()["names"],
             json!([name])
         );
-        assert_eq!(status, "available");
-        assert_eq!(finish, "tool_calls");
     }
+    let malformed = &tools[2];
+    assert_eq!(
+        malformed.get::<String, _>("failure_stage"),
+        "argument_validation"
+    );
+    assert_eq!(malformed.get::<Option<String>, _>("arguments"), None);
+    assert_eq!(
+        malformed.get::<String, _>("arguments_status"),
+        "not_captured"
+    );
+    assert_eq!(
+        malformed.get::<i64, _>("arguments_bytes"),
+        MALFORMED.len() as i64
+    );
+    let empty = &tools[3];
+    assert_eq!(empty.get::<String, _>("arguments"), "{}");
+    assert_eq!(empty.get::<String, _>("arguments_status"), "available");
+    assert_eq!(empty.get::<i64, _>("arguments_bytes"), 2);
     let projected: Vec<String> = sqlx::query_scalar(
         "SELECT t.provider_tool_call_id FROM agent_tool_call_details t
          WHERE t.user_id=? AND t.session_id=? AND
          (t.model_result_status='same_as_result' OR (t.model_result_status='available' AND t.model_result IS NOT NULL))
          ORDER BY t.provider_tool_call_id")
         .bind(&owner).bind(&session).fetch_all(pool.get()).await.unwrap();
-    assert_eq!(projected, ["lookup-a", "lookup-b"]);
+    assert_eq!(projected, ["lookup-a", "lookup-b", "lookup-c", "lookup-d"]);
 }
 
 // Opt-in capacity probe. Use the same synthetic streaming endpoint, session

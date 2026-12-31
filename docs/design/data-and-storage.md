@@ -269,6 +269,8 @@ canonical owners; no replacement Agent metadata projection is stored.
 `agent_events.llm_model_used` 与模型明细的 `model` 均为 VARCHAR(255)。结束原因保留前 64 个字符，超长的响应 ID 不落库。
 模型事件 ID 包含 Run 的执行代次。同一次执行重放仍可去重，续跑的同轮调用单独记录。
 转义后的事件超过写入上限时先舍弃正文，保留原字节数、截断状态和调用事实。
+参数解析失败时，历史占位对象不进入 Trace。工具日志仅保留首尾片段时，结果标记为截断并保留原字节数。
+同一行的正文共享清理时间，只有实际保存过文本的列才会变为 `expired`。
 `agent_tool_call_details` 同行保存工具日志结果和模型侧工具文本，两者内容相同时只保留一份。
 `agent_model_call_details` 记录逻辑模型调用，`agent_model_attempts` 记录每次物理请求。
 两表的 `measured_input_tokens` 单独保存包含缓存的输入量，未观测时为 NULL。

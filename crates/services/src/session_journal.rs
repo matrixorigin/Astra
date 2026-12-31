@@ -1129,10 +1129,13 @@ pub struct ToolCallRecord {
     /// separately before it can settle an establishment.
     #[serde(skip)]
     pub runtime_work_establishment_receipt: Option<RuntimeWorkEstablishmentReceipt>,
-    /// Full tool result text (untruncated, after per-tool output limit).
-    /// Enables debugging tool failures without re-execution.
+    /// Governed result, or a bounded journal preview when `result_truncated` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_full: Option<String>,
+    /// The journal replaced the body with projection evidence. `output_bytes`
+    /// still measures the original. Never infer this from tool-controlled text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub result_truncated: bool,
     /// Typed internal authority for `result_full` when its complete bytes are
     /// stored outside the journal. This field is journal-only metadata and is
     /// never projected into the provider prompt or tool schema.

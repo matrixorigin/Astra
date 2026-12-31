@@ -558,7 +558,25 @@ async fn bodies_are_disabled_by_default_and_expire_after_the_window() {
     let old = Owner::create(&pool, "model-details-old").await;
     let mut answered = old.invocation(0, retried_attempts());
     answered.output = Some(TraceBody::captured("final answer", true));
-    old.ingest(&pool, true, vec![answered], Vec::new()).await;
+    // Escaping makes the output alone exceed the event budget. The input
+    // still fits, so the shared row is eligible for retention.
+    let mut withheld = old.invocation(1, Vec::new());
+    withheld.input = Some(TraceBody::captured("{}", true));
+    let reply = "\u{1}".repeat(200 * 1024);
+    withheld.output = Some(TraceBody::captured(&reply, true));
+    old.ingest(&pool, true, vec![answered, withheld], Vec::new())
+        .await;
+    let lookup = "SELECT input_status, output_status, output_text, output_bytes
+        FROM agent_model_call_details WHERE user_id=? AND session_id=? AND logical_attempt=1";
+    let before = sqlx::query(lookup)
+        .bind(&old.user_id)
+        .bind(&old.session_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(before.get::<String, _>("input_status"), "available");
+    assert_eq!(before.get::<String, _>("output_status"), "truncated");
+    assert_eq!(before.get::<Option<String>, _>("output_text"), None);
     for table in ["agent_model_call_details", "agent_model_attempts"] {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE {table} SET body_captured_at = DATE_SUB(body_captured_at, INTERVAL 16 DAY) \
@@ -582,7 +600,7 @@ async fn bodies_are_disabled_by_default_and_expire_after_the_window() {
     }
     let row = sqlx::query(
         "SELECT output_text, output_status, output_bytes, status, input_tokens \
-         FROM agent_model_call_details WHERE user_id = ? AND session_id = ?",
+         FROM agent_model_call_details WHERE user_id = ? AND session_id = ? AND logical_attempt = 0",
     )
     .bind(&old.user_id)
     .bind(&old.session_id)
@@ -605,6 +623,15 @@ async fn bodies_are_disabled_by_default_and_expire_after_the_window() {
     .unwrap();
     assert_eq!(attempt_error, None);
 
+    let after = sqlx::query(lookup)
+        .bind(&old.user_id)
+        .bind(&old.session_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(after.get::<String, _>("input_status"), "expired");
+    assert_eq!(after.get::<String, _>("output_status"), "truncated");
+    assert_eq!(after.get::<i64, _>("output_bytes"), reply.len() as i64);
     delete_session(&shared, &disabled).await;
     delete_session(&shared, &old).await;
 }

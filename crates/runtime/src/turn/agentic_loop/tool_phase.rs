@@ -126,9 +126,10 @@ fn validate_tool_group_storage_budget(
     // Admission records malformed calls with a canonical rejection carrier.
     // Budget that same carrier rather than rejecting recoverable arguments
     // before the admission owner can return its per-call error to the model.
+    use astra_turn_core::tool::deferred_activation::CanonicalToolInvocation;
     let carriers = calls
         .iter()
-        .map(crate::turn::agentic::tool_interception::canonical_rejection_placeholder)
+        .map(|call| CanonicalToolInvocation::for_rejection(call).into_physical_provider_call())
         .collect::<Vec<_>>();
     let canonical_calls =
         astra_turn_core::headless_tool_assembly::canonicalize_provider_tool_batch(&carriers)

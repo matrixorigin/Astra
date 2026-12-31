@@ -595,12 +595,24 @@ impl ToolCallDetail {
         };
         let arguments = match record.args_full.as_deref() {
             Some(args) => TraceBody::captured(args, capture_bodies),
-            None => TraceBody::of(TraceBodyStatus::NotCaptured, None),
+            None => TraceBody::of(
+                TraceBodyStatus::NotCaptured,
+                record.input_bytes.map(u64::from),
+            ),
         };
         let result = match (&record.result_artifact, record.result_full.as_deref()) {
             (Some(artifact), _) => {
                 TraceBody::of(TraceBodyStatus::Artifact, Some(artifact.byte_len))
             }
+            // A journal head/tail preview is neither the original body nor a safe prefix.
+            (None, _) if record.result_truncated => TraceBody::of(
+                if capture_bodies {
+                    TraceBodyStatus::Truncated
+                } else {
+                    TraceBodyStatus::Disabled
+                },
+                record.output_bytes.map(u64::from),
+            ),
             (None, Some(result)) => TraceBody::captured(result, capture_bodies),
             // The journal omits an empty result but retains its measured length.
             (None, None)
@@ -623,6 +635,7 @@ impl ToolCallDetail {
                 // Compare original bytes, including the suffix beyond the cap.
                 // Equal truncated or redacted projections reuse the first scan.
                 if record.result_artifact.is_none()
+                    && !record.result_truncated
                     && (record.result_full.as_deref() == Some(text)
                         || (text.is_empty() && result.bytes == Some(0)))
                 {

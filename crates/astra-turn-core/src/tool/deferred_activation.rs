@@ -89,6 +89,11 @@ pub struct CanonicalToolInvocation {
 #[derive(Debug, Clone, PartialEq)]
 enum InvocationTarget {
     Direct,
+    /// Only for rejected calls. The canonical empty object belongs to
+    /// transcript assembly and carries no evidence of the request body.
+    Malformed {
+        argument_bytes: Option<u32>,
+    },
     Resolved {
         logical_target_call: Value,
         activation: Option<DeferredToolActivation>,
@@ -165,6 +170,59 @@ impl CanonicalToolInvocation {
             physical_provider_call: canonical_call,
             target: InvocationTarget::Direct,
         }
+    }
+
+    /// A policy rejection may precede parsing. Keep the same canonical
+    /// transcript and argument provenance as a schema rejection.
+    pub fn for_rejection(call: &Value) -> Self {
+        crate::tool::args::shape::canonicalize_tool_call_for_execution(call)
+            .map(Self::ordinary)
+            .unwrap_or_else(|_| Self::malformed_placeholder(call))
+    }
+
+    /// Never reuse a placeholder as evidence for an actual empty object.
+    pub fn matches_rejected_request(&self, request: &Value) -> bool {
+        let expected = Self::for_rejection(request);
+        match (&self.target, &expected.target) {
+            (InvocationTarget::Malformed { .. }, _) | (_, InvocationTarget::Malformed { .. }) => {
+                self == &expected
+            }
+            _ => self.physical_provider_call == expected.physical_provider_call,
+        }
+    }
+
+    /// Keep the provider identity and the size of an unparseable request,
+    /// without retaining the raw input or exporting a synthetic argument.
+    pub fn malformed_placeholder(call: &Value) -> Self {
+        use crate::tool::args::shape::{
+            PROVIDER_TOOL_CALL_ID_FIELD, provider_tool_call_id, tool_call_name,
+        };
+        let mut placeholder = serde_json::json!({
+            "id": call["id"].as_str().unwrap_or_default(), "type": "function",
+            "function": {"name": tool_call_name(call).unwrap_or("unknown"), "arguments": "{}"},
+        });
+        if let Some(original) = provider_tool_call_id(call) {
+            placeholder[PROVIDER_TOOL_CALL_ID_FIELD] = Value::String(original.to_owned());
+        }
+        let argument_bytes = Self::argument_bytes(call);
+        Self {
+            physical_provider_call: placeholder,
+            target: InvocationTarget::Malformed { argument_bytes },
+        }
+    }
+
+    fn argument_bytes(call: &Value) -> Option<u32> {
+        u32::try_from(call["function"]["arguments"].as_str()?.len()).ok()
+    }
+
+    /// A placeholder keeps only the byte count from the originating request.
+    pub fn arguments_for_record(&self) -> (Option<Value>, Option<u32>) {
+        if let InvocationTarget::Malformed { argument_bytes } = self.target {
+            return (None, argument_bytes);
+        }
+        let call = self.logical_target_call();
+        let parsed = crate::tool::args::shape::parse_tool_call_arguments(call).ok();
+        (parsed, Self::argument_bytes(call))
     }
 
     /// Construct a host-owned lifecycle invocation after the corresponding
@@ -344,6 +402,10 @@ impl CanonicalToolInvocation {
             .and_then(Value::as_str)
     }
 
+    pub fn into_physical_provider_call(self) -> Value {
+        self.physical_provider_call
+    }
+
     #[must_use]
     pub fn physical_provider_call(&self) -> &Value {
         &self.physical_provider_call
@@ -352,7 +414,9 @@ impl CanonicalToolInvocation {
     #[must_use]
     pub fn logical_target_call(&self) -> &Value {
         match &self.target {
-            InvocationTarget::Direct => &self.physical_provider_call,
+            InvocationTarget::Direct | InvocationTarget::Malformed { .. } => {
+                &self.physical_provider_call
+            }
             InvocationTarget::Resolved {
                 logical_target_call,
                 ..
@@ -367,7 +431,7 @@ impl CanonicalToolInvocation {
     #[must_use]
     pub fn activation(&self) -> Option<&DeferredToolActivation> {
         match &self.target {
-            InvocationTarget::Direct => None,
+            InvocationTarget::Direct | InvocationTarget::Malformed { .. } => None,
             InvocationTarget::Resolved { activation, .. } => activation.as_ref(),
             InvocationTarget::RuntimeControl { .. } => None,
         }
@@ -377,7 +441,9 @@ impl CanonicalToolInvocation {
     pub fn runtime_control_kind(&self) -> Option<RuntimeControlInvocationKind> {
         match &self.target {
             InvocationTarget::RuntimeControl { kind, .. } => Some(*kind),
-            InvocationTarget::Direct | InvocationTarget::Resolved { .. } => None,
+            InvocationTarget::Direct
+            | InvocationTarget::Malformed { .. }
+            | InvocationTarget::Resolved { .. } => None,
         }
     }
 }

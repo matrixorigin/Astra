@@ -366,10 +366,10 @@ Neither adds a row, an edge, a detail or a session event count.
 | `execution_ok` | Known executor outcome for executed calls. NULL when the call never ran or its outcome remains unknown. A delivery failure after a successful execution keeps `true`. |
 | `failure_stage` | `argument_validation`, `capability_unavailable`, `admission`, `dispatch`, `execution` or `delivery`; NULL when the call did not fail or never needed to run. Derived from typed producer facts only. |
 | `error_kind`, `error_message` | Typed `ErrorKind` (snake_case) and the producer error (at most 500 characters). The message is stored only with bodies enabled and is cleared with them. |
-| `arguments` | Credential-redacted arguments recorded in the journal. |
+| `arguments` | Credential-redacted arguments recorded in the journal. A malformed call with a synthetic transcript placeholder has NULL arguments and status `not_captured`. A genuine empty object remains distinguishable. |
 | `result` | Governed result from the tool journal. The model-facing projection can differ. |
-| `*_status` | `available`, `truncated` (prefix of `TRACE_BODY_MAX_BYTES`, 256 KiB), `artifact` (out-of-line result), `redacted` (sensitive content withheld), `disabled` (body capture off), `expired` (cleared by retention), `not_captured` or `not_applicable`. The body is non-NULL only for `available` and `truncated`. |
-| `*_bytes` | Original UTF-8 length when known; NULL when not captured. |
+| `*_status` | `available`, `truncated` (a prefix of up to 256 KiB or NULL), `artifact` (out-of-line result), `redacted` (sensitive content withheld), `disabled` (body capture off), `expired` (cleared by retention), `not_captured` or `not_applicable`. The body is non-NULL only for `available` and `truncated`. |
+| `*_bytes` | Original UTF-8 length when known, including for malformed argument strings and withheld journal previews. NULL if unknown. |
 | `batch_id`, `dispatched_in_parallel` | Scheduler batch facts; NULL when execution did not start. |
 | `body_captured_at` | Database time the bodies were stored; NULL when none were stored or after retention cleared them. |
 
@@ -383,6 +383,8 @@ and redacted separately. All bodies on the row share one retention timestamp.
 With capture disabled the model-facing columns are NULL. Error text is
 excluded from terminal metadata.
 
+Journal previews that join the head and tail of a result have status
+`truncated` with NULL text. A distinct model-facing result keeps its own status.
 An available body preserves an empty string, `[]` and JSON `null` as
 distinct values. Recognized credentials in a body suppress the body.
 Error previews are limited to 4096 bytes and sensitive values are withheld.
@@ -393,7 +395,16 @@ The following settings control capture and retention.
 | `ASTRA_TRACE_BODIES` | off | `1` or `true` stores tool arguments, results, model-visible text and error messages. Any other value except `0`/`false`/empty is logged and treated as off. `redact_content` keeps governing only the `content` column. |
 | `ASTRA_TRACE_BODY_RETENTION_DAYS` | 15 | Bodies captured longer ago are cleared, oldest first, by the leader-leased runtime sweeper (hourly, bounded batches). Their status becomes `expired`; the execution facts and the terminal event stay. A value that is not a positive integer is logged and uses the default. |
 
-The window is measured on the database clock that stamped `body_captured_at`.
+The database clock that stamped `body_captured_at` determines eligibility.
+Only a column that held text changes to `expired`, including a stored prefix
+or an empty string. A withheld body keeps its original status.
+
+Each hourly sweep clears up to 100 batches of 1,000 rows per table.
+Sustained expiry above 100,000 rows per hour in any table can build a backlog.
+The window sets the earliest cleanup time. For capacity checks, monitor the
+backlog warning and compare the oldest non-NULL `body_captured_at` in each
+table with the database clock and the configured window.
+
 The terminal rows themselves follow `agent_events`: session hard delete and the
 single-event delete API remove the detail with its event. A QUERY publication
 reads the live rows, so a consumer that needs bodies beyond the window must

@@ -130,6 +130,7 @@ pub struct RejectedToolCall {
 }
 
 impl RejectedToolCall {
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn ordinary(canonical_call: Value, result: String) -> Self {
         Self {

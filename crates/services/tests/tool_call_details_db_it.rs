@@ -466,24 +466,24 @@ async fn deleting_one_tool_terminal_event_removes_its_detail() {
 
 #[tokio::test]
 #[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
-async fn an_oversized_result_is_truncated_on_a_character_boundary() {
+async fn retention_distinguishes_a_stored_utf8_prefix_from_withheld_bodies() {
     let shared = common::setup_pool().await;
     let pool = shared.get().clone();
     let owner = Owner::create(&pool, "tool-details-truncated").await;
     // One ASCII byte shifts every two-byte character off the even limit.
     let result = format!("x{}", "é".repeat(TRACE_BODY_MAX_BYTES / 2));
 
+    let prefix = executed(call("a", "call_big", "read", None), true, 1, &result);
+    let mut withheld = executed(
+        call("b", "call_failed", "read", Some("{}")),
+        false,
+        1,
+        &"\u{1}".repeat(200 * 1024),
+    );
+    withheld.runtime_model_result_full = Some("excerpt".into());
+    withheld.error = Some("delivery failed".into());
     owner
-        .ingest_round(
-            &pool,
-            true,
-            vec![executed(
-                call("canon-big", "call_big", "read", None),
-                true,
-                1,
-                &result,
-            )],
-        )
+        .ingest_round(&pool, true, vec![prefix, withheld])
         .await;
 
     let rows = owner.details(&pool).await;
@@ -492,6 +492,23 @@ async fn an_oversized_result_is_truncated_on_a_character_boundary() {
     assert_eq!(rows[0].get::<i64, _>("result_bytes"), result.len() as i64);
     assert_eq!(stored.len(), TRACE_BODY_MAX_BYTES - 1);
     assert!(result.starts_with(&stored));
+    // Only the error was stored on the second row. Both rows are eligible,
+    // but only the first has a truncated prefix to clear.
+    assert_eq!(rows[1].get::<String, _>("error_message"), "delivery failed");
+    for column in ["arguments", "result", "model_result"] {
+        assert_eq!(rows[1].get::<Option<String>, _>(column), None);
+    }
+    age_bodies(&pool, &owner, 16).await;
+    astra_services::storage::expire_agent_tool_call_detail_bodies(&pool, 15, 1000)
+        .await
+        .unwrap();
+    let expired = owner.details(&pool).await;
+    assert_eq!(expired[0].get::<String, _>("result_status"), "expired");
+    assert_eq!(expired[0].get::<Option<String>, _>("result"), None);
+    assert_eq!(expired[1].get::<Option<String>, _>("error_message"), None);
+    for column in ["arguments_status", "result_status", "model_result_status"] {
+        assert_eq!(expired[1].get::<String, _>(column), "truncated");
+    }
     delete_session(&shared, &owner).await;
 }
 
