@@ -1,4 +1,4 @@
-import { AstraWebSocket } from '../websocket';
+import { AstraWebSocket, type StreamEvent } from '../index';
 
 class ControlledSocket {
   static OPEN = 1;
@@ -482,6 +482,27 @@ test.each([
     expect(replies).toEqual([reply]);
     expect(ws.isConnected).toBe(false);
     expect(ws.runId).toBe(runId);
+  } finally { ws.close(); }
+});
+
+test('resubscribing a text listener does not repeat the current delta', async () => {
+  const ws = client();
+  const received: string[] = [];
+  const append = (event: StreamEvent) => {
+    if (event.type !== 'text_delta') return;
+    received.push(event.content);
+    if (received.length === 1) ws.off('text_delta', append).on('text_delta', append);
+  };
+  ws.on('text_delta', append);
+  try {
+    const connecting = ws.connect();
+    const socket = ControlledSocket.instances[0];
+    socket.authenticate();
+    await connecting;
+    for (const content of ['Hello', ' world']) {
+      socket.onmessage?.({ data: JSON.stringify({ type: 'text_delta', content }) });
+    }
+    expect(received).toEqual(['Hello', ' world']);
   } finally { ws.close(); }
 });
 

@@ -149,8 +149,14 @@ export class AstraWebSocket {
     data: AstraWSEventMap[K],
     isCurrent?: () => boolean,
   ): void {
-    this.listeners.get(type)?.forEach((fn) => {
+    const listeners = this.listeners.get(type);
+    if (!listeners?.size) return;
+    // Keep live additions and removals, but don't revisit a re-added listener in this dispatch.
+    const delivered = new Set<Listener<AstraWSEventMap[K]>>();
+    listeners.forEach((fn) => {
       if (isCurrent && !isCurrent()) return;
+      if (delivered.has(fn)) return;
+      delivered.add(fn);
       try {
         fn(data);
       } catch {
