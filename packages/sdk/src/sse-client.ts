@@ -99,10 +99,10 @@ function decodeHttpErrorMessage(response: Response, text: string): string {
   if (!text?.trim()) return `${response.status} ${response.statusText}`.trim();
   try {
     const json = JSON.parse(text) as { detail?: string; message?: string; error?: string | { message?: string } };
-    if (typeof json.detail === 'string' && json.detail) return json.detail;
-    if (typeof json.message === 'string' && json.message) return json.message;
-    if (typeof json.error === 'string' && json.error) return json.error;
-    if (json.error && typeof json.error === 'object' && typeof json.error.message === 'string') {
+    if (typeof json.detail === 'string' && json.detail.trim()) return json.detail;
+    if (typeof json.message === 'string' && json.message.trim()) return json.message;
+    if (typeof json.error === 'string' && json.error.trim()) return json.error;
+    if (json.error && typeof json.error === 'object' && typeof json.error.message === 'string' && json.error.message.trim()) {
       return json.error.message;
     }
   } catch {

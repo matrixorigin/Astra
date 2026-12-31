@@ -38,6 +38,16 @@ describe('readHttpErrorMessage', () => {
       want: 'nested',
     },
     {
+      name: 'blank detail falls through to a usable message without trimming it',
+      res: responseOf(400, JSON.stringify({ detail: '  \n', message: '  Try again  ' })),
+      want: '  Try again  ',
+    },
+    {
+      name: 'blank message falls through to a nested error',
+      res: responseOf(503, JSON.stringify({ message: '\t', error: { message: 'Busy' } })),
+      want: 'Busy',
+    },
+    {
       name: 'detail wins over message when both set',
       res: responseOf(400, JSON.stringify({ detail: 'd', message: 'm' })),
       want: 'd',
