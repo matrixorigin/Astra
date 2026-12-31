@@ -56,22 +56,24 @@ pub fn parse_tool_call_arguments(tool_call: &Value) -> Result<Value, &'static st
         .and_then(parse)
 }
 
-/// Normalize an admitted tool call into Astra's canonical OpenAI-compatible
-/// execution shape. Provider adapters must normalize their native payloads
-/// before this boundary; flat and mixed legacy shapes fail closed.
 /// Runtime-authored provider linkage, retained only in canonical history.
 /// Execution and public lifecycle events use the canonical top-level `id`.
 pub const PROVIDER_TOOL_CALL_ID_FIELD: &str = "_astra_provider_tool_call_id";
 
+fn valid_provider_id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| {
+        !id.is_empty() && id.len() <= 512 && id.trim() == *id && !id.chars().any(char::is_control)
+    })
+}
+
+/// Use the wire ID before admission. Never trust a provider-supplied copy
+/// of the private history field.
+pub fn wire_tool_call_id(call: &Value) -> Option<&str> {
+    valid_provider_id(call.get("id")?)
+}
+
 pub fn provider_tool_call_id(call: &Value) -> Option<&str> {
-    call.get(PROVIDER_TOOL_CALL_ID_FIELD)
-        .and_then(Value::as_str)
-        .filter(|id| {
-            !id.is_empty()
-                && id.len() <= 512
-                && id.trim() == *id
-                && !id.chars().any(char::is_control)
-        })
+    valid_provider_id(call.get(PROVIDER_TOOL_CALL_ID_FIELD)?)
 }
 
 /// Canonical and provider IDs must each identify one call within a group.
@@ -104,6 +106,9 @@ pub(crate) fn ambiguous_tool_call_ids(calls: &[Value]) -> HashSet<&str> {
         .collect()
 }
 
+/// Normalize an admitted tool call into Astra's canonical OpenAI-compatible
+/// execution shape. Provider adapters must normalize their native payloads
+/// before this boundary; flat and mixed legacy shapes fail closed.
 pub fn canonicalize_tool_call_for_execution(tool_call: &Value) -> Result<Value, &'static str> {
     if tool_call.get("name").is_some()
         || tool_call.get("arguments").is_some()

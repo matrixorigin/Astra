@@ -1,8 +1,8 @@
 //! One set of delivery counters per producing execution. Only the owner of
 //! a durable Run terminal can seal the counters for persistence.
 use super::TurnEventBuffer;
-use crate::event_ingestion::measurement::IngestionDeliveryTerminal;
-use crate::event_ingestion::{IngestionEvent, IngestionSender};
+use crate::event_ingestion::measurement::{DeliveryGuard, IngestionDeliveryTerminal};
+use crate::event_ingestion::{IngestionEvent, IngestionSender, ModelInvocationRecord};
 use astra_core::sync_poison::recover_mutex_lock;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -36,6 +36,7 @@ struct Counts {
     unknown: i64,
     invalid: bool,
     terminal_generation: Option<u64>,
+    combined_attempted: bool,
     committed: bool,
 }
 
@@ -58,8 +59,8 @@ impl Counts {
         }
     }
 
-    // Both writers already hold the session lock. A transaction that began
-    // before Run settlement may not yet see the terminal.
+    // Both writers hold the session lock. The Run can finish after the batch
+    // reads its owner, so test terminal eligibility in the insert itself.
     async fn insert(
         &self,
         tx: &mut sqlx::MySqlConnection,
@@ -126,6 +127,21 @@ impl Counts {
 }
 
 impl RunCoverage {
+    fn reserve(self: &Arc<Self>, run: Option<&str>, model: bool) -> Option<DeliveryGuard> {
+        let mut c = recover_mutex_lock(&self.counts);
+        if c.terminal_generation.is_some() {
+            return None;
+        }
+        c.bind_run(run);
+        if model {
+            c.models += 1;
+        } else {
+            c.tools += 1;
+        }
+        c.pending += 1;
+        Some(DeliveryGuard::for_run(self.clone()))
+    }
+
     pub(super) fn reject_tools(&self, run: Option<&str>, count: usize) {
         let mut c = recover_mutex_lock(&self.counts);
         c.bind_run(run);
@@ -161,14 +177,15 @@ impl RunCoverage {
     ) -> Result<bool, sqlx::Error> {
         let (mut snapshot, generation) = {
             let mut c = recover_mutex_lock(&self.counts);
-            if c.pending != inserted as i64 {
+            if c.combined_attempted || c.pending != inserted as i64 {
                 return Ok(false);
             }
             // Try once. A failed receipt statement must never trap the call
             // batch in a retry loop. The owner still has the fallback below.
-            let Some(generation) = c.terminal_generation.take() else {
+            let Some(generation) = c.terminal_generation else {
                 return Ok(false);
             };
+            c.combined_attempted = true;
             (c.clone(), generation)
         };
         // Only a private SQL snapshot can count these inserts before commit.
@@ -187,23 +204,93 @@ impl RunCoverage {
     }
 }
 
+/// A child producer has a Run but no user-visible session turn.
+#[derive(Clone)]
+pub struct ModelCallSite {
+    pub run_id: String,
+    pub generation: u64,
+    pub turn: Option<u32>,
+    pub round: u32,
+}
+
+/// The only mutable state shared with private model requests is the Run receipt.
+pub struct AuxiliaryTrace {
+    user: String,
+    session: String,
+    site: ModelCallSite,
+    sender: IngestionSender,
+    coverage: Arc<RunCoverage>,
+}
+
+pub struct AuxiliaryInvocation<'a> {
+    trace: &'a AuxiliaryTrace,
+    delivery: DeliveryGuard,
+}
+
+impl AuxiliaryTrace {
+    /// Reserve before awaiting I/O. Dropping an unfinished delivery leaves
+    /// the same unknown outcome as any other interrupted producer.
+    pub fn begin(&self) -> Option<AuxiliaryInvocation<'_>> {
+        Some(AuxiliaryInvocation {
+            trace: self,
+            delivery: self.coverage.reserve(Some(&self.site.run_id), true)?,
+        })
+    }
+}
+
+impl AuxiliaryInvocation<'_> {
+    pub fn record(self, build: impl FnOnce(ModelCallSite) -> ModelInvocationRecord) {
+        let trace = self.trace;
+        let record = build(trace.site.clone());
+        // No auxiliary tool request can be dispatched.
+        if !record.tool_calls.is_empty() {
+            trace
+                .coverage
+                .reject_tools(Some(&trace.site.run_id), record.tool_calls.len());
+        }
+        let event = IngestionEvent::model_invocation(record, &trace.user, &trace.session, false);
+        trace.sender.enqueue_call(event, self.delivery);
+    }
+}
+
 impl TurnEventBuffer {
     pub(super) fn coverage(&self) -> &Arc<RunCoverage> {
         self.trace_coverage.get_or_init(Arc::default)
     }
 
     pub(super) fn enqueue_call(&self, sender: &IngestionSender, event: IngestionEvent) -> bool {
-        let coverage = self.coverage();
-        let mut c = recover_mutex_lock(&coverage.counts);
-        c.bind_run(event.run_id.as_deref());
-        if event.model_call_detail.is_some() {
-            c.models += 1;
-        } else {
-            c.tools += 1;
+        let Some(delivery) = self
+            .coverage()
+            .reserve(event.run_id.as_deref(), event.model_call_detail.is_some())
+        else {
+            return false;
+        };
+        sender.enqueue_call(event, delivery)
+    }
+
+    pub fn model_call_site(&self, run: &str, generation: u64, round: u32) -> ModelCallSite {
+        ModelCallSite {
+            run_id: run.to_owned(),
+            generation,
+            turn: self.session_turn,
+            round,
         }
-        c.pending += 1;
-        drop(c);
-        sender.enqueue_call(event, Arc::clone(coverage))
+    }
+
+    /// Share the bound delivery budget without borrowing the current tool
+    /// batch or the primary model's input prefix.
+    pub fn auxiliary_trace(&self, run: &str, round: u32) -> Option<AuxiliaryTrace> {
+        let (user, session, generation, sender) = self.trace_ingestion.as_ref()?;
+        if self.scope_rejected {
+            return None;
+        }
+        Some(AuxiliaryTrace {
+            user: user.clone(),
+            session: session.clone(),
+            site: self.model_call_site(run, *generation, round),
+            sender: sender.clone(),
+            coverage: self.coverage().clone(),
+        })
     }
 
     /// Detach only the counters after durable Run settlement. The caller can
@@ -216,6 +303,7 @@ impl TurnEventBuffer {
         run: &str,
         generation: u64,
     ) -> impl std::future::Future<Output = Result<(), sqlx::Error>> + Send + 'static + use<> {
+        self.settle_tool_requests(None, &mut []);
         let receipt = self
             .trace_ingestion
             .as_ref()
@@ -228,15 +316,18 @@ impl TurnEventBuffer {
             .and_then(|(_, _, _, sender)| {
                 let coverage = self.trace_coverage.get()?;
                 let mut c = recover_mutex_lock(&coverage.counts);
-                if c.run.as_deref() != Some(run) {
+                if c.terminal_generation.is_some() || c.run.as_deref().is_some_and(|id| id != run) {
                     return None;
                 }
                 c.terminal_generation = Some(generation);
+                // A client can be constructed but never used. Seal its handle
+                // without writing a receipt for a Run that produced no calls.
+                c.run.as_ref()?;
                 drop(c);
                 Some((
                     sender.coverage_tasks.token(),
                     sender.clone(),
-                    self.trace_coverage.take()?,
+                    coverage.clone(),
                     pool.clone(),
                     user.to_owned(),
                     session.to_owned(),

@@ -928,15 +928,16 @@ async fn db_trace_model_input_is_independent_of_diagnostic_capture() {
     }
 }
 
-async fn exercise_call_capture(
-    tier: &str,
-    samples: usize,
-    scenarios: &[(&str, usize, usize, usize)],
-) {
+fn search_request(id: &str, name: &str) -> Value {
+    json!({"id": id, "type": "function", "function": {
+        "name": name, "arguments": r#"{"names":["introspect"]}"#
+    }})
+}
+
+async fn trace_tool_provider(calls: Vec<Value>) -> TerminalTestLlm {
     use axum::{Json, Router, extract::State, routing::post};
-    use std::time::{Duration, Instant};
     async fn respond(
-        State(n): State<usize>,
+        State(calls): State<Arc<Vec<Value>>>,
         Json(request): Json<Value>,
     ) -> axum::response::Response {
         let has_result = request["messages"]
@@ -944,14 +945,156 @@ async fn exercise_call_capture(
             .unwrap()
             .iter()
             .any(|m| m["role"] == "tool");
-        let message = if n > 0 && !has_result {
-            let calls=(0..n).map(|i|json!({"id":format!("probe-{i}"),"type":"function","function":{"name":"tool_search","arguments":r#"{"names":["introspect"]}"#}})).collect::<Vec<_>>();
-            json!({"role":"assistant","content":"Looking up tools.","tool_calls":calls})
+        let message = if !calls.is_empty() && !has_result {
+            json!({"role":"assistant","content":"Looking up tools.","tool_calls":calls.as_ref()})
         } else {
             json!({"role":"assistant","content":"Complete."})
         };
         native_work_provider_response(&request, 100, message)
     }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let router = Router::new()
+        .route("/v1/chat/completions", post(respond))
+        .with_state(Arc::new(calls));
+    TerminalTestLlm {
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        requests: Default::default(),
+        server: tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        }),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires disposable MatrixOne and ASTRA_TEST_DB_IT=1"]
+#[serial_test::serial(session_journal_dir)]
+async fn db_trace_reconciles_original_provider_batch_even_without_a_tool_round() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let _journal = astra_services::session_journal::JournalDirGuard::new(dir.path());
+    let pool = setup_lifecycle_run_db_it().await;
+    let offered = |id: &str| search_request(id, "tool_search");
+    let unlisted = |id: &str| search_request(id, "not_offered");
+    // Valid, distinct IDs can also fail before a single terminal is produced.
+    let oversized = (0..5)
+        .map(|i| {
+            let mut call = offered(&format!("large-{i}"));
+            let size = astra_core::runtime_limits::MAX_CANONICAL_CONTEXT_SEGMENT_BYTES as usize / 5;
+            call["function"]["arguments"] = json!(json!({"names":["x".repeat(size)]}).to_string());
+            call
+        })
+        .collect();
+    for (calls, missing, failed) in [
+        (
+            vec![unlisted("a"), offered("b"), unlisted("c"), offered("d")],
+            0,
+            false,
+        ),
+        (vec![unlisted("a"), unlisted("b")], 0, false),
+        (vec![search_request("a", ""), offered("b")], 1, false),
+        (vec![offered("a"), offered("a")], 2, true),
+        (vec![offered("a"), offered("")], 2, true),
+        (vec![offered("a"), offered(&"x".repeat(513))], 2, true),
+        (oversized, 5, true),
+    ] {
+        let expected = calls
+            .iter()
+            .map(|call| {
+                let id = call["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && id.len() <= 512);
+                json!({"provider_tool_call_id":id, "name":call["function"]["name"]})
+            })
+            .collect::<Vec<_>>();
+        let provider = trace_tool_provider(calls).await;
+        let (sender, shutdown, _, worker) = EventIngestionWorker::spawn(
+            pool.get().clone(),
+            IngestionConfig {
+                trace_all_runs: true,
+                ..Default::default()
+            },
+        );
+        let service = db_backed_test_service(&pool, "trace-requests")
+            .with_model_service(Arc::new(ActiveTestModelService::new(
+                provider.base_url.clone(),
+            )))
+            .with_trace_ingestion(Some(sender.clone()));
+        let owner = Uuid::new_v4().to_string();
+        let session = Uuid::new_v4().to_string();
+        crate::server::run::insert_active_run_session_fixture(&pool, &owner, &session).await;
+        let mut request = test_request("Look up tools.");
+        request.session_id = Some(session.clone());
+        let mut stream = ok(service.stream_chat(owner.clone(), request).await);
+        let mut events = stream.event_rx.take().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while events.recv().await.is_some() {}
+        })
+        .await
+        .unwrap();
+        assert!(
+            service
+                .drain_background_tasks_with_checkpoint(Duration::from_secs(30), false)
+                .await
+        );
+        shutdown.signal();
+        sender.shutdown();
+        worker.await.unwrap();
+
+        let (run, delivery, count, rejected): (String, String, i64, i64) = sqlx::query_as(
+            "SELECT r.status, c.delivery_status, c.expected_tools, c.rejected
+             FROM agent_run_trace_coverage c JOIN agent_runs r
+             ON r.user_id=c.user_id AND r.session_id=c.session_id AND r.run_id=c.run_id
+             WHERE c.user_id=? AND c.session_id=? AND c.run_id=?",
+        )
+        .bind(&owner)
+        .bind(&session)
+        .bind(&stream.run_id)
+        .fetch_one(pool.get())
+        .await
+        .unwrap();
+        assert_eq!(run, if failed { "failed" } else { "completed" });
+        assert_eq!(
+            delivery,
+            if missing == 0 {
+                "complete"
+            } else {
+                "incomplete"
+            }
+        );
+        assert_eq!((count, rejected), (expected.len() as i64, missing));
+        let (id, recorded): (String, String) = sqlx::query_as(
+            "SELECT event_id,tool_calls FROM agent_model_call_details
+             WHERE user_id=? AND session_id=? AND tool_call_count>0",
+        )
+        .bind(&owner)
+        .bind(&session)
+        .fetch_one(pool.get())
+        .await
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<Value>>(&recorded).unwrap(),
+            expected
+        );
+        let parents: Vec<Option<String>> = sqlx::query_scalar(
+            "SELECT e.parent_event_id FROM agent_events e JOIN agent_tool_call_details t
+             ON e.user_id=t.user_id AND e.session_id=t.session_id AND e.event_id=t.event_id
+             WHERE e.user_id=? AND e.session_id=?",
+        )
+        .bind(&owner)
+        .bind(&session)
+        .fetch_all(pool.get())
+        .await
+        .unwrap();
+        assert_eq!(parents, vec![Some(id); (count - missing) as usize]);
+    }
+}
+
+async fn exercise_call_capture(
+    tier: &str,
+    samples: usize,
+    scenarios: &[(&str, usize, usize, usize)],
+) {
+    use std::time::{Duration, Instant};
     fn quantiles(mut times: Vec<u128>) -> [u128; 3] {
         times.sort_unstable();
         [50, 95, 99].map(|p| times[(times.len() * p).div_ceil(100) - 1])
@@ -973,18 +1116,10 @@ async fn exercise_call_capture(
     };
     let bodies = !matches!(tier, "off" | "mixed" | "facts" | "blocked");
     for &(scenario, tools, parallel, repeats) in scenarios {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let router = Router::new()
-            .route("/v1/chat/completions", post(respond))
-            .with_state(tools);
-        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let _provider = TerminalTestLlm {
-            base_url: base_url.clone(),
-            requests: Default::default(),
-            server: tokio::spawn(async move {
-                axum::serve(listener, router).await.unwrap();
-            }),
-        };
+        let calls = (0..tools)
+            .map(|i| search_request(&format!("probe-{i}"), "tool_search"))
+            .collect();
+        let provider = trace_tool_provider(calls).await;
         let (sender, shutdown, stats, worker) = EventIngestionWorker::spawn(
             pool.get().clone(),
             IngestionConfig {
@@ -995,7 +1130,9 @@ async fn exercise_call_capture(
         );
         let service = Arc::new(
             db_backed_test_service(&pool, "trace-capacity")
-                .with_model_service(Arc::new(ActiveTestModelService::new(base_url)))
+                .with_model_service(Arc::new(ActiveTestModelService::new(
+                    provider.base_url.clone(),
+                )))
                 .with_trace_ingestion(Some(sender.clone())),
         );
         let prefix = uuid::Uuid::new_v4().simple().to_string();

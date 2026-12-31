@@ -1384,148 +1384,6 @@ fn next_provider_request_round(state: &AgenticLoopState) -> u32 {
     state.llm_rounds_completed
 }
 
-/// Run-scoped identity of one logical model request.
-struct ModelInvocationCoordinates<'a> {
-    operation_id: &'a str,
-    round: u32,
-    logical_attempt: u32,
-}
-
-/// The trace record of one logical model request, read once after its call
-/// stopped. Reasoning text is never recorded.
-#[allow(clippy::too_many_arguments)]
-fn model_invocation_record(
-    state: &AgenticLoopState,
-    model: &str,
-    provider: &str,
-    coordinates: ModelInvocationCoordinates<'_>,
-    result: &Result<LlmCallResult, astra_core::ClassifiedError>,
-    attempts: &[crate::turn::llm::client::ProviderAttemptObservation],
-    usage: Option<astra_turn_types::CanonicalTokenUsage>,
-    ttft_ms: Option<u64>,
-    duration_ms: u64,
-    ended_at: chrono::DateTime<chrono::Utc>,
-) -> astra_services::event_ingestion::ModelInvocationRecord {
-    use astra_services::event_ingestion::{
-        ModelAttemptDetail, ModelCallStatus, ModelToolCall, ModelUsage,
-    };
-    let (status, error) = match result {
-        Ok(_) => (ModelCallStatus::Succeeded, None),
-        Err(error) if error.kind == astra_core::ErrorKind::Cancelled => {
-            (ModelCallStatus::Cancelled, Some(error))
-        }
-        Err(error) => (ModelCallStatus::Failed, Some(error)),
-    };
-    let output = result.as_ref().ok();
-    let capture_bodies = state
-        .turn_event_buffer
-        .as_ref()
-        .is_some_and(|b| b.trace_bodies_enabled());
-    let attempts = attempts
-        .iter()
-        .map(|attempt| ModelAttemptDetail {
-            attempt_index: attempt.request.attempt,
-            http_status: attempt.http_status,
-            upstream_request_id: attempt.upstream_request_id.clone(),
-            request_id: attempt.request.request_id.clone(),
-            protocol: attempt.request.protocol.as_str().into(),
-            request_hash: attempt.request.request_hash.clone(),
-            wire_bytes: attempt.request.provider_wire_bytes,
-            dispatch_started: attempt.dispatch_started,
-            status: attempt
-                .terminal
-                .as_ref()
-                .map(|terminal| terminal.status.as_str().into()),
-            error_kind: attempt
-                .terminal
-                .as_ref()
-                .and_then(|terminal| terminal.error_kind.clone()),
-            error_message: attempt
-                .terminal
-                .as_ref()
-                .filter(|_| capture_bodies)
-                .and_then(|terminal| terminal.error_message.clone()),
-            usage: ModelUsage::from_canonical(attempt.qualified_usage),
-            provider_response_id: attempt
-                .terminal
-                .as_ref()
-                .and_then(|terminal| terminal.provider_response_id.clone()),
-            started_at: attempt.started_at,
-            ended_at: attempt.ended_at,
-        })
-        .collect::<Vec<_>>();
-    astra_services::event_ingestion::ModelInvocationRecord {
-        run_generation: state
-            .current_run_owner_generation
-            .or_else(|| {
-                state
-                    .turn_event_buffer
-                    .as_ref()
-                    .and_then(|buffer| buffer.trace_generation())
-            })
-            .unwrap_or_default(),
-        run_id: state.current_run_id.clone(),
-        turn: Some(state.session_turn),
-        round: coordinates.round,
-        operation_id: coordinates.operation_id.into(),
-        logical_attempt: coordinates.logical_attempt,
-        purpose: serde_json::to_value(state.inference_purpose)
-            .ok()
-            .and_then(|purpose| purpose.as_str().map(str::to_owned))
-            .unwrap_or_default(),
-        model: model.into(),
-        provider: provider.into(),
-        status,
-        finish_reason: output.and_then(|output| output.finish_reason.clone()),
-        effective_finish_reason: output
-            .and_then(LlmCallResult::lifecycle_finish_reason)
-            .filter(|effective| {
-                output.and_then(|output| output.finish_reason.as_deref()) != Some(*effective)
-            })
-            .map(str::to_owned),
-        error_kind: error.map(|error| error.kind.as_str().into()),
-        error_message: error
-            .filter(|_| capture_bodies)
-            .map(|error| error.message.clone()),
-        usage: ModelUsage::from_canonical(usage),
-        provider_response_id: output
-            .and_then(|output| output.response_id.clone())
-            .or_else(|| {
-                attempts
-                    .iter()
-                    .rev()
-                    .find_map(|attempt| attempt.provider_response_id.clone())
-            }),
-        ttft_ms,
-        duration_ms,
-        tool_calls: output
-            .map(|output| {
-                output
-                    .tool_calls
-                    .iter()
-                    .map(|call| ModelToolCall {
-                        provider_tool_call_id: call
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        name: call
-                            .pointer("/function/name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
-        input: None,
-        output: output.map(|output| {
-            astra_services::event_ingestion::TraceBody::captured(&output.full_text, capture_bodies)
-        }),
-        attempts,
-        created_at: ended_at.to_rfc3339(),
-    }
-}
-
 fn llm_main_error_outcome(error: &astra_core::ClassifiedError) -> &'static str {
     match error.kind {
         astra_core::ErrorKind::RateLimit => "error_rate_limit",
@@ -12674,6 +12532,12 @@ impl ServerAgenticLoopHost {
             max_output_tokens,
             authority.clone(),
         );
+        let client = match (&state.turn_event_buffer, &state.current_run_id) {
+            (Some(buffer), Some(run)) => {
+                client.with_trace(buffer.auxiliary_trace(run, state.llm_rounds_completed))
+            }
+            _ => client,
+        };
         let client = if config.device_binding.is_some() {
             let transport = crate::turn::llm::client::RunDeviceInference::new(
                 self.shared_pool.clone()?,
@@ -22423,17 +22287,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 observed_input_tokens = observed_input_tokens.saturating_add(attempt.observed_input_tokens());
             }
 
-            let mut qualified_invocation_usage: Option<astra_turn_types::CanonicalTokenUsage> = None;
-            // The invocation's final facts are read once after its call has
-            // stopped. Each request key is unique in its existing owner map.
-            for usage in provider_attempts.iter().filter_map(|fact| fact.qualified_usage) {
-                qualified_invocation_usage = Some(match qualified_invocation_usage {
-                    None => usage,
-                    Some(total) => total.checked_add(usage).unwrap_or_else(|_| {
-                        astra_turn_types::CanonicalTokenUsage::new(None, None, None, None).expect("unknown usage is valid")
-                    }),
-                });
-            }
+            let qualified_invocation_usage = crate::turn::llm::trace::qualified_usage(&provider_attempts);
             if let Some(usage) = qualified_invocation_usage {
                 qualified_attempt_usage = Some(match qualified_attempt_usage {
                     None => usage,
@@ -22451,25 +22305,23 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             let repeated_provider_output_cap = r.as_mut().is_ok_and(|result| {
                 reconcile_repeated_provider_output_cap(result, last_length_output_tokens)
             });
-            if state.turn_event_buffer.as_ref().is_some_and(|buffer| {
-                buffer.trace_ingestion_bound() || state.telemetry.trace_ingestion.is_some()
-            }) {
-                let mut invocation = model_invocation_record(
-                    state,
-                    &llm_cfg.model_name,
-                    &llm_cfg.provider,
-                    ModelInvocationCoordinates {
-                        operation_id: &operation_id,
-                        round: invocation_round,
-                        logical_attempt: attempt_in_round,
-                    },
-                    &r,
-                    &provider_attempts,
-                    qualified_invocation_usage,
-                    attempt_first_stream_update_ms,
-                    llm_elapsed.as_nanos().div_ceil(1_000_000) as u64,
-                    invocation_end,
-                );
+            if let (Some(buffer), Some(run)) = (state.turn_event_buffer.as_mut(), state.current_run_id.as_deref())
+                && (buffer.trace_ingestion_bound() || state.telemetry.trace_ingestion.is_some())
+                && let Some(generation) = state.current_run_owner_generation.or_else(|| buffer.trace_generation())
+            {
+                let capture_bodies = buffer.trace_bodies_enabled();
+                let mut invocation = crate::turn::llm::trace::ModelInvocation {
+                    site: buffer.model_call_site(run, generation, invocation_round),
+                    operation_id: &operation_id,
+                    logical_attempt: attempt_in_round,
+                    purpose: state.inference_purpose,
+                    model: &llm_cfg.model_name,
+                    provider: &llm_cfg.provider,
+                    capture_bodies,
+                    ttft_ms: attempt_first_stream_update_ms,
+                    duration_ms: llm_elapsed.as_nanos().div_ceil(1_000_000) as u64,
+                    ended_at: invocation_end,
+                }.record(&r, &provider_attempts, qualified_invocation_usage);
                 if r.is_err() && streamed_output_bytes != 0 {
                     // The stream ended after visible output but never committed an answer.
                     // Do not retain provisional text or inspect private reasoning.
@@ -22479,20 +22331,16 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                         text: None,
                     });
                 }
-                if let Some(buffer) = state.turn_event_buffer.as_mut() {
-                    if self.trace_model_input && buffer.trace_bodies_enabled()
-                        && let Some(run) = invocation.run_id.as_deref()
-                    {
-                        let id = astra_services::event_ingestion::IngestionEvent::model_invocation_event_id(
-                            &invocation, &self.session_id,
-                        );
-                        let request = build_server_capture_request_json(
-                            attempt_llm_messages, &final_tools, Some(effective_max_output),
-                        );
-                        invocation.input = Some(buffer.capture_model_input(run, &id, request));
-                    }
-                    buffer.record_model_invocation(invocation);
+                if self.trace_model_input && capture_bodies {
+                    let id = astra_services::event_ingestion::IngestionEvent::model_invocation_event_id(
+                        &invocation, &self.session_id,
+                    );
+                    let request = build_server_capture_request_json(
+                        attempt_llm_messages, &final_tools, Some(effective_max_output),
+                    );
+                    invocation.input = Some(buffer.capture_model_input(run, &id, request));
                 }
+                buffer.record_model_invocation(invocation);
             }
             match &r {
                 Ok(_) => state.step_recorder.end_llm_round(
@@ -23081,7 +22929,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
 
         preserve_exhausted_output_cap_as_interruption(state, &result);
 
-        let fully_filtered_action = result.discarded_tool_calls && result.tool_calls.is_empty();
+        let fully_filtered_action = result.requests_before_filter.is_some() && result.tool_calls.is_empty();
         // Only the ordinary tool phase can pair rejected native requests.
         // Keep standalone, text-only and bounded convergence paths closed.
         if !final_answer_settlement_text_only && provider_attempt_boundary.allows_host_continuation() {
@@ -39267,7 +39115,7 @@ mod tests {
             },
             model_used: "gpt-4".to_string(),
             finish_reason: Some("stop".to_string()),
-            discarded_tool_calls: false,
+            requests_before_filter: None,
             undeclared_native_calls: Vec::new(),
             effective_finish_reason: None,
         };
@@ -58651,6 +58499,99 @@ mod tests {
         .await
     }
 
+    fn traced_agent(
+        session_id: &str,
+        provider: &ProviderGateway,
+        inference_ledger: &crate::server::provider_test_support::ProviderObservationsFixture,
+    ) -> (
+        ServerAgenticLoopHost,
+        AgenticLoopState,
+        tokio::sync::mpsc::Receiver<astra_services::event_ingestion::IngestionEvent>,
+    ) {
+        let gateway_url = format!("{}/v1/chat/completions", provider.base_url);
+        let mut host = test_host_builder("user-trace", session_id.to_string())
+            .with_edge_tools(sample_edge_tools())
+            .with_execution_binding_snapshot(edge_runtime_snapshot())
+            .with_provider_observations(inference_ledger.clone())
+            .with_admitted_model_execution(Some(test_gateway_execution(gateway_url, Some(2000))))
+            .build();
+        let mut state = create_durable_execution_test_state(session_id);
+        state.session_turn = 1;
+        let (sender, receiver) = astra_services::event_ingestion::IngestionSender::for_tests(16);
+        let mut buffer =
+            astra_services::session_journal::TurnEventBuffer::begin_turn(Some(session_id), 1);
+        buffer
+            .bind_trace_ingestion("user-trace", session_id, 1, sender, false)
+            .expect("bind trace sink");
+        state.turn_event_buffer = Some(buffer);
+        state
+            .messages
+            .push(json!({"role": "user", "content": "trace the upstream result"}));
+        state.message = "trace the upstream result".to_string();
+        state.user_intent = state.message.clone();
+        host.on_turn_started(&state);
+
+        (host, state, receiver)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
+    async fn trace_private_summary_and_primary_call_in_one_round() {
+        use astra_turn_core::cloud_summary::SummaryLlmClient;
+        let observations =
+            crate::server::provider_test_support::ProviderObservationsFixture::default();
+        let replies = ["private summary", "done"].into_iter().map(|text| ProviderResponse::OpenAi(json!({
+            "choices": [{"index": 0, "message": {"role":"assistant", "content": text}, "finish_reason":"stop"}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 2}
+        }))).collect();
+        let provider = ProviderGateway::start(vec![ProviderScript::new(
+            "summary then primary",
+            |r| r.path == "/v1/chat/completions",
+            replies,
+        )])
+        .await;
+        let (mut host, mut state, mut rx) = traced_agent(
+            "00000000-0000-0000-0000-000000000165",
+            &provider,
+            &observations,
+        );
+        let config =
+            resolve_llm_model_for_turn(None, host.admitted_model_execution.as_ref()).unwrap();
+        let summary = host
+            .summary_client(&config, 128, &state, "pre_turn_compaction")
+            .unwrap()
+            .summarize(
+                astra_turn_types::InferencePurpose::RequiredCompaction,
+                &state.messages,
+            )
+            .await
+            .unwrap();
+        assert_eq!(summary.text, "private summary");
+        let answer = host.execute_turn(&mut state).await.unwrap();
+        assert_eq!(answer.accum.full_text, "done");
+
+        let first = rx.try_recv().unwrap();
+        let second = rx.try_recv().unwrap();
+        assert_eq!(first.run_id, state.current_run_id);
+        assert_eq!(first.run_id, second.run_id);
+        assert_ne!(first.event_id, second.event_id);
+        let private = first.model_call_detail.as_ref().unwrap();
+        assert_eq!(
+            private.operation_id,
+            summary.execution.unwrap().invocation_id
+        );
+        assert_eq!(private.purpose, "required_compaction");
+        assert_eq!(private.attempts.len(), 1);
+        assert_eq!(private.attempts[0].http_status, Some(200));
+        assert!(private.input.text.is_none() && private.output.text.is_none());
+        let public = second.model_call_detail.as_ref().unwrap();
+        assert_eq!(public.purpose, "primary_agent");
+        assert_eq!(public.attempts.len(), 1);
+        assert!(rx.try_recv().is_err());
+        observations.assert_quiescent();
+        provider.assert_complete();
+    }
+
     async fn trace_scripted_invocation(
         session_id: &str,
         responses: Vec<ProviderResponse>,
@@ -58667,29 +58608,8 @@ mod tests {
             responses,
         )])
         .await;
-        let gateway_url = format!("{}/v1/chat/completions", provider.base_url);
-        let mut host = test_host_builder("user-trace", session_id.to_string())
-            .with_edge_tools(sample_edge_tools())
-            .with_execution_binding_snapshot(edge_runtime_snapshot())
-            .with_provider_observations(inference_ledger.clone())
-            .with_admitted_model_execution(Some(test_gateway_execution(gateway_url, Some(2000))))
-            .build();
-        let mut state = create_durable_execution_test_state(session_id);
-        state.session_turn = 1;
-        let (sender, mut receiver) =
-            astra_services::event_ingestion::IngestionSender::for_tests(16);
-        let mut buffer =
-            astra_services::session_journal::TurnEventBuffer::begin_turn(Some(session_id), 1);
-        buffer
-            .bind_trace_ingestion("user-trace", session_id, 1, sender, false)
-            .expect("bind trace sink");
-        state.turn_event_buffer = Some(buffer);
-        state
-            .messages
-            .push(json!({"role": "user", "content": "trace the upstream result"}));
-        state.message = "trace the upstream result".to_string();
-        state.user_intent = state.message.clone();
-        host.on_turn_started(&state);
+        let (mut host, mut state, mut receiver) =
+            traced_agent(session_id, &provider, &inference_ledger);
 
         match (host.execute_turn(&mut state).await, failure) {
             (Ok(result), None) => assert_eq!(result.accum.full_text, "done"),

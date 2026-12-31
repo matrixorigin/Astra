@@ -1213,6 +1213,8 @@ fn ingestion_event_priority_for_type(event_type: &str) -> IngestionEventPriority
         | "llm_response_full"
         | "llm_round"
         | "model_invocation"
+        | "tool_call_suppressed"
+        | "tool_call_deferred"
         | "pipeline_alert"
         | "pipeline_compaction_audit"
         | "pipeline_feedback"
@@ -1760,12 +1762,17 @@ impl IngestionSender {
         stats.max_coverage_settlement = stats.max_coverage_settlement.max(settlement);
         if let Some(write) = write {
             stats.max_coverage_write = stats.max_coverage_write.max(write);
-        } else if result.is_ok() {
-            stats.coverage_in_batch += 1;
         }
-        if result.is_err() {
+        if let Err(error) = result {
             stats.errors = stats.errors.saturating_add(1);
-            stats.last_error = Some("Run trace coverage write failed".into());
+            let message = match (write, error) {
+                (None, _) => "Run trace coverage timed out waiting for call delivery",
+                (_, sqlx::Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    "Run trace coverage write was not confirmed before the deadline"
+                }
+                _ => "Run trace coverage write failed",
+            };
+            stats.last_error = Some(message.into());
         }
     }
 
@@ -1875,12 +1882,8 @@ impl IngestionSender {
     }
 
     /// A projected request can be a delta parent only after admission.
-    pub(crate) fn enqueue_call(
-        &self,
-        event: IngestionEvent,
-        coverage: Arc<crate::session_journal::RunCoverage>,
-    ) -> bool {
-        self.enqueue_inner(event, Some(Arc::new(DeliveryGuard::for_run(coverage))))
+    pub(crate) fn enqueue_call(&self, event: IngestionEvent, delivery: DeliveryGuard) -> bool {
+        self.enqueue_inner(event, Some(Arc::new(delivery)))
     }
 
     fn enqueue_inner(
@@ -4060,15 +4063,21 @@ impl EventIngestionWorker {
                 .await
                 .map_err(|error| format!("ingestion call receipt: {error}"))?
             {
-                receipt = Some(coverage);
+                receipt = Some((coverage, event));
             }
         }
         for observation in events.iter().filter_map(delivery_observation) {
             observation.commit_started();
         }
         tx.commit().await.map_err(|e| format!("commit tx: {e}"))?;
-        if let Some(coverage) = receipt {
+        if let Some((coverage, event)) = receipt {
             coverage.committed();
+            // The owner may already have stopped waiting. Only the writer
+            // knows whether this transaction actually included the receipt.
+            if let Some(lease) = delivery_lease(event) {
+                let mut stats = astra_core::sync_poison::recover_mutex_lock(&lease.admission.stats);
+                stats.coverage_in_batch = stats.coverage_in_batch.saturating_add(1);
+            }
         }
         // Settle before returning to the scheduler: cancellation after the
         // acknowledgement must not relabel a known commit as unresolved.
@@ -5205,6 +5214,8 @@ mod tests {
             "llm_response_full",
             "llm_round",
             "model_invocation",
+            "tool_call_suppressed",
+            "tool_call_deferred",
             "pipeline_feedback",
             "trace_span",
         ] {
@@ -5217,23 +5228,41 @@ mod tests {
     }
 
     #[test]
-    fn model_burst_leaves_a_slot_for_an_unrelated_approval() {
-        let (sender, mut rx) = IngestionSender::for_tests(4);
-        for i in 0..4 {
-            let mut event = test_event(&format!("call-{i}"), "session", "model_invocation");
-            event.user_id = format!("user-{i}");
-            sender.enqueue(event);
+    fn observations_preserve_audit_headroom_in_the_channel_and_in_flight() {
+        for kind in [
+            "model_invocation",
+            "tool_call_suppressed",
+            "tool_call_deferred",
+        ] {
+            for drain in [false, true] {
+                let (sender, mut rx) = IngestionSender::for_tests(5);
+                // Draining the channel does not settle a lease. Simulate a busy writer.
+                let mut pending = Vec::new();
+                let capacity = if drain { 10 } else { 5 };
+                for i in 0..capacity {
+                    let mut event = test_event(&format!("call-{i}"), "session", kind);
+                    event.user_id = format!("user-{i}");
+                    sender.enqueue(event);
+                    if drain && let Ok(event) = rx.try_recv() {
+                        pending.push(event);
+                    }
+                }
+                sender.enqueue(test_event("approval", "outside", "approval_decision"));
+                assert_eq!(
+                    sender.dropped_telemetry_before_acceptance_count(),
+                    1,
+                    "{kind}"
+                );
+                assert_eq!(sender.dropped_critical_before_acceptance_count(), 0);
+                assert_eq!(
+                    std::iter::from_fn(|| rx.try_recv().ok())
+                        .last()
+                        .unwrap()
+                        .event_id,
+                    "approval"
+                );
+            }
         }
-        sender.enqueue(test_event("approval", "outside", "approval_decision"));
-        assert_eq!(sender.dropped_telemetry_before_acceptance_count(), 1);
-        assert_eq!(sender.dropped_critical_before_acceptance_count(), 0);
-        assert_eq!(
-            std::iter::from_fn(|| rx.try_recv().ok())
-                .last()
-                .unwrap()
-                .event_id,
-            "approval"
-        );
     }
 
     #[test]

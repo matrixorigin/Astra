@@ -43,6 +43,7 @@ const INCOMPLETE_TOOL_CONTINUATION_MESSAGE: &str = "Some previous tool results c
 #[cfg(test)]
 use crate::prompts;
 use astra_core::sse_blocks::{SseJsonError, SseJsonEvent as ParsedSseEvent, validated_sse_event};
+use astra_services::event_ingestion::ModelToolCall;
 use astra_turn_core::cache_placement::{CacheCapability, VolatilePlacement};
 use astra_turn_core::rate_limit_cooldown::{
     RateLimitAction, is_overload_status, is_rate_limit_status, parse_retry_after_ms,
@@ -50,7 +51,7 @@ use astra_turn_core::rate_limit_cooldown::{
 use astra_turn_core::sse_blocks::{SseBlankLineUtf8Buf, SseFrameError};
 use astra_turn_core::thinking_config::ThinkingConfig;
 use astra_turn_core::tool::schema::tool_schema_name;
-use astra_turn_core::tool_call_shape::tool_call_name;
+use astra_turn_core::tool_call_shape::{tool_call_name, wire_tool_call_id};
 
 /// Redact common provider secret patterns from a string before logging.
 ///
@@ -1447,9 +1448,9 @@ pub(crate) struct LlmCallResult {
     pub anthropic_replay_blocks:
         Option<Vec<astra_core::model_wire::anthropic::AnthropicReplayBlock>>,
     pub tool_calls: Vec<Value>,
-    /// True when wire admission removed provider calls. Private structured
-    /// consumers must reject mixed replies even if the remaining text parses.
-    pub discarded_tool_calls: bool,
+    /// Original ordered identities only when filtering changed the batch.
+    /// These are observation facts and never enter the execution surface.
+    pub requests_before_filter: Option<Vec<ModelToolCall>>,
     /// Native provider requests excluded from the executable surface. Only
     /// the agent host may replay these as paired, non-executable rejections.
     pub undeclared_native_calls: Vec<(usize, Value)>,
@@ -1473,6 +1474,12 @@ pub(crate) struct LlmCallResult {
 }
 
 impl LlmCallResult {
+    pub(crate) fn requested_tools(&self) -> Vec<ModelToolCall> {
+        self.requests_before_filter
+            .clone()
+            .unwrap_or_else(|| tool_request_facts(&self.tool_calls))
+    }
+
     /// Return the reason that should drive lifecycle decisions while keeping
     /// the provider's raw terminal reason available for diagnostics.
     #[must_use]
@@ -7944,6 +7951,19 @@ fn recover_tool_calls(text: &mut String, calls: &mut Vec<Value>) -> ToolCallReco
     }
 }
 
+fn tool_request_facts(calls: &[Value]) -> Vec<ModelToolCall> {
+    calls
+        .iter()
+        .map(|call| ModelToolCall {
+            provider_tool_call_id: wire_tool_call_id(call).map(str::to_owned),
+            name: tool_call_name(call)
+                .and_then(canonical_valid_tool_name)
+                .unwrap_or_default()
+                .to_owned(),
+        })
+        .collect()
+}
+
 /// Keep the exact wire surface as the only source of executable calls.
 /// The agent loop can pair rejected native requests with a refusal in their
 /// original order. Standalone and degraded-text callers get no such replay.
@@ -7951,8 +7971,16 @@ fn discard_undeclared_calls(
     calls: &mut Vec<Value>,
     declared: &HashSet<String>,
     mut rejected: Option<&mut Vec<(usize, Value)>>,
-) -> bool {
-    let reported = calls.len();
+) -> Option<Vec<ModelToolCall>> {
+    if calls.iter().all(|call| {
+        tool_call_name(call)
+            .and_then(canonical_valid_tool_name)
+            .is_some_and(|name| declared.contains(name))
+    }) {
+        return None;
+    }
+    // Preserve multiplicity and order even if a request cannot be replayed.
+    let requested = tool_request_facts(calls);
     let mut position = 0;
     calls.retain_mut(|call| {
         let Some(name) = tool_call_name(call).and_then(canonical_valid_tool_name) else {
@@ -7965,7 +7993,7 @@ fn discard_undeclared_calls(
         position += 1;
         keep
     });
-    calls.len() < reported
+    Some(requested)
 }
 
 fn tool_schema_names(tools: &[Value]) -> HashSet<String> {
@@ -8172,7 +8200,7 @@ async fn collect_llm_stream_with_usage_observer(
             model_used: model_name.to_string(),
 
             finish_reason: finish_reason.clone(),
-            discarded_tool_calls: false,
+            requests_before_filter: None,
             undeclared_native_calls: Vec::new(),
             effective_finish_reason: None,
         }
@@ -8614,7 +8642,7 @@ async fn collect_llm_stream_with_usage_observer(
     let native = !tool_calls.is_empty();
     let recovery = recover_tool_calls(&mut full_text, &mut tool_calls);
     let mut undeclared_native_calls = Vec::new();
-    let discarded_tool_calls = declared_tool_names.is_some_and(|declared| {
+    let requests_before_filter = declared_tool_names.and_then(|declared| {
         discard_undeclared_calls(
             &mut tool_calls,
             declared,
@@ -8659,7 +8687,7 @@ async fn collect_llm_stream_with_usage_observer(
         model_used: model_name.to_string(),
 
         finish_reason,
-        discarded_tool_calls,
+        requests_before_filter,
         undeclared_native_calls,
         effective_finish_reason: None,
     })
@@ -8958,7 +8986,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
             model_used: model_name.to_string(),
 
             finish_reason: finish_reason.clone(),
-            discarded_tool_calls: false,
+            requests_before_filter: None,
             undeclared_native_calls: Vec::new(),
             effective_finish_reason: None,
         }
@@ -9706,7 +9734,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
         model_used: model_name.to_string(),
 
         finish_reason,
-        discarded_tool_calls: false,
+        requests_before_filter: None,
         undeclared_native_calls: Vec::new(),
         effective_finish_reason: None,
     })
@@ -10345,12 +10373,12 @@ async fn call_llm_nonstream_attempts(
         result.judgment_provenance = judgment_provenance;
     }
     let declared_tool_names = tool_schema_names(tools);
-    result.discarded_tool_calls |=
-        discard_undeclared_calls(&mut result.tool_calls, &declared_tool_names, None);
+    let prior = discard_undeclared_calls(&mut result.tool_calls, &declared_tool_names, None);
+    result.requests_before_filter = result.requests_before_filter.or(prior);
     // Standalone calls have no agent loop to repair a discarded tool-only reply.
     // Text-only settlement owns its separate, bounded repair path.
     if let Err(error) = validate_tool_reply(
-        matches!(tool_choice, RuntimeToolChoice::Auto) && result.discarded_tool_calls,
+        matches!(tool_choice, RuntimeToolChoice::Auto) && result.requests_before_filter.is_some(),
         &result.tool_calls,
         &result.full_text,
     ) {
@@ -10468,7 +10496,7 @@ fn parse_bedrock_nonstream_response(v: &Value, model_name: &str) -> LlmCallResul
             .get("stopReason")
             .and_then(Value::as_str)
             .map(map_bedrock_finish_reason),
-        discarded_tool_calls: false,
+        requests_before_filter: None,
         undeclared_native_calls: Vec::new(),
         effective_finish_reason: None,
     }
@@ -10543,7 +10571,7 @@ fn parse_openai_compatible_nonstream_response_with_call_evidence(
             model_used: model_name.to_string(),
 
             finish_reason,
-            discarded_tool_calls: false,
+            requests_before_filter: None,
             undeclared_native_calls: Vec::new(),
             effective_finish_reason: None,
         },
@@ -10670,7 +10698,7 @@ fn parse_anthropic_nonstream_response(
         model_used: model_name.to_string(),
 
         finish_reason: stop_reason.map(String::from),
-        discarded_tool_calls: false,
+        requests_before_filter: None,
         undeclared_native_calls: Vec::new(),
         effective_finish_reason: None,
     })
@@ -18857,7 +18885,7 @@ mod tests {
         assert_eq!(result.tool_calls.len(), 1);
         assert_eq!(result.tool_calls[0]["function"]["name"], "bash");
         assert!(
-            result.discarded_tool_calls,
+            result.requests_before_filter.is_some(),
             "undeclared memory call is dropped"
         );
         assert!(result.full_text.is_empty());
@@ -31138,7 +31166,7 @@ mod tests {
             let filtered = collect(delta.clone(), &["bash"])
                 .await
                 .expect("filtered valid call yields intermediate empty result for loop recovery");
-            assert!(filtered.discarded_tool_calls);
+            assert!(filtered.requests_before_filter.is_some());
             assert!(filtered.tool_calls.is_empty());
             assert!(filtered.full_text.trim().is_empty());
             let text_only = collect_with_declared(delta.clone(), &[], &["read_file"])
@@ -31150,7 +31178,7 @@ mod tests {
                 1,
                 "all declared encodings preserve rejection evidence"
             );
-            assert!(!text_only.discarded_tool_calls);
+            assert!(text_only.requests_before_filter.is_none());
             let admitted = collect(delta, &["read_file"]).await.unwrap();
             assert_eq!(admitted.tool_calls.len(), 1);
             assert_eq!(admitted.tool_calls[0]["function"]["name"], "read_file");
@@ -31698,7 +31726,7 @@ mod tests {
             if let Some((text, admitted, discarded)) = expected {
                 let result = result.unwrap();
                 assert_eq!(result.full_text, text);
-                assert_eq!(result.discarded_tool_calls, discarded);
+                assert_eq!(result.requests_before_filter.is_some(), discarded);
                 let names = result
                     .tool_calls
                     .iter()

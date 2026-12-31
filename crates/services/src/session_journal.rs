@@ -15,6 +15,7 @@
 pub mod append;
 mod trace_coverage;
 pub(crate) use trace_coverage::RunCoverage;
+pub use trace_coverage::{AuxiliaryInvocation, AuxiliaryTrace, ModelCallSite};
 mod trace_input;
 pub use trace_input::{ModelInputError, reconstruct_model_input};
 pub mod projection;
@@ -3149,6 +3150,9 @@ struct RequestedTools {
     round: u32,
     run_id: String,
     invocation: String,
+    // Count requests, not unique IDs. A malformed or repeated ID must never
+    // silently reduce the number of outcomes the consumer expects.
+    remaining: usize,
     provider_ids: std::collections::HashSet<String>,
 }
 
@@ -3424,21 +3428,9 @@ impl TurnEventBuffer {
         evt.ttft_ms = r.ttft_ms;
         evt.duration_ms = r.duration_ms;
         evt.tool_calls_returned = Some(r.tool_calls_returned);
-        let mut requested = self
-            .requested_tools
-            .take()
-            .filter(|batch| r.run_id.as_ref() == Some(&batch.run_id));
-        if let Some(mut tool_calls) = r.tool_calls {
-            for tool in &mut tool_calls {
-                tool.model_invocation_event_id = requested.as_mut().and_then(|batch| {
-                    let id = tool.provider_tool_call_id.as_ref()?;
-                    if !batch.provider_ids.remove(id) {
-                        return None;
-                    }
-                    tool.round = Some(batch.round);
-                    Some(batch.invocation.clone())
-                });
-            }
+        let mut tool_calls = r.tool_calls.unwrap_or_default();
+        self.settle_tool_requests(r.run_id.as_deref(), &mut tool_calls);
+        if !tool_calls.is_empty() {
             // Journal normalization omits unnamed records. Count the rejected
             // calls before the evidence disappears, including on late binding.
             let observed = tool_calls.len();
@@ -3610,12 +3602,37 @@ impl TurnEventBuffer {
         Ok(())
     }
 
+    /// A batch belongs to one model response. Account for calls lost before
+    /// journaling even when there is no tool round (admission error or stop).
+    fn settle_tool_requests(&mut self, run: Option<&str>, terminals: &mut [ToolCallRecord]) {
+        let mut batch = self.requested_tools.take();
+        for tool in terminals {
+            tool.model_invocation_event_id = None;
+            if let Some(batch) = batch.as_mut()
+                && Some(batch.run_id.as_str()) == run
+                && let Some(id) = tool.provider_tool_call_id.as_deref()
+                && batch.provider_ids.remove(id)
+            {
+                batch.remaining -= 1;
+                tool.round = Some(batch.round);
+                tool.model_invocation_event_id = Some(batch.invocation.clone());
+            }
+        }
+        if let Some(batch) = batch
+            && batch.remaining != 0
+        {
+            self.coverage()
+                .reject_tools(Some(&batch.run_id), batch.remaining);
+        }
+    }
+
     /// Record one logical model invocation. The next tool round links its
     /// terminals to this invocation.
     pub fn record_model_invocation(
         &mut self,
         record: crate::event_ingestion::ModelInvocationRecord,
     ) {
+        self.settle_tool_requests(None, &mut []);
         let Some(session) = self.session_id.as_deref() else {
             return;
         };
@@ -3629,6 +3646,7 @@ impl TurnEventBuffer {
                 invocation: crate::event_ingestion::IngestionEvent::model_invocation_event_id(
                     &record, session,
                 ),
+                remaining: record.tool_calls.len(),
                 provider_ids: record
                     .tool_calls
                     .iter()

@@ -2378,7 +2378,7 @@ mod tests {
             .unwrap();
             for result in [http, replay] {
                 assert_eq!(result.full_text.trim(), plan);
-                assert!(!result.discarded_tool_calls);
+                assert!(result.requests_before_filter.is_none());
                 let [attempt] = result.tool_calls.as_slice() else {
                     panic!("expected a single rejected attempt")
                 };

@@ -340,6 +340,12 @@ alone never selects additional Runs. An embedding that explicitly sets
 scope. This does not grant body access, change tenant ownership or enable
 explain spans. The capacity probe uses this option for its synthetic owner.
 
+A receipt covers one agent loop. It includes that loop's primary requests,
+inline compaction and model judgments made through its bound summary client.
+Each child Run owns its own receipt. Standalone inference and control-plane
+decisions outside the loop, including delegation slot selection, have separate
+owners and are outside this count.
+
 ### Server tool call terminals and `agent_tool_call_details`
 
 A successfully ingested Server tool call has one terminal row in `agent_events`
@@ -468,10 +474,15 @@ resubmits is a new Run and gets its own invocations.
 The host records the invocation after the provider call stops, including a
 failure or cancellation, and the turn buffer enqueues it at once. The event id
 is derived from the session and those coordinates, so a replay adds no row.
-Model invocations use the same telemetry admission budget as LLM rounds.
-At capacity they leave room for lifecycle and approval events. A shed
-invocation counts as rejected in the Run receipt. Tool terminals keep their
-existing audit priority. The tool terminals of the following tool round set
+An inline auxiliary request uses its summary invocation ID as the operation
+ID. Its attempts, usage, timing and typed outcome share the Run receipt.
+Its input, output text and error messages stay private even with body
+capture enabled. It never replaces the active tool batch or input prefix.
+
+Model invocations, suppressed calls and deferred calls use the telemetry
+budget. Under pressure this reserves space for execution outcomes, decisions
+and lifecycle events. A shed observation counts as a rejected delivery.
+The tool terminals of the following tool round set
 `parent_event_id` only for an original provider id in that invocation's
 request batch and the same Run. Runtime-generated dispatches stay unlinked.
 The invocation timestamp is the provider completion time. Its trace duration
@@ -496,7 +507,7 @@ Reasoning text is never recorded.
 | `ttft_ms`, `duration_ms` | Time to the first stream update and the whole request, across its attempts. |
 | `attempt_count`, `failed_attempt_count` | Physical attempts and those whose terminal was not `succeeded`. |
 | `first_attempt_error_kind`, `last_attempt_error_kind` | Error kind of the first and the last attempt that reported one. |
-| `tool_call_count`, `tool_calls` | Tool calls the model returned, as JSON `[{"provider_tool_call_id","name"}]`; NULL when none. Arguments live in `agent_tool_call_details`. |
+| `tool_call_count`, `tool_calls` | Ordered requests before tool admission, including refusals and duplicates. The JSON list holds `provider_tool_call_id` (null for an invalid ID) and `name` (empty for an invalid name). The column is NULL for no calls. Arguments live in `agent_tool_call_details`. |
 | `output_text`, `output_status`, `output_bytes` | The answer text uses the same limits as tool bodies. An interrupted stream with provisional visible text has status `incomplete` and the observed byte count. Its text is withheld, including with body capture enabled. `not_applicable` means the request produced no output. A tool-only answer stores an empty string with capture enabled. |
 | `body_captured_at` | As for tool call details. |
 
@@ -545,8 +556,16 @@ receipt of headers, even if the response stream subsequently fails. A gateway
 retry that never reaches this client is unobservable. Never infer its count
 from a response id, latency or the eventual Run outcome.
 
-The producer counts calls before queue admission. An unnamed tool record
-counts as a rejected delivery even when the local journal omits it.
+The producer counts calls before queue admission. Each original tool
+request needs a matching terminal from the same Run and response. A missing
+terminal counts as a rejected delivery when the round closes, the next
+primary invocation arrives or the Run ends. This includes malformed requests
+and whole batches rejected before dispatch. The producer never invents an
+execution ID or a tool outcome to fill the gap. Runtime-generated dispatches
+also count toward `expected_tools` and have no issuing model.
+
+Private requests reserve their delivery before provider I/O. Sealing stops
+new reservations. An abandoned reservation leaves an unresolved delivery.
 Duplicate or out-of-range physical attempt indices reject that invocation
 before batching. Valid peers can still commit. Only parent events classify
 replays. Conflicting detail rows roll back the transaction.
@@ -561,8 +580,10 @@ a flush for that session if calls remain. This bounded hint cannot bypass
 admission, retry backoff or a busy writer. When a batch inserts every
 remaining call from that producer, the worker can append its
 `agent_run_trace_coverage` row under the same session lock. The row requires
-a visible terminal for the same user, session, Run and generation. Only an
-acknowledged commit confirms the batch. A failed combined write retries the
+a visible terminal for the same user, session, Run and generation. Both
+writers check this condition in the insert because the Run can finish
+after the worker reads its owner. Only an acknowledged commit confirms
+the batch. A failed combined write retries the
 events under the existing retry policy without reattaching the receipt.
 
 The owner releases the loop state before waiting for delivery. Only after
@@ -573,9 +594,11 @@ seconds, including at most three seconds to obtain an ingestion permit and
 a database connection. Waiting for delivery holds neither.
 
 A timeout increments the worker error count and leaves the Run outcome
-unchanged. While calls are pending there is no final receipt. A late batch
-can still append it after the owner stops waiting. Missing coverage remains
-unknown. Root and child Runs use the same protocol.
+unchanged. Diagnostics distinguish waiting for call delivery, an unconfirmed
+write and a failed write. A late batch can still commit its receipt after
+the owner stops waiting. The worker counts that receipt at commit without
+erasing the timeout. Missing coverage remains unknown. Root and child Runs
+use the same protocol.
 
 | Delivery state | Meaning |
 | --- | --- |
@@ -691,7 +714,7 @@ Percentile arrays give P50, P95 and P99. Compare foreground and drained wall
 time, the oldest event at dispatch, batch attempt duration including waits,
 and separate maxima for receipt settlement and standalone writing. These
 maxima can come from different Runs. `batched_receipts` counts receipts
-confirmed with the call batch before a separate write was needed. Count one event and
+confirmed with a call batch, including late commits. Count one event and
 one detail per call, one additional row per physical attempt, and one
 receipt per settled Run with observed calls. The body byte count measures
 stored values, excluding keys, indexes, database framing and diagnostic

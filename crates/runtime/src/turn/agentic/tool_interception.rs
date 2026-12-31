@@ -482,15 +482,7 @@ pub(crate) fn validate_provider_tool_call_identities(
 ) -> Result<HashMap<&str, &Value>, String> {
     let mut by_id = HashMap::with_capacity(tool_calls.len());
     for tool_call in tool_calls {
-        let id = tool_call
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| {
-                !id.is_empty()
-                    && id.len() <= 512
-                    && id.trim() == *id
-                    && !id.chars().any(char::is_control)
-            })
+        let id = astra_turn_core::tool_call_shape::wire_tool_call_id(tool_call)
             .ok_or_else(|| {
                 "provider tool-call identity is missing or malformed; refusing to mint execution identity"
                     .to_string()

@@ -197,13 +197,13 @@ struct CommitState {
     finished: bool,
 }
 
-pub(super) struct DeliveryGuard {
+pub(crate) struct DeliveryGuard {
     target: DeliveryTarget,
     commit: Mutex<CommitState>,
 }
 
 impl DeliveryGuard {
-    pub(super) fn for_run(coverage: Arc<RunCoverage>) -> Self {
+    pub(crate) fn for_run(coverage: Arc<RunCoverage>) -> Self {
         Self {
             target: DeliveryTarget::Run(coverage),
             commit: Mutex::default(),

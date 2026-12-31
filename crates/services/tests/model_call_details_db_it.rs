@@ -164,7 +164,7 @@ impl Owner {
             model: "qwen3".into(),
             provider: "openai".into(),
             status: ModelCallStatus::Succeeded,
-            finish_reason: Some("tool_calls".into()),
+            finish_reason: Some("stop".into()),
             effective_finish_reason: None,
             error_kind: None,
             error_message: None,
@@ -178,14 +178,22 @@ impl Owner {
             provider_response_id: Some("resp-2".into()),
             ttft_ms: Some(40),
             duration_ms: 1_250,
-            tool_calls: vec![ModelToolCall {
-                provider_tool_call_id: Some("call_search_1".into()),
-                name: "search".into(),
-            }],
+            tool_calls: Vec::new(),
             input: None,
             output: Some(TraceBody::captured("", true)),
             attempts,
             created_at: "2026-12-25T00:00:00Z".into(),
+        }
+    }
+
+    fn search_invocation(&self, attempts: Vec<ModelAttemptDetail>) -> ModelInvocationRecord {
+        ModelInvocationRecord {
+            finish_reason: Some("tool_calls".into()),
+            tool_calls: vec![ModelToolCall {
+                provider_tool_call_id: Some("call_search_1".into()),
+                name: "search".into(),
+            }],
+            ..self.invocation(0, attempts)
         }
     }
 
@@ -265,14 +273,14 @@ async fn escaped_bodies_and_provider_widths_preserve_call_facts_and_next_generat
     let shared = common::setup_pool().await;
     let pool = shared.get();
     let owner = Owner::create(pool, "bounded").await;
-    let mut first = owner.invocation(0, retried_attempts());
+    let mut first = owner.search_invocation(retried_attempts());
     first.model = "界".repeat(256);
     first.finish_reason = Some("s".repeat(65));
     first.effective_finish_reason = Some("t".repeat(65));
     first.provider_response_id = Some("r".repeat(256));
     first.attempts[0].provider_response_id = first.provider_response_id.clone();
     first.output = Some(TraceBody::captured(&"\u{1}".repeat(256 * 1024), true));
-    let mut next = owner.invocation(0, retried_attempts());
+    let mut next = owner.search_invocation(retried_attempts());
     next.run_generation = 2;
 
     let parent = astra_services::event_ingestion::IngestionEvent::model_invocation_event_id(
@@ -355,7 +363,7 @@ async fn an_invocation_keeps_each_attempt_and_its_tool_calls_link_to_it() {
         .ingest(
             &pool,
             true,
-            vec![owner.invocation(0, retried_attempts())],
+            vec![owner.search_invocation(retried_attempts())],
             vec![tool_call()],
         )
         .await;
@@ -1053,6 +1061,90 @@ async fn last_batch_confirms_the_backlog_and_distinguishes_replays_from_conflict
 
 #[tokio::test]
 #[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn sealing_waits_for_private_requests_and_forbids_new_deliveries() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let (sender, shutdown, _, worker) = EventIngestionWorker::spawn(
+        pool.clone(),
+        IngestionConfig {
+            trace_bodies: true,
+            ..Default::default()
+        },
+    );
+    for interrupted in [false, true] {
+        let owner = Owner::create(pool, "private-inference").await;
+        let mut buffer = owner.buffer(sender.clone());
+        let trace = buffer.auxiliary_trace(&owner.run_id, 0).unwrap();
+        buffer.record_model_invocation(owner.search_invocation(retried_attempts()));
+        let private = trace.begin().unwrap();
+        let mut round = LlmRoundRecord::new(InferencePurpose::PrimaryAgent);
+        round.run_id = Some(owner.run_id.clone());
+        round.tool_calls = Some(vec![tool_call()]);
+        buffer.record_llm_round(round);
+
+        owner.complete(pool).await;
+        let receipt = buffer.persist_trace_coverage(
+            pool,
+            &owner.user_id,
+            &owner.session_id,
+            &owner.run_id,
+            1,
+        );
+        assert!(trace.begin().is_none(), "already sealed");
+        let late = buffer.auxiliary_trace(&owner.run_id, 1).unwrap();
+        assert!(
+            late.begin().is_none(),
+            "the buffer must not reopen a sealed Run"
+        );
+        if interrupted {
+            drop(private);
+        } else {
+            private.record(|site| ModelInvocationRecord {
+                run_id: Some(site.run_id),
+                run_generation: site.generation,
+                turn: site.turn,
+                round: site.round,
+                operation_id: "private".into(),
+                purpose: "required_compaction".into(),
+                input: Some(TraceBody::captured("internal input", true)),
+                output: Some(TraceBody::captured("internal output", true)),
+                error_message: Some("internal failure".into()),
+                ..owner.invocation(0, retried_attempts())
+            });
+        }
+        receipt.await.unwrap();
+        let expected = if interrupted {
+            ("unknown".into(), 2, 0, 1)
+        } else {
+            ("complete".into(), 2, 0, 0)
+        };
+        assert_eq!(owner.model_receipt(pool).await, expected);
+        let purposes: Vec<String> = sqlx::query_scalar(
+            "SELECT m.purpose FROM agent_events e JOIN agent_model_call_details m
+             ON m.user_id=e.user_id AND m.session_id=e.session_id AND m.event_id=e.parent_event_id
+             WHERE e.user_id=? AND e.session_id=?",
+        )
+        .bind(&owner.user_id)
+        .bind(&owner.session_id)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(purposes, ["primary_agent"]);
+        let private_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM agent_model_call_details WHERE user_id=? AND operation_id='private'
+             AND input_status='disabled' AND output_status='disabled'
+             AND input_delta IS NULL AND output_text IS NULL AND error_message IS NULL")
+            .bind(&owner.user_id).fetch_one(pool).await.unwrap();
+        assert_eq!(private_rows, i64::from(!interrupted));
+        delete_session(&shared, &owner).await;
+    }
+    shutdown.signal();
+    sender.shutdown();
+    worker.await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
 async fn a_preflushed_call_leaves_the_remaining_budget_for_a_slow_receipt() {
     let shared = common::setup_pool().await;
     let pool = shared.get();
@@ -1119,7 +1211,13 @@ async fn a_receipt_conflict_cannot_block_delivery_or_overwrite_prior_evidence() 
     worker.await.unwrap();
     delete_session(&shared, &owner).await;
     assert!(result.is_err());
-    assert_eq!(stats.lock().unwrap().errors, 1);
+    let stats = stats.lock().unwrap();
+    assert_eq!(stats.errors, 1);
+    assert_eq!(
+        stats.last_error.as_deref(),
+        Some("Run trace coverage write failed")
+    );
+    assert_eq!(stats.coverage_in_batch, 0);
     assert_eq!(calls, 1);
     assert_eq!(receipt, ("unknown".into(), 1, 0, 1));
 }
@@ -1211,8 +1309,16 @@ async fn a_late_batch_can_confirm_delivery_after_the_owner_stops_waiting() {
     assert!(
         matches!(outcome, std::task::Poll::Ready(Err(sqlx::Error::Io(e))) if e.kind()==std::io::ErrorKind::TimedOut)
     );
-    assert_eq!(stats.lock().unwrap().errors, 1);
-    assert_eq!(stats.lock().unwrap().max_coverage_write, Duration::ZERO);
+    {
+        let stats = stats.lock().unwrap();
+        assert_eq!(stats.errors, 1);
+        assert_eq!(
+            stats.last_error.as_deref(),
+            Some("Run trace coverage timed out waiting for call delivery")
+        );
+        assert_eq!(stats.max_coverage_write, Duration::ZERO);
+        assert_eq!(stats.coverage_in_batch, 0);
+    }
     assert_eq!(owner.count(pool, "agent_run_trace_coverage").await, 0);
     lock.rollback().await.unwrap();
     shutdown.signal();
@@ -1221,6 +1327,9 @@ async fn a_late_batch_can_confirm_delivery_after_the_owner_stops_waiting() {
     let result = owner.model_receipt(pool).await;
     delete_session(&shared, &owner).await;
     assert_eq!(result, ("complete".into(), 1, 0, 0));
+    let stats = stats.lock().unwrap();
+    assert_eq!(stats.coverage_in_batch, 1);
+    assert_eq!(stats.errors, 1, "late success does not erase the timeout");
 }
 
 #[tokio::test]
@@ -1366,7 +1475,7 @@ async fn long_provider_ids_with_a_shared_prefix_do_not_link_unrelated_tools() {
     let pool = shared.get();
     let owner = Owner::create(pool, "distinct-provider-ids").await;
     let prefix = "界".repeat(512);
-    let mut invocation = owner.invocation(0, retried_attempts());
+    let mut invocation = owner.search_invocation(retried_attempts());
     invocation.tool_calls[0].provider_tool_call_id = Some(format!("{prefix}A"));
     let mut tool = tool_call();
     tool.provider_tool_call_id = Some(format!("{prefix}B"));
@@ -1388,8 +1497,7 @@ async fn host_dispatch_is_not_a_tool_requested_by_the_last_model() {
     let shared = common::setup_pool().await;
     let pool = shared.get();
     let owner = Owner::create(pool, "host-dispatch").await;
-    let mut invocation = owner.invocation(0, retried_attempts());
-    invocation.tool_calls.clear();
+    let invocation = owner.invocation(0, retried_attempts());
     let mut record = tool_call();
     record.name = "run_next_work_item".into();
     record.provider_tool_call_id = None;
@@ -1445,7 +1553,7 @@ async fn error_previews_withhold_a_partial_url_authority_at_the_byte_limit() {
     );
     let mut attempts = retried_attempts();
     attempts[0].error_message = Some(message.clone());
-    let mut invocation = owner.invocation(0, attempts);
+    let mut invocation = owner.search_invocation(attempts);
     invocation.error_message = Some(message.clone());
     let mut tool = tool_call();
     tool.ok = false;
@@ -1495,7 +1603,7 @@ async fn check_incomplete_call_receipt(missing_name: bool) {
     } else {
         attempts[1].attempt_index = attempts[0].attempt_index;
     }
-    buffer.record_model_invocation(owner.invocation(0, attempts));
+    buffer.record_model_invocation(owner.search_invocation(attempts));
     let mut round = LlmRoundRecord::new(InferencePurpose::PrimaryAgent);
     round.run_id = Some(owner.run_id.clone());
     round.tool_calls_returned = 1;
