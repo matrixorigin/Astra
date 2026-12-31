@@ -821,15 +821,17 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
         });
         break;
 
-      case "plan_step_done":
+      case "plan_step_done": {
+        const stepId = event.subtask_id ?? event.step;
         dispatch({
           type: "SET_PLAN",
           plan: (prev) =>
             prev
               ? {
                   ...prev,
+                  activeStepId: prev.activeStepId === stepId ? undefined : prev.activeStepId,
                   subtasks: prev.subtasks.map((s) =>
-                    s.id === (event.subtask_id ?? event.step)
+                    s.id === stepId
                       ? {
                           ...s,
                           status: planStepResultStatus(event.result),
@@ -840,6 +842,7 @@ export function useAstraChat(config: UseAstraChatConfig): UseAstraChatReturn {
               : null,
         });
         break;
+      }
 
       case "error": {
         const unconfirmed = event.code === "stream_observation_interrupted";
