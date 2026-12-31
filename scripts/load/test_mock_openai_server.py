@@ -12,6 +12,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from urllib.parse import urlparse
 
 
@@ -162,6 +163,32 @@ class MockOpenAiServerTests(unittest.TestCase):
         finally:
             server.close()
 
+    def test_concurrent_completions_have_distinct_ids_at_the_same_time(self) -> None:
+        server = RunningServer(self.config())
+        self.addCleanup(server.close)
+
+        def completion_id(stream: bool) -> str:
+            status, body = server.request("POST", "/v1/chat/completions", {"stream": stream})
+            self.assertEqual(status, 200)
+            if stream:
+                events = body.strip().split("\n\n")
+                self.assertEqual(events.pop(), "data: [DONE]")
+                payloads = [json.loads(event.removeprefix("data: ")) for event in events]
+                self.assertEqual(len(payloads), 3)
+            else:
+                payloads = [json.loads(body)]
+            response_id = payloads[0]["id"]
+            self.assertRegex(response_id, r"^chatcmpl-mock-[0-9]+$")
+            for payload in payloads:
+                self.assertEqual(payload["id"], response_id)
+                self.assertEqual(payload["created"], 1700000000)
+            return response_id
+
+        with patch.object(mock, "time") as clock, ThreadPoolExecutor(max_workers=4) as pool:
+            clock.time.return_value = 1700000000.125
+            ids = list(pool.map(completion_id, [False, False, True, True]))
+        self.assertEqual(len(set(ids)), 4, ids)
+
     def test_error_status_returns_openai_error_json(self) -> None:
         server = RunningServer(
             self.config(status=429, error_code="rate_limit_exceeded", error_message="slow down")
@@ -174,6 +201,7 @@ class MockOpenAiServerTests(unittest.TestCase):
             )
             parsed = json.loads(body)
             self.assertEqual(status, 429)
+            self.assertNotIn("id", parsed)
             self.assertEqual(parsed["error"]["code"], "rate_limit_exceeded")
             self.assertEqual(parsed["error"]["message"], "slow down")
 
