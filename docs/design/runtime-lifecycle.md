@@ -814,6 +814,20 @@ completion obligations. Question identities are advisory correlation only and
 never grant waiting or completion authority. None can be discharged by assistant prose or an
 unrelated successful tool. Their interruption status is separate from useful
 partial assistant output; runtime diagnostics must not overwrite that output.
+On ordinary tool-bearing Chat turns, native calls to names absent from the
+request receive a paired `tool_not_offered` rejection before carrier resolution
+and Work admission, even if their arguments are malformed. Valid siblings keep
+their own decisions. Three consecutive batches containing only the same set
+of absent tool names reach the existing tool-selection bound. Argument changes,
+reordering and duplicate names do not reset it.
+Such rejections grant no execution authority and cannot reset provider deadlines.
+Degraded text, standalone summary calls and mandatory text-only settlement
+retain their separate filtering and recovery contracts.
+
+An advisory read-only evidence window ends at a trusted partial mutation or
+an LSP invocation without a verified `dry_run: true` argument. Unknown
+arguments establish neither a successful write nor a read-only preview.
+
 Ordinary complete provider responses without an action reach this same completion owner:
 it waits for dependencies before applying the existing bounded text-only
 settlement. Transport failures and mandatory convergence retain their provider recovery path. A child

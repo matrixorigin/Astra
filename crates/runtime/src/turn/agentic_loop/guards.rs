@@ -17,7 +17,8 @@
 
 use super::execution_phase::{
     cache_waste_advisory_message, cache_wasteful_tools, parallel_batching_advisory_message,
-    should_emit_cache_waste_advisory, should_emit_parallel_batching_advisory,
+    record_has_trusted_partial_workspace_mutation_receipt, should_emit_cache_waste_advisory,
+    should_emit_parallel_batching_advisory,
 };
 use super::host::{AgenticLoopState, VolatileKind};
 use astra_turn_core::headless::body_preview::HeadlessStderrStyle;
@@ -191,8 +192,9 @@ const WORK_EVIDENCE_REASSESS_CALLS: usize = astra_turn_core::evaluation::LLM_ROU
 /// Count the current WorkItem's evidence path using only typed execution
 /// records. The reverse scan is strictly bounded, stops at canonical Work
 /// lifecycle boundaries, and declines to classify a path that has mutated the
-/// workspace. That keeps this hot-loop check O(1) per model boundary and avoids
-/// prompt-text or scenario matching.
+/// workspace or whose mutation state cannot be established. That keeps this
+/// hot-loop check O(1) per model boundary and avoids prompt-text or scenario
+/// matching.
 fn bounded_read_only_work_evidence_calls(
     records: &[astra_services::session_journal::ToolCallRecord],
 ) -> Option<usize> {
@@ -211,7 +213,9 @@ fn bounded_read_only_work_evidence_calls(
         if !record.was_executed() {
             continue;
         }
-        if super::lifecycle::tool_record_is_workspace_mutation(record) {
+        if record_has_trusted_partial_workspace_mutation_receipt(record)
+            || !is_read_only_work_evidence(record)
+        {
             return None;
         }
         if record.ok {
@@ -222,6 +226,16 @@ fn bounded_read_only_work_evidence_calls(
         }
     }
     Some(successful)
+}
+
+fn is_read_only_work_evidence(record: &astra_services::session_journal::ToolCallRecord) -> bool {
+    // A missing write receipt does not establish an LSP preview. Only the
+    // lossless invocation can distinguish a preview from a possible apply.
+    if record.name == "lsp" {
+        return super::lifecycle::extract_tool_args(record.authoritative_args_full())
+            .is_some_and(|args| args["dry_run"] == true);
+    }
+    !super::lifecycle::tool_record_is_workspace_mutation(record)
 }
 
 fn check_work_evidence_sufficiency(
@@ -447,6 +461,96 @@ mod tests {
         });
 
         assert_eq!(bounded_read_only_work_evidence_calls(&records), None);
+    }
+
+    fn lsp_record(args_full: Option<&str>, ok: bool) -> ToolCallRecord {
+        ToolCallRecord {
+            name: "lsp".into(),
+            ok,
+            args_full: args_full.map(str::to_string),
+            disposition: Some(astra_services::session_journal::ToolCallDisposition::Executed),
+            ..Default::default()
+        }
+    }
+
+    fn reads_then(record: ToolCallRecord) -> Vec<ToolCallRecord> {
+        let mut records = (0..WORK_EVIDENCE_REASSESS_CALLS)
+            .map(|_| successful("read_file"))
+            .collect::<Vec<_>>();
+        records.push(record);
+        records
+    }
+
+    #[test]
+    fn work_evidence_counter_defers_to_trusted_partial_receipts() {
+        let partial_fields = astra_tools::ToolResult::error("partial".into())
+            .with_workspace_mutation_partial(vec!["/workspace/a.rs".into()])
+            .metadata
+            .expect("partial receipt");
+        let partial = ToolCallRecord {
+            workspace_mutation_partial: Some(true),
+            workspace_mutation_partial_paths: Some(vec!["/workspace/a.rs".into()]),
+            workspace_mutation_receipt: partial_fields
+                .get(astra_tools::workspace_observation::RECEIPT_FIELD)
+                .cloned(),
+            ..lsp_record(Some(r#"{"operation":"rename","dry_run":true}"#), false)
+        };
+        assert_eq!(
+            bounded_read_only_work_evidence_calls(&reads_then(partial)),
+            None
+        );
+    }
+
+    #[test]
+    fn work_evidence_counter_defers_to_lsp_writes() {
+        for record in [
+            lsp_record(Some(r#"{"operation":"rename","dry_run":false}"#), true),
+            lsp_record(Some(r#"{"operation":"rename","dry_run":false}"#), false),
+        ] {
+            assert_eq!(
+                bounded_read_only_work_evidence_calls(&reads_then(record)),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn work_evidence_counter_treats_unverifiable_lsp_arguments_as_unknown() {
+        for args_full in [
+            None,
+            Some("not-json"),
+            Some(r#"{"operation":"rename"}"#),
+            Some(r#"{"operation":"rename","dry_run":"false"}"#),
+        ] {
+            assert_eq!(
+                bounded_read_only_work_evidence_calls(&reads_then(lsp_record(args_full, true))),
+                None,
+                "args_full={args_full:?}"
+            );
+        }
+
+        let mut preview_only = lsp_record(None, true);
+        preview_only.args_preview = Some(r#"{"operation":"rename","dry_run":true}"#.into());
+        assert_eq!(
+            bounded_read_only_work_evidence_calls(&reads_then(preview_only)),
+            None
+        );
+    }
+
+    #[test]
+    fn work_evidence_counter_counts_verified_lsp_previews_in_mixed_batches() {
+        let records = (0..WORK_EVIDENCE_REASSESS_CALLS)
+            .map(|index| match index % 3 {
+                0 => successful("read_file"),
+                1 => lsp_record(Some(r#"{"operation":"references","dry_run":true}"#), true),
+                _ => successful("grep"),
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            bounded_read_only_work_evidence_calls(&records),
+            Some(WORK_EVIDENCE_REASSESS_CALLS)
+        );
     }
 }
 

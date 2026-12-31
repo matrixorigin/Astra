@@ -128,12 +128,7 @@ fn validate_tool_group_storage_budget(
     // before the admission owner can return its per-call error to the model.
     let carriers = calls
         .iter()
-        .map(|call| {
-            let id = call.get("id").and_then(Value::as_str).unwrap_or_default();
-            let name =
-                astra_turn_core::tool::args::shape::tool_call_name(call).unwrap_or("unknown");
-            crate::turn::agentic::tool_interception::canonical_rejection_placeholder(call, id, name)
-        })
+        .map(crate::turn::agentic::tool_interception::canonical_rejection_placeholder)
         .collect::<Vec<_>>();
     let canonical_calls =
         astra_turn_core::headless_tool_assembly::canonicalize_provider_tool_batch(&carriers)
