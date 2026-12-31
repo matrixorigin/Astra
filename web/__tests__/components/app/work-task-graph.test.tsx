@@ -188,7 +188,7 @@ test("renders a typed blocked delivery and its actionable capability fact", () =
   );
 
   expect(screen.getByText("Blocked")).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Details" }));
+  fireEvent.click(screen.getByRole("button", { name: "Details for Fetch release metadata" }));
   expect(screen.getByText(/remote fetch capability is unavailable/i)).toBeInTheDocument();
   expect(screen.getByText(/unavailable: web_fetch/i)).toBeInTheDocument();
 });
@@ -374,9 +374,15 @@ test("loads the exact pinned continuation and exposes dependency identities", as
     branchId: "branch-1",
     cursor: { graph_revision: 2, item_offset: 1, dependency_offset: 1 },
   });
-  fireEvent.click(screen.getAllByRole("button", { name: "Details" })[1]!);
+  const prepare = screen.getByRole("button", { name: "Details for Prepare implementation" });
+  const verify = screen.getByRole("button", { name: "Details for Verify behavior" });
+  fireEvent.click(verify);
+  expect(verify).toHaveAttribute("aria-expanded", "true");
+  expect(prepare).toHaveAttribute("aria-expanded", "false");
   expect(screen.getAllByText("Prepare implementation")).toHaveLength(2);
   expect(screen.getByText("Blocked by")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Details for Verify behavior" }));
+  expect(screen.queryByText("Blocked by")).not.toBeInTheDocument();
 });
 
 test.each(["refresh", "continuation"])(
