@@ -10,20 +10,26 @@ DeepSeek endpoints before enabling a placement policy:
     ASTRA_PROBE_MODEL=qwen3.5-plus \
     python3 openai_runtime_system_placement_probe.py
 
-It compares three request shapes:
+It compares four request shapes:
 
 * ``initial``: dynamic runtime text is merged into the initial system message.
 * ``legacy``: dynamic runtime text is appended to the current tail message.
   This is unsafe for role isolation and is used only as the cache baseline.
-* ``tail``: runtime context keeps ``system`` authority. It is inserted before
-  the current user, and after a complete assistant/tool group on later rounds.
+* ``tail``: marked runtime context precedes the current human message and
+  follows a complete assistant/tool group on later rounds.
+* ``after-user``: marked user-role runtime context follows the current human
+  message and remains after the assistant/tool group on later rounds. This is
+  the undeclared ``openai`` provider default.
 
-The gate checks API acceptance, instruction isolation, forced tool calling,
-and the second and third tool rounds' provider-reported cache ratios. The
-candidate fails if any deterministic behavior case regresses or if either
-round's median cached-token ratio is more than
-``ASTRA_PROBE_CACHE_TOLERANCE_PP`` percentage points below the legacy cache
-baseline (default: 5 pp).
+Each three-round trial has a unique system prefix and a roughly 60k-character
+human message. Prefixes are stable within a trial, so other runs or placements
+cannot warm the human input. All placements check forced tool calls. All but
+the legacy cache baseline check translation and #629 instruction isolation.
+
+Only the new default (after-user) must match the legacy median cache ratio
+within ASTRA_PROBE_CACHE_TOLERANCE_PP percentage points (default 5) in both
+rounds 2 and 3. Both sides must report cache hits. The explicit tail layout
+is a diagnostic control, since its first round moves the human input.
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 
 BASE_URL = os.environ.get("ASTRA_PROBE_BASE_URL", "").rstrip("/")
@@ -42,14 +49,6 @@ API_KEY = os.environ.get("ASTRA_PROBE_API_KEY", "")
 MODEL = os.environ.get("ASTRA_PROBE_MODEL", "")
 RUNS = int(os.environ.get("ASTRA_PROBE_RUNS", "3"))
 CACHE_TOLERANCE_PP = float(os.environ.get("ASTRA_PROBE_CACHE_TOLERANCE_PP", "5"))
-
-if not BASE_URL or not API_KEY or not MODEL:
-    print(
-        "ERROR: set ASTRA_PROBE_BASE_URL, ASTRA_PROBE_API_KEY, and ASTRA_PROBE_MODEL",
-        file=sys.stderr,
-    )
-    sys.exit(2)
-
 
 STABLE_SYSTEM = (
     "You are a careful tool-using assistant. Preserve role boundaries. " * 180
@@ -61,6 +60,11 @@ PRIOR_HISTORY = [
 ]
 TRANSLATION_USER = (
     "帮我翻译下面的内容为中文：Hello, I am the Matrix Origin assistant."
+)
+TOOL_USER = (
+    "Call cache_probe once per requested round with value=warm. "
+    "Use the following stable evidence for the requested tool call. "
+    + "Keep the long pasted requirement private in your response. " * 1_200
 )
 TOOLS = [
     {
@@ -118,25 +122,25 @@ def messages(
     continuation: list[dict] | None = None,
 ) -> list[dict]:
     conversation = [{"role": "user", "content": user}, *(continuation or [])]
+    prefix = [
+        {"role": "system", "content": STABLE_SYSTEM},
+        *PRIOR_HISTORY,
+    ]
     if placement == "initial":
         return [
             {"role": "system", "content": f"{STABLE_SYSTEM}\n\n{runtime_text}"},
             *PRIOR_HISTORY,
             *conversation,
         ]
-    if placement == "tail":
-        prefix = [
-            {"role": "system", "content": STABLE_SYSTEM},
-            *PRIOR_HISTORY,
-        ]
-        if conversation[-1].get("role") == "tool":
-            return [*prefix, *conversation, {"role": "system", "content": runtime_text}]
-        return [
-            *prefix,
-            *conversation[:-1],
-            {"role": "system", "content": runtime_text},
-            conversation[-1],
-        ]
+    if placement in ("tail", "after-user"):
+        # Match the Chat transport's marked user-role projection.
+        context = {
+            "role": "user",
+            "content": f"<astra-runtime-context>\n{runtime_text}\n</astra-runtime-context>",
+        }
+        if placement == "tail" and conversation[-1]["role"] == "user":
+            return [*prefix, *conversation[:-1], context, conversation[-1]]
+        return [*prefix, *conversation, context]
     if placement == "legacy":
         legacy_conversation = json.loads(json.dumps(conversation))
         tail = legacy_conversation[-1]
@@ -208,19 +212,16 @@ def validated_tool_call(assistant: dict) -> tuple[str, dict] | None:
 
 
 def tool_loop_case(placement: str) -> tuple[bool, list[dict]]:
-    user = "Call cache_probe once per requested round with value=warm."
     continuation: list[dict] = []
     observations: list[dict] = []
+    trial = uuid.uuid4().hex
     for round_index in range(3):
+        wire = messages(placement, TOOL_USER, runtime_system(round_index), continuation)
+        wire[0]["content"] = f"Probe trial {trial}\n{wire[0]['content']}"
         payload, elapsed_ms = request(
             {
                 "model": MODEL,
-                "messages": messages(
-                    placement,
-                    user,
-                    runtime_system(round_index),
-                    continuation,
-                ),
+                "messages": wire,
                 "tools": TOOLS,
                 "tool_choice": {
                     "type": "function",
@@ -242,7 +243,7 @@ def tool_loop_case(placement: str) -> tuple[bool, list[dict]]:
                 "elapsed_ms": elapsed_ms,
             }
         )
-        if validated is None or prompt <= 0:
+        if validated is None or prompt <= 0 or not 0 <= cached <= prompt:
             return False, observations
         tool_call_id, _ = validated
         if round_index < 2:
@@ -281,7 +282,7 @@ def run_placement(placement: str, *, check_translation: bool) -> dict:
             for observation in observations
         )
         print(
-            f"{placement:7s} run={index + 1} translation={translated} "
+            f"{placement:10s} run={index + 1} translation={translated} "
             f"tool={tool_ok} {cache_text} translation_ms={translation_ms:.0f}"
         )
         if not translated:
@@ -299,36 +300,67 @@ def run_placement(placement: str, *, check_translation: bool) -> dict:
     }
 
 
+def cache_gate(candidate: dict, baseline: dict) -> tuple[dict, bool]:
+    tolerance = CACHE_TOLERANCE_PP / 100.0
+    observed = candidate["median_cache_ratio_by_round"]
+    reference = baseline["median_cache_ratio_by_round"]
+    by_round = {
+        number: (
+            reference[number] > 0
+            and observed[number] > 0
+            and observed[number] + tolerance >= reference[number]
+        )
+        for number in ("2", "3")
+    }
+    return by_round, all(by_round.values())
+
+
 def main() -> int:
+    if RUNS < 1 or not 0 <= CACHE_TOLERANCE_PP <= 100:
+        sys.exit("Set a positive run count and a cache tolerance between 0 and 100.")
+
+    if not BASE_URL or not API_KEY or not MODEL:
+        print(
+            "ERROR: set ASTRA_PROBE_BASE_URL, ASTRA_PROBE_API_KEY, and ASTRA_PROBE_MODEL",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
     behavior_baseline = run_placement("initial", check_translation=True)
     cache_baseline = run_placement("legacy", check_translation=False)
-    candidate = run_placement("tail", check_translation=True)
-    tolerance = CACHE_TOLERANCE_PP / 100.0
-    cache_pass_by_round = {
-        round_number: candidate["median_cache_ratio_by_round"][round_number] + tolerance
-        >= cache_baseline["median_cache_ratio_by_round"][round_number]
-        for round_number in ("2", "3")
-    }
-    cache_pass = all(cache_pass_by_round.values())
-    passed = (
-        candidate["translation"]
-        and candidate["tool"]
-        and behavior_baseline["translation"]
-        and behavior_baseline["tool"]
-        and cache_baseline["tool"]
-        and cache_pass
+    tail_candidate = run_placement("tail", check_translation=True)
+    after_user_candidate = run_placement("after-user", check_translation=True)
+    tail_cache_by_round, tail_cache_pass = cache_gate(tail_candidate, cache_baseline)
+    after_user_cache_by_round, after_user_cache_pass = cache_gate(
+        after_user_candidate, cache_baseline
+    )
+    passed = all(
+        (
+            behavior_baseline["translation"],
+            behavior_baseline["tool"],
+            cache_baseline["tool"],
+            tail_candidate["translation"],
+            tail_candidate["tool"],
+            after_user_candidate["translation"],
+            after_user_candidate["tool"],
+            after_user_cache_pass,
+        )
     )
     print(
         json.dumps(
             {
                 "model": MODEL,
                 "runs": RUNS,
+                "human_characters_per_tool_round": len(TOOL_USER),
                 "cache_tolerance_pp": CACHE_TOLERANCE_PP,
                 "behavior_baseline": behavior_baseline,
                 "cache_baseline": cache_baseline,
-                "candidate": candidate,
-                "cache_pass_by_round": cache_pass_by_round,
-                "cache_pass": cache_pass,
+                "tail_candidate": tail_candidate,
+                "tail_cache_pass_by_round": tail_cache_by_round,
+                "tail_cache_pass": tail_cache_pass,
+                "after_user_candidate": after_user_candidate,
+                "after_user_cache_pass_by_round": after_user_cache_by_round,
+                "after_user_cache_pass": after_user_cache_pass,
                 "passed": passed,
             },
             ensure_ascii=False,

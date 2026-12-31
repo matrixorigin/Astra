@@ -159,7 +159,7 @@ async fn run_scripted_recovery(
         Some(["read_file".to_owned()].into_iter().collect());
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        run_agentic_loop_with_host(&mut host, &mut state),
+        Box::pin(run_agentic_loop_with_host(&mut host, &mut state)),
     )
     .await
     .expect("bounded recovery")
@@ -233,8 +233,57 @@ async fn unhappy_tool_call_with_invalid_json_args() {
 
 #[tokio::test]
 async fn unhappy_tool_call_to_unknown_tool_name() {
-    let (messages, records) = recover_from_call("nonexistent_synth_tool", "{}", "").await;
-    assert_textless_settlement(&messages, &records);
+    for prose in ["", "I will check the evidence."] {
+        let (messages, records) = recover_from_call("nonexistent_synth_tool", "{}", prose).await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["disposition"], "rejected");
+        assert_eq!(records[0]["ok"], false);
+        let (body, guidance) = paired_failure(&messages)
+            .split_once("\n\n[Runtime tool guidance]\n")
+            .expect("paired rejection with execution facts");
+        let rejection: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(rejection["error_kind"], "tool_unavailable");
+        assert_eq!(rejection["reason"], "tool_not_offered");
+        assert_eq!(records[0]["error_kind"], "tool_unavailable");
+        assert_eq!(rejection["executed"], false);
+        assert!(body.contains("nonexistent_synth_tool"));
+        assert!(guidance.contains(r#""execution":"not_executed""#));
+    }
+}
+
+#[tokio::test]
+async fn malformed_sibling_preserves_wire_rejections_and_valid_execution() {
+    let message = json!({"role":"assistant","content":"","tool_calls":[
+        {"id":"absent","type":"function","function":{"name":"old_tool","arguments":"{}"}},
+        {"id":"bad","type":"function","function":{"name":"read_file","arguments":"{broken"}},
+        {"id":"read","type":"function","function":{"name":"read_file","arguments":r#"{"path":"evidence.txt"}"#}},
+        {"id":"also-absent","type":"function","function":{"name":"another_tool","arguments":"{}"}}
+    ]});
+    let (messages, records, answer, interruption) = run_recovery(message, RECOVERY, None).await;
+    assert_eq!(answer, RECOVERY);
+    assert!(interruption.is_none());
+    assert_eq!(records.len(), 4);
+    let calls = messages
+        .iter()
+        .find_map(|m| m["tool_calls"].as_array())
+        .unwrap();
+    assert_eq!(
+        calls.iter().map(|call| &call["id"]).collect::<Vec<_>>(),
+        ["absent", "bad", "read", "also-absent"]
+    );
+    for id in ["absent", "bad", "read", "also-absent"] {
+        let mut results = messages.iter().filter(|m| m["tool_call_id"] == id);
+        let text = results.next().unwrap()["content"].as_str().unwrap();
+        assert!(results.next().is_none());
+        assert!(
+            text.contains(match id {
+                "read" => "unchanged evidence",
+                "bad" => "tool_call_arguments_invalid",
+                _ => "tool_not_offered",
+            }),
+            "{text}"
+        );
+    }
 }
 
 fn assert_textless_settlement(messages: &[Value], records: &[Value]) {
@@ -480,7 +529,7 @@ async fn discarded_attempts_with_prose_require_bounded_recovery() {
     for message in [
         json!({"role":"assistant","content":plan,"tool_calls":[{
             "id":"call-unknown","type":"function",
-            "function":{"name":"nonexistent_synth_tool","arguments":"{}"}
+            "function":{"name":"bad name","arguments":"{}"}
         }]}),
         json!({"role":"assistant","content":format!("{plan}\n{unknown}")}),
     ] {
@@ -500,12 +549,71 @@ async fn discarded_attempts_with_prose_require_bounded_recovery() {
 }
 
 #[tokio::test]
+async fn unoffered_calls_stop_with_a_tool_reason_and_never_settle_on_a_plan() {
+    // Reordering, duplication and invalid arguments cannot make a missing
+    // name executable. Each call must keep its own rejection on exhaustion.
+    let attempt =
+        |round: usize, names: &[&str]| {
+            let calls: Vec<_> = names.iter().enumerate().map(|(index, name)| json!({
+            "id":format!("call-{round}-{index}"), "type":"function",
+            "function":{"name":name,"arguments":if round == 2 { "{broken" } else { "{}" }}
+        })).collect();
+            json!({"role":"assistant","content":"I will check the evidence.","tool_calls":calls})
+        };
+    for names in [&["absent"][..], &["first", "second"][..]] {
+        let mut reordered = names.to_vec();
+        reordered.reverse();
+        reordered.push(names[0]);
+        let (_, records, answer, interruption, requests) = run_recovery_sequence(
+            attempt(1, names),
+            &[attempt(2, &reordered), attempt(3, names)],
+            None,
+        )
+        .await;
+        assert_eq!(requests.len(), 3);
+        assert_eq!(records.len(), 3 * names.len() + 1);
+        for record in records {
+            assert_eq!(record["disposition"], "rejected");
+            let result: Value =
+                serde_json::from_str(record["result_full"].as_str().unwrap()).unwrap();
+            assert_eq!(result["reason"], "tool_not_offered");
+            assert_eq!(result["retryable"], false);
+            assert!(
+                result["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains(record["name"].as_str().unwrap())
+            );
+        }
+        assert!(answer.is_empty(), "{answer:?}");
+        assert_eq!(
+            interruption,
+            Some(astra_turn_core::interruption::InterruptionKind::ExecutionIncomplete)
+        );
+    }
+    // A changed tool set is a different attempt. Let the model recover.
+    let (_, _, answer, interruption, requests) = run_recovery_sequence(
+        attempt(1, &["first"]),
+        &[
+            attempt(2, &["first"]),
+            attempt(3, &["other"]),
+            json!({"role":"assistant", "content":RECOVERY}),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(requests.len(), 4);
+    assert!(interruption.is_none());
+    assert_eq!(answer, RECOVERY);
+}
+
+#[tokio::test]
 async fn repeated_discarded_actions_cannot_settle_on_a_plan() {
     let attempt = |id: &str| {
         json!({
             "role":"assistant","content":"I will check the evidence.","tool_calls":[{
                 "id":id,"type":"function",
-                "function":{"name":"nonexistent_synth_tool","arguments":"{}"}
+                "function":{"name":"bad name","arguments":"{}"}
             }]
         })
     };

@@ -9,8 +9,8 @@
 use serde_json::{Value, json};
 
 use super::compaction::{
-    CompactBoundary, CompactResult, CompactTrigger, compact_tiered_impl, prepare_retained_summary,
-    summary_spill_count,
+    CompactBoundary, CompactResult, CompactTrigger, SummaryCoverage, compact_tiered_impl,
+    prepare_retained_summary, summary_spill,
 };
 use crate::prompts::{CompactConfig, CompactionTier};
 use astra_turn_core::cloud::compact_prompt::REQUIRED_SUMMARY_HEADINGS;
@@ -952,23 +952,29 @@ async fn compact_history(
     };
     if !cfg.should_summarize(params.tier)
         || cfg.summary_token_budget < crate::prompts::estimate_str_tokens(REQUIRED_SUMMARY_HEADINGS)
-        || crate::prompts::estimate_message_batch_tokens(history) <= budget_tokens
     {
         return result;
     }
-    let count = summary_spill_count(history, params.keep_recent_turns.saturating_mul(2), |_| {
-        crate::prompts::estimate_message_batch_tokens(&[history_summary_message(
-            REQUIRED_SUMMARY_HEADINGS.into(),
-        )])
-    });
-    if count > 0
-        && let Some(reply_keep) = crate::turn::cloud::compaction::summary_keep_mask(
-            history,
-            count,
-            crate::turn::cloud::compaction::SummaryCoverage::Semantic,
-        )
-        && let Ok((public_history, opening)) =
-            crate::turn::llm::model_origin::compaction_input(history, &reply_keep)
+    let tokens = crate::prompts::estimate_message_batch_tokens(history);
+    if tokens <= budget_tokens {
+        return result;
+    }
+
+    // Avoid resending a large protected history for negligible savings. A
+    // smaller reduction is still useful when it could get us under budget.
+    let target_savings = (tokens - budget_tokens).min(tokens.div_ceil(10));
+    if let Some((_, reply_keep)) = summary_spill(
+        history,
+        params.keep_recent_turns.saturating_mul(2),
+        SummaryCoverage::Semantic,
+        |_| {
+            crate::prompts::estimate_message_batch_tokens(&[history_summary_message(
+                REQUIRED_SUMMARY_HEADINGS.into(),
+            )])
+            .saturating_add(target_savings - 1)
+        },
+    ) && let Ok((public_history, opening)) =
+        crate::turn::llm::model_origin::compaction_input(history, &reply_keep)
         && let Some(summary) =
             astra_turn_core::cloud_summary::generate_compact_summary_with_opening(
                 &public_history,
@@ -1979,6 +1985,38 @@ mod tests {
         assert!(result.boundary.is_none());
         assert!(result.history_summary.is_none());
         assert_eq!(summary.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn summary_cost_is_justified_by_possible_savings_or_return_to_budget() {
+        let history = vec![
+            user(&"protected input ".repeat(2000)),
+            assistant(&"prior reply ".repeat(100)),
+            user("Continue"),
+            assistant("Latest reply"),
+        ];
+        let tokens = crate::prompts::estimate_message_batch_tokens(&history);
+        for (budget_tokens, expected_calls) in [(1000, 0), (tokens - 1, 1)] {
+            let client = MockSummaryClient::success(&format!("{REQUIRED_SUMMARY_HEADINGS}\nDone."));
+            let result = compact_history(
+                &history,
+                &MemoriaCompactParams {
+                    budget_tokens,
+                    tier: CompactionTier::CompactHistory,
+                    keep_recent_turns: 1,
+                    fixed_tokens: 0,
+                },
+                Some(&CompactConfig::default()),
+                Some(&client),
+            )
+            .await;
+            assert_eq!(
+                client.calls.load(std::sync::atomic::Ordering::Relaxed),
+                expected_calls
+            );
+            assert_eq!(result.history_summary.is_some(), expected_calls > 0);
+            assert_eq!(result.messages[0], history[0]);
+        }
     }
 
     #[tokio::test]

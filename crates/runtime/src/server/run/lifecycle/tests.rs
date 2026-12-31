@@ -2827,7 +2827,7 @@ async fn exercise_primary_continuation_entry(
                 .filter(|message| message["role"] == "user")
                 .filter_map(|message| message["content"].as_str())
                 .filter_map(|content| {
-                    // This Offering uses the default TailSuffix projection.
+                    // This Offering uses the default OpenAI runtime projection.
                     // Decode its actual HTTP envelope, not internal provenance.
                     let payload = content
                         .strip_prefix("<astra-runtime-context>\n")?

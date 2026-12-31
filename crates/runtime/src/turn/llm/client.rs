@@ -1450,6 +1450,9 @@ pub(crate) struct LlmCallResult {
     /// True when wire admission removed provider calls. Private structured
     /// consumers must reject mixed replies even if the remaining text parses.
     pub discarded_tool_calls: bool,
+    /// Native provider requests excluded from the executable surface. Only
+    /// the agent host may replay these as paired, non-executable rejections.
+    pub undeclared_native_calls: Vec<(usize, Value)>,
     pub usage: Map<String, Value>,
     /// Provider fields observed before token usage is normalized into
     /// zero-filled accounting buckets.
@@ -4914,8 +4917,11 @@ fn provider_history_ids(messages: &[Value]) -> HashMap<String, String> {
         .collect()
 }
 
-#[cfg(test)]
-fn strip_internal_runtime_markers(messages: &mut [Value]) {
+/// Remove Astra-only bookkeeping from a copy of the complete Chat history.
+///
+/// Provider-facing content such as `reasoning_content` and `tool_calls` is
+/// preserved, and internal tool-call IDs are mapped back to provider IDs.
+pub fn strip_internal_runtime_markers(messages: &mut [Value]) {
     let provider_ids = provider_history_ids(messages);
     strip_internal_runtime_markers_with_ids(messages, &provider_ids, false, false);
 }
@@ -7922,12 +7928,26 @@ fn recover_tool_calls(text: &mut String, calls: &mut Vec<Value>) -> ToolCallReco
     }
 }
 
-fn discard_undeclared_calls(calls: &mut Vec<Value>, declared: &HashSet<String>) -> bool {
+/// Keep the exact wire surface as the only source of executable calls.
+/// The agent loop can pair rejected native requests with a refusal in their
+/// original order. Standalone and degraded-text callers get no such replay.
+fn discard_undeclared_calls(
+    calls: &mut Vec<Value>,
+    declared: &HashSet<String>,
+    mut rejected: Option<&mut Vec<(usize, Value)>>,
+) -> bool {
     let reported = calls.len();
-    calls.retain(|call| {
-        tool_call_name(call)
-            .and_then(canonical_valid_tool_name)
-            .is_some_and(|name| declared.contains(name))
+    let mut position = 0;
+    calls.retain_mut(|call| {
+        let Some(name) = tool_call_name(call).and_then(canonical_valid_tool_name) else {
+            return false;
+        };
+        let keep = declared.contains(name);
+        if !keep && let Some(rejected) = rejected.as_mut() {
+            rejected.push((position, call.take()));
+        }
+        position += 1;
+        keep
     });
     calls.len() < reported
 }
@@ -8137,6 +8157,7 @@ async fn collect_llm_stream_with_usage_observer(
 
             finish_reason: finish_reason.clone(),
             discarded_tool_calls: false,
+            undeclared_native_calls: Vec::new(),
             effective_finish_reason: None,
         }
     };
@@ -8574,17 +8595,23 @@ async fn collect_llm_stream_with_usage_observer(
         .collect();
     // A text-only response may still echo a tool from its declared schema. Keep
     // that attempt as non-executable evidence for the runtime rejection path.
+    let native = !tool_calls.is_empty();
     let recovery = recover_tool_calls(&mut full_text, &mut tool_calls);
-    let discarded_tool_calls = declared_tool_names
-        .is_some_and(|declared| discard_undeclared_calls(&mut tool_calls, declared));
+    let mut undeclared_native_calls = Vec::new();
+    let discarded_tool_calls = declared_tool_names.is_some_and(|declared| {
+        discard_undeclared_calls(
+            &mut tool_calls,
+            declared,
+            (native && !declared.is_empty()).then_some(&mut undeclared_native_calls),
+        )
+    });
     reasoning = astra_turn_core::xml_tool_call_fallback::filter_dsml_tool_call_markup_for_display(
         &reasoning,
     );
     canonicalize_provider_tool_calls(&mut tool_calls);
 
-    // Malformed protocol markup with no usable output fails closed here. Valid
-    // calls filtered out by the wire allowlist leave an empty collector result
-    // so the agentic loop owns bounded final-answer recovery and exhaustion.
+    // Malformed protocol markup fails closed. Text fallback is never promoted
+    // into native rejection evidence or allowed to substitute for a native call.
     if let Err(error) =
         validate_tool_reply(recovery.malformed_protocol_markup, &tool_calls, &full_text)
     {
@@ -8617,6 +8644,7 @@ async fn collect_llm_stream_with_usage_observer(
 
         finish_reason,
         discarded_tool_calls,
+        undeclared_native_calls,
         effective_finish_reason: None,
     })
 }
@@ -8915,6 +8943,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
 
             finish_reason: finish_reason.clone(),
             discarded_tool_calls: false,
+            undeclared_native_calls: Vec::new(),
             effective_finish_reason: None,
         }
     };
@@ -9662,6 +9691,7 @@ async fn collect_anthropic_llm_stream_with_usage_observer(
 
         finish_reason,
         discarded_tool_calls: false,
+        undeclared_native_calls: Vec::new(),
         effective_finish_reason: None,
     })
 }
@@ -10297,7 +10327,7 @@ async fn call_llm_nonstream_attempts(
     }
     let declared_tool_names = tool_schema_names(tools);
     result.discarded_tool_calls |=
-        discard_undeclared_calls(&mut result.tool_calls, &declared_tool_names);
+        discard_undeclared_calls(&mut result.tool_calls, &declared_tool_names, None);
     // Standalone calls have no agent loop to repair a discarded tool-only reply.
     // Text-only settlement owns its separate, bounded repair path.
     if let Err(error) = validate_tool_reply(
@@ -10420,6 +10450,7 @@ fn parse_bedrock_nonstream_response(v: &Value, model_name: &str) -> LlmCallResul
             .and_then(Value::as_str)
             .map(map_bedrock_finish_reason),
         discarded_tool_calls: false,
+        undeclared_native_calls: Vec::new(),
         effective_finish_reason: None,
     }
 }
@@ -10494,6 +10525,7 @@ fn parse_openai_compatible_nonstream_response_with_call_evidence(
 
             finish_reason,
             discarded_tool_calls: false,
+            undeclared_native_calls: Vec::new(),
             effective_finish_reason: None,
         },
         recovery,
@@ -10620,6 +10652,7 @@ fn parse_anthropic_nonstream_response(
 
         finish_reason: stop_reason.map(String::from),
         discarded_tool_calls: false,
+        undeclared_native_calls: Vec::new(),
         effective_finish_reason: None,
     })
 }

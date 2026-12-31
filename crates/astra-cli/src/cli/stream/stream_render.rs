@@ -22662,6 +22662,34 @@ mod tests {
     }
 
     #[test]
+    fn edit_diff_summary_keeps_header_like_changes_before_the_next_hunk() {
+        let render = StreamRenderState::new();
+        let raw = concat!(
+            "--- a/one\n+++ b/one\n@@ -1,3 +1,2 @@\n same\n-gone\n--- a/old\n+++ b/new\n",
+            "@@ -8 +7,2 @@\n-x\n+y\n+extra\n",
+        );
+        for (tool, output) in [
+            (
+                "write_file",
+                serde_json::json!({"_cli_unified_diff": raw}).to_string(),
+            ),
+            (
+                "str_replace",
+                format!("<<<ASTRA_UNIFIED_DIFF>>>\n{raw}<<<END_ASTRA_UNIFIED_DIFF>>>"),
+            ),
+        ] {
+            let summary = render
+                .format_output_summary(tool, &output, "completed")
+                .unwrap();
+            let rendered = format_terminal_tool_summary(tool, &summary, false);
+            let plain = crate::cli::terminal_region::strip_ansi_codes(&rendered);
+            assert!(plain.contains("3 - -- a/old"), "{plain}");
+            assert!(plain.contains("2 + ++ b/new"), "{plain}");
+            assert!(plain.contains("… +1 more changed lines"), "{plain}");
+        }
+    }
+
+    #[test]
     fn tool_selection_summary_reports_the_actual_matches() {
         let render = StreamRenderState::new();
         let schemas = [serde_json::json!({"type":"function","function":{"name":"symbols"}})];

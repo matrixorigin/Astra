@@ -1192,18 +1192,27 @@ fn extend_tool_call_admission(
 fn runtime_control_tool_call_admission(
     call: &Value,
     kind: astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind,
-) -> crate::turn::agentic_loop::host::ToolCallAdmission {
-    let invocation =
-        astra_turn_core::tool::deferred_activation::CanonicalToolInvocation::runtime_control(
-            call.clone(),
-            kind,
-        )
-        .expect("host-created runtime control call must match its typed operation");
-    crate::turn::agentic_loop::host::ToolCallAdmission {
+) -> Result<crate::turn::agentic_loop::host::ToolCallAdmission, astra_core::ClassifiedError> {
+    use astra_turn_core::tool::{
+        args::shape::canonicalize_tool_call_for_execution,
+        deferred_activation::CanonicalToolInvocation,
+    };
+
+    // A host retry can inherit the provider's original argument spelling.
+    // Normalize it before attaching provenance so later comparisons keep it.
+    let invocation = canonicalize_tool_call_for_execution(call)
+        .and_then(|canonical| CanonicalToolInvocation::runtime_control(canonical, kind))
+        .map_err(|reason| {
+            astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::ContractViolation,
+                format!("invalid runtime control call: {reason}"),
+            )
+        })?;
+    Ok(crate::turn::agentic_loop::host::ToolCallAdmission {
         admitted: vec![invocation],
         rejected: Vec::new(),
         completion_action_applied: false,
-    }
+    })
 }
 
 fn pre_turn_summary_spill_count(state: &AgenticLoopState) -> usize {
@@ -8525,72 +8534,39 @@ impl ServerAgenticLoopHost {
         }
     }
 
-    /// Project a cached admission only onto provider calls that it can prove
-    /// are the same canonical invocations.  The server preflights a response
-    /// before Work admission settles, then the ordinary tool phase may ask
-    /// for one lane of that partition (for example, the settlement that was
-    /// rejected because a sibling validation is still pending).  Reusing the
-    /// whole cached partition for an unrelated batch would leak the previous
-    /// response into the next transition; silently recomputing a matching
-    /// rejection would instead discard the typed reason.  Structural provider
-    /// identity and canonical arguments are the only evidence accepted here.
+    /// Work preflight may hand off just one lane of the original batch. Keep
+    /// the original order and typed decisions only for the requested calls.
     fn cached_admission_for_provider_calls(
-        cached: crate::turn::agentic_loop::host::ToolCallAdmission,
+        mut cached: crate::turn::agentic_loop::host::ToolCallAdmission,
         tool_calls: &[Value],
     ) -> Option<crate::turn::agentic_loop::host::ToolCallAdmission> {
-        if crate::turn::agentic::tool_interception::validate_provider_tool_call_identities(
-            tool_calls,
-        )
-        .is_err()
-        {
-            return None;
-        }
+        use crate::turn::agentic::tool_interception::{
+            canonical_rejection_placeholder, validate_provider_tool_call_identities,
+        };
+        use astra_turn_core::tool::args::shape::canonicalize_tool_call_for_execution;
+
         if tool_calls.is_empty() {
             return (cached.admitted.is_empty() && cached.rejected.is_empty()).then_some(cached);
         }
-
-        let mut admitted = Vec::new();
-        let mut rejected = Vec::new();
-        for tool_call in tool_calls {
-            let call_id = tool_call.get("id").and_then(Value::as_str)?;
-            let Ok(canonical) =
-                astra_turn_core::tool::args::shape::canonicalize_tool_call_for_execution(tool_call)
-            else {
-                // Malformed calls have no exact canonical payload to compare.
-                // Re-run the normal admission so its typed malformed-call
-                // result is generated for this response.
-                return None;
-            };
-            let admitted_match = cached.admitted.iter().find(|invocation| {
-                invocation.provider_call_id() == Some(call_id)
-                    && astra_turn_core::tool::args::shape::canonicalize_tool_call_for_execution(
-                        invocation.physical_provider_call(),
-                    )
-                    .is_ok_and(|physical| physical == canonical)
-            });
-            if let Some(invocation) = admitted_match {
-                admitted.push(invocation.clone());
-                continue;
-            }
-            let rejected_match = cached.rejected.iter().find(|rejection| {
-                rejection.provider_call_id() == call_id
-                    && astra_turn_core::tool::args::shape::canonicalize_tool_call_for_execution(
-                        rejection.invocation.physical_provider_call(),
-                    )
-                    .is_ok_and(|physical| physical == canonical)
-            });
-            if let Some(rejection) = rejected_match {
-                rejected.push(rejection.clone());
-                continue;
-            }
-            return None;
-        }
-
-        Some(crate::turn::agentic_loop::host::ToolCallAdmission {
-            admitted,
-            rejected,
-            completion_action_applied: cached.completion_action_applied,
-        })
+        let mut requests = validate_provider_tool_call_identities(tool_calls).ok()?;
+        cached.admitted.retain(|invocation| {
+            invocation
+                .provider_call_id()
+                .and_then(|id| requests.remove(id))
+                .and_then(|call| canonicalize_tool_call_for_execution(call).ok())
+                .as_ref()
+                == Some(invocation.physical_provider_call())
+        });
+        // Only a refusal can match a malformed call's placeholder.
+        cached.rejected.retain(|refusal| {
+            requests
+                .remove(refusal.provider_call_id())
+                .is_some_and(|call| {
+                    canonical_rejection_placeholder(call)
+                        == *refusal.invocation.physical_provider_call()
+                })
+        });
+        (cached.admitted.len() + cached.rejected.len() == tool_calls.len()).then_some(cached)
     }
 
     fn admit_terminal_tool_calls(
@@ -19052,7 +19028,7 @@ impl ServerAgenticLoopHost {
         self.pending_tool_call_admission = Some(runtime_control_tool_call_admission(
             &start_work,
             astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind::WorkEstablishment,
-        ));
+        )?);
         let mut admitted = self.admit_terminal_tool_calls_with_completion(
             state,
             std::slice::from_ref(&start_work),
@@ -22918,6 +22894,15 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
 
         preserve_exhausted_output_cap_as_interruption(state, &result);
 
+        let fully_filtered_action = result.discarded_tool_calls && result.tool_calls.is_empty();
+        // Only the ordinary tool phase can pair rejected native requests.
+        // Keep standalone, text-only and bounded convergence paths closed.
+        if !final_answer_settlement_text_only && provider_attempt_boundary.allows_host_continuation() {
+            for (index, call) in result.undeclared_native_calls.drain(..) {
+                result.tool_calls.insert(index, call);
+            }
+        }
+
         if !self.session_id.is_empty() {
             let mut artifact_store =
                 astra_services::DatabaseSessionArtifactStore::new(self.matrixone.clone());
@@ -22958,13 +22943,9 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             .await;
         }
 
-        // Prose accompanying a fully filtered action is provisional. Keep
-        // the captured provider response intact, but hand the loop an empty
-        // candidate so it owns the bounded repair (or interruption).
-        // A repair can supply an answer, but a provider ending on another
-        // discarded action has still not supplied a final response.
-        if result.discarded_tool_calls
-            && result.tool_calls.is_empty()
+        // Capture preserves the provider response above. A paired refusal
+        // must not turn provisional prose into a final answer on exhaustion.
+        if fully_filtered_action
             && (!final_answer_settlement_text_only
                 || matches!(result.lifecycle_finish_reason(), Some("tool_calls" | "function_call" | "tool_use")))
         {
@@ -22993,9 +22974,10 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         ))?;
         let mut preflight_admission = self.canonicalize_tool_admission_for_state(
             state,
-            crate::turn::agentic::tool_interception::admit_tool_calls(
+            crate::turn::agentic::tool_interception::admit_provider_tool_calls(
                 &result.tool_calls,
                 result.lifecycle_finish_reason(),
+                Some(&wire_authorized_tool_names),
             ),
         );
         // Explicit-carrier precedence may only consume a call that was valid
@@ -23238,7 +23220,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             let scheduler_admission = runtime_control_tool_call_admission(
                 call,
                 astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind::WorkScheduler,
-            );
+            )?;
             if let Some(pending) = self.pending_tool_call_admission.as_mut() {
                 if let Err(error) = extend_tool_call_admission(pending, scheduler_admission) {
                     self.pending_tool_call_admission = None;
@@ -32230,7 +32212,7 @@ mod tests {
             runtime_control_tool_call_admission(
                 &scheduler,
                 astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind::WorkScheduler,
-            ),
+            ).expect("valid scheduler call"),
         )
         .expect("the empty provider partition cannot collide with the scheduler id");
 
@@ -32255,6 +32237,20 @@ mod tests {
     }
 
     #[test]
+    fn malformed_scheduler_arguments_cannot_acquire_host_provenance() {
+        use astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind;
+        let mut scheduler = system_next_work_item_call(4, 9);
+        scheduler["function"]["arguments"] = json!("{incomplete");
+        assert!(
+            runtime_control_tool_call_admission(
+                &scheduler,
+                RuntimeControlInvocationKind::WorkScheduler,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn synthetic_scheduler_identity_collision_fails_closed() {
         let scheduler = system_next_work_item_call(4, 9);
         let mut provider_call = scheduler.clone();
@@ -32269,7 +32265,7 @@ mod tests {
             runtime_control_tool_call_admission(
                 &scheduler,
                 astra_turn_core::tool::deferred_activation::RuntimeControlInvocationKind::WorkScheduler,
-            ),
+            ).expect("valid scheduler call"),
         )
         .expect_err("a host carrier must not alias a provider identity");
         assert!(error.contains("collides with an existing admission"));
@@ -39085,6 +39081,7 @@ mod tests {
             model_used: "gpt-4".to_string(),
             finish_reason: Some("stop".to_string()),
             discarded_tool_calls: false,
+            undeclared_native_calls: Vec::new(),
             effective_finish_reason: None,
         };
 
@@ -47594,7 +47591,7 @@ mod tests {
             "type": "function",
             "function": {
                 "name": "start_work",
-                "arguments": r#"{"activation":"start","goal":"provider graph","tasks":[{"objective":"provider task","expected_result":"provider result"}]}"#,
+                "arguments": r#"{ "activation": "start", "goal": "provider graph","tasks":[{"objective":"provider task","expected_result":"provider result"}]}"#,
             }
         });
         let mut host = ServerAgenticLoopHostBuilder::new(
@@ -57996,16 +57993,23 @@ mod tests {
             Some("planned_pre_client_projection_v1"),
             "the journal must identify its canonical pre-client request projection"
         );
-        assert_eq!(
-            captured_request_messages
-                .last()
-                .and_then(|message| message["role"].as_str()),
-            Some("user")
+        let current_user_index = captured_request_messages
+            .iter()
+            .rposition(|message| {
+                message["role"] == "user" && message["content"] == "capture this turn"
+            })
+            .expect("current user message");
+        assert!(
+            captured_request_messages[current_user_index + 1..]
+                .iter()
+                .all(|message| {
+                    message["role"] == "system"
+                        && crate::turn::wire_assembly::is_runtime_system_context(message)
+                }),
+            "only runtime system context may follow the current user in the pre-client projection"
         );
         assert_eq!(
-            captured_request_messages
-                .last()
-                .and_then(|message| message["content"].as_str()),
+            captured_request_messages[current_user_index]["content"].as_str(),
             Some("capture this turn"),
             "the provider boundary must preserve the current user text byte-for-byte"
         );
@@ -59417,6 +59421,39 @@ mod tests {
             (1..=128)
                 .map(|index| format!("call-rejected-{index}"))
                 .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn cached_admission_only_matches_malformed_calls_to_rejections() {
+        use crate::turn::agentic::tool_interception::admit_tool_calls;
+
+        let valid = json!({
+            "id": "a", "type": "function", "function": {"name":"read_file","arguments":"{}"}
+        });
+        let mut malformed = valid.clone();
+        malformed["function"]["arguments"] = json!("{invalid");
+        let other = json!({
+            "id": "b", "type": "function", "function": {"name":"read_file","arguments":"{}"}
+        });
+        let valid_batch = admit_tool_calls(&[valid, other.clone()], None);
+        assert!(
+            ServerAgenticLoopHost::cached_admission_for_provider_calls(
+                valid_batch,
+                std::slice::from_ref(&malformed)
+            )
+            .is_none()
+        );
+        let mixed = admit_tool_calls(&[malformed.clone(), other], None);
+        let subset =
+            ServerAgenticLoopHost::cached_admission_for_provider_calls(mixed, &[malformed])
+                .expect("preserve a rejected lane");
+        assert!(subset.admitted.is_empty());
+        assert_eq!(subset.rejected.len(), 1);
+        assert!(
+            subset.rejected[0]
+                .result
+                .contains("tool_call_arguments_invalid")
         );
     }
 

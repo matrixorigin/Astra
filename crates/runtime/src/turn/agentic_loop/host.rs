@@ -692,6 +692,9 @@ pub trait AgenticLoopHost: Send {
     /// - Consuming the SSE stream (via `SseStreamHost` methods on `self`)
     ///
     /// State fields are passed by reference so the host can read/update them.
+    /// For a Chat-compatible provider, apply
+    /// [`strip_internal_runtime_markers`](crate::turn::strip_internal_runtime_markers)
+    /// to a copy of the full history. Keep the canonical `state.messages` intact.
     async fn execute_turn(
         &mut self,
         state: &mut AgenticLoopState,
