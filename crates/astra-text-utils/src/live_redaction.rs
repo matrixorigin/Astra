@@ -30,6 +30,7 @@ const WITHHELD: &str =
 struct Matcher {
     dfa: dense::DFA<Vec<u32>>,
     start: StateID,
+    interior: StateID,
 }
 
 fn matcher() -> Option<&'static Matcher> {
@@ -48,7 +49,15 @@ fn matcher() -> Option<&'static Matcher> {
             let start = dfa
                 .start_state_forward(&Input::new(b"").anchored(Anchored::Yes))
                 .ok()?;
-            Some(Matcher { dfa, start })
+            // Each byte can start a candidate, but only byte zero can match ^.
+            let interior = dfa
+                .start_state_forward(&Input::new(b"x").span(1..1).anchored(Anchored::Yes))
+                .ok()?;
+            Some(Matcher {
+                dfa,
+                start,
+                interior,
+            })
         })
         .as_ref()
 }
@@ -266,8 +275,13 @@ impl LiveRedactor {
             for (state, _) in &mut self.states {
                 *state = matcher.dfa.next_state(*state, byte);
             }
+            let start = if self.position == 0 {
+                matcher.start
+            } else {
+                matcher.interior
+            };
             self.states
-                .push((matcher.dfa.next_state(matcher.start, byte), self.position));
+                .push((matcher.dfa.next_state(start, byte), self.position));
             self.states
                 .retain(|(state, _)| !matcher.dfa.is_dead_state(*state));
             if self.states.len() > 1 {
