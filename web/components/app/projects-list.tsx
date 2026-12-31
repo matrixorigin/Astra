@@ -37,7 +37,7 @@ export function ProjectsList() {
     });
   }
 
-  const searching = query !== debounced;
+  const pending = query !== debounced || selectedSort !== sort;
   return (
     <div className="h-full overflow-y-auto overscroll-contain px-8 py-8">
       <div className="mx-auto w-full max-w-[1200px]">
@@ -69,22 +69,22 @@ export function ProjectsList() {
           </select>
         </div>
 
-        {!searching && error ? (
+        {!pending && error ? (
           <div className="mt-6 rounded-card border border-danger/20 bg-danger/5 px-4 py-3 text-sm text-danger">
             <span role="alert">{error}</span>
             {!loadMore && <Button size="sm" variant="ghost" onClick={reload}>Retry</Button>}
           </div>
         ) : null}
 
-        <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-          {searching || loading === 'first'
+        <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3" aria-busy={pending || loading !== null}>
+          {pending || loading === 'first'
             ? Array.from({ length: 6 }).map((_, index) => (
                 <div key={index} className="h-[140px] rounded-card border border-border bg-surface" />
               ))
             : items.map((project) => <ProjectCard key={project.id} project={project} />)}
         </div>
 
-        {!searching && loadMore ? (
+        {!pending && loadMore ? (
           <div className="mt-6 flex justify-center">
             <Button variant="ghost" disabled={loading !== null} onClick={loadMore}>
               Load more
@@ -92,7 +92,7 @@ export function ProjectsList() {
           </div>
         ) : null}
 
-        {!searching && !loading && !error && items.length === 0 ? (
+        {!pending && !loading && !error && items.length === 0 ? (
           <div className="mt-8">
             <EmptyState
               icon={FolderPlus}

@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { startTransition } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import ProjectsPage from '@/app/(workspace)/projects/page';
 import type { ProjectSummary } from '@/lib/api/types';
@@ -16,14 +17,16 @@ const alpha: ProjectSummary = {
 };
 const zebra: ProjectSummary = { ...alpha, id: 'z', name: 'Zebra' };
 
-function renderProjects() {
+function renderProjects({ nextCursor = null, reactStrictMode = false }: {
+  nextCursor?: string | null; reactStrictMode?: boolean;
+} = {}) {
   replace.mockClear();
   const fetch = vi.fn(async (url: string) => {
     const sort = new URL(url, 'https://example.invalid').searchParams.get('sort');
-    return Response.json({ items: sort === 'created' ? [zebra, alpha] : [alpha, zebra], nextCursor: null });
+    return Response.json({ items: sort === 'created' ? [zebra, alpha] : [alpha, zebra], nextCursor });
   });
   vi.stubGlobal('fetch', fetch);
-  const { rerender } = render(<ProjectsPage />);
+  const { rerender } = render(<ProjectsPage />, { reactStrictMode });
   return { fetch, rerender };
 }
 
@@ -46,18 +49,28 @@ describe('project sort control', () => {
     expect(sort).toHaveAccessibleName('Sort by');
   });
 
-  it('preserves the existing project list ordering interaction', async () => {
-    const { fetch, rerender } = renderProjects();
+  it('keeps previous rows and pagination out of a pending sort until navigation commits', async () => {
+    const navigation = Promise.withResolvers<void>();
+    replace.mockImplementationOnce(() => startTransition(() => navigation.promise));
+    const { fetch, rerender } = renderProjects({ nextCursor: 'name-page-2', reactStrictMode: true });
     await screen.findByRole('heading', { name: 'Alpha' });
     expect(projectNames()).toEqual(['Alpha', 'Zebra']);
+    expect(screen.getByRole('button', { name: 'Load more' })).toBeEnabled();
+    fetch.mockClear();
 
     fireEvent.change(screen.getByRole('combobox'), { target: { value: 'created' } });
     expect(replace).toHaveBeenCalledWith('/projects?sort=created', { scroll: false });
-    expect(fetch).toHaveBeenCalledTimes(1);
-    locationQuery = replace.mock.calls[0][0].split('?')[1];
-    rerender(<ProjectsPage />);
+    expect(screen.getByRole('combobox')).toHaveValue('created');
+    expect(screen.queryByRole('heading', { name: 'Alpha' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Load more' })).toBeNull();
+    expect(fetch).not.toHaveBeenCalled();
+    await act(async () => {
+      locationQuery = replace.mock.calls[0][0].split('?')[1];
+      navigation.resolve();
+      rerender(<ProjectsPage />);
+    });
     await waitFor(() => expect(projectNames()).toEqual(['Zebra', 'Alpha']));
-    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch).toHaveBeenCalledTimes(1);
     expect(fetch).toHaveBeenLastCalledWith('/api/projects?sort=created', expect.any(Object));
   });
 });

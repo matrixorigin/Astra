@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
+import { Profiler } from 'react';
 import { ProjectsList } from '@/components/app/projects-list';
 import { listProjects } from '@/lib/api/projects';
 import type { ProjectListResponse } from '@/lib/api/types';
@@ -65,17 +66,25 @@ it('retains the first page and retries the same filtered cursor after a failure'
   expect(list).toHaveBeenLastCalledWith({ q: 'Lake', sort: 'name', cursor: 'next' });
 });
 
-it('does not append results from a previous sort after a reload', async () => {
+it('hides old rows on the first commit of a new sort and ignores their late continuation', async () => {
   const old = createProject(owner, { name: 'Old' });
   const fresh = createProject(owner, { name: 'Fresh' });
   const more = Promise.withResolvers<ProjectListResponse>();
   list.mockResolvedValueOnce({ items: [old], nextCursor: 'next' })
     .mockReturnValueOnce(more.promise)
     .mockResolvedValueOnce({ items: [fresh], nextCursor: null });
-  const { rerender } = render(<ProjectsList />);
+  const frames: string[][] = [];
+  const recordRows = () => {
+    frames.push(screen.queryAllByRole('heading', { level: 3 }).map(row => row.textContent ?? ''));
+  };
+  const page = () => <Profiler id="projects" onRender={recordRows}><ProjectsList /></Profiler>;
+  const { rerender } = render(page());
   fireEvent.click(await screen.findByText('Load more'));
+  expect(frames.at(-1)).toEqual([old.name]);
+  frames.length = 0;
   locationQuery = 'sort=created';
-  rerender(<ProjectsList />);
+  rerender(page());
+  expect(frames[0]).toEqual([]);
   await screen.findByText(fresh.name);
   await act(async () => more.resolve({ items: [old], nextCursor: 'stale' }));
   expect(screen.queryByText(old.name)).toBeNull();
