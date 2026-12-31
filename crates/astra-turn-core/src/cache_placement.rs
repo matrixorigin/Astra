@@ -291,13 +291,14 @@ impl CacheCapability {
                 volatile_delivery: VolatileDeliveryPolicy::All,
                 reuse_scope: None,
             },
-            // OpenAI-compatible transport defaults to prefix reuse and the
-            // role shape accepted by that transport. A strict-history gateway
-            // or an operator-selected required-only policy is an explicit
-            // deployment capability, never inferred from the model id.
+            // OpenAI-compatible transport defaults to prefix reuse with
+            // runtime context after an already-sent human message. Explicit
+            // capabilities, including TailSuffix, remain deployment-owned.
+            // A strict-history gateway or an operator-selected required-only
+            // policy is never inferred from the model id.
             "openai" => Self {
                 protocol: CacheProtocol::OpenAiAutoPrefix,
-                volatile_placement: VolatilePlacement::TailSuffix,
+                volatile_placement: VolatilePlacement::TailAfterUser,
                 volatile_delivery: VolatileDeliveryPolicy::All,
                 reuse_scope: None,
             },
@@ -395,26 +396,27 @@ mod tests {
     }
 
     #[test]
-    fn missing_explicit_capability_preserves_openai_default() {
-        let c = CacheCapability::from_explicit_or_provider(None, "openai");
-
-        assert_eq!(c.protocol, CacheProtocol::OpenAiAutoPrefix);
-        assert_eq!(c.volatile_placement, VolatilePlacement::TailSuffix);
-    }
-
-    #[test]
-    fn openai_provider_gets_tail_suffix() {
-        let c = CacheCapability::for_provider("openai");
-        assert_eq!(c.protocol, CacheProtocol::OpenAiAutoPrefix);
-        assert_eq!(c.volatile_placement, VolatilePlacement::TailSuffix);
-    }
-
-    #[test]
-    fn openai_transport_baseline_is_prefix_tail_with_full_delivery() {
-        let baseline = CacheCapability::for_provider("openai");
+    fn openai_transport_baseline_is_tail_after_user_with_full_delivery() {
+        let baseline = CacheCapability::from_explicit_or_provider(None, "openai");
         assert_eq!(baseline.protocol, CacheProtocol::OpenAiAutoPrefix);
-        assert_eq!(baseline.volatile_placement, VolatilePlacement::TailSuffix);
+        assert_eq!(
+            baseline.volatile_placement,
+            VolatilePlacement::TailAfterUser
+        );
         assert_eq!(baseline.volatile_delivery, VolatileDeliveryPolicy::All);
+        assert_eq!(baseline.reuse_scope, None);
+    }
+
+    #[test]
+    fn explicit_openai_tail_suffix_remains_unchanged() {
+        let explicit = CacheCapability {
+            protocol: CacheProtocol::OpenAiAutoPrefix,
+            volatile_placement: VolatilePlacement::TailSuffix,
+            volatile_delivery: VolatileDeliveryPolicy::All,
+            reuse_scope: Some(CacheReuseScope::ConversationTurns),
+        };
+        let resolved = CacheCapability::from_explicit_or_provider(Some(explicit), "openai");
+        assert_eq!(resolved, explicit);
     }
 
     #[test]

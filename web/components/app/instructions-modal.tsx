@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Modal } from '@/components/ui/modal';
 import { Textarea } from '@/components/ui/textarea';
@@ -20,6 +20,7 @@ export function InstructionsModal({
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
   const dismissed = useRef(false);
+  const countId = useId();
 
   useEffect(() => {
     if (open) {
@@ -43,6 +44,8 @@ export function InstructionsModal({
     <Modal open={open} onOpenChange={(next) => (next ? onOpenChange(next) : close())} title="Project instructions" width={720}>
       <div className="space-y-4 p-5">
         <Textarea
+          aria-label="Project instructions"
+          aria-describedby={countId}
           value={value}
           readOnly={saving}
           maxLength={8000}
@@ -54,7 +57,7 @@ export function InstructionsModal({
           <p role="alert" className="text-sm text-danger">Could not save instructions. Please try again.</p>
         )}
         <div className="flex items-center justify-between">
-          <span className="text-xs text-text-muted">{value.length}/8000</span>
+          <span id={countId} className="text-xs text-text-muted">{value.length}/8000</span>
           <div className="flex gap-3">
             <Button type="button" variant="ghost" onClick={close}>Cancel</Button>
             <Button

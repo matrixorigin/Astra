@@ -160,11 +160,12 @@ describe("MessageBubble", () => {
     ).toBeGreaterThan(0);
   });
 
-  it("uses stable collapsed copy for completed reasoning", () => {
+  it("expands completed reasoning without offering to copy an empty answer", () => {
     render(
       <MessageBubble
         message={assistantMessage({
           reasoning: "Checking the execution boundary.",
+          content: "  ",
           reasoningStatus: "complete",
           status: "complete",
           createdAt: "2026-06-11T00:00:00.000Z",
@@ -181,6 +182,7 @@ describe("MessageBubble", () => {
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-expanded", "true");
     expect(screen.queryByText("Done")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Copy response" })).toBeNull();
   });
 
   it("copies completed assistant text and does not expose unwired actions", async () => {
@@ -385,6 +387,7 @@ describe("MessageBubble", () => {
       );
       const button = screen.getByRole("button", { name: "Download" });
       expect(button).toBeEnabled();
+      expect(screen.queryByRole("button", { name: "Copy response" })).toBeNull();
       fireEvent.click(button);
       expect(createObjectURL).toHaveBeenCalledWith(expect.objectContaining({ size: 0 }));
       expect(click.mock.instances[0]).toMatchObject({ download: filename, href: "blob:empty" });

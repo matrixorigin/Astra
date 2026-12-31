@@ -135,25 +135,32 @@ pub(crate) fn record_pre_execution_rejections(
     (tool_calls, pre_resolved_results)
 }
 
+const TOOL_NOT_OFFERED: &str = "tool_not_offered";
+
 pub(crate) fn admit_tool_calls(
     tool_calls: &[Value],
     finish_reason: Option<&str>,
 ) -> ToolCallAdmission {
+    admit_provider_tool_calls(tool_calls, finish_reason, None)
+}
+
+/// An absent physical name cannot be fixed by changing the arguments. Resolve
+/// it before argument errors, deferred selection or Work admission.
+pub(crate) fn admit_provider_tool_calls(
+    tool_calls: &[Value],
+    finish_reason: Option<&str>,
+    offered: Option<&HashSet<String>>,
+) -> ToolCallAdmission {
+    use astra_turn_core::tool::args::shape::{
+        canonicalize_tool_call_for_execution, tool_call_name,
+    };
+
     if let Err(identity_error) = validate_provider_tool_call_identities(tool_calls) {
         let rejected = tool_calls
             .iter()
             .map(|tool_call| {
-                let id = tool_call
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let name = astra_turn_core::tool::args::shape::tool_call_name(tool_call)
-                    .unwrap_or("unknown")
-                    .to_string();
-                let canonical_call = canonical_rejection_placeholder(tool_call, &id, &name);
                 RejectedToolCall::ordinary(
-                    canonical_call,
+                    canonical_rejection_placeholder(tool_call),
                     serde_json::json!({
                         "status": "rejected",
                         "error_kind": "provider_tool_identity_invalid",
@@ -174,25 +181,31 @@ pub(crate) fn admit_tool_calls(
         finish_reason,
         Some("length" | "max_tokens" | "max_output_tokens")
     );
-    let mut malformed = Vec::new();
-    let mut executable = Vec::new();
+    let mut rejected = Vec::new();
+    let mut admitted = Vec::new();
 
     for tool_call in tool_calls {
-        match astra_turn_core::tool::args::shape::canonicalize_tool_call_for_execution(tool_call) {
-            Ok(canonical) => executable.push(
-                astra_turn_core::tool::deferred_activation::CanonicalToolInvocation::ordinary(
-                    canonical,
-                ),
-            ),
+        let name = tool_call_name(tool_call);
+        if let (Some(offered), Some(name)) = (offered, name)
+            && !offered.contains(name)
+        {
+            rejected.push(RejectedToolCall::ordinary(
+                canonical_rejection_placeholder(tool_call),
+                serde_json::json!({
+                    "status": "rejected",
+                    "error_kind": astra_core::ErrorKind::ToolUnavailable.as_str(),
+                    "reason": TOOL_NOT_OFFERED,
+                    "executed": false,
+                    "retryable": false,
+                    "error": format!("Tool '{name}' was not offered on this request and did not run. Choose from the current tools or use their discovery entry point when available."),
+                }).to_string(),
+            ));
+            continue;
+        }
+        match canonicalize_tool_call_for_execution(tool_call) {
+            Ok(call) => admitted.push(CanonicalToolInvocation::ordinary(call)),
             Err(detail) => {
-                let id = tool_call
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let name = astra_turn_core::tool::args::shape::tool_call_name(tool_call)
-                    .unwrap_or("unknown")
-                    .to_string();
+                let name = name.unwrap_or("unknown");
                 let message = if detail == "tool name is missing" {
                     "Tool name is missing or empty, so the call was not executed. Emit one complete tool name and JSON argument object, then try again.".to_string()
                 } else if output_was_truncated {
@@ -204,9 +217,8 @@ pub(crate) fn admit_tool_calls(
                         "The {name} tool call was not executed because {detail}. Emit one complete JSON argument object, then try again."
                     )
                 };
-                let canonical_call = canonical_rejection_placeholder(tool_call, &id, &name);
-                malformed.push(RejectedToolCall::ordinary(
-                    canonical_call,
+                rejected.push(RejectedToolCall::ordinary(
+                    malformed_call_placeholder(tool_call),
                     serde_json::json!({
                         "status": "rejected",
                         "error_kind": "tool_call_arguments_invalid",
@@ -220,8 +232,8 @@ pub(crate) fn admit_tool_calls(
     }
 
     ToolCallAdmission {
-        admitted: executable,
-        rejected: malformed,
+        admitted,
+        rejected,
         completion_action_applied: false,
     }
 }
@@ -231,24 +243,23 @@ pub(crate) fn admit_tool_calls(
 /// never guessed from prose; this placeholder only gives downstream journal
 /// and partition code a canonical value to carry for a call that cannot be
 /// executed.
-pub(crate) fn canonical_rejection_placeholder(tool_call: &Value, id: &str, name: &str) -> Value {
-    // A call that can be normalized keeps its exact canonical representation.
-    // Only malformed calls use the typed empty-arguments
-    // placeholder below.
-    astra_turn_core::tool::args::shape::canonicalize_tool_call_for_execution(tool_call)
-        .unwrap_or_else(|_| {
-            let mut placeholder = serde_json::json!({
-                "id": id, "type": "function",
-                "function": {"name": name, "arguments": "{}"},
-            });
-            use astra_turn_core::tool::args::shape::{
-                PROVIDER_TOOL_CALL_ID_FIELD, provider_tool_call_id,
-            };
-            if let Some(original) = provider_tool_call_id(tool_call) {
-                placeholder[PROVIDER_TOOL_CALL_ID_FIELD] = Value::String(original.to_owned());
-            }
-            placeholder
-        })
+pub(crate) fn canonical_rejection_placeholder(call: &Value) -> Value {
+    astra_turn_core::tool::args::shape::canonicalize_tool_call_for_execution(call)
+        .unwrap_or_else(|_| malformed_call_placeholder(call))
+}
+
+fn malformed_call_placeholder(call: &Value) -> Value {
+    use astra_turn_core::tool::args::shape::{
+        PROVIDER_TOOL_CALL_ID_FIELD, provider_tool_call_id, tool_call_name,
+    };
+    let mut placeholder = serde_json::json!({
+        "id": call["id"].as_str().unwrap_or_default(), "type": "function",
+        "function": {"name": tool_call_name(call).unwrap_or("unknown"), "arguments": "{}"},
+    });
+    if let Some(original) = provider_tool_call_id(call) {
+        placeholder[PROVIDER_TOOL_CALL_ID_FIELD] = Value::String(original.to_owned());
+    }
+    placeholder
 }
 
 /// Resolve carrier calls after provider identity admission and before any
@@ -305,31 +316,49 @@ fn carrier_target(invocation: &CanonicalToolInvocation) -> Option<DeferredToolIn
     parse_deferred_tool_invocation(&parse_tool_call_arguments(call).ok()?).ok()
 }
 
-/// Match the target as admission interpreted it, without changing the physical
-/// provider call used for history and replay. Only a whole rejected batch counts.
+/// A batch counts once. Absent tools are identified by the set of names,
+/// whereas a deferred selection is tied to the exact requested arguments.
 fn unselected_carrier_batch(
     admission: &ToolCallAdmission,
-) -> Option<(astra_turn_core::stall::StallSignature, Value)> {
+) -> Option<astra_turn_core::stall::StallSignature> {
+    use astra_turn_core::stall::StallSignature;
     let (first, rest) = admission.rejected.split_first()?;
-    if !admission.admitted.is_empty() || first.logical_name() != DEFERRED_TOOL_INVOCATION_CARRIER {
+    if !admission.admitted.is_empty() {
         return None;
     }
-    let result: Value = serde_json::from_str(&first.result).ok()?;
-    if result["reason"] != TARGET_NOT_SELECTED || result["executed"] != false {
+    let reason = |call: &RejectedToolCall| {
+        let result: Value = serde_json::from_str(&call.result).ok()?;
+        if result["executed"] != false {
+            return None;
+        }
+        match result["reason"].as_str()? {
+            TOOL_NOT_OFFERED => Some(TOOL_NOT_OFFERED),
+            TARGET_NOT_SELECTED => Some(TARGET_NOT_SELECTED),
+            _ => None,
+        }
+    };
+    let kind = reason(first)?;
+    if !rest.iter().all(|call| reason(call) == Some(kind)) {
         return None;
+    }
+    if kind == TOOL_NOT_OFFERED {
+        let names: std::collections::BTreeSet<_> = admission
+            .rejected
+            .iter()
+            .map(RejectedToolCall::logical_name)
+            .collect();
+        return Some(StallSignature::new(kind, &serde_json::to_vec(&names).ok()?));
     }
     let mut target = carrier_target(&first.invocation)?;
-    if !rest.iter().all(|call| {
-        call.result == first.result && carrier_target(&call.invocation).as_ref() == Some(&target)
-    }) {
+    if !rest
+        .iter()
+        .all(|call| carrier_target(&call.invocation).as_ref() == Some(&target))
+    {
         return None;
     }
     target.arguments.sort_all_objects();
     let key = serde_json::to_vec(&(target.name, target.arguments)).ok()?;
-    Some((
-        astra_turn_core::stall::StallSignature::new(DEFERRED_TOOL_INVOCATION_CARRIER, &key),
-        result,
-    ))
+    Some(StallSignature::new(DEFERRED_TOOL_INVOCATION_CARRIER, &key))
 }
 
 pub(crate) fn bound_unselected_carrier_retries(
@@ -337,7 +366,7 @@ pub(crate) fn bound_unselected_carrier_retries(
     admission: &mut ToolCallAdmission,
 ) -> bool {
     const MAX_UNSELECTED_ROUNDS: u32 = 3;
-    let Some((signature, mut result)) = unselected_carrier_batch(admission) else {
+    let Some(signature) = unselected_carrier_batch(admission) else {
         recovery.unselected_carrier = None;
         return false;
     };
@@ -349,10 +378,13 @@ pub(crate) fn bound_unselected_carrier_retries(
     if rounds < MAX_UNSELECTED_ROUNDS {
         return false;
     }
-    result["retryable"] = Value::Bool(false);
-    let terminal = result.to_string();
     for rejected in &mut admission.rejected {
-        rejected.result.clone_from(&terminal);
+        if let Ok(mut result) = serde_json::from_str::<Value>(&rejected.result)
+            && result["retryable"] == true
+        {
+            result["retryable"] = Value::Bool(false);
+            rejected.result = result.to_string();
+        }
     }
     true
 }
@@ -455,8 +487,10 @@ pub(crate) fn accept_provider_tool_calls(
     Ok(tool_calls)
 }
 
-pub(crate) fn validate_provider_tool_call_identities(tool_calls: &[Value]) -> Result<(), String> {
-    let mut seen = HashSet::with_capacity(tool_calls.len());
+pub(crate) fn validate_provider_tool_call_identities(
+    tool_calls: &[Value],
+) -> Result<HashMap<&str, &Value>, String> {
+    let mut by_id = HashMap::with_capacity(tool_calls.len());
     for tool_call in tool_calls {
         let id = tool_call
             .get("id")
@@ -471,13 +505,13 @@ pub(crate) fn validate_provider_tool_call_identities(tool_calls: &[Value]) -> Re
                 "provider tool-call identity is missing or malformed; refusing to mint execution identity"
                     .to_string()
             })?;
-        if !seen.insert(id) {
+        if by_id.insert(id, tool_call).is_some() {
             return Err(format!(
                 "provider tool-call identity '{id}' is duplicated; refusing ambiguous execution"
             ));
         }
     }
-    Ok(())
+    Ok(by_id)
 }
 
 /// Every provider call must have exactly one terminal admission disposition.
@@ -487,36 +521,13 @@ pub(crate) fn validate_tool_call_admission_partition(
     requested: &[Value],
     admission: &ToolCallAdmission,
 ) -> Result<(), String> {
-    validate_provider_tool_call_identities(requested)?;
-    let requested_by_id = requested
-        .iter()
-        .map(|requested| {
-            let id = requested
-                .get("id")
-                .and_then(Value::as_str)
-                .expect("validated provider call has an id");
-            let name =
-                astra_turn_core::tool::args::shape::tool_call_name(requested).unwrap_or("unknown");
-            let strict =
-                astra_turn_core::tool::args::shape::canonicalize_tool_call_for_execution(requested)
-                    .ok();
-            Ok((
-                id.to_string(),
-                (
-                    strict.clone(),
-                    strict.unwrap_or_else(|| canonical_rejection_placeholder(requested, id, name)),
-                ),
-            ))
-        })
-        .collect::<Result<HashMap<_, _>, String>>()?;
+    use astra_turn_core::tool::args::shape::canonicalize_tool_call_for_execution;
+    let mut requested_by_id = validate_provider_tool_call_identities(requested)?;
     for call in &admission.admitted {
-        let canonical =
-            astra_turn_core::tool::args::shape::canonicalize_tool_call_for_execution(call)
-                .map_err(|detail| format!("admitted tool call is not executable: {detail}"))?;
-        let physical = astra_turn_core::tool::args::shape::canonicalize_tool_call_for_execution(
-            call.physical_provider_call(),
-        )
-        .map_err(|detail| format!("admitted provider carrier is not canonical: {detail}"))?;
+        let canonical = canonicalize_tool_call_for_execution(call)
+            .map_err(|detail| format!("admitted tool call is not executable: {detail}"))?;
+        let physical = canonicalize_tool_call_for_execution(call.physical_provider_call())
+            .map_err(|detail| format!("admitted provider carrier is not canonical: {detail}"))?;
         let id = call
             .provider_call_id()
             .ok_or_else(|| "admitted provider carrier is missing an id".to_string())?;
@@ -524,24 +535,23 @@ pub(crate) fn validate_tool_call_admission_partition(
             || physical != *call.physical_provider_call()
             || canonical.get("id").and_then(Value::as_str) != Some(id)
             || requested_by_id
-                .get(id)
-                .and_then(|(strict, _)| strict.as_ref())
+                .remove(id)
+                .and_then(|request| canonicalize_tool_call_for_execution(request).ok())
+                .as_ref()
                 != Some(&physical)
         {
             return Err("admitted tool call is not in exact canonical shape".to_string());
         }
     }
     for call in &admission.rejected {
-        let canonical = astra_turn_core::tool::args::shape::canonicalize_tool_call_for_execution(
-            call.invocation.physical_provider_call(),
-        )
-        .map_err(|detail| format!("rejected tool carrier is not canonical: {detail}"))?;
+        let canonical =
+            canonicalize_tool_call_for_execution(call.invocation.physical_provider_call())
+                .map_err(|detail| format!("rejected tool carrier is not canonical: {detail}"))?;
         let canonical_id = canonical.get("id").and_then(Value::as_str);
-        let logical = astra_turn_core::tool::args::shape::canonicalize_tool_call_for_execution(
-            call.invocation.logical_target_call(),
-        )
-        .map_err(|detail| format!("rejected logical target is not canonical: {detail}"))?;
-        let Some((_, requested_canonical)) = requested_by_id.get(call.provider_call_id()) else {
+        let logical =
+            canonicalize_tool_call_for_execution(call.invocation.logical_target_call())
+                .map_err(|detail| format!("rejected logical target is not canonical: {detail}"))?;
+        let Some(request) = requested_by_id.remove(call.provider_call_id()) else {
             return Err(
                 "rejected tool carrier identity or name does not match its disposition".to_string(),
             );
@@ -550,36 +560,14 @@ pub(crate) fn validate_tool_call_admission_partition(
             || logical != *call.invocation.logical_target_call()
             || canonical_id != Some(call.provider_call_id())
             || logical.get("id").and_then(Value::as_str) != Some(call.provider_call_id())
-            || requested_canonical != &canonical
+            || canonical_rejection_placeholder(request) != canonical
         {
             return Err(
                 "rejected tool carrier identity or name does not match its disposition".to_string(),
             );
         }
     }
-    let requested_ids = requested
-        .iter()
-        .filter_map(|call| call.get("id").and_then(Value::as_str))
-        .collect::<HashSet<_>>();
-    let admitted_ids = admission
-        .admitted
-        .iter()
-        .filter_map(|call| call.get("id").and_then(Value::as_str))
-        .collect::<HashSet<_>>();
-    let rejected_ids = admission
-        .rejected
-        .iter()
-        .map(RejectedToolCall::provider_call_id)
-        .collect::<HashSet<_>>();
-    if admitted_ids.intersection(&rejected_ids).next().is_some()
-        || requested_ids.len() != admission.admitted.len() + admission.rejected.len()
-        || requested_ids.len() != admitted_ids.len() + rejected_ids.len()
-        || requested_ids
-            != admitted_ids
-                .union(&rejected_ids)
-                .copied()
-                .collect::<HashSet<_>>()
-    {
+    if !requested_by_id.is_empty() {
         return Err(format!(
             "tool admission did not exhaustively partition provider batch: requested={}, admitted={}, rejected={}",
             requested.len(),

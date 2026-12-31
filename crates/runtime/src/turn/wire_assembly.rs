@@ -960,7 +960,7 @@ fn current_turn_boundary(messages: &[Value]) -> usize {
         .unwrap_or(messages.len())
 }
 
-fn tail_suffix_boundary(messages: &[Value]) -> usize {
+fn tail_suffix_boundary(messages: &[Value], after_user: bool) -> usize {
     let Some(tail_index) = messages
         .iter()
         .rposition(|message| message.get("role").and_then(Value::as_str) != Some("system"))
@@ -973,7 +973,8 @@ fn tail_suffix_boundary(messages: &[Value]) -> usize {
     // before a trailing tool result makes the provider repair layer synthesize
     // a missing result and discard the real one as orphaned. Keep the complete
     // trailing tool group on the stable side of the runtime suffix.
-    if messages[tail_index].get("role").and_then(Value::as_str) == Some("tool") {
+    let tail = &messages[tail_index];
+    if tail["role"] == "tool" || (after_user && astra_turn_types::is_human_user_message(tail)) {
         tail_index + 1
     } else {
         tail_index
@@ -997,22 +998,11 @@ pub(crate) fn insert_runtime_system_context(
                 .and_then(Value::as_str)
                 .is_some_and(is_semantic_input_authority_kind)
         });
-    let boundary = if matches!(
-        placement,
-        astra_turn_core::cache_placement::VolatilePlacement::TailAfterUser
-    ) && messages
-        .last()
-        .is_some_and(astra_turn_types::is_human_user_message)
-    {
-        messages.len()
-    } else if matches!(
-        placement,
-        astra_turn_core::cache_placement::VolatilePlacement::TailSuffix
-            | astra_turn_core::cache_placement::VolatilePlacement::TailAfterUser
-    ) {
-        tail_suffix_boundary(messages)
-    } else {
-        current_turn_boundary(messages)
+    use astra_turn_core::cache_placement::VolatilePlacement;
+    let boundary = match placement {
+        VolatilePlacement::TailSuffix => tail_suffix_boundary(messages, false),
+        VolatilePlacement::TailAfterUser => tail_suffix_boundary(messages, true),
+        _ => current_turn_boundary(messages),
     };
     let has_context = !runtime_messages.is_empty();
     messages.splice(boundary..boundary, runtime_messages);
@@ -2735,6 +2725,13 @@ mod tests {
 
     fn cache_cfg() -> PromptCacheConfig {
         PromptCacheConfig::latch("openai")
+    }
+
+    fn tail_suffix_capability() -> astra_turn_core::cache_placement::CacheCapability {
+        astra_turn_core::cache_placement::CacheCapability {
+            volatile_placement: astra_turn_core::cache_placement::VolatilePlacement::TailSuffix,
+            ..astra_turn_core::cache_placement::CacheCapability::for_provider("openai")
+        }
     }
 
     fn anthropic_cache_cfg() -> PromptCacheConfig {
@@ -4826,7 +4823,7 @@ mod tests {
     }
 
     #[test]
-    fn assemble_injects_invoked_skills_as_runtime_system_before_current_user() {
+    fn explicit_tail_suffix_keeps_invoked_skills_before_current_user() {
         let system = vec![json!({"role": "system", "content": "sys"})];
         let compacted = vec![json!({"role": "user", "content": "hi"})];
         let msgs = assemble_llm_messages_with_cache_capability(
@@ -4845,7 +4842,7 @@ mod tests {
             "openai",
             "gpt-4",
             &astra_turn_core::thinking_config::ThinkingConfig::Off,
-            None,
+            Some(tail_suffix_capability()),
             &cache_cfg(),
         );
         // Skill attachment keeps runtime-system authority and the real user
@@ -5286,6 +5283,70 @@ mod tests {
     }
 
     #[test]
+    fn tail_after_user_ignores_trailing_turn_frames_without_reordering_tool_groups() {
+        use astra_turn_core::cache_placement::VolatilePlacement;
+        let user = json!({"role":"user", "content":"read the file"});
+        let call = json!({"role":"assistant", "content":null, "tool_calls":[{"id":"c1", "type":"function", "function":{"name":"read_file", "arguments":"{}"}}]});
+        let result = json!({"role":"tool", "tool_call_id":"c1", "content":"file content"});
+        let frame = runtime_system_context_message("active turn frame", true).unwrap();
+        let context = || runtime_system_context_message("runtime evidence", true).unwrap();
+
+        let mut initial = vec![user.clone(), frame.clone()];
+        insert_runtime_system_context(
+            &mut initial,
+            vec![context()],
+            VolatilePlacement::TailAfterUser,
+        );
+        let initial = crate::turn::llm::client::consolidate_system_messages_for_provider(
+            &initial, "openai", None,
+        );
+        assert_eq!(initial[1], user);
+        assert_eq!(initial[2]["role"], "user");
+        assert!(message_text(&initial[2]).contains("runtime evidence"));
+        assert_eq!(initial[3]["role"], "user");
+        assert!(message_text(&initial[3]).contains("active turn frame"));
+        assert_eq!(initial.len(), 4);
+
+        let mut pending = vec![user.clone(), call.clone(), frame.clone()];
+        insert_runtime_system_context(
+            &mut pending,
+            vec![context()],
+            VolatilePlacement::TailAfterUser,
+        );
+        let pending = crate::turn::llm::client::consolidate_system_messages_for_provider(
+            &pending, "openai", None,
+        );
+        assert_eq!(pending[1], user);
+        assert!(message_text(&pending[2]).contains("runtime evidence"));
+        assert_eq!(pending[3], call);
+        assert_eq!(pending[4]["role"], "user");
+        assert!(message_text(&pending[4]).contains("active turn frame"));
+        assert_eq!(pending.len(), 5);
+
+        let mut completed = vec![user.clone(), call.clone(), result.clone(), frame.clone()];
+        insert_runtime_system_context(
+            &mut completed,
+            vec![context()],
+            VolatilePlacement::TailAfterUser,
+        );
+        let completed = crate::turn::llm::client::consolidate_system_messages_for_provider(
+            &completed, "openai", None,
+        );
+        assert_eq!(completed[1], user);
+        assert_eq!(completed[2], call);
+        assert_eq!(completed[3], result);
+        assert_eq!(completed.len(), 6);
+
+        let mut explicit_suffix = vec![user, frame];
+        insert_runtime_system_context(
+            &mut explicit_suffix,
+            vec![context()],
+            VolatilePlacement::TailSuffix,
+        );
+        assert!(is_runtime_system_context(&explicit_suffix[0]));
+    }
+
+    #[test]
     fn tail_after_user_keeps_tool_pairs_and_never_appends_after_an_assistant_call() {
         use astra_turn_core::cache_placement::VolatilePlacement;
         let user = json!({"role":"user", "content":"read the file"});
@@ -5317,6 +5378,7 @@ mod tests {
         for placement in [
             VolatilePlacement::CurrentUserOnly,
             VolatilePlacement::TailSuffix,
+            VolatilePlacement::TailAfterUser,
         ] {
             for kind in [
                 "mailbox:sha256:question",
@@ -5348,7 +5410,7 @@ mod tests {
     }
 
     #[test]
-    fn prefix_provider_places_runtime_context_at_current_turn_boundary() {
+    fn explicit_tail_suffix_places_runtime_context_at_current_turn_boundary() {
         let stable_sys = vec![json!({"role": "system", "content": "stable core rules only"})];
         let volatile_preamble = vec![json!({"role": "system", "content": "Turn: 5"})];
         let history = vec![
@@ -5367,7 +5429,7 @@ mod tests {
             "openai",
             "qwen3.5-plus",
             &astra_turn_core::thinking_config::ThinkingConfig::Off,
-            None,
+            Some(tail_suffix_capability()),
             &cache_cfg(),
         );
 
@@ -5417,9 +5479,9 @@ mod tests {
         );
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[0]["role"], "system");
-        assert_eq!(msgs[1]["role"], "system");
-        assert!(message_text(&msgs[1]).contains("volatile"));
-        assert_eq!(msgs[2], json!({"role": "user", "content": "hi"}));
+        assert_eq!(msgs[2]["role"], "system");
+        assert!(message_text(&msgs[2]).contains("volatile"));
+        assert_eq!(msgs[1], json!({"role": "user", "content": "hi"}));
     }
 
     #[test]
@@ -5448,10 +5510,10 @@ mod tests {
             &cache_cfg(),
         );
 
-        assert_eq!(msgs[1]["role"], "system");
-        assert_eq!(msgs[1]["content"], block_content);
-        assert!(is_required_runtime_preamble(&msgs[1]));
-        assert_eq!(msgs[2], json!({"role": "user", "content": "hi"}));
+        assert_eq!(msgs[2]["role"], "system");
+        assert_eq!(msgs[2]["content"], block_content);
+        assert!(is_required_runtime_preamble(&msgs[2]));
+        assert_eq!(msgs[1], json!({"role": "user", "content": "hi"}));
     }
 
     #[test]
@@ -5480,9 +5542,9 @@ mod tests {
         );
 
         assert_eq!(msgs.len(), 3);
-        assert_eq!(msgs[1]["role"], "system");
-        assert_eq!(message_text(&msgs[1]), "required resume context");
-        assert_eq!(msgs[2], json!({"role": "user", "content": "hi"}));
+        assert_eq!(msgs[2]["role"], "system");
+        assert_eq!(message_text(&msgs[2]), "required resume context");
+        assert_eq!(msgs[1], json!({"role": "user", "content": "hi"}));
     }
 
     #[test]
@@ -5513,8 +5575,8 @@ mod tests {
         );
 
         assert_eq!(msgs.len(), 3);
-        assert_eq!(msgs[1]["role"], "system");
-        let runtime_text = message_text(&msgs[1]);
+        assert_eq!(msgs[2]["role"], "system");
+        let runtime_text = message_text(&msgs[2]);
         assert!(runtime_text.contains("test_advisory"));
         assert!(runtime_text.contains("consider changing approach"));
         assert!(runtime_text.contains("<runtime-decision-feedback>"));
@@ -5524,10 +5586,10 @@ mod tests {
             "soft policy advisory must not become a hard tool prohibition: {runtime_text}"
         );
         assert_eq!(
-            msgs[2],
+            msgs[1],
             json!({"role": "user", "content": "fix the failing tests"})
         );
-        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[1]["role"], "user");
     }
 
     #[test]
@@ -5561,8 +5623,8 @@ mod tests {
             &cache_cfg(),
         );
 
-        assert_eq!(msgs[3]["role"], "system");
-        let runtime_text = message_text(&msgs[3]);
+        assert_eq!(msgs[4]["role"], "system");
+        let runtime_text = message_text(&msgs[4]);
         assert!(runtime_text.contains("<runtime-required-context>"));
         assert!(runtime_text.contains("\"kind\":\"active_turn_frame\""));
         assert!(
@@ -5572,7 +5634,7 @@ mod tests {
         assert_eq!(msgs[1]["content"], "一共多少 changes？");
         assert_eq!(msgs[2]["content"], "148 files");
         assert_eq!(
-            msgs[4],
+            msgs[3],
             json!({"role": "user", "content": "相关的测试够硬核吗？"})
         );
     }

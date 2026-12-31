@@ -132,7 +132,7 @@ async fn db_manual_compaction_replays_the_committed_cursor_without_chat_or_extra
             r["messages"].as_array().unwrap().last().unwrap()["content"]
                 == astra_turn_core::cloud_summary::INLINE_COMPACT_INSTRUCTION
         };
-        let last = &request["messages"].as_array().unwrap().last().unwrap()["content"];
+        let messages = request["messages"].as_array().unwrap();
         if compact(request) {
             if !previous.iter().any(compact) {
                 return "Incomplete handoff".into();
@@ -146,7 +146,12 @@ COMPACTED_EVIDENCE
 ### Current State
 Reviewed"
                 .into()
-        } else if last == "Initial findings" {
+        } else if previous.is_empty()
+            && messages.iter().any(|message| {
+                message["role"] == "user" && message["content"] == "Initial findings"
+            })
+        {
+            // Runtime frames can follow the opening message, which later turns replay.
             "ORIGINAL_OBSERVATION ".repeat(800)
         } else {
             "Verified.".into()

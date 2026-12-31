@@ -8,7 +8,7 @@
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::diff_utils::parse_hunk_header;
+use crate::diff_utils::{DiffLineKind, diff_lines};
 
 use super::color::is_light;
 use super::render::highlight::highlight_code_to_lines;
@@ -62,7 +62,7 @@ pub fn render_diff_lines(diff_text: &str, max_lines: usize) -> Vec<Line<'static>
     let mut line_num_del: u32 = 0;
     let mut current_lang: Option<String> = None;
 
-    for raw in diff_text.lines().take(max_lines) {
+    for (raw, kind) in diff_lines(diff_text).take(max_lines) {
         if raw.starts_with("@@") {
             // Hunk header
             let hunk_style = theme::current().diff_hunk_style();
@@ -71,14 +71,14 @@ pub fn render_diff_lines(diff_text: &str, max_lines: usize) -> Vec<Line<'static>
                 hunk_style,
             )));
             // Try to parse line numbers from @@ -N,M +N,M @@
-            if let Some(nums) = parse_hunk_header(raw) {
-                line_num_del = nums.0;
-                line_num_add = nums.1;
+            if let DiffLineKind::Hunk(old, new) = kind {
+                line_num_del = old;
+                line_num_add = new;
             }
             continue;
         }
 
-        if raw.starts_with("--- ") || raw.starts_with("+++ ") {
+        if kind == DiffLineKind::FileHeader {
             current_lang = diff_header_language(raw);
             // Style file headers with path: directory dim, filename bright.
             let (prefix, path) = if let Some(path) = raw.strip_prefix("--- a/") {
@@ -105,7 +105,7 @@ pub fn render_diff_lines(diff_text: &str, max_lines: usize) -> Vec<Line<'static>
         }
 
         if raw.starts_with('+') {
-            line_num_add += 1;
+            line_num_add = line_num_add.saturating_add(1);
             let content = &raw[1..];
             lines.push(render_content_line(
                 None,
@@ -116,7 +116,7 @@ pub fn render_diff_lines(diff_text: &str, max_lines: usize) -> Vec<Line<'static>
                 current_lang.as_deref(),
             ));
         } else if raw.starts_with('-') {
-            line_num_del += 1;
+            line_num_del = line_num_del.saturating_add(1);
             let content = &raw[1..];
             lines.push(render_content_line(
                 Some(line_num_del),
@@ -127,8 +127,8 @@ pub fn render_diff_lines(diff_text: &str, max_lines: usize) -> Vec<Line<'static>
                 current_lang.as_deref(),
             ));
         } else if raw.starts_with(' ') {
-            line_num_add += 1;
-            line_num_del += 1;
+            line_num_add = line_num_add.saturating_add(1);
+            line_num_del = line_num_del.saturating_add(1);
             let content = &raw[1..];
             lines.push(render_content_line(
                 Some(line_num_del),
@@ -294,6 +294,42 @@ mod tests {
         assert!(text(1).starts_with("  41      │ - "), "{:?}", text(1));
         assert!(text(2).starts_with("       99 │ + "), "{:?}", text(2));
         assert!(text(3).starts_with("  42  100 │   "), "{:?}", text(3));
+    }
+
+    #[test]
+    fn header_like_changes_keep_their_gutters_and_styles_inside_a_hunk() {
+        let diff = concat!(
+            "--- a/notes.txt\n+++ b/notes.txt\n@@ -41,2 +99,2 @@\n--- a/old\n+++ b/new\n same\n",
+            "--- a/next.txt\n+++ b/next.txt\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+        let lines = render_diff_lines(diff, 8);
+
+        assert_eq!(lines[3].to_string(), "  41      │ - -- a/old");
+        assert_eq!(lines[4].to_string(), "       99 │ + ++ b/new");
+        assert_eq!(lines[5].to_string(), "  42  100 │   same");
+        let theme = crate::tui::theme::current();
+        assert_eq!(lines[3].style.bg, Some(theme.diff_del_bg));
+        assert_eq!(lines[4].style.bg, Some(theme.diff_add_bg));
+        assert_eq!(lines.len(), 9);
+        assert_eq!(lines[6].to_string(), "            --- a/next.txt");
+        assert_eq!(lines[7].to_string(), "            +++ b/next.txt");
+        assert!(lines[8].to_string().contains("… +3 more lines"));
+    }
+
+    #[test]
+    fn compact_diff_preserves_headers_between_files() {
+        use crate::cli::cli_config::cli_formatting::compact_unified_diff_preview;
+
+        let preview = compact_unified_diff_preview(
+            concat!(
+                "--- a/one\n+++ b/one\n@@ -1,3 +1,3 @@\n before\n-old\n+new\n after\n",
+                "--- a/two\n+++ b/two\n@@ -1 +1 @@\n-left\n+right\n",
+            ),
+            5,
+        );
+        let lines = render_diff_lines(&preview, 7);
+        assert_eq!(lines[5].to_string().trim_start(), "--- a/two");
+        assert_eq!(lines[6].to_string().trim_start(), "+++ b/two");
     }
 
     #[test]

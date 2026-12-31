@@ -744,7 +744,8 @@ test.each([408, 429])("a transient GET HTTP%s uses the existing bounded retry pa
   vi.useFakeTimers();
   const events: StreamEvent[] = [];
   globalThis.fetch = vi.fn()
-    .mockResolvedValueOnce(new Response("Temporary observation failure", { status }))
+    .mockResolvedValueOnce(Response.json({ error_code: "busy", request_id: "body-id" },
+      { status, headers: { "x-request-id": "request-1" } }))
     .mockResolvedValueOnce(new Response('data: {"type":"text_delta","content":"Recovered"}\n\ndata: [DONE]\n\n'));
   const client = new SSEClient({ url: "https://example.test/events", maxRetries: 1,
     retryDelayMs: 1, requireTerminalEvent: true, onEvent: event => events.push(event) });
@@ -754,7 +755,7 @@ test.each([408, 429])("a transient GET HTTP%s uses the existing bounded retry pa
     await connected;
     expect(globalThis.fetch).toHaveBeenCalledTimes(2);
     expect(events[0]).toMatchObject({ type: "error", http_status: status,
-      code: "stream_observation_interrupted", retryable: true });
+      code: "stream_observation_interrupted", error_code: "busy", request_id: "request-1", retryable: true });
     expect(events).toContainEqual({ type: "text_delta", content: "Recovered" });
     expect((globalThis.fetch as ReturnType<typeof vi.fn>).mock.calls.map(([, init]) => init.method)).toEqual(["GET", "GET"]);
   } finally { client.close(); vi.useRealTimers(); }

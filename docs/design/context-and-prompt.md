@@ -155,15 +155,29 @@ select `AppendOnlyUserTail` to retain the stable authority policy and append
 runtime instructions with their existing lifetime and supersession semantics.
 Do not silently reinterpret an explicitly selected `TailSuffix` capability.
 
-An OpenAI-compatible prefix-caching deployment can explicitly select
-`TailAfterUser` after verifying that it treats marked runtime context following
-a human message as evidence, not a new human request. On a human-message tail,
-the runtime context follows the human message so the latter can remain in the
-next request's reusable prefix. Tool results remain contiguous with their
-assistant calls, and other tail shapes keep the existing suffix boundary.
-Delivery policy remains independent: `all` retains optional context. This
-changes provider message order, not canonical conversation history or runtime
-authority, and is never inferred from a model name.
+Models registered with provider `openai` and no declared cache capability
+default to `TailAfterUser` with `All` delivery and no inferred reuse scope.
+Whether selected explicitly or by default, `TailAfterUser` checks the last
+non-system message. If it is human input, Astra places ordinary runtime
+context immediately after that input and before any trailing system frames.
+This lets the next request reuse the human input as part of its prefix.
+Other tails keep the existing suffix boundary, including the pairing of
+assistant calls and tool results. New semantic input still follows the
+observations it supersedes. Explicit `TailSuffix` keeps its previous ordering.
+
+Use the [live placement probe](../../crates/astra-turn-core/tests/fixtures/openai_runtime_system_placement_probe.py)
+to check runtime isolation and cache reuse. A unique prefix separates each
+three-round trial. Compare the new default with the legacy baseline in rounds
+two and three. The explicit suffix layout is a diagnostic control.
+
+This placement affects provider message order only. Canonical history and
+runtime authority are unchanged. Model names never determine cache policy.
+
+Custom hosts that send Chat-compatible messages can apply
+`astra_runtime::turn::strip_internal_runtime_markers` to a copy of the complete
+history. This keeps provider reasoning and restores paired provider tool IDs.
+Keep canonical state intact for replay. Protocol conversion and provider-specific
+validation still belong to the host's transport adapter.
 
 Repeated states within one typed authority kind must not create a new system
 instruction for every changing value. The stable leading turn-focus policy
@@ -211,6 +225,13 @@ pressure tier alone does not authorize an LLM call for intact or protected histo
 Pre-turn summarization rejects a zero spill prefix before resolving the model,
 revalidating its Offering or assembling a summary request. This optimization
 does not widen the prefix or preserve arbitrary single-task intermediate facts.
+
+During request assembly, the summary preflight counts only removable evidence
+after protecting user input, authority and tool dependencies. The smallest
+summary must leave room to save at least 10% of the current history or enough
+to fit the remaining input budget, whichever is smaller. The actual replacement
+still has to reduce the estimate. Artifact-backed spills reuse the same
+retention calculation and check their own reference cost.
 
 ## Memory injection
 

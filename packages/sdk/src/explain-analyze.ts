@@ -147,21 +147,21 @@ export function isExplainAnalyzeEventV1(
   if (
     value.type !== "explain_analyze" ||
     value.schema_version !== 1 ||
-    !nonEmptyString(value.event_id, 512) ||
-    !nonEmptyString(value.run_id, 512) ||
-    !nonEmptyString(value.turn_id, 512) ||
-    !nonEmptyString(value.node_id, 512) ||
-    !nonEmptyString(value.producer_id, 512) ||
-    !nonEmptyString(value.clock_domain_id, 512) ||
-    !nonEmptyString(value.label, 160) ||
+    !isExplainId(value.event_id) ||
+    !isExplainId(value.run_id) ||
+    !isExplainId(value.turn_id) ||
+    !isExplainId(value.node_id) ||
+    !isExplainId(value.producer_id) ||
+    !isExplainId(value.clock_domain_id) ||
+    !isExplainText(value.label, 160) ||
     (typeof value.kind !== "string" || !nodeKinds.has(value.kind)) ||
     !isNonNegativeInteger(value.elapsed_ms) ||
     (value.round_index !== undefined && !isNonNegativeInteger(value.round_index)) ||
     (value.attempt_index !== undefined && !isNonNegativeInteger(value.attempt_index)) ||
-    (value.parent_node_id !== undefined && !nonEmptyString(value.parent_node_id, 512)) ||
+    (value.parent_node_id !== undefined &&
+      (!isExplainId(value.parent_node_id) || value.parent_node_id === value.node_id)) ||
     (value.dependency_node_ids !== undefined &&
-      (!Array.isArray(value.dependency_node_ids) ||
-        !value.dependency_node_ids.every((id) => nonEmptyString(id, 512))))
+      !validDependencies(value.dependency_node_ids, value.node_id))
   ) {
     return false;
   }
@@ -217,9 +217,9 @@ function isAuxiliaryUsage(value: unknown): boolean {
   return value.attempts.every(a => {
     if (!isRecord(a) || Object.keys(a).some(k => !["attempt_id","usage_status","provider","offering_id","model_name","purpose","operation_id","usage"].includes(k))) return false;
     for (const key of ["attempt_id","provider","offering_id","purpose","operation_id"]) {
-      if (!nonEmptyString(a[key],512) || /[\s\u0000-\u001f\u007f]/u.test(a[key] as string)) return false;
+      if (!isExplainId(a[key]) || /[\s\u0000-\u001f\u007f]/u.test(a[key] as string)) return false;
     }
-    if (!nonEmptyString(a.model_name,255) || /[\u0000-\u001f\u007f]/u.test(a.model_name) || seen.has(a.attempt_id as string)) return false;
+    if (!isExplainText(a.model_name, 255) || /\p{Cc}/u.test(a.model_name) || seen.has(a.attempt_id as string)) return false;
     seen.add(a.attempt_id as string);
     if (!["provider_exact","provider_partial","unavailable"].includes(a.usage_status as string)) return false;
     if (a.usage_status === "unavailable") return a.usage === undefined;
@@ -312,9 +312,27 @@ function isExplainAnalyzeDecisionDetail(
     isNonNegativeInteger(detail.match_count) && detail.match_count !== 1;
 }
 
+const utf8 = new TextEncoder();
+
+function isExplainText(value: unknown, maxBytes: number): value is string {
+  // Each UTF-16 code unit needs at most three UTF-8 bytes. Skip encoding short strings.
+  return typeof value === "string" && value.length <= maxBytes && value.trim().length > 0 &&
+    (value.length * 3 <= maxBytes || utf8.encode(value).length <= maxBytes);
+}
+
+function validDependencies(value: unknown, nodeId: string): boolean {
+  if (!Array.isArray(value)) return false;
+  if (value.length === 0) return true;
+  const seen = new Set<string>();
+  for (const id of value) {
+    if (!isExplainId(id) || id === nodeId || seen.has(id)) return false;
+    seen.add(id);
+  }
+  return true;
+}
+
 function isExplainId(value: unknown): value is string {
-  return typeof value === "string" && value.trim().length > 0 &&
-    new TextEncoder().encode(value).length <= 512;
+  return isExplainText(value, 512);
 }
 
 function isExplainAnalyzeAdmissionSettlement(value: unknown): value is ExplainAnalyzeAdmissionSettlementV1 {
@@ -1438,10 +1456,6 @@ function stableJson(value: unknown): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function nonEmptyString(value: unknown, maxLength: number): value is string {
-  return typeof value === "string" && value.trim().length > 0 && value.length <= maxLength;
 }
 
 function isNonNegativeInteger(value: unknown): value is number {

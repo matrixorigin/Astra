@@ -7,7 +7,7 @@ use crossterm::style::{Color, Stylize, style};
 use serde_json::Value;
 use std::borrow::Cow;
 
-use crate::diff_utils::parse_hunk_header;
+use crate::diff_utils::{DiffLineKind, diff_lines};
 
 pub use astra_text_utils::str_preview::{shorten_path, truncate_line};
 
@@ -84,16 +84,16 @@ pub fn colorize_diff_summary(diff: &str) -> String {
     let mut old_line = 0u32;
     let mut new_line = 0u32;
 
-    for line in diff.lines() {
+    for (line, kind) in diff_lines(diff) {
         if line.starts_with("@@") {
-            if let Some((old_start, new_start)) = parse_hunk_header(line) {
+            if let DiffLineKind::Hunk(old_start, new_start) = kind {
                 old_line = old_start;
                 new_line = new_start;
             }
             parts.push(format!("{}", line.cyan()));
             continue;
         }
-        if line.starts_with("--- ") || line.starts_with("+++ ") {
+        if kind == DiffLineKind::FileHeader {
             let rendered = line
                 .strip_prefix("--- a/")
                 .or_else(|| line.strip_prefix("+++ b/"))
@@ -103,7 +103,7 @@ pub fn colorize_diff_summary(diff: &str) -> String {
             continue;
         }
         if let Some(code) = line.strip_prefix('+') {
-            new_line += 1;
+            new_line = new_line.saturating_add(1);
             let prefix = format!("{:>4} + ", new_line);
             let body = format!("{prefix}{code}");
             parts.push(render_terminal_diff_change(
@@ -123,7 +123,7 @@ pub fn colorize_diff_summary(diff: &str) -> String {
             continue;
         }
         if let Some(code) = line.strip_prefix('-') {
-            old_line += 1;
+            old_line = old_line.saturating_add(1);
             let prefix = format!("{:>4} - ", old_line);
             let body = format!("{prefix}{code}");
             parts.push(render_terminal_diff_change(
@@ -143,8 +143,8 @@ pub fn colorize_diff_summary(diff: &str) -> String {
             continue;
         }
         if line.starts_with(' ') {
-            old_line += 1;
-            new_line += 1;
+            old_line = old_line.saturating_add(1);
+            new_line = new_line.saturating_add(1);
             let prefix = format!("{:>4}   ", new_line);
             parts.push(format!("{}{}", prefix.dim(), line[1..].dim()));
             continue;
@@ -236,83 +236,98 @@ fn terminal_supports_truecolor() -> bool {
             .unwrap_or(false)
 }
 
-fn is_diff_change_line(line: &str) -> bool {
-    (line.starts_with('+') && !line.starts_with("+++ "))
-        || (line.starts_with('-') && !line.starts_with("--- "))
+// The empty side of a pure insertion/deletion starts at the preceding line.
+fn compact_range(before: u32, count: u32) -> String {
+    match count {
+        0 => format!("{before},0"),
+        1 => before.saturating_add(1).to_string(),
+        n => format!("{},{n}", before.saturating_add(1)),
+    }
 }
 
-/// Build a compact unified-diff preview that keeps file/hunk headers plus the
-/// first N changed lines, then appends an accurate folded-count marker.
+/// Keep the first N changes. Removing context creates gaps, so start a new
+/// hunk at each gap using the line numbers from the original input.
 pub fn compact_unified_diff_preview(diff: &str, max_changed_lines: usize) -> String {
     if max_changed_lines == 0 {
         return String::new();
     }
 
-    let total_changed = diff
-        .lines()
-        .filter(|line| is_diff_change_line(line))
-        .count();
-    if total_changed == 0 {
-        return String::new();
-    }
-
     let mut preview = Vec::new();
     let mut pending_file_headers: Vec<&str> = Vec::new();
-    let mut pending_hunk_header: Option<&str> = None;
-    let mut file_headers_emitted = false;
-    let mut hunk_header_emitted = false;
-    let mut shown_changed = 0usize;
-
-    for line in diff.lines() {
-        if line.starts_with("diff --git ") || line.starts_with("index ") {
+    let mut hunk = None;
+    let mut skipped_context = false;
+    let mut changes = Vec::new();
+    let mut shown = 0;
+    let mut remaining = 0usize;
+    // A missing-newline annotation does not split a change group.
+    let mut lines = diff_lines(diff)
+        .filter(|(line, kind)| *kind != DiffLineKind::Other || line.starts_with(' '))
+        .peekable();
+    while let Some((line, kind)) = lines.next() {
+        match kind {
+            DiffLineKind::FileHeader => {
+                if line.starts_with("--- ") {
+                    pending_file_headers.clear();
+                    hunk = None;
+                }
+                pending_file_headers.push(line);
+                continue;
+            }
+            DiffLineKind::Hunk(old, new) => {
+                hunk = Some((line, old, new));
+                skipped_context = false;
+                continue;
+            }
+            DiffLineKind::Other => {
+                if let Some((_, old, new)) = &mut hunk {
+                    *old = old.saturating_add(1);
+                    *new = new.saturating_add(1);
+                    skipped_context = true;
+                }
+                continue;
+            }
+            DiffLineKind::Addition | DiffLineKind::Deletion => {}
+        }
+        if shown == max_changed_lines {
+            remaining += 1;
             continue;
         }
 
-        if line.starts_with("--- ") {
-            pending_file_headers.clear();
-            pending_file_headers.push(line);
-            pending_hunk_header = None;
-            file_headers_emitted = false;
-            hunk_header_emitted = false;
-            continue;
+        preview.extend(pending_file_headers.drain(..).map(str::to_string));
+        changes.clear();
+        changes.push(line);
+        shown += 1;
+        while shown < max_changed_lines
+            && let Some((change, _)) = lines.next_if(|(_, kind)| {
+                matches!(kind, DiffLineKind::Addition | DiffLineKind::Deletion)
+            })
+        {
+            changes.push(change);
+            shown += 1;
         }
 
-        if line.starts_with("+++ ") {
-            pending_file_headers.push(line);
-            file_headers_emitted = false;
-            continue;
-        }
-
-        if line.starts_with("@@") {
-            pending_hunk_header = Some(line);
-            hunk_header_emitted = false;
-            continue;
-        }
-
-        if !is_diff_change_line(line) {
-            continue;
-        }
-
-        if shown_changed >= max_changed_lines {
-            continue;
-        }
-
-        if !file_headers_emitted {
-            preview.extend(pending_file_headers.iter().map(|line| (*line).to_string()));
-            file_headers_emitted = true;
-        }
-        if !hunk_header_emitted {
-            if let Some(header) = pending_hunk_header {
+        if let Some((header, old, new)) = &mut hunk {
+            let removed = changes.iter().filter(|s| s.starts_with('-')).count() as u32;
+            let added = changes.len() as u32 - removed;
+            let before_gap = lines
+                .peek()
+                .is_some_and(|(_, kind)| *kind == DiffLineKind::Other);
+            if skipped_context || before_gap {
+                let suffix = header.splitn(3, "@@").nth(2).unwrap_or_default();
+                preview.push(format!(
+                    "@@ -{} +{} @@{suffix}",
+                    compact_range(*old, removed),
+                    compact_range(*new, added)
+                ));
+            } else {
                 preview.push(header.to_string());
             }
-            hunk_header_emitted = true;
+            *old = old.saturating_add(removed);
+            *new = new.saturating_add(added);
         }
-
-        preview.push(line.to_string());
-        shown_changed += 1;
+        preview.extend(changes.iter().map(|line| line.to_string()));
     }
 
-    let remaining = total_changed.saturating_sub(shown_changed);
     if remaining > 0 {
         preview.push(format!("… +{remaining} more changed lines"));
     }
@@ -443,6 +458,31 @@ diff --git a/src/a.rs b/src/a.rs\n\
 +new1\n\
 -old2\n\
 … +2 more changed lines"
+        );
+    }
+
+    #[test]
+    fn header_like_edits_survive_compaction_and_count_toward_the_limit() {
+        let first = "--- a/one\n+++ b/one\n@@ -41 +99 @@ total = a - b\n--- a/old\n+++ b/new";
+        let raw = format!("{first}\n@@ -50 +108 @@\n-x\n+y\n");
+        let preview = compact_unified_diff_preview(&raw, 2);
+        assert_eq!(preview, format!("{first}\n… +2 more changed lines"));
+        let rendered = strip_ansi(&colorize_diff_summary(&preview));
+        assert!(rendered.contains("  41 - -- a/old"), "{rendered}");
+        assert!(rendered.contains("  99 + ++ b/new"), "{rendered}");
+    }
+
+    #[test]
+    fn compact_groups_preserve_empty_sides_and_ignore_newline_annotations() {
+        let raw = "@@ -3,4 +5,4 @@\n before\n-extra\n middle\n+added\n-old\n\\ No newline at end of file\n+new\n";
+        let preview = compact_unified_diff_preview(raw, 4);
+        assert_eq!(
+            preview,
+            "@@ -4 +5,0 @@\n-extra\n@@ -6 +7,2 @@\n+added\n-old\n+new"
+        );
+        assert_eq!(
+            compact_unified_diff_preview(raw, 2),
+            "@@ -4 +5,0 @@\n-extra\n@@ -5,0 +7 @@\n+added\n… +2 more changed lines"
         );
     }
 

@@ -1,48 +1,44 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-type Page<T> = { items: T[]; nextCursor: string | null };
-type Continuation = { cursor: string; request: number };
+type ReadPage<T> = (cursor?: string) => Promise<{ items: T[]; nextCursor: string | null }>;
+type Result<T> = {
+  read: ReadPage<T>;
+  request: number;
+  items: T[];
+  nextCursor: string | null;
+  loadingMore: boolean;
+  error: string | null;
+};
 
-// Bind each continuation to the read that produced it. An old button can
-// still receive a click between a reload and React committing the new list.
-export function usePagedList<T extends { id: string }>(
-  read: (cursor?: string) => Promise<Page<T>>,
-  enabled = true,
-) {
+export function usePagedList<T extends { id: string }>(read: ReadPage<T>, enabled = true) {
   const latest = useRef(0);
-  const [items, setItems] = useState<T[]>([]);
-  const [next, setNext] = useState<Continuation | null>(null);
-  const [loading, setLoading] = useState<'first' | 'more' | null>('first');
-  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<Result<T> | null>(null);
 
-  const load = useCallback(async (page?: Continuation) => {
-    if (!enabled || (page && page.request !== latest.current)) return;
+  const load = useCallback(async (previous?: Result<T>) => {
+    // A second click can arrive before React disables the old continuation.
+    if (!enabled || (previous && previous.request !== latest.current)) return;
     const request = ++latest.current;
-    setLoading(page ? 'more' : 'first');
-    setError(null);
-    if (!page) {
-      setItems([]);
-      setNext(null);
-    }
+    setResult(previous ? { ...previous, loadingMore: true, error: null } : null);
     try {
-      const result = await read(page?.cursor);
+      const page = await read(previous?.nextCursor ?? undefined);
       if (request !== latest.current) return;
-      if (page && result.nextCursor === page.cursor) {
+      if (previous && page.nextCursor === previous.nextCursor) {
         throw new Error('Pagination did not advance. Try again.');
       }
-      setItems(current => {
-        // Activity can move an existing row onto another offset page.
-        const rows = new Map((page ? current : []).map(item => [item.id, item]));
-        for (const item of result.items) rows.set(item.id, item);
-        return [...rows.values()];
+      // Activity can move an existing row onto another offset page.
+      const rows = new Map<string, T>();
+      for (const item of previous?.items ?? []) rows.set(item.id, item);
+      for (const item of page.items) rows.set(item.id, item);
+      setResult({
+        read, request, items: [...rows.values()], nextCursor: page.nextCursor, loadingMore: false, error: null,
       });
-      setNext(result.nextCursor ? { cursor: result.nextCursor, request } : null);
     } catch (reason) {
       if (request !== latest.current) return;
-      if (page) setNext({ cursor: page.cursor, request });
-      setError(reason instanceof Error && reason.message.trim() ? reason.message : 'Could not load results.');
-    } finally {
-      if (request === latest.current) setLoading(null);
+      setResult({
+        read, request, items: previous?.items ?? [], nextCursor: previous?.nextCursor ?? null,
+        loadingMore: false,
+        error: reason instanceof Error && reason.message.trim() ? reason.message : 'Could not load results.',
+      });
     }
   }, [enabled, read]);
 
@@ -52,5 +48,15 @@ export function usePagedList<T extends { id: string }>(
     return () => { latest.current += 1; };
   }, [reload]);
 
-  return { items, loading, error, reload, loadMore: next && (() => void load(next)) };
+  // A committed query can render before its effect starts. Never pair the new
+  // query with the previous rows, error or cursor, even for that first frame.
+  const current = result?.read === read ? result : null;
+  const loading: 'first' | 'more' | null = !current ? 'first' : current.loadingMore ? 'more' : null;
+  return {
+    items: current?.items ?? [],
+    loading,
+    error: current?.error ?? null,
+    reload,
+    loadMore: current?.nextCursor ? () => void load(current) : null,
+  };
 }

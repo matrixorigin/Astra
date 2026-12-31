@@ -13,6 +13,7 @@ use crossterm::style::Stylize;
 use crate::cli::terminal_hyperlinks::{
     osc8_link, sanitize_osc8_component, terminal_hyperlinks_enabled,
 };
+use crate::diff_utils::{DiffLineKind, diff_lines};
 
 /// Max bytes read from `git diff` / `git show` (avoid OOM on huge trees).
 const MAX_DIFF_BYTES: usize = 2_000_000;
@@ -218,64 +219,51 @@ impl TerminalDiffSink {
 /// Scan unified diff text for `diff --git` and +/- line counts.
 pub(crate) fn summarize_unified_diff(text: &str) -> DiffStats {
     let mut stats = DiffStats::default();
-    let mut in_hunk = false;
-    for line in text.lines() {
-        if line.starts_with("diff --git ") {
-            stats.files += 1;
-            in_hunk = false;
-        } else if line.starts_with("@@") {
-            in_hunk = true;
-        } else if in_hunk {
-            // File headers are outside hunks. Within a hunk, another '+' or
-            // '-' is part of the changed line's content, not a header.
-            if line.starts_with('+') {
-                stats.lines_added += 1;
-            } else if line.starts_with('-') {
-                stats.lines_removed += 1;
-            }
+    // A git show preamble (e.g. an annotated tag) is not part of the patch.
+    let patch = diff_lines(text)
+        .skip_while(|(line, _)| !line.starts_with("diff --git ") && !line.starts_with("@@"));
+    for (line, kind) in patch {
+        match kind {
+            DiffLineKind::Addition => stats.lines_added += 1,
+            DiffLineKind::Deletion => stats.lines_removed += 1,
+            DiffLineKind::Other if line.starts_with("diff --git ") => stats.files += 1,
+            _ => {}
         }
     }
     stats
 }
 
-/// Classify and forward one line of unified diff.
-pub(crate) fn render_diff_line(sink: &mut impl DiffSink, line: &str) {
-    if line.starts_with("diff --git ") {
-        sink.header(line);
-        return;
+fn render_unified_diff(sink: &mut impl DiffSink, text: &str) {
+    sink.stats_line(summarize_unified_diff(text));
+    for (line, kind) in diff_lines(text) {
+        match kind {
+            DiffLineKind::Addition => sink.add_line(line),
+            DiffLineKind::Deletion => sink.del_line(line),
+            DiffLineKind::FileHeader => sink.meta(line),
+            DiffLineKind::Hunk(..) => sink.hunk_header(line),
+            DiffLineKind::Other if line.starts_with("diff --git ") => sink.header(line),
+            DiffLineKind::Other if line.starts_with("@@") => sink.hunk_header(line),
+            DiffLineKind::Other
+                if line.starts_with("index ")
+                    || line.starts_with("new file mode")
+                    || line.starts_with("deleted file mode")
+                    || line.starts_with("similarity index")
+                    || line.starts_with("rename from")
+                    || line.starts_with("rename to")
+                    || line.starts_with("Binary files ")
+                    || line.starts_with('\\') =>
+            {
+                sink.meta(line)
+            }
+            DiffLineKind::Other => sink.context_line(line),
+        }
     }
-    if line.starts_with("index ")
-        || line.starts_with("new file mode")
-        || line.starts_with("deleted file mode")
-        || line.starts_with("similarity index")
-        || line.starts_with("rename from")
-        || line.starts_with("rename to")
-        || line.starts_with("Binary files ")
-    {
-        sink.meta(line);
-        return;
-    }
-    if line.starts_with("--- ") || line.starts_with("+++ ") {
-        sink.meta(line);
-        return;
-    }
-    if line.starts_with("@@") {
-        sink.hunk_header(line);
-        return;
-    }
-    if let Some(body) = line.strip_prefix('+') {
-        sink.add_line(&format!("+{body}"));
-        return;
-    }
-    if let Some(body) = line.strip_prefix('-') {
-        sink.del_line(&format!("-{body}"));
-        return;
-    }
-    if line.starts_with('\\') {
-        sink.meta(line);
-        return;
-    }
-    sink.context_line(line);
+}
+
+fn print_unified_diff(text: &str, term_width: usize) {
+    let mut sink = TerminalDiffSink::new(term_width);
+    render_unified_diff(&mut sink, text);
+    sink.finish();
 }
 
 fn is_git_repo(root: &Path) -> bool {
@@ -508,15 +496,7 @@ pub(crate) fn run_diff_command(repo_root: &Path, arg: &str, term_width: usize) {
         DiffScope::Show { rev } => {
             eprintln!("{}", format!("  ─── git show {rev} ───").dim());
             match fetch_git_show_patch(repo_root, &rev, &paths) {
-                Ok(text) => {
-                    let stats = summarize_unified_diff(&text);
-                    let mut sink = TerminalDiffSink::new(term_width);
-                    sink.stats_line(stats);
-                    for line in text.lines() {
-                        render_diff_line(&mut sink, line);
-                    }
-                    sink.finish();
-                }
+                Ok(text) => print_unified_diff(&text, term_width),
                 Err(e) => eprintln!("{}", format!("  ✗ {e}").red()),
             }
         }
@@ -554,13 +534,7 @@ pub(crate) fn run_diff_command(repo_root: &Path, arg: &str, term_width: usize) {
                         eprintln!("{}", "  No changes.".dim());
                         return;
                     }
-                    let stats = summarize_unified_diff(&text);
-                    let mut sink = TerminalDiffSink::new(term_width);
-                    sink.stats_line(stats);
-                    for line in text.lines() {
-                        render_diff_line(&mut sink, line);
-                    }
-                    sink.finish();
+                    print_unified_diff(&text, term_width);
                 }
                 Err(e) => eprintln!("{}", format!("  ✗ {e}").red()),
             }
@@ -601,7 +575,7 @@ fn print_diff_usage() {
 mod tests {
     use super::{
         DiffScope, DiffSink, DiffStats, hyperlink_diff_path_meta, parse_diff_args,
-        render_diff_line, summarize_unified_diff,
+        render_unified_diff, summarize_unified_diff,
     };
 
     struct CollectSink(Vec<String>);
@@ -635,7 +609,11 @@ mod tests {
 
     #[test]
     fn summarize_counts_files_and_lines() {
-        let u = r"diff --git a/x b/x
+        let u = r"tag v1
+- release note
++ follow-up
+
+diff --git a/x b/x
 --- a/x
 +++ b/x
 @@ -1 +1 @@
@@ -738,18 +716,36 @@ deleted file mode 100644
     }
 
     #[test]
-    fn render_diff_line_routing() {
-        let mut c = CollectSink(vec![]);
-        render_diff_line(&mut c, "diff --git a/f b/f");
-        render_diff_line(&mut c, "--- a/f");
-        render_diff_line(&mut c, "+++ b/f");
-        render_diff_line(&mut c, "@@ -1 +1 @@");
-        render_diff_line(&mut c, "-x");
-        render_diff_line(&mut c, "+y");
-        render_diff_line(&mut c, " context");
-        assert!(c.0.iter().any(|l| l.starts_with("H:")));
-        assert!(c.0.iter().any(|l| l.starts_with("A:+y")));
-        assert!(c.0.iter().any(|l| l.starts_with("D:-x")));
+    fn renders_header_like_changes_as_edits_and_keeps_file_headers_as_metadata() {
+        let mut sink = CollectSink(vec![]);
+        render_unified_diff(
+            &mut sink,
+            r"diff --git a/f b/f
+index 123..abc 100644
+--- a/f
++++ b/f
+@@ -1,2 +1,2 @@
+--- a/old
++++ b/new
+ context
+\ No newline at end of file
+",
+        );
+        assert_eq!(
+            sink.0,
+            [
+                "S:1+1-1",
+                "H:diff --git a/f b/f",
+                "M:index 123..abc 100644",
+                "M:--- a/f",
+                "M:+++ b/f",
+                "@:@@ -1,2 +1,2 @@",
+                "D:--- a/old",
+                "A:+++ b/new",
+                "C: context",
+                r"M:\ No newline at end of file",
+            ]
+        );
     }
 
     #[test]

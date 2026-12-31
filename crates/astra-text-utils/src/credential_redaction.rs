@@ -73,6 +73,32 @@ fn credential_patterns_for_stream(streaming: bool) -> &'static [CredentialPatter
         }};
     }
 
+    macro_rules! password_arg {
+        ($separator:literal, $first:literal) => {{
+            static RE: OnceLock<Regex> = OnceLock::new();
+            CredentialPattern {
+                regex: RE.get_or_init(|| {
+                    // A shell word may join plain, quoted and escaped parts.
+                    // A quote followed by a JSON delimiter ends the enclosing
+                    // string rather than opening another quoted part.
+                    let separator = $separator;
+                    let first = $first;
+                    let option = r"(?i)(?:^|[^[:alnum:]_-])--?(?:password|passphrase|passwd)";
+                    let quoted = r#"\\"(?:[^"\\]|\\[^"])*(?:\\")?|'(?:\\.|[^'\\])*'?"#;
+                    let double = r#""(?:\\.|[^"\\])*"?"#;
+                    let continued = r#""(?:"|[ \t]*(?:\\.|[^\s"\\,}\]])(?:\\.|[^"\\])*"?)"#;
+                    let rest = r#"(?:\\.|[^\s"'\\;|&<>])"#;
+                    Regex::new(&format!(
+                        "{option}{separator}(?P<secret>(?:{quoted}|{double}|{first})(?:{quoted}|{continued}|{rest})*)"
+                    ))
+                    .expect("password argument regex")
+                }),
+                label: "PASSWORD_ARGUMENT",
+                secret_capture: Some("secret"),
+            }
+        }};
+    }
+
     macro_rules! quoted_secret_key {
         () => {
             r"(?:password|passwd|secret(?:[_-]?key)?|[a-z0-9_-]*api[_-]?key|[a-z0-9_-]*access[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|id[_-]?token|bearer[_-]?token|client[_-]?secret|private[_-]?key|secret[_-]?access[_-]?key|authorization|credentials?)"
@@ -104,9 +130,33 @@ fn credential_patterns_for_stream(streaming: bool) -> &'static [CredentialPatter
                 Some("secret")
             ),
             pat_stream!(
-                r"gh[pousr]_[A-Za-z0-9_]{36,}",
-                r"gh[pousr]_[A-Za-z0-9_]+",
+                r"(?:gh[pousr]_[A-Za-z0-9_]{36,}|github_pat_[A-Za-z0-9_]{20,})",
+                r"(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)",
                 "GITHUB_TOKEN"
+            ),
+            // Provider tokens are secrets on their own: users routinely paste
+            // them into tool output without an assignment or CLI wrapper.
+            pat_min!(
+                r"(?:^|[^[:alnum:]_])(?P<secret>sk-proj-[A-Za-z0-9_-]{{{},}})",
+                20,
+                "OPENAI_TOKEN",
+                Some("secret")
+            ),
+            pat_min!(
+                r"(?:^|[^[:alnum:]_])(?P<secret>sk-ant-[A-Za-z0-9_-]{{{},}})",
+                20,
+                "ANTHROPIC_TOKEN",
+                Some("secret")
+            ),
+            pat_stream!(
+                r"xox[bpoas]-[A-Za-z0-9-]{10,}",
+                r"xox[bpoas]-[A-Za-z0-9-]+",
+                "SLACK_TOKEN"
+            ),
+            pat_stream!(
+                r"glpat-[A-Za-z0-9_\-]{20,}",
+                r"glpat-[A-Za-z0-9_\-]+",
+                "GITLAB_TOKEN"
             ),
             // Hugging Face user-access tokens are opaque bearer credentials.
             // The public `hf_` prefix is fixed while the body is
@@ -124,6 +174,18 @@ fn credential_patterns_for_stream(streaming: bool) -> &'static [CredentialPatter
                 "BEARER_TOKEN",
                 None
             ),
+            // HTTP Basic carries a base64(user:pass) credential.  Redact only
+            // the encoded value so the auth scheme remains useful context,
+            // including valid credentials shorter than eight characters.
+            pat_min!(
+                r#"(?i)(?:authorization|proxy-authorization)\s*:\s*basic\s+(?P<secret>[A-Za-z0-9+/=._\-]{{{},}})"#,
+                1,
+                "HTTP_BASIC_AUTH",
+                Some("secret")
+            ),
+            // Only the equals form can bind a leading dash unambiguously.
+            password_arg!(r"=", r#"(?:\\.|[^\s"'\\;|&<>])"#),
+            password_arg!(r"[ \t]+", r#"(?:\\.|[^\s"'\\;|&<>-])"#),
             CredentialPattern {
                 // URI userinfo can be empty, contain multiple colons, or be
                 // a token without a password. A later @ can extend userinfo,
@@ -289,27 +351,27 @@ const PEM_MAX_BYTES: usize = 64 * 1024;
 fn pem_header_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"-----BEGIN [A-Z ]{0,64}PRIVATE KEY-----").expect("PEM header regex")
+        Regex::new(r"-----BEGIN (?:[A-Z ]{0,64}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
+            .expect("PEM header regex")
     })
 }
 
 fn pem_end_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"-----END [A-Z ]{0,64}PRIVATE KEY-----").expect("PEM end regex"))
+    RE.get_or_init(|| {
+        Regex::new(r"-----END (?:[A-Z ]{0,64}PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
+            .expect("PEM end regex")
+    })
 }
 
 fn pem_header_bytes_regex() -> &'static BytesRegex {
     static RE: OnceLock<BytesRegex> = OnceLock::new();
-    RE.get_or_init(|| {
-        BytesRegex::new(r"-----BEGIN [A-Z ]{0,64}PRIVATE KEY-----").expect("PEM header bytes regex")
-    })
+    RE.get_or_init(|| BytesRegex::new(pem_header_regex().as_str()).expect("PEM header bytes regex"))
 }
 
 fn pem_end_bytes_regex() -> &'static BytesRegex {
     static RE: OnceLock<BytesRegex> = OnceLock::new();
-    RE.get_or_init(|| {
-        BytesRegex::new(r"-----END [A-Z ]{0,64}PRIVATE KEY-----").expect("PEM end bytes regex")
-    })
+    RE.get_or_init(|| BytesRegex::new(pem_end_regex().as_str()).expect("PEM end bytes regex"))
 }
 
 /// Return private-key header spans in a bounded presentation fragment.
@@ -390,7 +452,7 @@ fn pem_marker_kind<'a>(marker: &'a str, prefix: &str) -> Option<&'a str> {
                 && value
                     .chars()
                     .all(|character| character.is_ascii_uppercase() || character == ' ')
-                && value.ends_with("PRIVATE KEY")
+                && (value.ends_with("PRIVATE KEY") || *value == "PGP PRIVATE KEY BLOCK")
         })
 }
 
@@ -524,7 +586,8 @@ fn pending_pem_header(text: &str) -> Option<usize> {
             let suffix = &rest[letters..];
             if letters <= 75
                 && (suffix.is_empty()
-                    || (rest[..letters].ends_with("PRIVATE KEY")
+                    || ((rest[..letters].ends_with("PRIVATE KEY")
+                        || &rest[..letters] == "PGP PRIVATE KEY BLOCK")
                         && suffix.len() < 5
                         && suffix.bytes().all(|b| b == b'-')))
             {
@@ -652,6 +715,18 @@ fn for_each_redaction_span(
         };
         let span = if source < patterns.len() {
             let matched = streams[source].next().expect("peeked credential");
+            // A flag written with '=' also looks like a generic assignment.
+            // The argument grammar knows where shell operators end the word.
+            if patterns[source].label == "SECRET_ASSIGNMENT"
+                && streams.iter_mut().zip(patterns).any(|(stream, pattern)| {
+                    pattern.label == "PASSWORD_ARGUMENT"
+                        && stream
+                            .peek()
+                            .is_some_and(|arg| arg.start() == matched.start())
+                })
+            {
+                continue;
+            }
             RedactionSpan {
                 start: matched.start(),
                 end: matched.end(),
@@ -1864,6 +1939,12 @@ fn marker_label_code(label: &str) -> Option<&'static str> {
         "CONNECTION_CREDENTIAL" => Some("C5"),
         "SECRET_ASSIGNMENT" => Some("C6"),
         "TOKEN_ARGUMENT" => Some("C7"),
+        "OPENAI_TOKEN" => Some("C9"),
+        "ANTHROPIC_TOKEN" => Some("C10"),
+        "SLACK_TOKEN" => Some("C11"),
+        "GITLAB_TOKEN" => Some("C12"),
+        "HTTP_BASIC_AUTH" => Some("C13"),
+        "PASSWORD_ARGUMENT" => Some("C14"),
         _ => None,
     }
 }
