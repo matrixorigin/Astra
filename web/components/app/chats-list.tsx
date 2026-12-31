@@ -21,6 +21,7 @@ export function ChatsList({ projectId = null }: { projectId?: string | null }) {
   const { items, loading, error, reload, loadMore } = usePagedList(read);
   useEffect(() => subscribeChatLifecycleChange(reload), [reload]);
   const searching = query !== debounced;
+  const searchTerm = debounced.trim();
 
   return (
     <div className="h-full overflow-y-auto overscroll-contain px-8 py-8">
@@ -71,9 +72,9 @@ export function ChatsList({ projectId = null }: { projectId?: string | null }) {
           <div className="mt-8">
             <EmptyState
               icon={MessageSquare}
-              title={query ? `No results for "${query}"` : 'No chats yet'}
-              description={query ? undefined : 'Start a new conversation to see it here.'}
-              cta={!query ? <Button href="/">New chat</Button> : null}
+              title={searchTerm ? `No results for "${searchTerm}"` : 'No chats yet'}
+              description={searchTerm ? undefined : 'Start a new conversation to see it here.'}
+              cta={!searchTerm ? <Button href="/">New chat</Button> : null}
             />
           </div>
         ) : null}
