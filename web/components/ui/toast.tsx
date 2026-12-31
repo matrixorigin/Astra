@@ -25,7 +25,7 @@ interface ToastContainerProps {
 }
 
 type ToastContextValue = {
-  addToast: (message: ReactNode, type?: ToastType, duration?: number) => void;
+  addToast: (message: ReactNode, type?: ToastType, duration?: number) => string;
   dismissToast: (id: string) => void;
 };
 
@@ -107,6 +107,7 @@ function useLocalToast() {
     (message: ReactNode, type: ToastType = "error", duration?: number) => {
       const id = `toast-${Date.now().toString(36)}-${(toastIdCounter += 1).toString(36)}`;
       setToasts((prev) => [...prev, { id, message, type, duration }]);
+      return id;
     },
     [],
   );

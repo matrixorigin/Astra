@@ -1022,7 +1022,10 @@ textarea {
   border-right-color: rgb(var(--color-text));
 }
 
-.astra-dot-nav-item:hover .astra-dot-nav-tip {
+/* Keep the pointer-outside fallback for browsers without :has(). */
+.astra-dot-nav-item:hover .astra-dot-nav-tip,
+.astra-dot-nav:is(:not(:hover), :not(:has(> .astra-dot-nav-item:hover)))
+  .astra-dot-nav-item:focus-visible .astra-dot-nav-tip {
   transform: translateY(-50%) translateX(0);
   opacity: 1;
 }
@@ -1064,6 +1067,7 @@ textarea {
 
   .explain-analyze-node-copy {
     position: relative;
+    padding-left: var(--explain-tree-indent, 0px);
   }
 
   .explain-analyze-node-copy-nested::before {
@@ -1088,6 +1092,15 @@ textarea {
     display: grid;
     grid-template-columns: minmax(185px, 240px) minmax(250px, 1fr) 90px 62px;
     gap: 12px;
+  }
+
+  .explain-analyze-track {
+    background-image: linear-gradient(
+      90deg,
+      transparent 24.8%, rgba(120,130,150,.22) 25%, transparent 25.2%,
+      transparent 49.8%, rgba(120,130,150,.22) 50%, transparent 50.2%,
+      transparent 74.8%, rgba(120,130,150,.22) 75%, transparent 75.2%
+    );
   }
 
   .explain-analyze-lane {

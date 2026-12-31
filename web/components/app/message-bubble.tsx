@@ -11,6 +11,7 @@ import {
   Children,
   isValidElement,
   memo,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -55,42 +56,58 @@ const markdownComponents: Components = {
   ),
 };
 
-function CodeBlock({ children }: { children: ReactNode }) {
-  const { addToast } = useToast();
+function useCopyFeedback(text: string, kind: "code" | "response") {
+  const duration = kind === "code" ? 1400 : 1600;
+  const { addToast, dismissToast } = useToast();
   const [copied, setCopied] = useState(false);
-  const copyAttempt = useRef<symbol | null>(null);
-  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const codeText = extractText(children).replace(/\n$/, "");
-  const language = extractCodeLanguage(children);
+  const latestAttempt = useRef<symbol | null>(null);
+  const toast = useRef<string | null>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearFeedback = useCallback(() => {
+    if (timer.current !== null) clearTimeout(timer.current);
+    if (toast.current !== null) dismissToast(toast.current);
+    timer.current = null;
+    toast.current = null;
+  }, [dismissToast]);
 
   useLayoutEffect(() => {
     setCopied(false);
     return () => {
-      // A streaming answer can replace the code while a write is pending.
-      copyAttempt.current = null;
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current);
-      }
+      // A streaming answer can replace the text while a write is pending.
+      latestAttempt.current = null;
+      clearFeedback();
     };
-  }, [codeText]);
+  }, [text, clearFeedback]);
 
-  const copyCode = async () => {
+  async function copy() {
     const attempt = Symbol();
-    copyAttempt.current = attempt;
+    latestAttempt.current = attempt;
+    let success = false;
     try {
-      await navigator.clipboard.writeText(codeText);
-      if (attempt !== copyAttempt.current) return;
-      setCopied(true);
-      if (timeoutRef.current) {
-        clearTimeout(timeoutRef.current);
-      }
-      timeoutRef.current = setTimeout(() => setCopied(false), 1400);
+      await navigator.clipboard.writeText(text);
+      success = true;
     } catch {
-      if (attempt !== copyAttempt.current) return;
-      setCopied(false);
-      addToast("Unable to copy this code.", "error");
+      // Report only the latest attempt for the text still on screen.
     }
-  };
+    if (latestAttempt.current !== attempt) return;
+    clearFeedback();
+    setCopied(success);
+    if (!success) {
+      toast.current = addToast(`Unable to copy this ${kind}.`, "error");
+      return;
+    }
+    if (kind === "response") toast.current = addToast("Copied response.", "info", duration);
+    timer.current = setTimeout(() => setCopied(false), duration);
+  }
+
+  return { copied, copy };
+}
+
+function CodeBlock({ children }: { children: ReactNode }) {
+  const codeText = extractText(children).replace(/\n$/, "");
+  const language = extractCodeLanguage(children);
+  const { copied, copy: copyCode } = useCopyFeedback(codeText, "code");
 
   return (
     <div className="my-4 overflow-hidden rounded-[10px] border border-[#1e2329] bg-[#0f1419]">
@@ -186,6 +203,7 @@ export const MessageBubble = memo(function MessageBubble({
     !splitContent?.hasThinking &&
     isLikelyOrphanStreamingReasoning(rawContent);
   const content = orphanStreamingReasoning ? "" : rawContent;
+  const hasContent = Boolean(content.trim());
   const reasoning = orphanStreamingReasoning ? rawContent : rawReasoning;
   const hasReasoning = Boolean(reasoning.trim());
   const assistantStillStreaming = message.status === "streaming";
@@ -199,8 +217,8 @@ export const MessageBubble = memo(function MessageBubble({
       orphanStreamingReasoning);
   const showReasoning = !isUser && (hasReasoning || reasoningStreaming);
   const isStreamingEmpty =
-    message.status === "streaming" &&
-    !content.trim() &&
+    assistantStillStreaming &&
+    !hasContent &&
     !hasReasoning &&
     !showReasoning;
   const artifacts = message.artifacts ?? [];
@@ -208,41 +226,13 @@ export const MessageBubble = memo(function MessageBubble({
   const contextWarning = contextSaveWarning(message.contextNotSaved);
   const isSettledEmptyAssistant =
     !isUser &&
-    message.status !== "streaming" &&
-    !content.trim() &&
+    !assistantStillStreaming &&
+    !hasContent &&
     !hasReasoning &&
     !hasArtifacts &&
     !message.explainAnalyzeEvents?.length &&
     !message.explainAnalyzeDegraded && !contextWarning;
-  const { addToast } = useToast();
-  const [copied, setCopied] = useState(false);
-  const copyResetRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(
-    () => () => {
-      if (copyResetRef.current) {
-        clearTimeout(copyResetRef.current);
-      }
-    },
-    [],
-  );
-
-  const copyResponse = async () => {
-    try {
-      if (!navigator.clipboard?.writeText) {
-        throw new Error("Clipboard API is unavailable.");
-      }
-      await navigator.clipboard.writeText(content);
-      setCopied(true);
-      addToast("Copied response.", "info", 1600);
-      if (copyResetRef.current) {
-        clearTimeout(copyResetRef.current);
-      }
-      copyResetRef.current = setTimeout(() => setCopied(false), 1600);
-    } catch {
-      addToast("Unable to copy this response.", "error");
-    }
-  };
+  const { copied, copy: copyResponse } = useCopyFeedback(content, "response");
 
   if (isUser) {
     return (
@@ -316,7 +306,7 @@ export const MessageBubble = memo(function MessageBubble({
         </div>
       ) : null}
       {hasArtifacts ? <ArtifactList artifacts={artifacts} /> : null}
-      {message.status !== "streaming" ? (
+      {hasContent && !assistantStillStreaming ? (
         <div className="mt-3 flex gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
           <IconButton
             icon={copied ? CheckCircle2 : Copy}

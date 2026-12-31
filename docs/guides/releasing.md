@@ -275,8 +275,11 @@ Verify all of the following before announcing it:
   are present;
 - a clean Linux and macOS machine can run the documented installer;
 - `astra --version`, `astra-edge --version`, and `astra --help` work;
-- Darwin release jobs prove that a session execution lease admits one owner,
-  rejects a concurrent owner, and can be reacquired after release;
+- separate Intel and Apple Silicon jobs test the session execution lease on the
+  same pinned commit in parallel with the client builds. Each must admit one
+  owner, reject a concurrent owner, and allow reacquisition after release.
+  Both jobs must pass before the verified client set can be published. Retry
+  a failed lease job while the successful build artifacts are still available;
 - the exact Docker version resolves to Linux AMD64 and ARM64;
 - the all-in-one source checkout at `vX.Y.Z` uses the same Astra version plus
   the tested MatrixOne and Memoria digests;

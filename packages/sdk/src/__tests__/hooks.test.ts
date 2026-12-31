@@ -3,7 +3,7 @@
  */
 import { render, renderHook, act, waitFor } from "@testing-library/react";
 import { Activity, createElement } from "react";
-import { useAstraChat, useAstraRun } from "../hooks";
+import { useAstraChat, useAstraRun } from "../react";
 import { AstraClient } from "../client";
 import type { SSEClient } from "../sse-client";
 import type { StreamEvent, ConnectionState } from "../types";
@@ -1518,12 +1518,10 @@ describe("useAstraChat", () => {
       } as unknown as StreamEvent,
       {
         type: "plan_step_start",
-        subtask_id: "s1",
         step: "s1",
       } as StreamEvent,
       {
         type: "plan_step_done",
-        subtask_id: "s1",
         step: "s1",
         result: "success",
       } as StreamEvent,
@@ -1540,6 +1538,32 @@ describe("useAstraChat", () => {
     expect(result.current.plan?.subtasks).toHaveLength(2);
     expect(result.current.plan?.subtasks[0].status).toBe("done");
     expect(result.current.plan?.subtasks[1].status).toBe("pending");
+    expect(result.current.plan?.activeStepId).toBeUndefined();
+  });
+
+  test("plan_step_done clears only the matching active step", () => {
+    const { client, streamChatMock } = createMockClient();
+    mockStreamEvents(streamChatMock, [
+      {
+        type: "plan_created",
+        plan: { subtasks: [{ id: "s1", title: "First" }, { id: "s2", title: "Second" }] },
+      },
+      { type: "plan_step_start", step: "s1" },
+      { type: "plan_step_start", step: "Second", subtask_id: "s2" },
+      { type: "plan_step_done", step: "s1", result: "success" },
+    ], true);
+    const { result } = renderHook(() => useAstraChat({ client, offeringId: "offer-test-model" }));
+    act(() => result.current.sendMessage("Hi"));
+
+    expect(result.current.plan?.activeStepId).toBe("s2");
+    expect(result.current.plan?.subtasks.map((s) => s.status)).toEqual(["done", "running"]);
+
+    const stream = streamChatMock.mock.calls[0][1];
+    act(() => stream.onEvent({
+      type: "plan_step_done", step: "Second", subtask_id: "s2", result: "timed_out",
+    }));
+    expect(result.current.plan?.subtasks[1].status).toBe("error");
+    expect(result.current.plan?.activeStepId).toBeUndefined();
   });
 
   test("plan_step_done failed aliases mark the step as error", () => {

@@ -21,6 +21,42 @@ function renderAnswer(content: string) {
 }
 
 describe("MessageBubble assistant Markdown", () => {
+  it("clears response copy feedback on failure and ignores superseded writes", async () => {
+    const pending = Promise.withResolvers<void>();
+    const writeText = vi.fn()
+      .mockResolvedValueOnce(undefined)
+      .mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(new Error("Write failed"))
+      .mockResolvedValueOnce(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    vi.useFakeTimers();
+    try {
+      const view = render(answer("Full answer"), { wrapper: ToastProvider });
+      const button = screen.getByRole("button", { name: "Copy response" });
+      await act(async () => { fireEvent.click(button); });
+      expect(button).toHaveAccessibleName("Response copied");
+
+      fireEvent.click(button);
+      await act(async () => { fireEvent.click(button); });
+      expect(screen.getByText("Unable to copy this response.")).toBeInTheDocument();
+      expect(button).toHaveAccessibleName("Copy response");
+      await act(async () => pending.resolve());
+      expect(button).toHaveAccessibleName("Copy response");
+      expect(screen.queryByText("Copied response.")).toBeNull();
+
+      await act(async () => { fireEvent.click(button); });
+      expect(button).toHaveAccessibleName("Response copied");
+      expect(screen.getByRole("alert")).toHaveTextContent("Copied response.");
+      expect(writeText).toHaveBeenLastCalledWith("Full answer");
+      view.rerender(answer("New answer"));
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(button).toHaveAccessibleName("Copy response");
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("reports a failed code copy, clears the previous success and allows retry", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { clipboard: { writeText } });
@@ -37,6 +73,7 @@ describe("MessageBubble assistant Markdown", () => {
 
       fireEvent.click(button);
       await screen.findByRole("button", { name: "Code copied" });
+      expect(screen.queryByRole("alert")).toBeNull();
       expect(writeText).toHaveBeenCalledTimes(3);
       expect(writeText).toHaveBeenLastCalledWith("const answer = 42;");
     } finally {
