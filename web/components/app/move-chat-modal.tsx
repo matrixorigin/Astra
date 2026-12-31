@@ -64,7 +64,12 @@ export function MoveChatModal({
     <Modal open={open} onOpenChange={onOpenChange} title="Move chat" width={480}>
       <fieldset className="min-w-0 p-4" disabled={moveState === 'moving'} aria-busy={moveState === 'moving'}>
         {moveState === 'failed' ? <p role="alert" className="mb-3 text-sm text-danger">Could not move this chat. Try again.</p> : null}
-        <SearchField value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search projects..." />
+        <SearchField
+          aria-label="Search projects"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          placeholder="Search projects..."
+        />
         <div className="mt-3 max-h-72 space-y-1 overflow-y-auto">
           {searching || loading === 'first' ? <p role="status">Searching…</p> : projects.map((project) => (
             <ListItem

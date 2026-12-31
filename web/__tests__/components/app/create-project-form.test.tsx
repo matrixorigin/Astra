@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
+import NewProjectPage from '@/app/(workspace)/projects/new/page';
 import { CreateProjectForm } from '@/components/app/create-project-form';
 import { createProject } from '@/lib/api/projects';
 
@@ -20,7 +21,21 @@ function submit() {
   return view;
 }
 
-beforeEach(() => vi.resetAllMocks());
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.spyOn(window.history, 'length', 'get').mockReturnValue(2);
+});
+
+afterEach(() => vi.restoreAllMocks());
+
+it('leaves a directly opened New project page when there is no previous entry', () => {
+  vi.spyOn(window.history, 'length', 'get').mockReturnValue(1);
+  render(<NewProjectPage />);
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(router.replace).toHaveBeenCalledWith('/projects');
+  expect(router.back).not.toHaveBeenCalled();
+  expect(createProject).not.toHaveBeenCalled();
+});
 
 it.each(['cancel', 'unmount'])('does not redirect after leaving via %s', async (action) => {
   const pending = Promise.withResolvers<typeof created>();

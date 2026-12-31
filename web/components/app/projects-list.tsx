@@ -2,7 +2,7 @@
 
 import { FolderPlus, Plus } from 'lucide-react';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { useCallback, useEffect, useId, useState } from 'react';
+import { startTransition, useCallback, useId, useOptimistic, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { EmptyState } from '@/components/ui/empty-state';
 import { PageHeader } from '@/components/ui/page-header';
@@ -20,17 +20,22 @@ export function ProjectsList() {
   const sortId = useId();
   const [query, setQuery] = useState('');
   const debounced = useDebouncedValue(query, 250);
-  const [sort, setSort] = useState<SortMode>((searchParams.get('sort') as SortMode) || 'activity');
+  const urlSort = searchParams.get('sort');
+  const sort: SortMode = urlSort === 'name' || urlSort === 'created' ? urlSort : 'activity';
+  const [selectedSort, selectSort] = useOptimistic(sort);
   const read = useCallback((cursor?: string) =>
     listProjects({ q: debounced, sort, cursor }), [debounced, sort]);
   const { items, loading, error, reload, loadMore } = usePagedList(read);
 
-  useEffect(() => {
+  function changeSort(next: SortMode) {
     const params = new URLSearchParams(searchParams.toString());
-    params.set('sort', sort);
-    router.replace(`/projects?${params.toString()}`, { scroll: false });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sort]);
+    params.set('sort', next);
+    // Reflect pending input immediately. Only committed navigation starts a page read.
+    startTransition(() => {
+      selectSort(next);
+      router.replace(`/projects?${params.toString()}`, { scroll: false });
+    });
+  }
 
   const searching = query !== debounced;
   return (
@@ -43,6 +48,7 @@ export function ProjectsList() {
         />
 
         <SearchField
+          aria-label="Search projects"
           value={query}
           onChange={(event) => setQuery(event.target.value)}
           placeholder="Search projects..."
@@ -53,8 +59,8 @@ export function ProjectsList() {
           <label htmlFor={sortId} className="text-sm text-text-secondary">Sort by</label>
           <select
             id={sortId}
-            value={sort}
-            onChange={(event) => setSort(event.target.value as SortMode)}
+            value={selectedSort}
+            onChange={(event) => changeSort(event.target.value as SortMode)}
             className="h-9 rounded-control border border-border bg-surface px-3 text-sm outline-none focus:border-accent"
           >
             <option value="activity">Activity</option>
@@ -65,7 +71,7 @@ export function ProjectsList() {
 
         {!searching && error ? (
           <div className="mt-6 rounded-card border border-danger/20 bg-danger/5 px-4 py-3 text-sm text-danger">
-            {error}
+            <span role="alert">{error}</span>
             {!loadMore && <Button size="sm" variant="ghost" onClick={reload}>Retry</Button>}
           </div>
         ) : null}

@@ -40,8 +40,47 @@ const initial: WorkTranscriptPageV1 = {
   next_before_item_seq: 4,
   has_more: true,
 };
+const emptyPage: WorkTranscriptPageV1 = {
+  ...initial,
+  sync: "current",
+  canonical_head: head,
+  items: [],
+  next_before_item_seq: null,
+  has_more: false,
+};
+const newBranch = { ...emptyPage, canonical_head: null, transcript_cursor: null };
 
 beforeEach(() => vi.clearAllMocks());
+
+test("distinguishes a new branch from committed turns with no visible messages", () => {
+  const { rerender } = render(
+    <WorkTranscriptCard workId="work-1" branchId="branch-1" initial={newBranch} />,
+  );
+  expect(screen.getByText("No committed turns yet.")).toBeVisible();
+
+  rerender(
+    <WorkTranscriptCard workId="work-1" branchId="branch-1" initial={emptyPage} />,
+  );
+  expect(screen.queryByText("No committed turns yet.")).not.toBeInTheDocument();
+  expect(screen.getByText("No messages are available for these turns.")).toBeVisible();
+});
+
+test.each([
+  ["projection_stale", "status", /conversation is catching up/i],
+  ["offline", "status", /temporarily unavailable/i],
+  ["degraded", "status", /temporarily unavailable/i],
+  ["corrupt", "alert", /needs repair/i],
+] as const)("shows the %s notice without claiming the branch is empty", (sync, role, message) => {
+  const page = {
+    ...newBranch,
+    sync,
+    canonical_head: sync === "projection_stale" ? initial.canonical_head : null,
+  };
+  render(<WorkTranscriptCard workId="work-1" branchId="branch-1" initial={page} />);
+
+  expect(screen.getByRole(role)).toHaveTextContent(message);
+  expect(screen.queryByText("No committed turns yet.")).not.toBeInTheDocument();
+});
 
 test("shows the last safe committed prefix without hiding projection lag", () => {
   render(<WorkTranscriptCard workId="work-1" branchId="branch-1" initial={initial} />);
@@ -198,13 +237,6 @@ test("keeps the incoming pagination cursor when a refresh fills an empty page", 
     code: "transcript_unavailable",
     retryable: true,
   });
-  const emptyPage = {
-    ...initial,
-    sync: "current" as const,
-    items: [],
-    next_before_item_seq: null,
-    has_more: false,
-  };
   const refreshedPage = {
     ...emptyPage,
     items: Array.from({ length: 50 }, (_, index) => ({

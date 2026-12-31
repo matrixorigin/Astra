@@ -615,8 +615,8 @@ export function Composer({
             requestAnimationFrame(() => editorRef.current?.focus());
           }}
           onKeyDown={(event) => {
-            // IME confirmation takes priority over slash selection and message submission.
-            if (event.key === 'Enter' && isImeConfirmation(event.nativeEvent)) {
+            // Leave candidate navigation, dismissal and confirmation to the IME.
+            if (isImeConfirmation(event.nativeEvent)) {
               return;
             }
             if (showSlashPanel) {
