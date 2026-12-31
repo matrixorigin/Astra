@@ -8,7 +8,7 @@ use crate::event_ingestion::measurement::{
 };
 use crate::event_ingestion::{IngestionEvent, IngestionSender};
 use astra_core::sync_poison::recover_mutex_lock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Coverage {
@@ -49,46 +49,56 @@ impl Coverage {
         self.unresolved -= 1;
     }
 
-    async fn settle(&mut self, sender: &IngestionSender, user: &str, session: &str) {
-        let Some((sink, mut reports)) = self.reports.take() else {
-            return;
-        };
-        drop(sink);
+    fn drain_ready(&mut self, reports: &mut IngestionMeasurementReceiver) {
         while let Ok(report) = reports.try_recv() {
             self.account(report.terminal);
         }
-        if self.unresolved != 0 {
-            sender.request_session_flush(user, session);
+    }
+
+    async fn settle(
+        &mut self,
+        sender: &IngestionSender,
+        user: &str,
+        session: &str,
+    ) -> Option<IngestionMeasurementReceiver> {
+        let (sink, mut reports) = self.reports.take()?;
+        drop(sink);
+        self.drain_ready(&mut reports);
+        if self.unresolved == 0 {
+            return None;
         }
-        // Outstanding permits keep the channel open. A stuck writer must
-        // not indefinitely retain the post-terminal cleanup task.
+        sender.request_session_flush(user, session);
+        // Outstanding permits keep the channel open. On timeout the remaining
+        // calls stay unresolved unless the writer sees an actual report.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
             match tokio::time::timeout_at(deadline, reports.recv()).await {
                 Ok(Some(report)) => self.account(report.terminal),
-                Ok(None) => break,
-                Err(_) => {
-                    self.invalid = true;
-                    break;
-                }
+                Ok(None) => return None,
+                Err(_) => return Some(reports),
             }
         }
     }
-    async fn write(
-        self,
-        pool: &sqlx::MySqlPool,
-        user: &str,
-        session: &str,
-        run: &str,
-        generation: u64,
-    ) -> Result<(), sqlx::Error> {
-        let status = if self.rejected != 0 {
+
+    fn status(&self, generation: u64) -> &'static str {
+        if self.rejected != 0 {
             "incomplete"
         } else if self.invalid || self.unresolved != 0 || generation > 1 {
             "unknown"
         } else {
             "complete"
-        };
+        }
+    }
+
+    async fn write(
+        mut self,
+        pool: &sqlx::MySqlPool,
+        user: &str,
+        session: &str,
+        run: &str,
+        generation: u64,
+        pending: Option<IngestionMeasurementReceiver>,
+    ) -> Result<(), sqlx::Error> {
         let mut conn =
             crate::cancellation_safe_db::CancellationSafePoolConnection::acquire(pool).await?;
         let mut tx = conn.begin().await?;
@@ -101,11 +111,16 @@ impl Coverage {
         .fetch_optional(&mut *tx)
         .await?;
         if live.is_some() {
+            // The writer may have committed while we waited for the same
+            // session lock. Never wait for another task while holding it.
+            if let Some(mut reports) = pending {
+                self.drain_ready(&mut reports);
+            }
             sqlx::query("INSERT INTO agent_run_trace_coverage
                 (user_id,run_id,session_id,expected_models,expected_tools,rejected,unresolved,delivery_status)
                 SELECT user_id,run_id,session_id,?,?,?,?,? FROM agent_runs
                 WHERE user_id=? AND session_id=? AND run_id=? AND run_generation=? AND terminal_at IS NOT NULL")
-                .bind(self.models).bind(self.tools).bind(self.rejected).bind(self.unresolved).bind(status)
+                .bind(self.models).bind(self.tools).bind(self.rejected).bind(self.unresolved).bind(self.status(generation))
                 .bind(user).bind(session).bind(run).bind(generation as i64).execute(&mut *tx).await?;
         }
         tx.commit().await?;
@@ -129,9 +144,7 @@ impl TurnEventBuffer {
             .reports
             .take()
             .unwrap_or_else(|| IngestionMeasurementSink::bounded(256));
-        while let Ok(report) = reports.try_recv() {
-            c.account(report.terminal);
-        }
+        c.drain_ready(&mut reports);
         let token = sink.try_start(key);
         c.reports = Some((sink, reports));
         c.unresolved += 1;
@@ -178,15 +191,23 @@ impl TurnEventBuffer {
             let Some((_task, sender, mut c, pool, user, session, run)) = receipt else {
                 return Ok(());
             };
-            c.settle(&sender, &user, &session).await;
-            // Bound checkout, row lock, insert and commit together. On cancellation
-            // the checkout closes rather than returning an in-flight query to SQLx.
-            tokio::time::timeout(
-                Duration::from_secs(3),
-                c.write(&pool, &user, &session, &run, generation),
-            )
-            .await
-            .map_err(|_| {
+            let start = Instant::now();
+            let pending = c.settle(&sender, &user, &session).await;
+            let writing = Instant::now();
+            // Settlement depends on event writers. Only compete for their
+            // shared DB budget once they have finished or timed out.
+            let result = tokio::time::timeout(Duration::from_secs(3), async {
+                let _permit = sender
+                    .db_limiter
+                    .acquire()
+                    .await
+                    .map_err(std::io::Error::other)?;
+                c.write(&pool, &user, &session, &run, generation, pending)
+                    .await
+            })
+            .await;
+            sender.record_coverage_timing(writing.duration_since(start), writing.elapsed());
+            result.map_err(|_| {
                 sqlx::Error::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     "trace coverage write timed out",

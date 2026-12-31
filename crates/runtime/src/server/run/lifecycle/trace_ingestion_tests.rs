@@ -860,27 +860,46 @@ async fn db_trace_multi_turn_reconciles_stream_provider_and_storage() {
 
 // Opt-in capacity probe. Use the same synthetic streaming endpoint, session
 // store and run lifecycle in every tier. Only aggregate times leave the test.
+fn trace_bench_config() -> Option<(String, usize)> {
+    let tier = std::env::var("ASTRA_TRACE_BENCH").ok()?;
+    assert!(matches!(
+        tier.as_str(),
+        "off" | "facts" | "input" | "full" | "mixed"
+    ));
+    let samples = std::env::var("ASTRA_TRACE_SAMPLES").map_or(100, |v| v.parse().unwrap());
+    assert!(samples > 0);
+    Some((tier, samples))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "explicit ASTRA_TRACE_BENCH tier plus a disposable MatrixOne"]
 #[serial_test::serial(session_journal_dir)]
 async fn db_call_capture_capacity() {
-    let Ok(tier) = std::env::var("ASTRA_TRACE_BENCH") else {
+    if let Some((tier, samples)) = trace_bench_config() {
+        exercise_call_capture(
+            &tier,
+            samples,
+            &[("short", 0, 1, 1), ("long", 0, 1, 2048), ("tools", 6, 1, 1)],
+        )
+        .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "explicit ASTRA_TRACE_BENCH tier plus a disposable MatrixOne"]
+#[serial_test::serial(session_journal_dir)]
+async fn db_call_capture_capacity_multi_user() {
+    let Some((tier, samples)) = trace_bench_config() else {
         return;
     };
-    assert!(matches!(tier.as_str(), "off" | "facts" | "input" | "full"));
-    let samples: usize = std::env::var("ASTRA_TRACE_SAMPLES")
-        .unwrap_or_else(|_| "100".into())
-        .parse()
-        .unwrap();
-    assert!(samples > 0);
+    let parallel = std::env::var("ASTRA_TRACE_CONCURRENCY").map_or(32, |v| v.parse().unwrap());
+    assert!(parallel > 0);
     exercise_call_capture(
         &tier,
         samples,
         &[
-            ("short", 0, 1, 1),
-            ("long", 0, 1, 2048),
-            ("tools", 6, 1, 1),
-            ("concurrent", 0, 4, 1),
+            ("concurrent-tools", 6, parallel, 1),
+            ("concurrent", 0, parallel, 1),
         ],
     )
     .await;
@@ -940,16 +959,19 @@ async fn exercise_call_capture(
 
     let dir = tempfile::tempdir().unwrap();
     let _journal = astra_services::session_journal::JournalDirGuard::new(dir.path());
-    let pool = setup_lifecycle_run_db_it().await;
+    // Use the configured pool. The ordinary DB fixture caps it at eight.
+    let pool = SharedPool::new(lifecycle_run_db_settings().await)
+        .await
+        .unwrap();
     let metadata = match tier {
-        "off" | "facts" | "bodies" => None,
+        "off" | "mixed" | "facts" | "bodies" => None,
         "input" | "blocked" => Some(json!({"trace_model_input":true,"full_llm_capture":false})),
         "diagnostic" => Some(json!({"full_llm_capture":true})),
         "full" => Some(json!({"trace_model_input":true,"full_llm_capture":true})),
         "malformed" => Some(json!({"trace_model_input":"true"})),
         _ => panic!("unknown capture tier"),
     };
-    let bodies = !matches!(tier, "off" | "facts" | "blocked");
+    let bodies = !matches!(tier, "off" | "mixed" | "facts" | "blocked");
     for &(scenario, tools, parallel, repeats) in scenarios {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let router = Router::new()
@@ -963,10 +985,10 @@ async fn exercise_call_capture(
                 axum::serve(listener, router).await.unwrap();
             }),
         };
-        let (sender, shutdown, _, worker) = EventIngestionWorker::spawn(
+        let (sender, shutdown, stats, worker) = EventIngestionWorker::spawn(
             pool.get().clone(),
             IngestionConfig {
-                trace_all_runs: tier != "off",
+                trace_all_runs: !matches!(tier, "off" | "mixed"),
                 trace_bodies: bodies,
                 ..Default::default()
             },
@@ -974,11 +996,13 @@ async fn exercise_call_capture(
         let service = Arc::new(
             db_backed_test_service(&pool, "trace-capacity")
                 .with_model_service(Arc::new(ActiveTestModelService::new(base_url)))
-                .with_trace_ingestion((tier != "off").then(|| sender.clone())),
+                .with_trace_ingestion(Some(sender.clone())),
         );
-        let owner = uuid::Uuid::new_v4().to_string();
-        let mut cases = Vec::new();
-        for _ in 0..samples {
+        let prefix = uuid::Uuid::new_v4().simple().to_string();
+        let owners = format!("{prefix}-%");
+        let mut cases = Vec::with_capacity(samples);
+        for i in 0..samples {
+            let owner = format!("{prefix}-{i}");
             let session = uuid::Uuid::new_v4().to_string();
             crate::server::run::insert_active_run_session_fixture(&pool, &owner, &session).await;
             if let Some(metadata) = &metadata {
@@ -994,14 +1018,14 @@ async fn exercise_call_capture(
             }
             let mut request = test_request(&"Read this synthetic text. ".repeat(repeats));
             request.session_id = Some(session);
-            cases.push(request);
+            request.explain = tier == "mixed" && i % 4 == 0;
+            cases.push((owner, request));
         }
         let mut tasks = tokio::task::JoinSet::new();
         let mut first = Vec::new();
         let mut elapsed = Vec::new();
         let start = Instant::now();
-        for request in cases {
-            let user = owner.clone();
+        for (user, request) in cases {
             let svc = service.clone();
             tasks.spawn(async move {
                 let clock = Instant::now();
@@ -1037,6 +1061,7 @@ async fn exercise_call_capture(
             first.push(a);
             elapsed.push(b);
         }
+        let foreground_us = start.elapsed().as_micros();
         assert!(
             service
                 .drain_background_tasks_with_checkpoint(Duration::from_secs(60), false)
@@ -1046,29 +1071,68 @@ async fn exercise_call_capture(
         sender.shutdown();
         worker.await.unwrap();
         let wall_us = start.elapsed().as_micros();
-        let (models,bytes,inputs):(i64,i64,i64)=sqlx::query_as("SELECT COUNT(*),CAST(COALESCE(SUM(COALESCE(LENGTH(input_delta),0)+COALESCE(LENGTH(output_text),0)),0) AS SIGNED),COUNT(input_delta) FROM agent_model_call_details WHERE user_id=?").bind(&owner).fetch_one(pool.get()).await.unwrap();
-        let (calls, tool_bytes): (i64, i64) = sqlx::query_as(
-            "SELECT COUNT(*), CAST(COALESCE(SUM(COALESCE(LENGTH(t.arguments),0)
-                + COALESCE(LENGTH(t.result),0) + COALESCE(LENGTH(t.model_result),0)),0) AS SIGNED)
-             FROM agent_tool_call_details t WHERE t.user_id=?",
+        let (models, bytes, inputs): (i64, i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), CAST(COALESCE(SUM(COALESCE(LENGTH(input_delta),0)
+             + COALESCE(LENGTH(output_text),0)),0) AS SIGNED), COUNT(input_delta)
+             FROM agent_model_call_details WHERE user_id LIKE ?",
         )
-        .bind(&owner)
+        .bind(&owners)
         .fetch_one(pool.get())
         .await
         .unwrap();
-        let (attempts,wire):(i64,i64)=sqlx::query_as("SELECT COUNT(*),CAST(COALESCE(SUM(wire_bytes),0) AS SIGNED) FROM agent_model_attempts WHERE user_id=?").bind(&owner).fetch_one(pool.get()).await.unwrap();
-        let complete:i64=sqlx::query_scalar("SELECT COUNT(*) FROM agent_run_trace_coverage WHERE user_id=? AND delivery_status='complete'").bind(&owner).fetch_one(pool.get()).await.unwrap();
+        let (calls, tool_bytes): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), CAST(COALESCE(SUM(COALESCE(LENGTH(t.arguments),0)
+                + COALESCE(LENGTH(t.result),0) + COALESCE(LENGTH(t.model_result),0)),0) AS SIGNED)
+             FROM agent_tool_call_details t WHERE t.user_id LIKE ?",
+        )
+        .bind(&owners)
+        .fetch_one(pool.get())
+        .await
+        .unwrap();
+        let (attempts, wire): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), CAST(COALESCE(SUM(wire_bytes),0) AS SIGNED)
+             FROM agent_model_attempts WHERE user_id LIKE ?",
+        )
+        .bind(&owners)
+        .fetch_one(pool.get())
+        .await
+        .unwrap();
+        let (receipts, complete): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COUNT(CASE WHEN delivery_status='complete' THEN 1 END)
+             FROM agent_run_trace_coverage WHERE user_id LIKE ?",
+        )
+        .bind(&owners)
+        .fetch_one(pool.get())
+        .await
+        .unwrap();
+        let stats = stats.lock().unwrap().clone();
         println!(
-            "TRACE_PROBE tier={tier} scenario={scenario} n={samples} ttft_us={:?} end_us={:?} wall_us={wall_us} complete={complete} models={models} tools={calls} attempts={attempts} inputs={inputs} body_bytes={} wire_bytes={wire}",
+            "TRACE_PROBE tier={tier} scenario={scenario} n={samples} parallel={parallel} ttft_us={:?} end_us={:?} foreground_us={foreground_us} wall_us={wall_us} receipts={receipts} complete={complete} models={models} tools={calls} attempts={attempts} inputs={inputs} body_bytes={} wire_bytes={wire} delivery_p99_ms={:?} max_dispatch_age_us={} max_attempt_us={} max_settle_us={} max_write_us={} peak_db={} flushes={} errors={}",
             quantiles(first),
             quantiles(elapsed),
-            bytes + tool_bytes
+            bytes + tool_bytes,
+            stats.enqueue_to_terminal_percentile_ms(0.99),
+            stats.max_dispatch_age.as_micros(),
+            stats.max_batch_attempt.as_micros(),
+            stats.max_coverage_settlement.as_micros(),
+            stats.max_coverage_write.as_micros(),
+            stats.db_attempts_peak,
+            stats.flush_count,
+            stats.errors,
         );
-        let expected = if tier == "off" { 0 } else { samples as i64 };
+        let expected = match tier {
+            "off" => 0,
+            "mixed" => samples.div_ceil(4),
+            _ => samples,
+        } as i64;
+        assert_eq!(receipts, expected);
         assert_eq!(complete, expected);
         assert_eq!(models, expected * if tools == 0 { 1 } else { 2 });
         assert_eq!(attempts, models);
         assert_eq!(calls, expected * tools as i64);
+        if !bodies {
+            assert_eq!(bytes + tool_bytes, 0, "{tier}");
+        }
         if tools != 0 && tier != "off" {
             // Delivery counts alone cannot detect a detached suppression.
             // Each Run reuses the same provider ids, so match within Run and session.
@@ -1080,9 +1144,9 @@ async fn exercise_call_capture(
                    AND p.run_id=e.run_id AND p.event_id=e.parent_event_id
                  JOIN agent_model_call_details m
                    ON m.user_id=p.user_id AND m.session_id=p.session_id AND m.event_id=p.event_id
-                 WHERE t.user_id=? ORDER BY e.run_id,t.provider_tool_call_id",
+                 WHERE t.user_id LIKE ? ORDER BY e.run_id,t.provider_tool_call_id",
             )
-            .bind(&owner)
+            .bind(&owners)
             .fetch_all(pool.get())
             .await
             .unwrap();
@@ -1105,9 +1169,9 @@ async fn exercise_call_capture(
         assert_eq!(inputs, if project_input { models } else { 0 }, "{tier}");
         if scenario == "short" && tier != "off" {
             let (input, output): (Option<String>, Option<String>) = sqlx::query_as(
-                "SELECT input_delta, output_text FROM agent_model_call_details WHERE user_id=?",
+                "SELECT input_delta, output_text FROM agent_model_call_details WHERE user_id LIKE ?",
             )
-            .bind(&owner)
+            .bind(&owners)
             .fetch_one(pool.get())
             .await
             .unwrap();
@@ -1119,9 +1183,9 @@ async fn exercise_call_capture(
             }
             let diagnostic: Option<String> = sqlx::query_scalar(
                 "SELECT artifact_kind FROM session_artifacts
-                 WHERE user_id=? AND artifact_kind='llm_capture' LIMIT 1",
+                 WHERE user_id LIKE ? AND artifact_kind='llm_capture' LIMIT 1",
             )
-            .bind(&owner)
+            .bind(&owners)
             .fetch_optional(pool.get())
             .await
             .unwrap();

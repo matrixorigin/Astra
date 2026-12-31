@@ -34,6 +34,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc};
 
 pub mod measurement;
@@ -1211,6 +1212,7 @@ fn ingestion_event_priority_for_type(event_type: &str) -> IngestionEventPriority
         | "llm_request_full"
         | "llm_response_full"
         | "llm_round"
+        | "model_invocation"
         | "pipeline_alert"
         | "pipeline_compaction_audit"
         | "pipeline_feedback"
@@ -1704,6 +1706,7 @@ impl IngestionEvent {
 #[derive(Clone)]
 pub struct IngestionSender {
     pub(crate) coverage_tasks: tokio_util::task::TaskTracker,
+    pub(crate) db_limiter: IngestionDbLimiter,
     tx: mpsc::Sender<IngestionEvent>,
     flush_tx: mpsc::Sender<IngestionSessionKey>,
     admission: Arc<IngestionAdmission>,
@@ -1745,6 +1748,12 @@ impl IngestionSender {
             session_id: session.to_owned(),
         });
         self.scheduler_notify.notify_one();
+    }
+
+    pub(crate) fn record_coverage_timing(&self, settlement: Duration, write: Duration) {
+        let mut stats = astra_core::sync_poison::recover_mutex_lock(&self.admission.stats);
+        stats.max_coverage_settlement = stats.max_coverage_settlement.max(settlement);
+        stats.max_coverage_write = stats.max_coverage_write.max(write);
     }
 
     /// Whether content bodies must be withheld from events sent here.
@@ -1796,6 +1805,7 @@ impl IngestionSender {
             redact_content: config.redact_content,
             trace_bodies: config.trace_bodies,
             coverage_tasks: tokio_util::task::TaskTracker::new(),
+            db_limiter: IngestionDbLimiter::new(1),
             trace_all_runs: config.trace_all_runs,
         }
     }
@@ -1827,6 +1837,7 @@ impl IngestionSender {
                 redact_content: config.redact_content,
                 trace_bodies: config.trace_bodies,
                 coverage_tasks: tokio_util::task::TaskTracker::new(),
+                db_limiter: IngestionDbLimiter::new(1),
                 trace_all_runs: config.trace_all_runs,
             },
             rx,
@@ -2152,6 +2163,12 @@ pub struct IngestionStats {
     pub resident_bytes_peak: u64,
     pub db_attempts_current: u64,
     pub db_attempts_peak: u64,
+    /// Oldest accepted event at batch dispatch, including any retry delay.
+    pub max_dispatch_age: Duration,
+    /// Time from dispatch through the attempt, including limiter and pool waits.
+    pub max_batch_attempt: Duration,
+    pub max_coverage_settlement: Duration,
+    pub max_coverage_write: Duration,
     pub flush_count: u64,
     pub errors: u64,
     pub last_error: Option<String>,
@@ -2160,23 +2177,37 @@ pub struct IngestionStats {
 }
 
 struct IngestionDbAttemptGuard {
+    dispatched: Instant,
     stats: Arc<Mutex<IngestionStats>>,
 }
 
 impl IngestionDbAttemptGuard {
-    fn begin(stats: Arc<Mutex<IngestionStats>>) -> Self {
+    fn begin(
+        stats: Arc<Mutex<IngestionStats>>,
+        dispatched: Instant,
+        events: &[IngestionEvent],
+    ) -> Self {
+        let oldest = events
+            .iter()
+            .filter_map(|e| e.ingestion_enqueued_at)
+            .min()
+            .unwrap_or(dispatched);
         {
             let mut snapshot = astra_core::sync_poison::recover_mutex_lock(&stats);
+            snapshot.max_dispatch_age = snapshot
+                .max_dispatch_age
+                .max(dispatched.saturating_duration_since(oldest));
             snapshot.db_attempts_current = snapshot.db_attempts_current.saturating_add(1);
             snapshot.db_attempts_peak = snapshot.db_attempts_peak.max(snapshot.db_attempts_current);
         }
-        Self { stats }
+        Self { dispatched, stats }
     }
 }
 
 impl Drop for IngestionDbAttemptGuard {
     fn drop(&mut self) {
         let mut snapshot = astra_core::sync_poison::recover_mutex_lock(&self.stats);
+        snapshot.max_batch_attempt = snapshot.max_batch_attempt.max(self.dispatched.elapsed());
         snapshot.db_attempts_current = snapshot.db_attempts_current.saturating_sub(1);
     }
 }
@@ -2522,6 +2553,19 @@ struct IngestionSessionQueue {
     in_flight: bool,
     flush_deadline: Option<tokio::time::Instant>,
     retry_deadline: Option<tokio::time::Instant>,
+}
+
+impl IngestionSessionQueue {
+    // Each Run waits for its own call records. Keep that head and any retry
+    // independent of another session's locks, rollback and batch deadline.
+    fn can_share_batch(&self, batch_size: usize) -> bool {
+        self.retry_head.is_none()
+            && self
+                .pending
+                .iter()
+                .take(batch_size)
+                .all(|event| event.model_call_detail.is_none() && event.tool_call_detail.is_none())
+    }
 }
 
 #[derive(Default)]
@@ -2963,7 +3007,7 @@ impl IngestionDbLimiter {
         self.max_concurrent_attempts
     }
 
-    async fn acquire(&self) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    pub(crate) async fn acquire(&self) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
         Arc::clone(&self.permits)
             .acquire_owned()
             .await
@@ -3154,7 +3198,7 @@ impl EventIngestionWorker {
             stats,
             pending_deferrals: Arc::clone(&pending_deferrals),
             scheduler_notify: Arc::clone(&scheduler_notify),
-            db_limiter,
+            db_limiter: db_limiter.clone(),
         };
         // Share the same Arc so the handle can signal the worker.
         let shutdown_handle = IngestionShutdownHandle {
@@ -3173,6 +3217,7 @@ impl EventIngestionWorker {
 
         let sender = IngestionSender {
             coverage_tasks,
+            db_limiter,
             tx,
             flush_tx,
             admission,
@@ -3254,7 +3299,8 @@ impl EventIngestionWorker {
         now: tokio::time::Instant,
         draining: bool,
     ) {
-        let mut promoted = Vec::new();
+        let mut sparse = Vec::new();
+        let mut eligible = 0;
         for (key, queue) in sessions.iter_mut() {
             if queue.in_flight || ready.contains(key) {
                 continue;
@@ -3262,31 +3308,24 @@ impl EventIngestionWorker {
             if draining || queue.retry_deadline.is_some_and(|deadline| deadline <= now) {
                 queue.retry_deadline = None;
             }
-            let retry_waiting =
-                !draining && queue.retry_head.is_some() && queue.retry_deadline.is_some();
-            let flush_due = queue.flush_deadline.is_some_and(|deadline| deadline <= now);
-            let has_work = queue.retry_head.is_some() || !queue.pending.is_empty();
-            if has_work && !retry_waiting && (draining || queue.retry_head.is_some() || flush_due) {
-                promoted.push(key.clone());
+            if queue.retry_deadline.is_some() {
+                continue;
+            }
+            if queue.retry_head.is_some()
+                || (!queue.pending.is_empty()
+                    && (draining || queue.flush_deadline.is_some_and(|deadline| deadline <= now)))
+            {
+                ready.push(key.clone());
+            } else if !queue.pending.is_empty() && queue.can_share_batch(self.config.batch_size) {
+                eligible += queue.pending.len();
+                sparse.push(key);
             }
         }
-        for key in promoted {
-            ready.push(key);
-        }
-        // A due head or an aggregate full batch may borrow other eligible
-        // heads. Sparse sessions need not each reach their own count/deadline.
-        let eligible_events = sessions
-            .values()
-            .filter(|queue| {
-                !queue.in_flight && queue.retry_deadline.is_none() && queue.retry_head.is_none()
-            })
-            .map(|queue| queue.pending.len())
-            .sum::<usize>();
-        if !ready.is_empty() || eligible_events >= self.config.batch_size {
-            for (key, queue) in sessions.iter() {
-                if !queue.in_flight && queue.retry_deadline.is_none() && !queue.pending.is_empty() {
-                    ready.push(key.clone());
-                }
+        // An isolated flush never makes another session due. Only promote
+        // sparse heads together if they can actually fill a shared batch.
+        if eligible >= self.config.batch_size {
+            for key in sparse {
+                ready.push(key.clone());
             }
         }
     }
@@ -3314,11 +3353,11 @@ impl EventIngestionWorker {
                 if queue.in_flight || queue.retry_deadline.is_some() {
                     continue;
                 }
-                if queue.retry_head.is_some() && !groups.is_empty() {
+                let isolated = !queue.can_share_batch(self.config.batch_size);
+                if isolated && !groups.is_empty() {
                     ready.push(key);
                     break;
                 }
-                let retry = queue.retry_head.is_some();
                 let start = events.len();
                 if let Some(head) = queue.retry_head.take() {
                     events.extend(head);
@@ -3345,7 +3384,7 @@ impl EventIngestionWorker {
                 }
                 queue.in_flight = true;
                 groups.push((key, events.len() - start));
-                if retry {
+                if isolated {
                     break;
                 }
             }
@@ -3357,6 +3396,7 @@ impl EventIngestionWorker {
             let stats = Arc::clone(&self.stats);
             let db_attempt_timeout_secs = self.config.db_attempt_timeout_secs;
             in_flight.push(Box::pin(async move {
+                let dispatched = Instant::now();
                 for observation in events.iter().filter_map(delivery_observation) {
                     observation.mark(IngestionMeasurementPhase::Dispatched);
                     observation.start_attempt();
@@ -3367,7 +3407,7 @@ impl EventIngestionWorker {
                 drop(limiter_timer);
                 let result = match permit {
                     Ok(_permit) => {
-                        let _attempt = IngestionDbAttemptGuard::begin(stats);
+                        let _attempt = IngestionDbAttemptGuard::begin(stats, dispatched, &events);
                         // Only a permitted attempt owns expanded bytes. Restore
                         // before hashing, and never carry the scratch into backoff.
                         let outcome = match events.iter_mut().try_for_each(IngestionEvent::expand_result) {
@@ -4415,6 +4455,7 @@ mod tests {
         .normalized();
         IngestionSender {
             coverage_tasks: tokio_util::task::TaskTracker::new(),
+            db_limiter: IngestionDbLimiter::new(1),
             tx,
             flush_tx: mpsc::channel(1).0,
             admission: IngestionAdmission::new(
@@ -5128,6 +5169,7 @@ mod tests {
             "llm_request_full",
             "llm_response_full",
             "llm_round",
+            "model_invocation",
             "pipeline_feedback",
             "trace_span",
         ] {
@@ -5137,6 +5179,26 @@ mod tests {
                 "{event_type} should not consume critical ingestion backlog"
             );
         }
+    }
+
+    #[test]
+    fn model_burst_leaves_a_slot_for_an_unrelated_approval() {
+        let (sender, mut rx) = IngestionSender::for_tests(4);
+        for i in 0..4 {
+            let mut event = test_event(&format!("call-{i}"), "session", "model_invocation");
+            event.user_id = format!("user-{i}");
+            sender.enqueue(event);
+        }
+        sender.enqueue(test_event("approval", "outside", "approval_decision"));
+        assert_eq!(sender.dropped_telemetry_before_acceptance_count(), 1);
+        assert_eq!(sender.dropped_critical_before_acceptance_count(), 0);
+        assert_eq!(
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .last()
+                .unwrap()
+                .event_id,
+            "approval"
+        );
     }
 
     #[test]
@@ -5180,6 +5242,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(4);
         let sender = IngestionSender {
             coverage_tasks: tokio_util::task::TaskTracker::new(),
+            db_limiter: IngestionDbLimiter::new(1),
             tx,
             flush_tx: mpsc::channel(1).0,
             admission,
@@ -6833,6 +6896,7 @@ mod tests {
         };
         let sender = IngestionSender {
             coverage_tasks: tokio_util::task::TaskTracker::new(),
+            db_limiter: IngestionDbLimiter::new(1),
             tx,
             flush_tx: mpsc::channel(1).0,
             admission: IngestionAdmission::new(&config, Arc::clone(&stats)),

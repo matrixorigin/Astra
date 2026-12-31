@@ -61,6 +61,29 @@ impl Owner {
         owner
     }
 
+    async fn complete(&self, pool: &sqlx::MySqlPool) {
+        sqlx::query(
+            "UPDATE agent_runs SET terminal_at=NOW(6), run_generation=1, status='completed'
+             WHERE user_id=? AND run_id=?",
+        )
+        .bind(&self.user_id)
+        .bind(&self.run_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn lock_session(&self, conn: &mut sqlx::MySqlConnection) {
+        sqlx::query(
+            "SELECT session_id FROM agent_sessions WHERE user_id=? AND session_id=? FOR UPDATE",
+        )
+        .bind(&self.user_id)
+        .bind(&self.session_id)
+        .fetch_one(conn)
+        .await
+        .unwrap();
+    }
+
     /// Record invocations, then a tool round, on one buffer bound after the
     /// invocations were recorded, and drain the worker.
     async fn ingest(
@@ -661,8 +684,7 @@ async fn trace_coverage_distinguishes_a_committed_retry_from_a_rejected_delivery
         shutdown.signal();
         sender.shutdown();
         handle.await.unwrap();
-        sqlx::query("UPDATE agent_runs SET terminal_at=now(6), run_generation=1, status='completed' WHERE user_id=? AND run_id=?")
-            .bind(&owner.user_id).bind(&owner.run_id).execute(pool).await.unwrap();
+        owner.complete(pool).await;
         buffer
             .persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1)
             .await
@@ -876,8 +898,7 @@ async fn queue_pressure_and_write_failure_do_not_turn_success_into_complete_evid
             assert!(sender.dropped_before_acceptance_count() > 0);
             drop(receiver);
         }
-        sqlx::query("UPDATE agent_runs SET terminal_at=NOW(6),run_generation=1,status='completed' WHERE user_id=? AND run_id=?")
-            .bind(&owner.user_id).bind(&owner.run_id).execute(pool).await.unwrap();
+        owner.complete(pool).await;
         buffer
             .persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1)
             .await
@@ -974,8 +995,7 @@ async fn outstanding_delivery_at_settlement_is_counted_as_unresolved() {
         .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender, false)
         .unwrap();
     buffer.record_model_invocation(owner.invocation(0, retried_attempts()));
-    sqlx::query("UPDATE agent_runs SET terminal_at=NOW(6),run_generation=1,status='completed' WHERE user_id=? AND run_id=?")
-        .bind(&owner.user_id).bind(&owner.run_id).execute(pool).await.unwrap();
+    owner.complete(pool).await;
 
     // Hold the delivery permit through the deadline. Only advance the clock
     // while the settlement is waiting for a receipt, never during SQL I/O.
@@ -997,24 +1017,35 @@ async fn outstanding_delivery_at_settlement_is_counted_as_unresolved() {
 
 #[tokio::test]
 #[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
-async fn run_settlement_flushes_a_sparse_call_before_the_normal_batch_deadline() {
+async fn settling_a_sparse_run_does_not_flush_an_unrelated_locked_session() {
     let shared = common::setup_pool().await;
     let pool = shared.get();
     let owner = Owner::create(pool, "settle-sparse").await;
-    let (sender, shutdown, _, worker) = EventIngestionWorker::spawn(
+    let peer = Owner::create(pool, "locked-peer").await;
+    peer.complete(pool).await;
+    let mut lock = pool.begin().await.unwrap();
+    peer.lock_session(&mut lock).await;
+    let (sender, shutdown, stats, worker) = EventIngestionWorker::spawn(
         pool.clone(),
         IngestionConfig {
+            // Together the two calls fill a batch. Neither owner's head is full.
+            batch_size: 2,
             flush_interval_secs: 300,
+            max_concurrent_session_flushes: 1,
             ..Default::default()
         },
     );
+    let mut pending = TurnEventBuffer::begin_turn(Some(&peer.session_id), 1);
+    pending
+        .bind_trace_ingestion(&peer.user_id, &peer.session_id, 1, sender.clone(), false)
+        .unwrap();
+    pending.record_model_invocation(peer.invocation(0, retried_attempts()));
     let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
     buffer
         .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
         .unwrap();
     buffer.record_model_invocation(owner.invocation(0, retried_attempts()));
-    sqlx::query("UPDATE agent_runs SET terminal_at=NOW(6),run_generation=1,status='completed' WHERE user_id=? AND run_id=?")
-        .bind(&owner.user_id).bind(&owner.run_id).execute(pool).await.unwrap();
+    owner.complete(pool).await;
     buffer
         .persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1)
         .await
@@ -1024,12 +1055,107 @@ async fn run_settlement_flushes_a_sparse_call_before_the_normal_batch_deadline()
         "SELECT delivery_status,expected_models,unresolved FROM agent_run_trace_coverage WHERE user_id=? AND run_id=?")
         .bind(&owner.user_id).bind(&owner.run_id).fetch_one(pool).await.unwrap();
     let model = owner.count(pool, "agent_model_call_details").await;
+    assert_eq!(stats.lock().unwrap().db_attempts_current, 0);
+    assert_eq!(peer.count(pool, "agent_model_call_details").await, 0);
+    // Now settle the peer. Its event owns the only write permit until
+    // we release the row lock, just beyond the initial receipt deadline.
+    let receipt =
+        pending.persist_trace_coverage(pool, &peer.user_id, &peer.session_id, &peer.run_id, 1);
+    tokio::pin!(receipt);
+    assert!(futures_util::poll!(receipt.as_mut()).is_pending());
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while stats.lock().unwrap().db_attempts_current == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_millis(3100)).await;
+    assert!(futures_util::poll!(receipt.as_mut()).is_pending());
+    tokio::time::resume();
+    lock.rollback().await.unwrap();
+    receipt.await.unwrap();
+    let status: String = sqlx::query_scalar(
+        "SELECT delivery_status FROM agent_run_trace_coverage WHERE user_id=? AND run_id=?",
+    )
+    .bind(&peer.user_id)
+    .bind(&peer.run_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "complete");
     shutdown.signal();
     sender.shutdown();
     worker.await.unwrap();
+    assert_eq!(peer.count(pool, "agent_model_call_details").await, 1);
+    delete_session(&shared, &peer).await;
     delete_session(&shared, &owner).await;
     assert_eq!(result, ("complete".into(), 1, 0));
     assert_eq!(model, 1);
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn blocked_trace_receipts_leave_a_foreground_connection_free() {
+    use std::time::Duration;
+    let shared = common::setup_pool().await;
+    let admin = shared.get();
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .min_connections(2)
+        .max_connections(2)
+        .connect_with((*admin.connect_options()).clone())
+        .await
+        .unwrap();
+    let (sender, shutdown, stats, worker) = EventIngestionWorker::spawn(
+        pool.clone(),
+        IngestionConfig {
+            batch_size: 1,
+            ..Default::default()
+        },
+    );
+    let mut cases = Vec::new();
+    for _ in 0..2 {
+        let owner = Owner::create(admin, "busy-trace").await;
+        owner.complete(admin).await;
+        let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
+        buffer
+            .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
+            .unwrap();
+        buffer.record_model_invocation(owner.invocation(0, retried_attempts()));
+        cases.push((owner, buffer));
+    }
+    // Wait for the event transactions first. Only receipt writes face the locks.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while stats.lock().unwrap().events_flushed != 2 || pool.num_idle() != 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut lock = admin.begin().await.unwrap();
+    for (owner, _) in &cases {
+        owner.lock_session(&mut lock).await;
+    }
+    let writes = futures_util::future::try_join_all(cases.iter_mut().map(|(owner, buffer)| {
+        buffer.persist_trace_coverage(&pool, &owner.user_id, &owner.session_id, &owner.run_id, 1)
+    }));
+    tokio::pin!(writes);
+    // Poll both receipts before submitting the unrelated query on the same pool.
+    tokio::select! {
+        biased;
+        result = &mut writes => panic!("receipt writes finished under lock: {result:?}"),
+        result = sqlx::query("SELECT 1").fetch_one(&pool) => { result.unwrap(); },
+    }
+    lock.rollback().await.unwrap();
+    writes.await.unwrap();
+    shutdown.signal();
+    sender.shutdown();
+    worker.await.unwrap();
+    for (owner, _) in cases {
+        assert_eq!(owner.count(admin, "agent_run_trace_coverage").await, 1);
+        delete_session(&shared, &owner).await;
+    }
 }
 
 #[tokio::test]
@@ -1183,15 +1309,7 @@ async fn check_incomplete_call_receipt(missing_name: bool) {
     shutdown.signal();
     sender.shutdown();
     handle.await.unwrap();
-    sqlx::query(
-        "UPDATE agent_runs SET terminal_at=now(6), run_generation=1, status='completed'
-         WHERE user_id=? AND run_id=?",
-    )
-    .bind(&owner.user_id)
-    .bind(&owner.run_id)
-    .execute(pool)
-    .await
-    .unwrap();
+    owner.complete(pool).await;
     buffer
         .persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1)
         .await

@@ -468,8 +468,10 @@ resubmits is a new Run and gets its own invocations.
 The host records the invocation after the provider call stops, including a
 failure or cancellation, and the turn buffer enqueues it at once. The event id
 is derived from the session and those coordinates, so a replay adds no row.
-Invocation events are Critical for ingestion admission. They do not depend on
-`explain`. The tool terminals of the following tool round set
+Model invocations use the same telemetry admission budget as LLM rounds.
+At capacity they leave room for lifecycle and approval events. A shed
+invocation counts as rejected in the Run receipt. Tool terminals keep their
+existing audit priority. The tool terminals of the following tool round set
 `parent_event_id` only for an original provider id in that invocation's
 request batch and the same Run. Runtime-generated dispatches stay unlinked.
 The invocation timestamp is the provider completion time. Its trace duration
@@ -555,15 +557,19 @@ the result in `agent_run_trace_coverage`. There are at most 256 outstanding
 receipts per turn. Call submission never waits for a receipt. After durable
 settlement the owner drains ready receipts, then requests a flush for that
 session if receipts are still outstanding. A bounded, nonblocking hint
-shortens the batch deadline for pending events. It cannot bypass admission,
+shortens only that session's batch deadline. It cannot bypass admission,
 retry backoff or a busy writer. A full hint channel leaves the regular
 scheduler in control. The post-terminal task allows up to three seconds for
 outstanding receipts, then records uncertainty. The `unresolved` count
 includes pending, unobservable and delivery-unknown calls. Both root and
 child Runs persist receipts for the generation that committed the terminal.
-The root task releases its loop state and context guard before waiting. A
-separate three-second deadline covers database checkout, lock, insert and
-commit. Failure leaves coverage unconfirmed and preserves the Run outcome.
+The root task releases its loop state and context guard before waiting.
+Only then does the receipt writer compete with event batches for the shared
+ingestion limit. A separate three-second deadline covers the permit, database
+checkout, session lock, insert and commit. After taking the lock, the writer
+counts any reports that arrived during checkout or lock contention without
+waiting again. A missing report stays unresolved. Write failure leaves
+coverage unconfirmed and preserves the Run outcome.
 
 | Delivery state | Meaning |
 | --- | --- |
@@ -643,20 +649,29 @@ Use a disposable MatrixOne catalog with the normal Astra DB test settings.
 Prebuild the runtime test binary and run the test separately for each tier
 under the platform's process time and peak RSS tool. Use 100 or more samples
 per cell on a dedicated machine, alternate tier order and repeat with the
-same provider and database versions. The `off` control disconnects ingestion
-from the lifecycle. Compare a production baseline build separately before
-changing defaults. The `input` tier collects projected input and Trace bodies
-with diagnostics off. The `full` tier preserves the combined workload for
-comparison by enabling both explicitly. The local provider returns deterministic SSE data.
-The concurrent scenario runs up to four sessions. The large-result probe
+same provider and database versions. Every tier uses the configured SQL
+pool, a connected ingestion worker and deterministic streaming responses.
+Compare the same workload on a production baseline build before changing
+defaults.
+
+- `off` runs ordinary chat with call capture off.
+- `mixed` enables `explain` for one in four users with bodies off.
+- `facts` captures call facts for every Run with bodies off.
+- `input` collects projected input and Trace bodies with diagnostics off.
+- `full` also enables diagnostic capture.
+
+The concurrent scenarios use a different user and session per request, with
+both short chat and six tool requests per turn. Set `ASTRA_TRACE_CONCURRENCY`
+to the in-flight limit (default 32). Choose at least that many samples.
+The large-result probe
 measures ingestion separately and does not report provider latency. The
 repeated-tool scenario also checks each terminal against the issuing model
 in the same owner, session and Run. A complete receipt alone cannot prove
 that the model linkage survived suppression.
 
 ```sh
-export ASTRA_TEST_DB_IT=1 ASTRA_TRACE_SAMPLES=100
-for tier in off facts input full; do
+export ASTRA_TEST_DB_IT=1 ASTRA_TRACE_SAMPLES=128 ASTRA_TRACE_CONCURRENCY=32
+for tier in off mixed facts input full; do
     ASTRA_TRACE_BENCH="$tier" cargo test --locked -p astra-runtime --lib \
         db_call_capture_capacity -- --ignored --nocapture --test-threads=1
 done
@@ -664,8 +679,12 @@ cargo test --locked -p astra-services --test model_call_details_db_it \
     measure_large_tool_capture -- --ignored --nocapture --test-threads=1
 ```
 
-Record `TRACE_PROBE` and `TRACE_LARGE` aggregate output only. Timings are
-microseconds. Percentile arrays give P50, P95 and P99. Count one event and
+Record `TRACE_PROBE` and `TRACE_LARGE` aggregate output only. Timings use
+microseconds except the delivery histogram's P99 upper bound in milliseconds.
+Percentile arrays give P50, P95 and P99. Compare foreground and drained wall
+time, the oldest event at dispatch, batch attempt duration including waits,
+and separate maxima for receipt settlement and writing. These maxima can
+come from different Runs. Count one event and
 one detail per call, one additional row per physical attempt, and one
 receipt per settled Run with observed calls. The body byte count measures
 stored values, excluding keys, indexes, database framing and diagnostic
@@ -890,29 +909,27 @@ ingestion does not suppress local persistence. Exact batch replay retains the
 content-addressed storage ID. Changed interruption/eviction annotations change
 that ID; semantic readers reconcile equivalent observation identities, while
 generic trace readers must not assume annotation-changing retries are unique.
-The shared ingestion queue is bounded and prioritizes critical audit traffic;
-it does not promise per-owner telemetry fairness or complete trace capture.
-One flush partitions accepted facts by authenticated `(owner, session)` and
-commits each partition in its own transaction. Per worker, active partition
-transactions are capped by the configured ceiling, one half of the pool,
-and the pool maximum minus a two-connection reserve. Each term has a minimum
-of one so one-connection test or emergency pools can still make progress; that
-small-pool exception cannot reserve foreground capacity. Event rows, causal
-edges, the exact session counter delta, inserted session-end effects, and
-config-version projections share that partition transaction. A blocked or
-retryable partition therefore cannot retain locks for, roll back, or replay an
-unrelated session. Successful and permanently rejected partitions leave the
-retry set immediately; only unresolved partitions retain their already-
-accounted queue payloads. This per-worker cap limits connection amplification
-but is not a shared-pool reservation or a fairness guarantee across workers or
-server processes.
+The shared queue prioritizes critical audit traffic. Delivery remains
+best-effort. The scheduler groups events by authenticated owner and session.
+A batch head containing call details gets its own transaction. Sparse ordinary
+events may share a transaction when due or when they fill a batch together.
+If a shared transaction rolls back, the worker retries unresolved heads
+individually. Event rows, details, causal edges, session counters and end
+effects commit together.
+
+By default event batches and coverage writes share a process-local limit.
+It is the smallest of the configured concurrency, half the pool, and the
+pool maximum minus two. Each term has a floor of one for small pools.
+A single connection cannot provide foreground headroom. Multiple workers
+over the same pool should use one explicit limiter sized for that pool.
+There is no cross-process reservation.
 
 The worker coordinator keeps database attempts and retry timers outside its
 receive path. Accepted facts enter a per-owner/per-session FIFO; only one
 attempt for that key may be active, and a failed head remains ahead of later
 facts for the same session. Runnable owners rotate first, then their runnable
 sessions, so one owner with many hot sessions cannot consume every dispatch
-turn. `batch_size` bounds one session transaction. A sparse session becomes
+turn. `batch_size` bounds one transaction. A sparse session becomes
 runnable at an absolute deadline established by its oldest buffered fact;
 later arrivals do not reset that deadline. Retry backoff consumes neither a
 database slot nor the receive loop. This is process-local dispatch fairness,
@@ -939,11 +956,10 @@ transaction work, and commit. If an exchange times out, the physical connection
 is detached and closed rather than returned to the idle pool; acknowledged
 commits remain terminal even if later cleanup fails. The limiter and deadline
 do not establish cross-process fairness or database-cluster capacity.
-The client deadline also does not establish a server-side rollback deadline:
-discarding a timed-out connection can restore logical pool capacity before the
-server releases transaction locks. Consequently, unrelated session writes must
-not share a transaction on the assumption that socket cancellation bounds their
-lock coupling. Independent session transactions preserve that isolation boundary.
+Discarding a timed-out connection can restore logical pool capacity before
+the server releases transaction locks. An ordinary shared batch can therefore
+delay its peers until rollback. A call awaiting a Run receipt never shares
+that transaction with another session.
 
 Enqueue-to-terminal latency uses a fixed-size process-local histogram rather
 than retaining per-event samples. A terminal outcome is commit, durable

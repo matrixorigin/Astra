@@ -13795,19 +13795,24 @@ async fn install_live_run_state(
 }
 
 async fn setup_lifecycle_run_db_it() -> SharedPool {
+    let mut settings = lifecycle_run_db_settings().await.clone();
+    settings.db_pool_max_connections = settings.db_pool_max_connections.min(8);
+    settings.db_pool_min_connections = settings
+        .db_pool_min_connections
+        .min(settings.db_pool_max_connections);
+    SharedPool::new(&settings).await.expect("SharedPool::new")
+}
+
+async fn lifecycle_run_db_settings() -> &'static MatrixOneSettings {
     let _ = dotenvy::dotenv();
     assert_eq!(
         std::env::var("ASTRA_TEST_DB_IT").as_deref(),
         Ok("1"),
         "set ASTRA_TEST_DB_IT=1 for ignored integration tests"
     );
-    let settings = LIFECYCLE_RUN_DB
+    LIFECYCLE_RUN_DB
         .get_or_init(|| async {
-            let mut settings = MatrixOneSettings::from_env();
-            settings.db_pool_max_connections = settings.db_pool_max_connections.min(8);
-            settings.db_pool_min_connections = settings
-                .db_pool_min_connections
-                .min(settings.db_pool_max_connections);
+            let settings = MatrixOneSettings::from_env();
             let catalog = std::env::var("ASTRA_DATABASE_BOOTSTRAP_CATALOG")
                 .unwrap_or_else(|_| "mysql".to_string());
             astra_services::ensure_core_schema(&settings, &catalog)
@@ -13815,8 +13820,7 @@ async fn setup_lifecycle_run_db_it() -> SharedPool {
                 .expect("ensure_core_schema");
             settings
         })
-        .await;
-    SharedPool::new(settings).await.expect("SharedPool::new")
+        .await
 }
 
 pub(super) fn db_backed_test_service(
