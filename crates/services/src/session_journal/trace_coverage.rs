@@ -1,27 +1,45 @@
-//! Count call deliveries on the producing execution, before admission. The
-//! worker already reports final outcomes after commit, including retry and
-//! shutdown uncertainty. Never infer delivery from the Run outcome.
+//! One set of delivery counters per producing execution. Only the owner of
+//! a durable Run terminal can seal the counters for persistence.
 use super::TurnEventBuffer;
-use crate::event_ingestion::measurement::{
-    IngestionDeliveryKey, IngestionDeliveryTerminal, IngestionMeasurementReceiver,
-    IngestionMeasurementSink,
-};
+use crate::event_ingestion::measurement::IngestionDeliveryTerminal;
 use crate::event_ingestion::{IngestionEvent, IngestionSender};
 use astra_core::sync_poison::recover_mutex_lock;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::Notify;
+use tokio::time::{Instant, timeout};
+
+const CHECKOUT_LIMIT: Duration = Duration::from_secs(3);
+const RECEIPT_BUDGET: Duration = Duration::from_secs(6);
+
+fn timed_out(_: tokio::time::error::Elapsed) -> sqlx::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "trace coverage was not confirmed before the deadline",
+    )
+    .into()
+}
 
 #[derive(Default)]
-pub(super) struct Coverage {
-    reports: Option<(IngestionMeasurementSink, IngestionMeasurementReceiver)>,
+pub(crate) struct RunCoverage {
+    counts: Mutex<Counts>,
+    drained: Notify,
+}
+
+#[derive(Default, Clone)]
+struct Counts {
     run: Option<String>,
     models: i64,
     tools: i64,
     rejected: i64,
-    unresolved: i64,
-    pub(super) invalid: bool,
+    pending: i64,
+    unknown: i64,
+    invalid: bool,
+    terminal_generation: Option<u64>,
+    committed: bool,
 }
 
-impl Coverage {
+impl Counts {
     fn bind_run(&mut self, run: Option<&str>) {
         match (self.run.as_deref(), run) {
             (None, Some(run)) => self.run = Some(run.to_owned()),
@@ -30,77 +48,65 @@ impl Coverage {
         }
     }
 
-    pub(super) fn reject_tools(&mut self, run: Option<&str>, count: usize) {
-        self.bind_run(run);
-        self.tools += count as i64;
-        self.rejected += count as i64;
-    }
-
-    fn account(&mut self, outcome: IngestionDeliveryTerminal) {
-        // Reservations and unobservable calls start unresolved. A timeout
-        // leaves all outstanding permits counted, even after we drop the receiver.
-        match outcome {
-            IngestionDeliveryTerminal::CommittedInserted => {}
-            // A replay confirms delivery but cannot prove a second distinct call.
-            IngestionDeliveryTerminal::CommittedReplayed => self.invalid = true,
-            IngestionDeliveryTerminal::Rejected(_) => self.rejected += 1,
-            IngestionDeliveryTerminal::Unknown(_) => return,
-        }
-        self.unresolved -= 1;
-    }
-
-    fn drain_ready(&mut self, reports: &mut IngestionMeasurementReceiver) {
-        while let Ok(report) = reports.try_recv() {
-            self.account(report.terminal);
-        }
-    }
-
-    async fn settle(
-        &mut self,
-        sender: &IngestionSender,
-        user: &str,
-        session: &str,
-    ) -> Option<IngestionMeasurementReceiver> {
-        let (sink, mut reports) = self.reports.take()?;
-        drop(sink);
-        self.drain_ready(&mut reports);
-        if self.unresolved == 0 {
-            return None;
-        }
-        sender.request_session_flush(user, session);
-        // Outstanding permits keep the channel open. On timeout the remaining
-        // calls stay unresolved unless the writer sees an actual report.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            match tokio::time::timeout_at(deadline, reports.recv()).await {
-                Ok(Some(report)) => self.account(report.terminal),
-                Ok(None) => return None,
-                Err(_) => return Some(reports),
-            }
-        }
-    }
-
     fn status(&self, generation: u64) -> &'static str {
         if self.rejected != 0 {
             "incomplete"
-        } else if self.invalid || self.unresolved != 0 || generation > 1 {
+        } else if self.invalid || self.pending + self.unknown != 0 || generation > 1 {
             "unknown"
         } else {
             "complete"
         }
     }
 
-    async fn write(
-        mut self,
+    // Both writers already hold the session lock. A transaction that began
+    // before Run settlement may not yet see the terminal.
+    async fn insert(
+        &self,
+        tx: &mut sqlx::MySqlConnection,
+        user: &str,
+        session: &str,
+        generation: u64,
+    ) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query(
+            "INSERT INTO agent_run_trace_coverage
+             (user_id,run_id,session_id,expected_models,expected_tools,rejected,unresolved,delivery_status)
+             SELECT user_id,run_id,session_id,?,?,?,?,? FROM agent_runs
+             WHERE user_id=? AND session_id=? AND run_id=? AND run_generation=? AND terminal_at IS NOT NULL",
+        )
+        .bind(self.models)
+        .bind(self.tools)
+        .bind(self.rejected)
+        .bind(self.pending + self.unknown)
+        .bind(self.status(generation))
+        .bind(user)
+        .bind(session)
+        .bind(self.run.as_deref())
+        .bind(generation as i64)
+        .execute(tx)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    async fn write_separately(
+        &self,
+        sender: &IngestionSender,
         pool: &sqlx::MySqlPool,
         user: &str,
         session: &str,
-        run: &str,
         generation: u64,
-        pending: Option<IngestionMeasurementReceiver>,
     ) -> Result<(), sqlx::Error> {
-        let mut conn =
-            crate::cancellation_safe_db::CancellationSafePoolConnection::acquire(pool).await?;
+        let (_permit, mut conn) = timeout(CHECKOUT_LIMIT, async {
+            let permit = sender
+                .db_limiter
+                .acquire()
+                .await
+                .map_err(std::io::Error::other)?;
+            let conn =
+                crate::cancellation_safe_db::CancellationSafePoolConnection::acquire(pool).await?;
+            Ok::<_, sqlx::Error>((permit, conn))
+        })
+        .await
+        .map_err(timed_out)??;
         let mut tx = conn.begin().await?;
         let live: Option<String> = sqlx::query_scalar(
             "SELECT session_id FROM agent_sessions WHERE user_id=? AND session_id=?
@@ -111,17 +117,7 @@ impl Coverage {
         .fetch_optional(&mut *tx)
         .await?;
         if live.is_some() {
-            // The writer may have committed while we waited for the same
-            // session lock. Never wait for another task while holding it.
-            if let Some(mut reports) = pending {
-                self.drain_ready(&mut reports);
-            }
-            sqlx::query("INSERT INTO agent_run_trace_coverage
-                (user_id,run_id,session_id,expected_models,expected_tools,rejected,unresolved,delivery_status)
-                SELECT user_id,run_id,session_id,?,?,?,?,? FROM agent_runs
-                WHERE user_id=? AND session_id=? AND run_id=? AND run_generation=? AND terminal_at IS NOT NULL")
-                .bind(self.models).bind(self.tools).bind(self.rejected).bind(self.unresolved).bind(self.status(generation))
-                .bind(user).bind(session).bind(run).bind(generation as i64).execute(&mut *tx).await?;
+            self.insert(&mut tx, user, session, generation).await?;
         }
         tx.commit().await?;
         conn.release();
@@ -129,33 +125,89 @@ impl Coverage {
     }
 }
 
+impl RunCoverage {
+    pub(super) fn reject_tools(&self, run: Option<&str>, count: usize) {
+        let mut c = recover_mutex_lock(&self.counts);
+        c.bind_run(run);
+        c.tools += count as i64;
+        c.rejected += count as i64;
+    }
+
+    pub(super) fn invalidate(&self) {
+        recover_mutex_lock(&self.counts).invalid = true;
+    }
+
+    pub(crate) fn account(&self, outcome: IngestionDeliveryTerminal) {
+        let mut c = recover_mutex_lock(&self.counts);
+        match outcome {
+            IngestionDeliveryTerminal::CommittedInserted => {}
+            // A replay cannot prove a second distinct call.
+            IngestionDeliveryTerminal::CommittedReplayed => c.invalid = true,
+            IngestionDeliveryTerminal::Rejected(_) => c.rejected += 1,
+            IngestionDeliveryTerminal::Unknown(_) => c.unknown += 1,
+        }
+        c.pending -= 1;
+        if c.pending == 0 {
+            self.drained.notify_one();
+        }
+    }
+
+    pub(crate) async fn insert_with_calls(
+        &self,
+        tx: &mut sqlx::MySqlConnection,
+        user: &str,
+        session: &str,
+        inserted: usize,
+    ) -> Result<bool, sqlx::Error> {
+        let (mut snapshot, generation) = {
+            let mut c = recover_mutex_lock(&self.counts);
+            if c.pending != inserted as i64 {
+                return Ok(false);
+            }
+            // Try once. A failed receipt statement must never trap the call
+            // batch in a retry loop. The owner still has the fallback below.
+            let Some(generation) = c.terminal_generation.take() else {
+                return Ok(false);
+            };
+            (c.clone(), generation)
+        };
+        // Only a private SQL snapshot can count these inserts before commit.
+        snapshot.pending = 0;
+        snapshot.insert(tx, user, session, generation).await
+    }
+
+    pub(crate) fn committed(&self) {
+        recover_mutex_lock(&self.counts).committed = true;
+    }
+
+    async fn wait_for_calls(&self) {
+        while recover_mutex_lock(&self.counts).pending != 0 {
+            self.drained.notified().await;
+        }
+    }
+}
+
 impl TurnEventBuffer {
+    pub(super) fn coverage(&self) -> &Arc<RunCoverage> {
+        self.trace_coverage.get_or_init(Arc::default)
+    }
+
     pub(super) fn enqueue_call(&self, sender: &IngestionSender, event: IngestionEvent) -> bool {
-        let mut c = recover_mutex_lock(&self.trace_coverage);
+        let coverage = self.coverage();
+        let mut c = recover_mutex_lock(&coverage.counts);
         c.bind_run(event.run_id.as_deref());
         if event.model_call_detail.is_some() {
             c.models += 1;
         } else {
             c.tools += 1;
         }
-        let key = IngestionDeliveryKey((c.models + c.tools) as u64);
-        // Limit outstanding receipts, not the number of calls in a long Run.
-        let (sink, mut reports) = c
-            .reports
-            .take()
-            .unwrap_or_else(|| IngestionMeasurementSink::bounded(256));
-        c.drain_ready(&mut reports);
-        let token = sink.try_start(key);
-        c.reports = Some((sink, reports));
-        c.unresolved += 1;
+        c.pending += 1;
         drop(c);
-        sender.enqueue_call(event, token.ok().map(|(token, _)| token))
+        sender.enqueue_call(event, Arc::clone(coverage))
     }
 
-    /// Called only by the owner after durable Run settlement. A missing
-    /// receipt (including a process crash) is never proof of completeness.
-    /// Detach the small delivery counters so the caller can drop the resident
-    /// loop state and its stream senders before waiting for persistence.
+    /// Detach only the counters after durable Run settlement. The caller can
+    /// release its loop state and stream senders before waiting for delivery.
     pub fn persist_trace_coverage(
         &mut self,
         pool: &sqlx::MySqlPool,
@@ -174,45 +226,54 @@ impl TurnEventBuffer {
                     && *bound_generation == generation
             })
             .and_then(|(_, _, _, sender)| {
-                let mut coverage = recover_mutex_lock(&self.trace_coverage);
-                (coverage.run.as_deref() == Some(run)).then(|| {
-                    (
-                        sender.coverage_tasks.token(),
-                        sender.clone(),
-                        std::mem::take(&mut *coverage),
-                        pool.clone(),
-                        user.to_owned(),
-                        session.to_owned(),
-                        run.to_owned(),
-                    )
-                })
+                let coverage = self.trace_coverage.get()?;
+                let mut c = recover_mutex_lock(&coverage.counts);
+                if c.run.as_deref() != Some(run) {
+                    return None;
+                }
+                c.terminal_generation = Some(generation);
+                drop(c);
+                Some((
+                    sender.coverage_tasks.token(),
+                    sender.clone(),
+                    self.trace_coverage.take()?,
+                    pool.clone(),
+                    user.to_owned(),
+                    session.to_owned(),
+                ))
             });
         async move {
-            let Some((_task, sender, mut c, pool, user, session, run)) = receipt else {
+            let Some((_task, sender, coverage, pool, user, session)) = receipt else {
                 return Ok(());
             };
             let start = Instant::now();
-            let pending = c.settle(&sender, &user, &session).await;
-            let writing = Instant::now();
-            // Settlement depends on event writers. Only compete for their
-            // shared DB budget once they have finished or timed out.
-            let result = tokio::time::timeout(Duration::from_secs(3), async {
-                let _permit = sender
-                    .db_limiter
-                    .acquire()
-                    .await
-                    .map_err(std::io::Error::other)?;
-                c.write(&pool, &user, &session, &run, generation, pending)
+            let mut writing = None;
+            let result = timeout(RECEIPT_BUDGET, async {
+                if recover_mutex_lock(&coverage.counts).pending != 0 {
+                    sender.request_session_flush(&user, &session);
+                    coverage.wait_for_calls().await;
+                }
+                // Delivery settles after COMMIT acknowledgement. Only then can
+                // a standalone writer take over. A timeout leaves the final
+                // batch free to append its receipt without racing a second writer.
+                let snapshot = {
+                    let c = recover_mutex_lock(&coverage.counts);
+                    if c.committed {
+                        return Ok(());
+                    }
+                    c.clone()
+                };
+                writing = Some(Instant::now());
+                snapshot
+                    .write_separately(&sender, &pool, &user, &session, generation)
                     .await
             })
-            .await;
-            sender.record_coverage_timing(writing.duration_since(start), writing.elapsed());
-            result.map_err(|_| {
-                sqlx::Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "trace coverage write timed out",
-                ))
-            })?
+            .await
+            .map_err(timed_out)
+            .flatten();
+            let settled = writing.unwrap_or_else(Instant::now).duration_since(start);
+            sender.record_coverage_timing(settled, writing.map(|t| t.elapsed()), &result);
+            result
         }
     }
 }

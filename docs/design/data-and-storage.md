@@ -275,7 +275,9 @@ canonical owners; no replacement Agent metadata projection is stored.
 `agent_model_call_details` 记录逻辑模型调用，`agent_model_attempts` 记录每次物理请求。
 两表的 `measured_input_tokens` 单独保存包含缓存的输入量，未观测时为 NULL。
 不改变计费分项的含义，缺少缓存拆分时不把输入总量当成非缓存输入。
-`agent_run_trace_coverage` 在 Run 终态提交后单独记录投递结果，回执失败不修改 Run 的终态。
+Run 终态提交后，若当前批次新写入了本次执行全部剩余调用，`agent_run_trace_coverage` 与调用明细共用事务。
+仅在全部调用都有投递结果后，执行方才会单独写入未能随批次提交的回执。超时后，仍在处理的批次可以补写回执。
+缺少回执时，投递结果未知。两条路径都校验会话和 Run 代次，回执失败不修改 Run 终态。
 再次启动时按同一契约检查表、列和索引。不同版本的数据库会被拒绝，须另行准备新库，旧数据不会自动迁移。
 
 ### Trace 租户归属

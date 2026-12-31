@@ -14,6 +14,7 @@
 
 pub mod append;
 mod trace_coverage;
+pub(crate) use trace_coverage::RunCoverage;
 mod trace_input;
 pub use trace_input::{ModelInputError, reconstruct_model_input};
 pub mod projection;
@@ -3152,7 +3153,7 @@ struct RequestedTools {
 }
 
 pub struct TurnEventBuffer {
-    trace_coverage: std::sync::Mutex<trace_coverage::Coverage>,
+    trace_coverage: std::sync::OnceLock<std::sync::Arc<RunCoverage>>,
     input_prefix: trace_input::Prefix,
     trace_ingestion: Option<(String, String, u64, crate::event_ingestion::IngestionSender)>,
     /// Trace spans are uploaded only for explain runs; tool terminals always.
@@ -3444,7 +3445,7 @@ impl TurnEventBuffer {
             evt = evt.with_tool_calls(tool_calls);
             let retained = evt.tool_calls.as_ref().map_or(0, Vec::len);
             if retained < observed {
-                astra_core::sync_poison::recover_mutex_lock(&self.trace_coverage)
+                self.coverage()
                     .reject_tools(r.run_id.as_deref(), observed - retained);
             }
         }
@@ -3684,7 +3685,7 @@ impl TurnEventBuffer {
                 }
             }
             Err(error) => {
-                astra_core::sync_poison::recover_mutex_lock(&self.trace_coverage).invalid = true;
+                self.coverage().invalidate();
                 tracing::warn!(
                     target: "astra_services::session_journal",
                     session_id = %session,

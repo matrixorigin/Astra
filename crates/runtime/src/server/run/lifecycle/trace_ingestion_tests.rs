@@ -1107,7 +1107,7 @@ async fn exercise_call_capture(
         .unwrap();
         let stats = stats.lock().unwrap().clone();
         println!(
-            "TRACE_PROBE tier={tier} scenario={scenario} n={samples} parallel={parallel} ttft_us={:?} end_us={:?} foreground_us={foreground_us} wall_us={wall_us} receipts={receipts} complete={complete} models={models} tools={calls} attempts={attempts} inputs={inputs} body_bytes={} wire_bytes={wire} delivery_p99_ms={:?} max_dispatch_age_us={} max_attempt_us={} max_settle_us={} max_write_us={} peak_db={} flushes={} errors={}",
+            "TRACE_PROBE tier={tier} scenario={scenario} n={samples} parallel={parallel} ttft_us={:?} end_us={:?} foreground_us={foreground_us} wall_us={wall_us} receipts={receipts} complete={complete} models={models} tools={calls} attempts={attempts} inputs={inputs} body_bytes={} wire_bytes={wire} delivery_p99_ms={:?} max_dispatch_age_us={} max_attempt_us={} max_settle_us={} max_write_us={} peak_db={} flushes={} batched_receipts={} errors={}",
             quantiles(first),
             quantiles(elapsed),
             bytes + tool_bytes,
@@ -1118,6 +1118,7 @@ async fn exercise_call_capture(
             stats.max_coverage_write.as_micros(),
             stats.db_attempts_peak,
             stats.flush_count,
+            stats.coverage_in_batch,
             stats.errors,
         );
         let expected = match tier {
@@ -1125,6 +1126,7 @@ async fn exercise_call_capture(
             "mixed" => samples.div_ceil(4),
             _ => samples,
         } as i64;
+        assert_eq!(stats.errors, 0, "ingestion error: {:?}", stats.last_error);
         assert_eq!(receipts, expected);
         assert_eq!(complete, expected);
         assert_eq!(models, expected * if tools == 0 { 1 } else { 2 });

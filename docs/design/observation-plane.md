@@ -550,32 +550,38 @@ counts as a rejected delivery even when the local journal omits it.
 Duplicate or out-of-range physical attempt indices reject that invocation
 before batching. Valid peers can still commit. Only parent events classify
 replays. Conflicting detail rows roll back the transaction.
-The worker reports each
-commit, rejection or uncertain outcome through its existing bounded receipt
-channel. After durable terminal settlement, the same execution owner records
-the result in `agent_run_trace_coverage`. There are at most 256 outstanding
-receipts per turn. Call submission never waits for a receipt. After durable
-settlement the owner drains ready receipts, then requests a flush for that
-session if receipts are still outstanding. A bounded, nonblocking hint
-shortens only that session's batch deadline. It cannot bypass admission,
-retry backoff or a busy writer. A full hint channel leaves the regular
-scheduler in control. The post-terminal task allows up to three seconds for
-outstanding receipts, then records uncertainty. The `unresolved` count
-includes pending, unobservable and delivery-unknown calls. Both root and
-child Runs persist receipts for the generation that committed the terminal.
-The root task releases its loop state and context guard before waiting.
-Only then does the receipt writer compete with event batches for the shared
-ingestion limit. A separate three-second deadline covers the permit, database
-checkout, session lock, insert and commit. After taking the lock, the writer
-counts any reports that arrived during checkout or lock contention without
-waiting again. A missing report stays unresolved. Write failure leaves
-coverage unconfirmed and preserves the Run outcome.
+
+The worker accounts for each delivery once in fixed-size counters shared by
+the producing execution. Only explicit measurement probes reserve report
+channel capacity and record individual timings. The event queue still
+enforces global, owner and session limits.
+
+After the Run terminal commits, its owner seals the counters and requests
+a flush for that session if calls remain. This bounded hint cannot bypass
+admission, retry backoff or a busy writer. When a batch inserts every
+remaining call from that producer, the worker can append its
+`agent_run_trace_coverage` row under the same session lock. The row requires
+a visible terminal for the same user, session, Run and generation. Only an
+acknowledged commit confirms the batch. A failed combined write retries the
+events under the existing retry policy without reattaching the receipt.
+
+The owner releases the loop state before waiting for delivery. Only after
+all calls settle can it write a separate receipt for an earlier flush,
+replay, rejection or unknown delivery. Commit acknowledgement precedes
+settlement, so the two writers cannot race. The overall deadline is six
+seconds, including at most three seconds to obtain an ingestion permit and
+a database connection. Waiting for delivery holds neither.
+
+A timeout increments the worker error count and leaves the Run outcome
+unchanged. While calls are pending there is no final receipt. A late batch
+can still append it after the owner stops waiting. Missing coverage remains
+unknown. Root and child Runs use the same protocol.
 
 | Delivery state | Meaning |
 | --- | --- |
 | `complete` | All observed calls were newly inserted in this generation. |
 | `incomplete` | At least one delivery was rejected. |
-| `unknown` or no row | Missing terminal, replay ambiguity, resumed execution, unavailable measurement, timeout or loss of the producer. |
+| `unknown` or no row | Missing terminal, replay ambiguity, resumed execution, uncertain delivery, timeout or loss of the producer. |
 
 A receipt describes delivery at commit time. Check current row counts against
 `expected_models` and `expected_tools`, verify the attempt counts and tool
@@ -683,8 +689,9 @@ Record `TRACE_PROBE` and `TRACE_LARGE` aggregate output only. Timings use
 microseconds except the delivery histogram's P99 upper bound in milliseconds.
 Percentile arrays give P50, P95 and P99. Compare foreground and drained wall
 time, the oldest event at dispatch, batch attempt duration including waits,
-and separate maxima for receipt settlement and writing. These maxima can
-come from different Runs. Count one event and
+and separate maxima for receipt settlement and standalone writing. These
+maxima can come from different Runs. `batched_receipts` counts receipts
+confirmed with the call batch before a separate write was needed. Count one event and
 one detail per call, one additional row per physical attempt, and one
 receipt per settled Run with observed calls. The body byte count measures
 stored values, excluding keys, indexes, database framing and diagnostic

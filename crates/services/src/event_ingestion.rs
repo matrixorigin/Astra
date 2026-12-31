@@ -1750,10 +1750,23 @@ impl IngestionSender {
         self.scheduler_notify.notify_one();
     }
 
-    pub(crate) fn record_coverage_timing(&self, settlement: Duration, write: Duration) {
+    pub(crate) fn record_coverage_timing(
+        &self,
+        settlement: Duration,
+        write: Option<Duration>,
+        result: &Result<(), sqlx::Error>,
+    ) {
         let mut stats = astra_core::sync_poison::recover_mutex_lock(&self.admission.stats);
         stats.max_coverage_settlement = stats.max_coverage_settlement.max(settlement);
-        stats.max_coverage_write = stats.max_coverage_write.max(write);
+        if let Some(write) = write {
+            stats.max_coverage_write = stats.max_coverage_write.max(write);
+        } else if result.is_ok() {
+            stats.coverage_in_batch += 1;
+        }
+        if result.is_err() {
+            stats.errors = stats.errors.saturating_add(1);
+            stats.last_error = Some("Run trace coverage write failed".into());
+        }
     }
 
     /// Whether content bodies must be withheld from events sent here.
@@ -1865,9 +1878,9 @@ impl IngestionSender {
     pub(crate) fn enqueue_call(
         &self,
         event: IngestionEvent,
-        token: Option<IngestionDeliveryToken>,
+        coverage: Arc<crate::session_journal::RunCoverage>,
     ) -> bool {
-        self.enqueue_inner(event, token.map(IngestionDeliveryToken::into_observation))
+        self.enqueue_inner(event, Some(Arc::new(DeliveryGuard::for_run(coverage))))
     }
 
     fn enqueue_inner(
@@ -2169,6 +2182,7 @@ pub struct IngestionStats {
     pub max_batch_attempt: Duration,
     pub max_coverage_settlement: Duration,
     pub max_coverage_write: Duration,
+    pub coverage_in_batch: u64,
     pub flush_count: u64,
     pub errors: u64,
     pub last_error: Option<String>,
@@ -4031,10 +4045,31 @@ impl EventIngestionWorker {
             .await
             .map_err(|error| format!("ingestion session effects: {error}"))?;
 
+        // A session can carry multiple executions. Share the transaction only
+        // with the producer that owns every remaining call in its receipt.
+        let mut receipt = None;
+        let mut calls = inserted_events
+            .iter()
+            .filter_map(|event| Some((*event, delivery_observation(event)?.coverage()?)));
+        if let Some((event, coverage)) = calls.next() {
+            let inserted = 1 + calls
+                .filter(|(_, owner)| std::ptr::eq(*owner, coverage))
+                .count();
+            if coverage
+                .insert_with_calls(&mut tx, &event.user_id, &event.session_id, inserted)
+                .await
+                .map_err(|error| format!("ingestion call receipt: {error}"))?
+            {
+                receipt = Some(coverage);
+            }
+        }
         for observation in events.iter().filter_map(delivery_observation) {
             observation.commit_started();
         }
         tx.commit().await.map_err(|e| format!("commit tx: {e}"))?;
+        if let Some(coverage) = receipt {
+            coverage.committed();
+        }
         // Settle before returning to the scheduler: cancellation after the
         // acknowledgement must not relabel a known commit as unresolved.
         for lease in events.iter().filter_map(delivery_lease) {

@@ -11,7 +11,7 @@
 
 use astra_services::auth::session::{DatabaseSessionService, SessionService};
 use astra_services::event_ingestion::{
-    EventIngestionWorker, IngestionConfig, ModelAttemptDetail, ModelCallStatus,
+    EventIngestionWorker, IngestionConfig, IngestionSender, ModelAttemptDetail, ModelCallStatus,
     ModelInvocationRecord, ModelToolCall, ModelUsage, TraceBody,
 };
 use astra_services::session_journal::{
@@ -59,6 +59,26 @@ impl Owner {
         .await
         .expect("insert run root");
         owner
+    }
+
+    fn buffer(&self, sender: IngestionSender) -> TurnEventBuffer {
+        let mut buffer = TurnEventBuffer::begin_turn(Some(&self.session_id), 1);
+        buffer
+            .bind_trace_ingestion(&self.user_id, &self.session_id, 1, sender, false)
+            .unwrap();
+        buffer
+    }
+
+    async fn model_receipt(&self, pool: &sqlx::MySqlPool) -> (String, i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT delivery_status, expected_models, rejected, unresolved
+             FROM agent_run_trace_coverage WHERE user_id=? AND run_id=?",
+        )
+        .bind(&self.user_id)
+        .bind(&self.run_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
     }
 
     async fn complete(&self, pool: &sqlx::MySqlPool) {
@@ -674,10 +694,7 @@ async fn trace_coverage_distinguishes_a_committed_retry_from_a_rejected_delivery
                 ..Default::default()
             },
         );
-        let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
-        buffer
-            .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
-            .unwrap();
+        let mut buffer = owner.buffer(sender.clone());
         let mut record = owner.invocation(0, retried_attempts());
         record.output = Some(TraceBody::captured(&"x".repeat(1025), true));
         buffer.record_model_invocation(record);
@@ -689,9 +706,7 @@ async fn trace_coverage_distinguishes_a_committed_retry_from_a_rejected_delivery
             .persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1)
             .await
             .unwrap();
-        let receipt: (String,i64,i64,i64) = sqlx::query_as(
-            "SELECT delivery_status, expected_models, rejected, unresolved FROM agent_run_trace_coverage WHERE user_id=? AND run_id=?")
-            .bind(&owner.user_id).bind(&owner.run_id).fetch_one(pool).await.unwrap();
+        let receipt = owner.model_receipt(pool).await;
         assert_eq!(receipt, (status.into(), 1, rejected, 0));
         delete_session(&shared, &owner).await;
         assert_eq!(owner.count(pool, "agent_run_trace_coverage").await, 0);
@@ -713,10 +728,7 @@ async fn oversized_envelope_preserves_reply_and_resets_input_chain() {
             ..Default::default()
         },
     );
-    let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
-    buffer
-        .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
-        .unwrap();
+    let mut buffer = owner.buffer(sender.clone());
     let mut record = owner.invocation(0, retried_attempts());
     let id = IngestionEvent::model_invocation_event_id(&record, &owner.session_id);
     let mut request =
@@ -888,7 +900,7 @@ async fn queue_pressure_and_write_failure_do_not_turn_success_into_complete_evid
             assert!(snapshot.errors > 0 || snapshot.events_abandoned_shutdown > 0);
         } else {
             // No consumer can release the first reservation until we drop it.
-            let (sender, receiver) = astra_services::event_ingestion::IngestionSender::for_tests(1);
+            let (sender, receiver) = IngestionSender::for_tests(1);
             buffer
                 .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
                 .unwrap();
@@ -938,10 +950,7 @@ async fn measure_large_tool_capture() {
                 ..Default::default()
             },
         );
-        let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
-        buffer
-            .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
-            .unwrap();
+        let mut buffer = owner.buffer(sender.clone());
         let mut latency = Vec::new();
         let start = std::time::Instant::now();
         for i in 0..samples {
@@ -985,34 +994,233 @@ async fn measure_large_tool_capture() {
 
 #[tokio::test]
 #[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
-async fn outstanding_delivery_at_settlement_is_counted_as_unresolved() {
+async fn last_batch_confirms_the_backlog_and_distinguishes_replays_from_conflicts() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    // A current-thread executor keeps every delivery outstanding until we
+    // yield, independently of database latency and the worker's flush timer.
+    for (distinct, replay_delta_ms, status, rejected) in [
+        (300, None, "complete", 0),
+        (1, Some(0), "unknown", 0),
+        (1, Some(1), "incomplete", 1),
+    ] {
+        let owner = Owner::create(pool, "batched-receipt").await;
+        owner.complete(pool).await;
+        let (sender, shutdown, stats, worker) = EventIngestionWorker::spawn(
+            pool.clone(),
+            IngestionConfig {
+                batch_size: 100,
+                flush_interval_secs: 300,
+                ..Default::default()
+            },
+        );
+        let mut buffer = owner.buffer(sender.clone());
+        let mut first = owner.invocation(0, retried_attempts());
+        buffer.record_model_invocation(first.clone());
+        for i in 1..distinct {
+            buffer.record_model_invocation(owner.invocation(i, retried_attempts()));
+        }
+        if let Some(delta) = replay_delta_ms {
+            // Preserve the original attempt timestamps when replaying the same identity.
+            first.duration_ms += delta;
+            buffer.record_model_invocation(first);
+        }
+        buffer
+            .persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1)
+            .await
+            .unwrap();
+        shutdown.signal();
+        sender.shutdown();
+        worker.await.unwrap();
+
+        let receipt = owner.model_receipt(pool).await;
+        let rows = owner.count(pool, "agent_model_call_details").await;
+        delete_session(&shared, &owner).await;
+        assert_eq!(rows, i64::from(distinct));
+        let submitted = i64::from(distinct) + i64::from(replay_delta_ms.is_some());
+        assert_eq!(receipt, (status.into(), submitted, rejected, 0));
+        let stats = stats.lock().unwrap();
+        assert_eq!(stats.events_dropped_permanent, rejected as u64);
+        assert_eq!(
+            stats.coverage_in_batch,
+            u64::from(replay_delta_ms.is_none())
+        );
+        if replay_delta_ms.is_none() {
+            assert_eq!(stats.max_coverage_write, std::time::Duration::ZERO);
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn a_preflushed_call_leaves_the_remaining_budget_for_a_slow_receipt() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let owner = Owner::create(pool, "receipt-lock").await;
+    owner.complete(pool).await;
+    let (sender, shutdown, stats, worker) =
+        EventIngestionWorker::spawn(pool.clone(), IngestionConfig::default());
+    let mut buffer = owner.buffer(sender.clone());
+    buffer.record_model_invocation(owner.invocation(0, retried_attempts()));
+    shutdown.signal();
+    sender.shutdown();
+    worker.await.unwrap();
+
+    let mut lock = pool.begin().await.unwrap();
+    owner.lock_session(&mut lock).await;
+    let write =
+        buffer.persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1);
+    tokio::pin!(write);
+    // Only the receipt is blocked. Release it after the old per-stage limit.
+    tokio::select! {
+        biased;
+        result = &mut write => panic!("receipt finished under lock: {result:?}"),
+        _ = tokio::time::sleep(std::time::Duration::from_millis(3200)) => {}
+    }
+    lock.rollback().await.unwrap();
+    write.await.unwrap();
+    let receipt = owner.model_receipt(pool).await;
+    delete_session(&shared, &owner).await;
+    assert_eq!(receipt, ("complete".into(), 1, 0, 0));
+    assert_eq!(stats.lock().unwrap().errors, 0);
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn a_receipt_conflict_cannot_block_delivery_or_overwrite_prior_evidence() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let owner = Owner::create(pool, "receipt-conflict").await;
+    owner.complete(pool).await;
+    sqlx::query(
+        "INSERT INTO agent_run_trace_coverage
+         (user_id, run_id, session_id, expected_models, expected_tools, rejected, unresolved, delivery_status)
+         VALUES (?, ?, ?, 1, 0, 0, 1, 'unknown')",
+    )
+    .bind(&owner.user_id)
+    .bind(&owner.run_id)
+    .bind(&owner.session_id)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let (sender, shutdown, stats, worker) =
+        EventIngestionWorker::spawn(pool.clone(), IngestionConfig::default());
+    let mut buffer = owner.buffer(sender.clone());
+    buffer.record_model_invocation(owner.invocation(0, retried_attempts()));
+    let result = buffer
+        .persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1)
+        .await;
+    // Check before shutdown, so a final drain cannot mask a stuck retry.
+    let calls = owner.count(pool, "agent_model_call_details").await;
+    let receipt = owner.model_receipt(pool).await;
+    shutdown.signal();
+    sender.shutdown();
+    worker.await.unwrap();
+    delete_session(&shared, &owner).await;
+    assert!(result.is_err());
+    assert_eq!(stats.lock().unwrap().errors, 1);
+    assert_eq!(calls, 1);
+    assert_eq!(receipt, ("unknown".into(), 1, 0, 1));
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn a_late_call_batch_cannot_publish_coverage_for_a_different_generation_or_deleted_session() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    for deleted in [false, true] {
+        let owner = Owner::create(pool, "late-trace").await;
+        owner.complete(pool).await;
+        let (sender, shutdown, _, worker) = EventIngestionWorker::spawn(
+            pool.clone(),
+            IngestionConfig {
+                flush_interval_secs: 300,
+                ..Default::default()
+            },
+        );
+        let mut buffer = owner.buffer(sender.clone());
+        buffer.record_model_invocation(owner.invocation(0, retried_attempts()));
+        if deleted {
+            delete_session(&shared, &owner).await;
+        } else {
+            sqlx::query("UPDATE agent_runs SET run_generation=2 WHERE user_id=? AND run_id=?")
+                .bind(&owner.user_id)
+                .bind(&owner.run_id)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        buffer
+            .persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1)
+            .await
+            .unwrap();
+        shutdown.signal();
+        sender.shutdown();
+        worker.await.unwrap();
+        assert_eq!(owner.count(pool, "agent_run_trace_coverage").await, 0);
+        assert_eq!(
+            owner.count(pool, "agent_model_call_details").await,
+            i64::from(!deleted)
+        );
+        if !deleted {
+            delete_session(&shared, &owner).await;
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn a_late_batch_can_confirm_delivery_after_the_owner_stops_waiting() {
+    use std::time::Duration;
     let shared = common::setup_pool().await;
     let pool = shared.get();
     let owner = Owner::create(pool, "delayed-receipt").await;
-    let (sender, receiver) = astra_services::event_ingestion::IngestionSender::for_tests(1);
-    let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
-    buffer
-        .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender, false)
-        .unwrap();
-    buffer.record_model_invocation(owner.invocation(0, retried_attempts()));
     owner.complete(pool).await;
-
-    // Hold the delivery permit through the deadline. Only advance the clock
-    // while the settlement is waiting for a receipt, never during SQL I/O.
-    tokio::time::pause();
+    let mut lock = pool.begin().await.unwrap();
+    owner.lock_session(&mut lock).await;
+    let (sender, shutdown, stats, worker) = EventIngestionWorker::spawn(
+        pool.clone(),
+        IngestionConfig {
+            db_attempt_timeout_secs: 30,
+            ..Default::default()
+        },
+    );
+    let mut buffer = owner.buffer(sender.clone());
+    buffer.record_model_invocation(owner.invocation(0, retried_attempts()));
     let receipt =
         buffer.persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1);
     tokio::pin!(receipt);
     assert!(futures_util::poll!(receipt.as_mut()).is_pending());
-    tokio::time::advance(std::time::Duration::from_secs(4)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while stats.lock().unwrap().db_attempts_current == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // No receipt writer should borrow another connection or freeze an
+    // unknown outcome while the only call transaction is still active.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert!(futures_util::poll!(receipt.as_mut()).is_pending());
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let outcome = futures_util::poll!(receipt.as_mut());
     tokio::time::resume();
-    receipt.await.unwrap();
-    drop(receiver);
-    let result: (String,i64,i64,i64) = sqlx::query_as(
-        "SELECT delivery_status, expected_models, rejected, unresolved FROM agent_run_trace_coverage WHERE user_id=? AND run_id=?")
-        .bind(&owner.user_id).bind(&owner.run_id).fetch_one(pool).await.unwrap();
+    assert!(
+        matches!(outcome, std::task::Poll::Ready(Err(sqlx::Error::Io(e))) if e.kind()==std::io::ErrorKind::TimedOut)
+    );
+    assert_eq!(stats.lock().unwrap().errors, 1);
+    assert_eq!(stats.lock().unwrap().max_coverage_write, Duration::ZERO);
+    assert_eq!(owner.count(pool, "agent_run_trace_coverage").await, 0);
+    lock.rollback().await.unwrap();
+    shutdown.signal();
+    sender.shutdown();
+    worker.await.unwrap();
+    let result = owner.model_receipt(pool).await;
     delete_session(&shared, &owner).await;
-    assert_eq!(result, ("unknown".into(), 1, 0, 1));
+    assert_eq!(result, ("complete".into(), 1, 0, 0));
 }
 
 #[tokio::test]
@@ -1035,15 +1243,9 @@ async fn settling_a_sparse_run_does_not_flush_an_unrelated_locked_session() {
             ..Default::default()
         },
     );
-    let mut pending = TurnEventBuffer::begin_turn(Some(&peer.session_id), 1);
-    pending
-        .bind_trace_ingestion(&peer.user_id, &peer.session_id, 1, sender.clone(), false)
-        .unwrap();
+    let mut pending = peer.buffer(sender.clone());
     pending.record_model_invocation(peer.invocation(0, retried_attempts()));
-    let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
-    buffer
-        .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
-        .unwrap();
+    let mut buffer = owner.buffer(sender.clone());
     buffer.record_model_invocation(owner.invocation(0, retried_attempts()));
     owner.complete(pool).await;
     buffer
@@ -1056,9 +1258,10 @@ async fn settling_a_sparse_run_does_not_flush_an_unrelated_locked_session() {
         .bind(&owner.user_id).bind(&owner.run_id).fetch_one(pool).await.unwrap();
     let model = owner.count(pool, "agent_model_call_details").await;
     assert_eq!(stats.lock().unwrap().db_attempts_current, 0);
+    assert_eq!(stats.lock().unwrap().coverage_in_batch, 1);
     assert_eq!(peer.count(pool, "agent_model_call_details").await, 0);
     // Now settle the peer. Its event owns the only write permit until
-    // we release the row lock, just beyond the initial receipt deadline.
+    // we release the row lock, beyond the former delivery cutoff.
     let receipt =
         pending.persist_trace_coverage(pool, &peer.user_id, &peer.session_id, &peer.run_id, 1);
     tokio::pin!(receipt);
@@ -1085,6 +1288,7 @@ async fn settling_a_sparse_run_does_not_flush_an_unrelated_locked_session() {
     .await
     .unwrap();
     assert_eq!(status, "complete");
+    assert_eq!(stats.lock().unwrap().coverage_in_batch, 2);
     shutdown.signal();
     sender.shutdown();
     worker.await.unwrap();
@@ -1118,10 +1322,7 @@ async fn blocked_trace_receipts_leave_a_foreground_connection_free() {
     for _ in 0..2 {
         let owner = Owner::create(admin, "busy-trace").await;
         owner.complete(admin).await;
-        let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
-        buffer
-            .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
-            .unwrap();
+        let mut buffer = owner.buffer(sender.clone());
         buffer.record_model_invocation(owner.invocation(0, retried_attempts()));
         cases.push((owner, buffer));
     }
@@ -1212,12 +1413,9 @@ async fn coverage_write_times_out_when_no_connection_can_be_acquired() {
         .acquire_timeout(std::time::Duration::from_secs(60))
         .connect_lazy_with((*shared.get().connect_options()).clone());
     let held = busy.acquire().await.unwrap();
-    let (sender, rx) = astra_services::event_ingestion::IngestionSender::for_tests(1);
+    let (sender, rx) = IngestionSender::for_tests(1);
     drop(rx);
-    let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
-    buffer
-        .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender, false)
-        .unwrap();
+    let mut buffer = owner.buffer(sender);
     buffer.record_model_invocation(owner.invocation(0, retried_attempts()));
     tokio::time::pause();
     let write =
@@ -1289,10 +1487,7 @@ async fn check_incomplete_call_receipt(missing_name: bool) {
     let owner = Owner::create(pool, "invalid-call").await;
     let (sender, shutdown, _, handle) =
         EventIngestionWorker::spawn(pool.clone(), IngestionConfig::default());
-    let mut buffer = TurnEventBuffer::begin_turn(Some(&owner.session_id), 1);
-    buffer
-        .bind_trace_ingestion(&owner.user_id, &owner.session_id, 1, sender.clone(), false)
-        .unwrap();
+    let mut buffer = owner.buffer(sender.clone());
     let mut attempts = retried_attempts();
     let mut tool = tool_call();
     if missing_name {
