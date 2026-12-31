@@ -38,6 +38,26 @@ describe('readHttpErrorMessage', () => {
       want: 'nested',
     },
     {
+      name: 'blank detail falls through to a usable message without trimming it',
+      res: responseOf(400, JSON.stringify({ detail: '  \n', message: '  Try again  ' })),
+      want: '  Try again  ',
+    },
+    {
+      name: 'blank message falls through to a nested error',
+      res: responseOf(503, JSON.stringify({ message: '\t', error: { message: 'Busy' } })),
+      want: 'Busy',
+    },
+    {
+      name: 'only blank error fields fall back to the HTTP status',
+      res: responseOf(503, JSON.stringify({ detail: '  ', error: { message: '\t' } }), 'Unavailable'),
+      want: '503 Unavailable',
+    },
+    {
+      name: 'a machine-readable code remains useful when the message is blank',
+      res: responseOf(403, JSON.stringify({ error: ' ', code: 'access_denied' })),
+      want: 'access_denied',
+    },
+    {
       name: 'detail wins over message when both set',
       res: responseOf(400, JSON.stringify({ detail: 'd', message: 'm' })),
       want: 'd',

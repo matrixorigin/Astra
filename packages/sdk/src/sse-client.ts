@@ -1,5 +1,5 @@
 import type { StreamEvent, SSEClientOptions } from './types';
-import { headersInitToRecord } from './http';
+import { headersInitToRecord, stringField } from './http';
 
 /** Astra's Chat and Work streams send a heartbeat during idle execution. */
 export const ASTRA_RUN_STREAM_IDLE_TIMEOUT_MS = 300_000;
@@ -96,15 +96,20 @@ function cancelReaderOnAbort(reader: ReadableStreamDefaultReader<Uint8Array>, si
 }
 
 function decodeHttpErrorMessage(response: Response, text: string): string {
-  if (!text?.trim()) return `${response.status} ${response.statusText}`.trim();
+  const status = `${response.status} ${response.statusText}`.trim();
+  if (!text?.trim()) return status;
   try {
-    const json = JSON.parse(text) as { detail?: string; message?: string; error?: string | { message?: string } };
-    if (typeof json.detail === 'string' && json.detail) return json.detail;
-    if (typeof json.message === 'string' && json.message) return json.message;
-    if (typeof json.error === 'string' && json.error) return json.error;
-    if (json.error && typeof json.error === 'object' && typeof json.error.message === 'string') {
-      return json.error.message;
+    const body = JSON.parse(text) as Record<string, unknown> | null;
+    if (!body) return text;
+    const nested = typeof body.error === 'object' && body.error && 'message' in body.error
+      ? body.error.message : undefined;
+    const fields = [body.detail, body.message, body.error, nested];
+    // Keep raw, unrecognized payloads, but don't display a blank diagnostic.
+    for (const field of fields) {
+      const message = stringField(field);
+      if (message) return message;
     }
+    if (fields.some(field => typeof field === 'string')) return stringField(body.code) ?? status;
   } catch {
     // A completed response can have a plain text or malformed JSON body.
   }

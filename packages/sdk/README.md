@@ -127,6 +127,23 @@ const { edges } = await client.getEdgesStatus();
 
 Delegation requires a configured **delegation engine** on the server; otherwise the API returns **503** — the SDK forwards errors as `AstraApiError`.
 
+### Session artifacts
+
+Pass the entire `next_cursor` to `listSessionArtifacts` and keep the same
+`artifact_kind` filter for subsequent pages. The server uses both the original
+timestamp and the artifact ID to break ties. Converting the timestamp to a
+JavaScript `Date` loses precision. Stop when the cursor is null or absent.
+
+```ts
+const options = { limit: 50 };
+let page = await client.listSessionArtifacts(sessionId, options);
+while (true) {
+  for (const artifact of page.artifacts ?? []) console.log(artifact.artifact_id);
+  if (!page.next_cursor) break;
+  page = await client.listSessionArtifacts(sessionId, { ...options, cursor: page.next_cursor });
+}
+```
+
 ### Streaming (SSE)
 
 Calling `SSEClient.close()` or aborting its external signal interrupts a pending
@@ -379,6 +396,7 @@ Constants and path helpers are exported from `@astra/sdk` (for example `PATH_CHA
 | `listSessions()` | Follows all session pages in server order. A failed page or invalid continuation rejects the call. Concurrent activity can change the order between requests. |
 | `listRuntimeSessions(params?)` | Reads one page with raw metadata and `next_cursor`. Pass it as `params.cursor` to resume. |
 | `updateSession` / `closeSession` / `resumeSession` / `cancelSession` | `PUT` / `POST` under `/sessions/{id}` |
+| `listSessionArtifacts` | Reads one page with an optional `artifact_kind` filter and a [continuation cursor](#session-artifacts). |
 | `getSessionActivity` | `GET /sessions/{id}/activity` |
 | `getSessionAudit` | `GET …/audit/summary` → `SessionAuditSummary` |
 | `getSessionReflect` / `getSessionDecisionTrace` | `GET /chat/session/{id}/reflect` · `…/decision-trace` (optional query: `focus`, `last_n`, `question`) |
@@ -399,6 +417,11 @@ the runtime's `memory_id` and the legacy `id`. A pending response (including
 HTTP 202) or an invalid success receipt raises `AstraApiError` with code
 `memory_store_unconfirmed` and `retryable: false`. Check the stored state
 before retrying, since the write may already have taken effect.
+
+If a hosted memory request raises `AstraApiError` with `status === 403` and
+`code === 'memory_access_disabled'`, confirm you're signed in to the intended account.
+Ask the server operator to check the account connection and the deployment's
+built-in memory configuration. See [memory access troubleshooting](https://github.com/matrixorigin/Astra/blob/main/docs/reference/cli-commands.md#memory-commands).
 
 ### `AstraWebSocket`
 

@@ -7,6 +7,10 @@ import type {
   RunErrorEvent,
   RunFinishedEvent,
   RunInterruptedEvent,
+  RuntimeArtifactListCursor,
+  RuntimeArtifactListResponse,
+  RuntimeConversationResponse,
+  RuntimeTranscriptItemResponse,
   ToolCallEvent,
   WorkspaceState,
 } from '../index';
@@ -38,6 +42,13 @@ describe('public SDK types', () => {
     expectTypeOf(error.provider_diagnostic?.fingerprint).toEqualTypeOf<number | undefined>();
     expectTypeOf(finished.provider_diagnostic?.fingerprint).toEqualTypeOf<number | undefined>();
     expect(finished.provider_diagnostic?.fingerprint).toBe(2 ** 52 - 1);
+  });
+
+  test('session responses expose optional cursors and model item identities', () => {
+    type RawItem = Extract<RuntimeConversationResponse['items'][number], { kind: 'raw' }>;
+    expectTypeOf<RuntimeArtifactListResponse['next_cursor']>().toEqualTypeOf<RuntimeArtifactListCursor | null | undefined>();
+    expectTypeOf<RuntimeTranscriptItemResponse['model_item_id']>().toEqualTypeOf<string | null | undefined>();
+    expectTypeOf<RawItem['model_item_id']>().toEqualTypeOf<string | null | undefined>();
   });
 
   test('export execution-boundary run, tool, agent, and workspace state types', () => {
