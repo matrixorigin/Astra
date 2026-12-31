@@ -14,7 +14,7 @@ pub struct CompactionEngine {
 
 impl Default for CompactionEngine {
     fn default() -> Self {
-        Self::default_pipeline_for(64_000)
+        Self::default_pipeline_for_threshold(CompactionTier::pre_turn_trigger(None))
     }
 }
 
@@ -46,9 +46,9 @@ impl CompactionEngine {
         outcome
     }
 
-    pub fn default_pipeline_for(max_tokens: u64) -> Self {
+    pub fn default_pipeline_for_threshold(trigger_threshold: f64) -> Self {
         Self {
-            trigger: (CompactionTier::pre_turn_trigger(max_tokens) * 0.625).clamp(0.0, 1.0),
+            trigger: (trigger_threshold * 0.625).clamp(0.0, 1.0),
         }
     }
 

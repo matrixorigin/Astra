@@ -184,6 +184,7 @@ pub(crate) fn background_task_output_snapshot_for_rejected_fanout_slot(
             )
         }),
         output_revision: None,
+        projection: Default::default(),
         output_complete: None,
     })
 }
@@ -1228,6 +1229,72 @@ mod tests {
         .with_local_capture_paths(Some(("/private/stdout".into(), "/private/stderr".into())));
         let xml = render_background_task_rows_xml(&[row]);
         assert!(!xml.contains("/private/"), "{xml}");
+    }
+
+    #[test]
+    fn task_list_clocks_remain_visible_without_becoming_progress() {
+        use astra_services::session_journal::{ToolCallDisposition, ToolCallRecord};
+        use astra_turn_core::evaluation::SettledObservations;
+
+        let mut shell = BackgroundTaskRow::shell(
+            "build",
+            BackgroundTaskStatus::Running,
+            10,
+            "build",
+            None,
+            Some(r#"value elapsed_ms="1""#.into()),
+            Some(20),
+        );
+        shell.no_recent_output_ms = Some(5);
+        let fanout = BackgroundTaskRow::new(BackgroundTaskRowInit::new(
+            "worker",
+            BackgroundTaskKind::LocalAgent,
+            "running",
+            10,
+            "review",
+        ))
+        .with_fanout(BackgroundTaskFanoutMembership {
+            group_id: "group".into(),
+            group_title: "Review".into(),
+            target_count: 1,
+            slot_index: 0,
+            slot_label: "one".into(),
+        });
+        let mut rows = [shell, fanout];
+        let mut seen = SettledObservations::default();
+        let mut advances = |rows: &[BackgroundTaskRow]| {
+            let xml = render_background_task_rows_xml(rows);
+            let record = ToolCallRecord {
+                name: "task_list".into(),
+                args_full: Some("{}".into()),
+                ok: true,
+                disposition: Some(ToolCallDisposition::Executed),
+                runtime_model_result_full: Some(xml),
+                ..Default::default()
+            };
+            seen.observe(&record)
+        };
+        assert!(advances(&rows));
+        assert!(advances(&rows[..1]), "membership matters");
+        assert!(advances(&rows));
+        rows[0].no_recent_output_ms = None;
+        assert!(advances(&rows), "removing an inactivity warning matters");
+        rows[0].no_recent_output_ms = Some(5);
+        assert!(advances(&rows), "a new inactivity warning matters");
+        rows[0].elapsed_ms = 101;
+        rows[0].no_recent_output_ms = Some(96);
+        rows[1].elapsed_ms = 102;
+        let xml = render_background_task_rows_xml(&rows);
+        assert!(xml.contains(r#"elapsed_ms="101""#));
+        assert!(xml.contains(r#"no_recent_output_ms="96""#));
+        assert!(xml.contains(r#"elapsed_ms="102""#));
+        assert!(!advances(&rows));
+        rows[0].output_tail = Some(r#"value elapsed_ms="2""#.into());
+        assert!(advances(&rows), "escaped output is evidence");
+        rows[0].total_bytes = Some(40);
+        assert!(advances(&rows));
+        rows[1].status = BackgroundTaskStatus::Completed;
+        assert!(advances(&rows));
     }
 
     #[test]

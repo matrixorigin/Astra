@@ -22,6 +22,15 @@ fn invalid(message: impl Into<String>) -> astra_core::ClassifiedError {
     astra_core::ClassifiedError::new(astra_core::ErrorKind::ContractViolation, message)
 }
 
+pub(super) fn input_budget(execution: &AdmittedModelExecution) -> Result<u64, &'static str> {
+    crate::prompts::resolved_turn_input_budget(
+        astra_core::RuntimeLimits::global(),
+        Some(&execution.model_name),
+        execution.context_window,
+        execution.max_completion_tokens,
+    )
+}
+
 fn preserves_contract(
     baseline: &AdmittedModelExecution,
     candidate: &AdmittedModelExecution,
@@ -44,6 +53,8 @@ fn preserves_contract(
         && baseline.cache_capability == candidate.cache_capability
         && matches!((baseline.context_window, candidate.context_window), (Some(a), Some(b)) if a > 0 && b >= a)
         && matches!((baseline.max_completion_tokens, candidate.max_completion_tokens), (Some(a), Some(b)) if a > 0 && b >= a)
+        // A larger output reservation can shrink input even at equal windows.
+        && matches!((input_budget(baseline), input_budget(candidate)), (Ok(a), Ok(b)) if b >= a)
 }
 
 impl ServerAgenticLoopHost {
@@ -60,27 +71,23 @@ impl ServerAgenticLoopHost {
         }
     }
 
-    fn install_input_budget(state: &mut AgenticLoopState, execution: &AdmittedModelExecution) {
-        // Switching back to a larger window must restore the original capacity.
-        state.max_turn_input_tokens = astra_core::RuntimeLimits::global()
-            .effective_max_turn_input_tokens_with_context_window(
-                Some(&execution.model_name),
-                execution.context_window,
-            );
-    }
-
     // Revalidation can change capacity without changing execution identity.
     // Reuse the host's grant, never perform another lookup to refresh a budget.
-    pub(super) fn sync_revalidated_window(&self, state: &mut AgenticLoopState) {
+    pub(super) fn sync_revalidated_window(
+        &self,
+        state: &mut AgenticLoopState,
+    ) -> Result<(), astra_core::ClassifiedError> {
         if let (Some(current), Some(previous)) = (
             self.admitted_model_execution.as_ref(),
             state.hooks.admitted_model_execution.as_ref(),
         ) && current.offering_id == previous.offering_id
-            && current.context_window != previous.context_window
+            && (current.context_window != previous.context_window
+                || current.max_completion_tokens != previous.max_completion_tokens)
         {
-            Self::install_input_budget(state, current);
+            state.max_turn_input_tokens = input_budget(current).map_err(invalid)?;
             state.hooks.admitted_model_execution = Some(current.clone());
         }
+        Ok(())
     }
 
     /// Install one admitted model in the existing execution owner. Credentials
@@ -89,10 +96,11 @@ impl ServerAgenticLoopHost {
         &mut self,
         state: &mut AgenticLoopState,
         execution: AdmittedModelExecution,
+        budget: u64,
         source: &str,
     ) {
-        state.prompt_measurement_current = false;
-        Self::install_input_budget(state, &execution);
+        state.prompt_pressure_sample = None;
+        state.max_turn_input_tokens = budget;
         self.model_override = Some(execution.model_name.clone());
         state.policy_model_name = Some(execution.model_name.clone());
         state.hooks.admitted_model_execution = Some(execution.clone());
@@ -196,13 +204,15 @@ impl ServerAgenticLoopHost {
         state: &mut AgenticLoopState,
         execution: AdmittedModelExecution,
         reasoning: &astra_turn_types::ReasoningRequirement,
-    ) {
+    ) -> Result<(), &'static str> {
+        let budget = input_budget(&execution)?;
         state.thinking = astra_turn_core::thinking_config::ThinkingConfig::from(reasoning);
         self.preserve_thinking =
             state.thinking != astra_turn_core::thinking_config::ThinkingConfig::ModelDefault;
         state.sticky_tool_schemas.clear();
         self.model_routing = None;
-        self.install_model_execution(state, execution, "user");
+        self.install_model_execution(state, execution, budget, "user");
+        Ok(())
     }
 
     async fn ensure_applied_model(
@@ -247,7 +257,8 @@ impl ServerAgenticLoopHost {
             ));
         }
         self.check_model_control(state)?;
-        self.install_explicit_model(state, execution, &applied.reasoning);
+        self.install_explicit_model(state, execution, &applied.reasoning)
+            .map_err(invalid)?;
         self.publish_model_execution_to_tools(state);
         Ok(())
     }
@@ -340,10 +351,17 @@ impl ServerAgenticLoopHost {
             // Install in the execution owner before publishing an Applied
             // outcome. The child-facing tool context remains unchanged until
             // the durable decision is confirmed below.
-            if let Ok(execution) = &admission {
-                self.install_explicit_model(state, execution.clone(), &selection.reasoning);
+            let admission = admission.and_then(|execution| {
+                self.install_explicit_model(state, execution.clone(), &selection.reasoning)
+                    .map_err(|_| {
+                        (
+                            astra_core::ErrorKind::InvalidRequest,
+                            "model_input_budget_exhausted",
+                        )
+                    })?;
                 speculative_install = true;
-            }
+                Ok(execution)
+            });
             let (result, resolved) = match &admission {
                 Ok(execution) => (
                     RunModelOutcomeKind::Applied {
@@ -626,7 +644,7 @@ impl ServerAgenticLoopHost {
             .current_run_owner_generation
             .ok_or_else(|| invalid("Auto routing requires execution ownership"))?;
 
-        let (decision, execution) = if let Some(decision) = saved {
+        let (decision, execution, budget) = if let Some(decision) = saved {
             let execution = crate::server::model_execution_admission::admit_model_execution(
                 &service,
                 astra_core::model_wire::purpose::ModelRequestPurpose::Chat,
@@ -650,7 +668,8 @@ impl ServerAgenticLoopHost {
             // Restored semantic authority must reach the shared loop even when
             // its first primary request/Work operation had not been persisted.
             self.project_work_admission_semantics(state, false);
-            (decision, execution)
+            let budget = input_budget(&execution).map_err(invalid)?;
+            (decision, execution, budget)
         } else {
             if state.llm_rounds_completed != 0 {
                 return Err(invalid("A resumed Auto run is missing its model decision"));
@@ -755,6 +774,7 @@ impl ServerAgenticLoopHost {
                     "Auto child-model judgment has no authenticated user intent",
                 ));
             }
+            let budget = input_budget(&execution).map_err(invalid)?;
             let decision = ModelRoutingDecision {
                 schema_version: 2,
                 features: Some(features),
@@ -794,12 +814,12 @@ impl ServerAgenticLoopHost {
             {
                 return Err(invalid("Auto model decision lost execution ownership"));
             }
-            (decision, execution)
+            (decision, execution, budget)
         };
 
         // Everything model-dependent is repinned before prompt construction or
         // compaction. No endpoint or credential is included in the saved fact.
-        self.install_model_execution(state, execution, "auto");
+        self.install_model_execution(state, execution, budget, "auto");
         self.publish_model_execution_to_tools(state);
         if let Some(manifest) = state.runtime_manifest.as_mut() {
             manifest["model_routing"] =

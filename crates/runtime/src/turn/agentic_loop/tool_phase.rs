@@ -1550,6 +1550,8 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
                 tracing::warn!(
                     target: "astra::loop_guard",
                     tier = "budget_wrapup_lockout",
+                    run_id = state.current_run_id.as_deref().unwrap_or(""),
+                    session_id = state.current_session_id.as_deref().unwrap_or(""),
                     round = state.llm_rounds_completed,
                     dropped_tool_calls = dropped_count,
                     "budget wrapup ignored — tool-call lockout engaged",
@@ -1618,6 +1620,8 @@ pub(crate) fn execute_tool_phase<'a, H: AgenticLoopHost>(
             tracing::warn!(
                 target: "astra::loop_guard",
                 tier = "budget_wrapup_abort",
+                run_id = state.current_run_id.as_deref().unwrap_or(""),
+                session_id = state.current_session_id.as_deref().unwrap_or(""),
                 round = state.llm_rounds_completed,
                 ignored_rounds = state.budget_wrapup_ignored_rounds,
                 "budget wrapup ignored after lockout — aborting turn",
@@ -5102,14 +5106,15 @@ work_attribution: None,
             json!({"role": "user", "content": "hello world"}),
         ];
         state.pinned_tool_schema_tokens = 120;
-        let expected = crate::prompts::estimate_tokens(
-            &state.messages,
-            state.pinned_tool_schema_tokens as usize,
-            0,
-        ) as f64
-            / 10_000.0;
         state.max_turn_input_tokens = 10_000;
-        assert!((introspect_token_pressure(&state) - expected).abs() < f64::EPSILON);
+        let history = crate::prompts::estimate_message_batch_tokens(&state.messages);
+        let known = history + 120 + crate::prompts::MODEL_FRAMING_TOKENS;
+        for system in [None, Some(0), Some(8_000)] {
+            state.last_llm_context_manifest_trace =
+                system.map(|tokens| json!({"wire":{"budget":{"estimated_system_tokens":tokens}}}));
+            let expected = (known + system.unwrap_or(5_000)) as f64 / 10_000.0;
+            assert!((introspect_token_pressure(&state) - expected).abs() < f64::EPSILON);
+        }
     }
 
     fn tool_record(name: &str, ok: bool) -> ToolCallRecord {

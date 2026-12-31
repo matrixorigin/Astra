@@ -8,6 +8,7 @@ description = "Core turn types for astra runtime"
 
 [dependencies]
 astra-core.workspace = true
+astra-text-utils.workspace = true
 regex.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

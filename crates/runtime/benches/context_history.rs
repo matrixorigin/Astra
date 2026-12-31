@@ -200,7 +200,7 @@ fn bench_high_pressure_compaction(c: &mut Criterion) {
     for (label, fixture) in &fixtures {
         group.throughput(Throughput::Bytes(fixture.serialized_bytes));
         group.bench_with_input(fixture_id(label, fixture), fixture, |b, fixture| {
-            let engine = CompactionEngine::default_pipeline_for(fixture.raw_context_tokens as u64);
+            let engine = CompactionEngine::default();
             let budget = TokenBudget {
                 max_prompt_tokens: fixture.usable_input_tokens.saturating_mul(85) as u64 / 100,
                 last_measured_tokens: fixture.estimated_tokens as u64,

@@ -3442,10 +3442,14 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
     let _journey = pty_journey_lock().lock().await;
     let attached = std::sync::Arc::new(tokio::sync::Notify::new());
     let observed = attached.clone();
+    let replay = std::sync::Arc::new(tokio::sync::Notify::new());
+    let ready = replay.clone();
     let root = get(move || {
+        let ready = ready.clone();
         let observed = observed.clone();
         async move {
             observed.notify_one();
+            ready.notified().await;
             let binding = serde_json::json!({
                 "type":"session_info","session_id":"mock-session","run_id":"mock-run-1"
             });
@@ -3453,8 +3457,18 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
                 "type":"approval_required", "session_id":"mock-child-session",
                 "run_id":"mock-child", "request_id":"old-approval"
             });
+            let notice = serde_json::json!({
+                "type":"compaction", "index":0,
+                "compaction_id":"00000000-0000-4000-8000-000000000001",
+                "kind":"pre_turn_summary", "tokens_before":8000, "tokens_freed":5000,
+                "max_tokens":10000, "pressure":0.8, "messages_removed":6, "messages_after":4
+            });
+            let mut next_notice = notice.clone();
+            next_notice["index"] = serde_json::json!(1);
+            next_notice["compaction_id"] =
+                serde_json::json!("00000000-0000-4000-8000-000000000002");
             let answer = serde_json::json!({
-                "type":"text_done","index":0,"run_id":"mock-run-1",
+                "type":"text_done","index":2,"run_id":"mock-run-1",
                 "full_text":"partial answer recovered"
             });
             let ledger = ToolLedgerReceipt::new(
@@ -3482,7 +3496,7 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
                 "cached_input_tokens":0,"cache_creation_tokens":0,"output_tokens":60
             });
             let terminal = serde_json::json!({
-                "type":"run_finished","index":1,"run_id":"mock-run-1",
+                "type":"run_finished","index":3,"run_id":"mock-run-1",
                 "status":"completed","owner_generation":1,"tool_ledger_receipt":ledger,
                 "last_request_context":{
                     "window":{"used_tokens":88000,"limit_tokens":120000,"source":"provider_reported"},
@@ -3492,7 +3506,7 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
             (
                 [("content-type", "text/event-stream")],
                 format!(
-                    "data: {binding}\n\ndata: {child}\n\ndata: {answer}\n\ndata: {usage}\n\ndata: {context}\n\ndata: {terminal}\n\n"
+                    "data: {binding}\n\ndata: {child}\n\ndata: {notice}\n\ndata: {next_notice}\n\ndata: {answer}\n\ndata: {usage}\n\ndata: {context}\n\ndata: {terminal}\n\n"
                 ),
             )
         }
@@ -3514,6 +3528,8 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
     tokio::time::timeout(UI_TRANSITION_TIMEOUT, attached.notified())
         .await
         .expect("the original run was observed after its stream disconnected");
+    astra.wait_for("8000→3000 of 10000", UI_TRANSITION_TIMEOUT);
+    replay.notify_one();
     astra.wait_for_screen(
         "recovered answer, confirmed tool count, context and available composer",
         UI_TRANSITION_TIMEOUT,
@@ -3526,6 +3542,12 @@ async fn completed_reconnect_displays_the_original_run_without_resubmitting() {
     );
 
     let screen = astra.current_screen();
+    // Only replay has indices. The second notice has a new ID despite identical text.
+    assert_eq!(
+        screen.matches("8000→3000 of 10000").count(),
+        2,
+        "each distinct compaction must appear exactly once\n{screen}"
+    );
     assert!(
         !screen.contains("partialpartial answer recovered"),
         "replayed answer must reconcile the rendered prefix\n{screen}"
@@ -5670,6 +5692,7 @@ async fn memory_context_shows_prompt_excerpts_and_prepares_a_fresh_read() {
         memory_opening_issue: Some("Preferences · The memory check timed out.".into()),
         memory_admission_recorded: true,
         repository_memories: vec![MemoryInjection {
+            excerpt_sha256: None,
             is_topic: true,
             memory_id: "release-note".into(),
             memory_type: "semantic".into(),

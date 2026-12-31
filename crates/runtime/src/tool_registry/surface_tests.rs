@@ -690,12 +690,19 @@ fn resident_high_frequency_schemas_keep_only_their_ordinary_call_shape() {
     );
     assert!(memory_properties.contains_key("content"));
     assert!(memory_properties.contains_key("query"));
+    assert!(
+        memory_properties["project"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("'.'")
+    );
     assert_eq!(
         memory_properties["scope"]["enum"],
         serde_json::json!(["all", "session"])
     );
     for args in [
         json!({"action":"profile","cursor":"a".repeat(32)}),
+        json!({"action":"remember","project":".","content":"Use staged releases"}),
         json!({"action":"recall","query":"repository conventions","view":"compact"}),
         json!({"action":"expand","memory_id":"p1"}),
     ] {
@@ -2219,6 +2226,7 @@ fn cache_control_sits_on_last_always_load_tool_schema() {
     let cache_cfg = PromptCacheConfig {
         cache_enabled: true,
         is_anthropic: true,
+        cache_ttl: None,
     };
     annotate_tool_schemas_for_caching_with_always_load(&mut tools, &cache_cfg, &always_load_names);
 

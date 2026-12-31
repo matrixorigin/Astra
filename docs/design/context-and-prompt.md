@@ -80,6 +80,13 @@ when measured input is unavailable. When that request also reports cache reads,
 usage record. A retry subtotal is valid for run accounting only. Cache break
 attribution that depends on write counts still requires the write evidence.
 
+For routes that support Anthropic cache controls or Bedrock cache points,
+`ASTRA_ANTHROPIC_CACHE_TTL=1h` requests extended retention. The default
+omits the TTL. If an HTTP 400 indicates rejection of that setting, Astra
+retries once without the marker TTL. A successful HTTP response keeps that
+route on the default for the life of the process. Tool inputs and schemas
+are unchanged.
+
 ## Dynamic blocks
 
 OpenAI-compatible and Responses requests share at most one leading system
@@ -248,6 +255,11 @@ Restore correctness depends on:
 - artifact manifest.
 
 ## Provider state in prompt
+
+OpenAI-compatible streaming and buffered responses separate leading reasoning
+envelopes from visible content before recovering tool calls. Only visible
+content can supply fallback calls. Native calls take precedence, and tool
+admission still applies. Later reasoning tags in visible prose remain literal.
 
 Provider state should be summarized from capability decisions:
 

@@ -2171,6 +2171,7 @@ mod tests {
         }];
         t.system_prompt.memory_admission_recorded = true;
         t.system_prompt.repository_memories = vec![MemoryInjection {
+            excerpt_sha256: None,
             is_topic: false,
             memory_id: "repo".into(),
             memory_type: "repository".into(),
@@ -2207,6 +2208,7 @@ mod tests {
         let mut t = trace(100_000, 0, 0, 0, 0, 0);
         t.system_prompt.memory_admission_recorded = true;
         t.system_prompt.repository_memories = vec![MemoryInjection {
+            excerpt_sha256: None,
             is_topic: false,
             memory_id: "repo".into(),
             memory_type: "repository".into(),

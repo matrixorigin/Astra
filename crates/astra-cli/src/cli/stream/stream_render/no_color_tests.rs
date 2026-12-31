@@ -99,6 +99,10 @@ fn render_tool_progress(case: &str) {
             state.render_edge_completion(index, &request, "completed", 42, "", fields.as_object());
         }
     }
+    // Drain the serial examples before rendering the parallel group. The
+    // bounded diagnostic queue may drop the final diff if this test writes
+    // both groups before its worker is scheduled.
+    crate::cli::stream::output_sink::finish_stderr_diagnostics();
     state.tool_start_parallel_group(2);
     if case.ends_with("-pty") {
         wait_for_parent();

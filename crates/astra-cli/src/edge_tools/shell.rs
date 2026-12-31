@@ -9233,6 +9233,10 @@ mod tests {
         for (suffix, expected) in [
             ("", None),
             (
+                "printf 'error: initialization warning\\nremote closed connection\\n' >&2;",
+                Some("remote closed connection"),
+            ),
+            (
                 "printf 'trace\\nError: invalid option' >&2;",
                 Some("Error: invalid option"),
             ),

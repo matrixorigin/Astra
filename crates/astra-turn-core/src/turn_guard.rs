@@ -335,14 +335,21 @@ impl TurnGuard {
                     )
                 )
             });
-        let observed_wait = tool_name == "task_output"
+        // A live status is a complete observation even when a wait was
+        // released before the first snapshot. The wake reason is orthogonal.
+        let task_observation = tool_name == "task_output"
             && serde_json::from_str::<serde_json::Value>(result_str).is_ok_and(|value| {
-                value["wait_result"] == "timeout"
-                    && value["task_id"].as_str().is_some_and(|id| !id.is_empty())
+                value["task_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.trim().is_empty())
                     && value["terminal"] == false
                     && value["ok"] == true
+                    && value["status"]
+                        .as_str()
+                        .and_then(astra_core::work_unit::WorkUnitStatus::parse)
+                        .is_some_and(|status| !status.is_terminal())
             });
-        let quality = if agent_observation || observed_wait {
+        let quality = if agent_observation || task_observation {
             ResultQuality::Success
         } else {
             ResultQuality::from_success(result_str)

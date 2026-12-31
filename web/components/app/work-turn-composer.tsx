@@ -24,7 +24,7 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { ArrowUp, RotateCcw } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ui/toast";
 import { useVisiblePoll } from "@/lib/use-visible-poll";
@@ -60,6 +60,37 @@ type PromptOption = { label?: string; description?: string } | string;
 
 type PromptAnswer = string | string[];
 const PROMPT_OTHER_VALUE = "__astra_other__";
+
+function promptQuestions(interaction: WorkBranchInteractionV1 | null | undefined) {
+  if (interaction?.kind !== "user_prompt") return [];
+  const prompt = interaction.prompt;
+  if (!prompt || typeof prompt !== "object" || !("questions" in prompt) || !Array.isArray(prompt.questions)) return [];
+
+  const counts = new Map<string, number>();
+  const questions = prompt.questions.filter(
+    (item): item is PromptQuestion => !!item && typeof item === "object" && !Array.isArray(item),
+  ).map((question, index) => {
+    const text = typeof question.question === "string" ? question.question : undefined;
+    const header = typeof question.header === "string" ? question.header : undefined;
+    const label = (text?.trim() || header?.trim() || "Your answer").replace(/\s+/g, " ");
+    const title = header?.trim().replace(/\s+/g, " ");
+    const contextual = title && title !== label ? `${title} — ${label}` : label;
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+    if (contextual !== label) counts.set(contextual, (counts.get(contextual) ?? 0) + 1);
+    return { question, key: `${index}:${text ?? header ?? ""}`, label, contextual };
+  });
+
+  // Disambiguate what the user sees without changing the answer payload.
+  return questions.map(({ question, key, label, contextual }, index) => {
+    const title = counts.get(label) === 1 ? label : contextual;
+    const questionLabel = counts.get(title) === 1 ? title : `Question ${index + 1}. ${title}`;
+    return { question, key, questionLabel };
+  });
+}
+
+function promptOptionLabel(option: PromptOption) {
+  return typeof option === "string" ? option : option.label ?? "Option";
+}
 
 const markdownRemarkPlugins = [remarkGfm, remarkMath];
 const markdownRehypePlugins = [rehypeKatex, rehypeHighlight];
@@ -729,29 +760,11 @@ export function WorkTurnComposer({
     }
   }
 
-  function promptQuestions(interaction: WorkBranchInteractionV1): PromptQuestion[] {
-    const prompt = interaction.prompt;
-    if (!prompt || typeof prompt !== "object" || Array.isArray(prompt)) return [];
-    const questions = (prompt as { questions?: unknown }).questions;
-    if (!Array.isArray(questions)) return [];
-    return questions.filter(
-      (question): question is PromptQuestion =>
-        Boolean(question && typeof question === "object" && !Array.isArray(question)),
-    );
-  }
-
-  function promptQuestionKey(question: PromptQuestion, index: number) {
-    return `${index}:${question.question ?? question.header ?? "question"}`;
-  }
-
-  function promptOptionLabel(option: PromptOption) {
-    return typeof option === "string" ? option : option.label ?? "Option";
-  }
+  const questions = useMemo(() => promptQuestions(pendingInteraction), [pendingInteraction]);
 
   function submitPrompt() {
     if (!pendingInteraction || pendingInteraction.kind !== "user_prompt") return;
-    const answers = promptQuestions(pendingInteraction).map((question, index) => {
-      const key = promptQuestionKey(question, index);
+    const answers = questions.map(({ question, key }) => {
       const raw = promptAnswers[key];
       const other = promptAnswers[`${key}:other`];
       let values: string[];
@@ -762,14 +775,12 @@ export function WorkTurnComposer({
         const freeform = otherSelected
           ? typeof other === "string" ? other : ""
           : !question.options?.length && typeof raw === "string" ? raw : "";
-        if (otherSelected && !freeform.trim()) {
+        const freeformAnswers = freeform.split(",").map((value) => value.trim()).filter(Boolean);
+        if (otherSelected && freeformAnswers.length === 0) {
           setError("Enter an answer for Other before submitting the Work request.");
           return;
         }
-        values = [
-          ...selected,
-          ...freeform.split(",").map((value) => value.trim()).filter(Boolean),
-        ];
+        values = [...selected, ...freeformAnswers];
       } else {
         const selected = typeof raw === "string" ? raw : "";
         values = [
@@ -1078,8 +1089,7 @@ export function WorkTurnComposer({
             </div>
           ) : (
             <div className="mt-3 space-y-3">
-              {promptQuestions(pendingInteraction).map((question, index) => {
-                const key = promptQuestionKey(question, index);
+              {questions.map(({ question, key, questionLabel }) => {
                 const options = question.options ?? [];
                 const value = promptAnswers[key];
                 const freeformKey = `${key}:other`;
@@ -1089,12 +1099,14 @@ export function WorkTurnComposer({
                   ((!question.multi_select && value === PROMPT_OTHER_VALUE) ||
                     (question.multi_select && selectedValues.includes(PROMPT_OTHER_VALUE)));
                 return (
-                  <fieldset key={key} className="block rounded-control border border-border/70 bg-surface px-3 py-3">
-                    <span className="text-sm font-medium text-text">
-                      {question.question ?? question.header ?? "Your answer"}
-                    </span>
+                  <fieldset
+                    key={key}
+                    className="block rounded-control border border-border/70 bg-surface px-3 py-3"
+                  >
+                    <legend className="text-sm font-medium text-text">{questionLabel}</legend>
                     {options.length > 0 && !question.multi_select ? (
                       <select
+                        aria-label={questionLabel}
                         value={typeof value === "string" ? value : ""}
                         onChange={(event) =>
                           setPromptAnswers((current) => ({ ...current, [key]: event.target.value }))
@@ -1165,6 +1177,7 @@ export function WorkTurnComposer({
                       </div>
                     ) : (
                       <input
+                        aria-label={questionLabel}
                         value={typeof value === "string" ? value : ""}
                         onChange={(event) =>
                           setPromptAnswers((current) => ({ ...current, [key]: event.target.value }))
@@ -1176,6 +1189,7 @@ export function WorkTurnComposer({
                     )}
                     {showOther ? (
                       <input
+                        aria-label={`${questionLabel} (Other answer)`}
                         value={typeof promptAnswers[freeformKey] === "string" ? promptAnswers[freeformKey] as string : ""}
                         onChange={(event) =>
                           setPromptAnswers((current) => ({ ...current, [freeformKey]: event.target.value }))
@@ -1192,7 +1206,7 @@ export function WorkTurnComposer({
                 <Button
                   size="sm"
                   onClick={submitPrompt}
-                  disabled={interactionSubmitting || !attachmentId || promptQuestions(pendingInteraction).length === 0}
+                  disabled={interactionSubmitting || !attachmentId || questions.length === 0}
                 >
                   Submit answer
                 </Button>

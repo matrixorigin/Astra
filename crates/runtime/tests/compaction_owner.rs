@@ -106,8 +106,7 @@ fn pressure_without_a_useful_rewrite_preserves_tool_call_extension_fields() {
         json!({"role":"tool", "tool_call_id":"c1", "content":"small result"}),
     ];
     let original = messages.clone();
-    let outcome =
-        CompactionEngine::default_pipeline_for(64_000).compress_if_needed(&mut messages, &budget());
+    let outcome = CompactionEngine::default().compress_if_needed(&mut messages, &budget());
     assert_eq!(outcome.total_tokens_freed, 0);
     assert!(!outcome.budget_satisfied);
     assert_eq!(
@@ -127,8 +126,7 @@ fn old_multimodal_tool_result_keeps_non_text_blocks_and_array_shape() {
         json!({"role":"tool", "tool_call_id":"c1", "_round_index":0, "_timestamp":1,
             "content":[{"type":"text", "text":"old text ".repeat(2000)}, image.clone()]}),
     ];
-    let outcome =
-        CompactionEngine::default_pipeline_for(64_000).compress_if_needed(&mut messages, &budget());
+    let outcome = CompactionEngine::default().compress_if_needed(&mut messages, &budget());
     assert_eq!(outcome.total_tokens_freed, 0);
     let result = messages
         .iter()

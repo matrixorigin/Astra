@@ -656,11 +656,14 @@ pub(crate) fn report_turn_failure(
             && !session_journal::journal_content_redact_enabled()
             && let Some((_, trace)) = &failure.partial.pending_context_assembly_trace
         {
-            transcript_events.push(session_journal::JournalEvent::context_assembly_recorded(
-                state.session_id.as_deref(),
-                state.turn + 1,
-                trace.clone(),
-            ));
+            transcript_events.push(
+                session_journal::JournalEvent::context_assembly_recorded(
+                    state.session_id.as_deref(),
+                    state.turn + 1,
+                    trace.clone(),
+                )
+                .with_run_id(failure.partial.run_id.as_deref()),
+            );
         }
         // Preserve independent transcript evidence even if the primary write failed.
         let details = journal.append_bulk(&transcript_events);
@@ -1444,6 +1447,10 @@ mod tests {
             .find(|event| event.context_assembly_trace.is_some())
             .unwrap();
         assert_eq!(recorded.turn, Some(1));
+        assert_eq!(
+            recorded.metadata.as_ref().unwrap()["run_id"],
+            "run-root-failure-1"
+        );
         assert_eq!(
             recorded.context_assembly_trace.as_ref().unwrap()["turn_id"],
             "failed-request"

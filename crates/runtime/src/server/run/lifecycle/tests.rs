@@ -2655,17 +2655,15 @@ async fn exercise_primary_continuation_entry(
             None,
         )
         .effective_input_limit();
-        let turn_limit = astra_core::runtime_limits::RuntimeLimits::default()
-            .effective_max_turn_input_tokens_with_context_window(
-                Some(&model_name),
-                Some(context_window),
-            );
+        let threshold = astra_config::RuntimeConfig::load()
+            .compression
+            .compression_threshold;
         let estimated = crate::prompts::estimate_tokens(&history, 0, 0);
-        let requires_compact = estimated as f64 / turn_limit as f64
-            >= astra_turn_core::compaction_types::CompactionTier::pre_turn_trigger(turn_limit);
+        let requires_compact = estimated as f64 / prompt_limit as f64
+            >= astra_turn_core::compaction_types::CompactionTier::pre_turn_trigger(Some(threshold));
         assert_eq!(
             requires_compact, compact_history,
-            "fixture pressure: {estimated}/{turn_limit}"
+            "fixture pressure: {estimated}/{prompt_limit}"
         );
         assert!(
             estimated < prompt_limit,
@@ -4776,6 +4774,93 @@ fn restore_step_checkpoint_runtime_state_rejects_event_cache_and_rederives_tool_
         state.compaction_effectiveness.consecutive_futile_attempts, 1,
         "historical diagnostics remain available without gating a fresh request"
     );
+}
+
+#[tokio::test]
+async fn warm_start_restore_resets_execution_convergence_stop_and_allows_fresh_provider_call() {
+    use crate::turn::agentic_loop::finalization::run_agentic_loop_with_host;
+    use crate::turn::agentic_loop::host::AgenticLoopOutcome;
+    use crate::turn::agentic_loop::host::tests::{MockHost, make_state, text_result};
+
+    let mut state = make_state();
+    state.current_run_id = Some("run-new-after-convergence-stop".into());
+    state.current_session_id = Some("session-warm-start".into());
+    state
+        .messages
+        .push(json!({"role": "user", "content": "new request after previous stop"}));
+
+    let restored = astra_pipeline::step_restore::RestoredSession {
+        run_execution_budget: None,
+        run_execution_control: None,
+        conversation_cursor: None,
+        messages: Vec::new(),
+        budget_remaining_tokens: 0,
+        budget_remaining_rounds: 0,
+        blocked_tools: Vec::new(),
+        recent_tools: vec!["read_file".into()],
+        deferred_tool_activations: Vec::new(),
+        resume_turn: 0,
+        protocol_version: astra_pipeline::step_protocol::PROTOCOL_VERSION,
+        completed_tool_results: HashMap::new(),
+        interruption: None,
+        approval_overrides: None,
+        consecutive_context_window_errors: 0,
+        compaction_state: Some(json!({
+            "attempt_count": 6,
+            "cumulative_tokens_freed": 24_000,
+            "last_tokens_freed": 1_500,
+            "last_was_insufficient": false,
+            "consecutive_futile_attempts": 1,
+            "consecutive_pre_turn_summaries_without_progress": 3,
+            "consecutive_pre_turn_summaries_without_mutation": 5,
+            "pre_turn_summary_escalation_emitted": true,
+        })),
+        pipeline_state: None,
+        workspace_observation_quarantine: None,
+        cache_restore_report: Default::default(),
+    };
+
+    restore_step_checkpoint_runtime_state(restored, "2026-12-28", &mut state).unwrap();
+
+    // Cumulative diagnostics remain available across session warm-start.
+    assert_eq!(state.compaction_effectiveness.attempt_count, 6);
+    assert_eq!(
+        state.compaction_effectiveness.cumulative_tokens_freed,
+        24_000
+    );
+    assert_eq!(state.compaction_effectiveness.last_tokens_freed, 1_500);
+    assert_eq!(
+        state.compaction_effectiveness.consecutive_futile_attempts,
+        1
+    );
+    // Execution-scoped convergence counters and advisory latch are cleared.
+    assert_eq!(
+        state
+            .compaction_effectiveness
+            .consecutive_pre_turn_summaries_without_progress,
+        0
+    );
+    assert_eq!(
+        state
+            .compaction_effectiveness
+            .consecutive_pre_turn_summaries_without_mutation,
+        0
+    );
+    assert!(
+        !state
+            .compaction_effectiveness
+            .pre_turn_summary_escalation_emitted
+    );
+
+    // Fresh request must reach the provider instead of interrupting before its first call.
+    let mut host = MockHost::new(vec![text_result("fresh answer", 1_000, 50, None)]);
+    let outcome = run_agentic_loop_with_host(&mut host, &mut state)
+        .await
+        .expect("fresh run after warm-start must succeed");
+    assert!(matches!(outcome, AgenticLoopOutcome::Completed));
+    assert_eq!(host.turn_count(), 1);
+    assert_eq!(state.final_text, "fresh answer");
+    assert!(state.interruption.is_none());
 }
 
 #[test]
@@ -23059,6 +23144,45 @@ fn finalize_run_events_appends_run_finished_for_failures() {
 }
 
 #[test]
+fn finalize_run_events_records_llm_rounds_for_cancelled_runs() {
+    let svc = test_service();
+    let request = test_request("cancelled work");
+    let mut state = svc.build_initial_state(
+        "test-user",
+        &request,
+        "session-cancel",
+        "run-cancel",
+        None,
+        None,
+        None,
+    );
+    state.step_recorder.begin_turn(0);
+    for attempt in 0..7 {
+        let purpose = astra_turn_types::InferencePurpose::PrimaryAgent;
+        state
+            .step_recorder
+            .begin_llm_round("model", purpose, "request", attempt);
+        state.step_recorder.end_llm_round("model", purpose, None, 1);
+    }
+    state.step_recorder.end_turn(false);
+
+    let (events, status, error) = AgenticRunLifecycleService::finalize_run_events(
+        Ok(AgenticLoopOutcome::Cancelled),
+        vec![],
+        &state,
+    );
+
+    assert_eq!(status, RunStatus::Cancelled);
+    assert!(error.is_none());
+    let finished = events
+        .iter()
+        .find(|e| e["event_type"] == "run_finished")
+        .expect("cancelled run emits run_finished");
+    assert_eq!(finished["data"]["cancelled"], json!(true));
+    assert_eq!(finished["data"]["llm_rounds"], json!(7));
+}
+
+#[test]
 fn finalize_run_events_preserves_terminal_handoff_and_marks_source_delegated() {
     let svc = test_service();
     let request = test_request("handoff");
@@ -33652,6 +33776,12 @@ fn build_initial_state_shared_assembly_preserves_supplied_execution_facts() {
             assert_eq!(legacy.unpartitioned_input_tokens, 0);
             continue;
         }
+        if field == "compression_threshold" {
+            let legacy: crate::turn::agentic_loop::host::OriginalLoopExecutionFacts =
+                serde_json::from_value(missing).unwrap();
+            assert_eq!(legacy.compression_threshold, None);
+            continue;
+        }
         assert!(
             serde_json::from_value::<crate::turn::agentic_loop::host::OriginalLoopExecutionFacts>(
                 missing
@@ -33690,6 +33820,7 @@ fn shared_child_assembly_preserves_restored_identity_budget_and_workspace_eviden
         profile.agentic_turn_budget,
         true,
         8192,
+        None,
         None,
         &constraints,
         astra_config::RuntimeConfig::load().tool_policy,
@@ -33790,10 +33921,17 @@ fn admitted_context_window_determines_loop_input_budget() {
     let mut execution = test_admitted_model_execution();
     execution.context_window = Some(1_000_000);
     let limits = astra_core::RuntimeLimits::default();
+    let expected_policy = crate::prompts::budget_for_model_with_metadata(
+        Some(&execution.model_name),
+        execution.context_window,
+        execution.max_completion_tokens,
+    )
+    .window_policy();
 
     assert_eq!(
-        effective_max_turn_input_tokens(&limits, Some("unrelated-fallback"), Some(&execution)),
-        800_000
+        effective_max_turn_input_tokens(&limits, Some("unrelated-fallback"), Some(&execution))
+            .unwrap(),
+        expected_policy.usable_input_limit_tokens as u64
     );
 
     let svc = test_service();
@@ -33807,6 +33945,7 @@ fn admitted_context_window_determines_loop_input_budget() {
             request.model.as_deref(),
             request.admitted_model_execution.as_ref(),
         )
+        .unwrap()
     );
 }
 
@@ -44145,4 +44284,25 @@ async fn test_delegation_child(
         .unwrap()
         .into_iter();
     children.next().expect("durably admitted child")
+}
+
+pub(crate) fn rendered_child_outcome(
+    observed_at: &str,
+    output: &str,
+    metadata_time: &str,
+    offset: usize,
+    max_bytes: usize,
+) -> serde_json::Value {
+    use astra_text_utils::credential_redaction::SafeOutputProjection;
+    use serde_json::json;
+
+    let view = tool_outcome_cache::ToolOutcomeView {
+        observation: json!({
+            "request_id": "req",
+            "observed_at": observed_at,
+            "result": {"status": "success", "tool_result_fields": {"observed_at": metadata_time}}
+        }),
+        output: Some(SafeOutputProjection::new(output.to_owned())),
+    };
+    tool_outcome_cache::response(vec![view.page(offset, max_bytes).unwrap()], None)
 }

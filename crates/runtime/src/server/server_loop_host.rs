@@ -12227,9 +12227,7 @@ impl ServerAgenticLoopHost {
             return Ok(());
         }
         if let Some(execution) = self.revalidate_auto_execution().await? {
-            self.admitted_model_execution = Some(execution);
-            self.clear_resolved_llm_config();
-            return Ok(());
+            return self.install_revalidated_execution(execution);
         }
         let Some(admitted) = self.admitted_model_execution.as_ref() else {
             return Ok(());
@@ -12275,6 +12273,16 @@ impl ServerAgenticLoopHost {
                     .to_string(),
             );
         }
+        self.install_revalidated_execution(execution)
+    }
+
+    fn install_revalidated_execution(
+        &mut self,
+        execution: astra_services::AdmittedModelExecution,
+    ) -> Result<(), String> {
+        // Reject an unusable refresh before publishing it to any caller or
+        // replacing the grant that owns the cached configuration.
+        model_routing::input_budget(&execution)?;
         self.admitted_model_execution = Some(execution);
         self.clear_resolved_llm_config();
         Ok(())
@@ -17901,16 +17909,20 @@ impl ServerAgenticLoopHost {
         .unwrap_or_default()
     }
 
+    fn history_archive_store_available(&self, state: &AgenticLoopState) -> bool {
+        state
+            .runtime_tool_executor
+            .as_deref()
+            .is_some_and(|executor| executor.context_history_artifact_store().is_some())
+    }
+
     fn history_reader_available(
         &self,
         state: &AgenticLoopState,
         tools: &[Value],
         config: &ResolvedTurnLlmConfig,
     ) -> bool {
-        let Some(executor) = state.runtime_tool_executor.as_deref() else {
-            return false;
-        };
-        executor.context_history_artifact_store().is_some()
+        self.history_archive_store_available(state)
             && self.artifact_reader_admitted(self.artifact_recovery_route(tools, state, config))
     }
 
@@ -17964,12 +17976,17 @@ impl ServerAgenticLoopHost {
     }
 
     // Check the exact replacement (including its link) before any write.
-    // On archive failure retain the previous references and the original budget.
+    // Persist replaced history whenever a session artifact store is configured,
+    // even if the model cannot call `introspect` directly; only embed the
+    // `Recoverable history` link in the model-visible summary when the reader
+    // surface is admitted. On archive failure retain the previous references
+    // and the original budget.
     async fn prepare_summary<T>(
         &self,
         state: &AgenticLoopState,
         permit: &crate::turn::canonical_commit::CanonicalRewritePermit,
         archive_count: Option<usize>,
+        link_in_summary: bool,
         summary: &str,
         prepare: impl Fn(&str) -> Option<T>,
     ) -> Option<T> {
@@ -17993,23 +18010,26 @@ impl ServerAgenticLoopHost {
                 count,
             )
         {
-            use astra_turn_core::cloud_summary::{
-                EARLIEST_LINK, earliest_summary_source, link_summary_source,
-            };
-            let linked = link_summary_source(summary, &source.handle);
-            let fit = |text: &str| {
-                (crate::prompts::estimate_str_tokens(text)
-                    <= crate::prompts::CompactConfig::default().summary_token_budget)
-                    .then(|| prepare(text))
-                    .flatten()
-            };
-            let candidate = earliest_summary_source(&state.messages[..count])
-                .filter(|handle| *handle != source.handle)
-                .and_then(|handle| fit(&format!("{linked}{EARLIEST_LINK}{handle}")))
-                .or_else(|| fit(&linked));
-            let Some(candidate) = candidate else {
-                return prepare(summary);
-            };
+            let linked_candidate = link_in_summary
+                .then(|| {
+                    use astra_turn_core::cloud_summary::{
+                        EARLIEST_LINK, earliest_summary_source, link_summary_source,
+                    };
+                    let linked = link_summary_source(summary, &source.handle);
+                    let fit = |text: &str| {
+                        (crate::prompts::estimate_str_tokens(text)
+                            <= crate::prompts::CompactConfig::default().summary_token_budget)
+                            .then(|| prepare(text))
+                            .flatten()
+                    };
+                    earliest_summary_source(&state.messages[..count])
+                        .filter(|handle| *handle != source.handle)
+                        .and_then(|handle| fit(&format!("{linked}{EARLIEST_LINK}{handle}")))
+                        .or_else(|| fit(&linked))
+                })
+                .flatten();
+            let linked = linked_candidate.is_some();
+            let candidate = linked_candidate.or_else(|| prepare(summary))?;
             let Some((id, history)) = source.snapshot else {
                 return Some(candidate);
             };
@@ -18021,10 +18041,13 @@ impl ServerAgenticLoopHost {
             if cancelled() {
                 return None;
             }
-            if matches!(written, Ok(Ok(()))) {
-                return Some(candidate);
+            if !matches!(written, Ok(Ok(()))) {
+                tracing::warn!("summary history archive unavailable");
+                if linked {
+                    return prepare(summary);
+                }
             }
-            tracing::warn!("summary history archive unavailable");
+            return Some(candidate);
         }
         prepare(summary)
     }
@@ -18042,11 +18065,14 @@ impl ServerAgenticLoopHost {
         let rewrite_permit = state
             .begin_canonical_rewrite()
             .filter(|permit| permit.is_valid())?;
+        let archive_count =
+            (can_recover || self.history_archive_store_available(state)).then_some(spill_count);
         let (candidate, sent_prefix) = self
             .prepare_summary(
                 state,
                 &rewrite_permit,
-                can_recover.then_some(spill_count),
+                archive_count,
+                can_recover,
                 summary_text,
                 |text| {
                     crate::turn::cloud::compaction::prepare_conversation_summary(
@@ -18071,7 +18097,7 @@ impl ServerAgenticLoopHost {
         let messages_removed = candidate.messages_removed;
         state.last_request_message_count = sent_prefix;
         state.messages = candidate.messages;
-        state.prompt_measurement_current = false;
+        state.prompt_pressure_sample = None;
         state.finish_canonical_rewrite(Some(rewrite_permit));
         state.compact_tier_applied = CompactionTier::CompactHistory;
         state.context_compression_triggered = true;
@@ -18535,9 +18561,9 @@ impl ServerAgenticLoopHost {
         {
             // Only the replaced prefix needs an archive. A pending suffix
             // retained verbatim can still use the committed manifest.
-            let count = self
-                .history_reader_available(state, tools, llm_cfg)
-                .then(|| {
+            let link_in_summary = self.history_reader_available(state, tools, llm_cfg);
+            let count =
+                (link_in_summary || self.history_archive_store_available(state)).then(|| {
                     let retained = state
                         .messages
                         .iter()
@@ -18548,14 +18574,21 @@ impl ServerAgenticLoopHost {
                     state.messages.len() - retained
                 });
             let Some(candidate) = self
-                .prepare_summary(state, &rewrite_permit, count, summary, |text| {
-                    crate::turn::cloud::compaction::prepare_request_summary(
-                        &state.messages,
-                        messages,
-                        &result,
-                        text,
-                    )
-                })
+                .prepare_summary(
+                    state,
+                    &rewrite_permit,
+                    count,
+                    link_in_summary,
+                    summary,
+                    |text| {
+                        crate::turn::cloud::compaction::prepare_request_summary(
+                            &state.messages,
+                            messages,
+                            &result,
+                            text,
+                        )
+                    },
+                )
                 .await
             else {
                 return (result, CompactionKind::WireAssembly);
@@ -18573,7 +18606,7 @@ impl ServerAgenticLoopHost {
                 boundary.messages_after = result.messages.len();
             }
             state.messages = candidate;
-            state.prompt_measurement_current = false;
+            state.prompt_pressure_sample = None;
             // execute_turn_and_ingest_phase captured this prefix before
             // request preparation. Rebase its microcompact protection count
             // onto the accepted history, leaving later tool results eligible.
@@ -19636,7 +19669,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         {
             self.prepare_auto_model_selection(state).await?;
         }
-        self.sync_revalidated_window(state);
+        self.sync_revalidated_window(state)?;
         self.start_memory_read(state);
         Ok(())
     }
@@ -19907,6 +19940,8 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 let mut durable_record = record.clone();
                 durable_record.runtime_args_full = None;
                 durable_record.runtime_model_result_full = None;
+                durable_record.runtime_progress_range = None;
+                durable_record.runtime_task_output_projection = None;
                 durable_record.execution_completion = None;
                 HistoricalToolCallContinuation {
                     record: durable_record,
@@ -21057,7 +21092,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
                 return Err(error);
             }
         };
-        self.sync_revalidated_window(state);
+        self.sync_revalidated_window(state)?;
         // ── 1b. Honor cooldown for the admitted Offering ──
         let cooldown = rate_limit_cooldown();
         match cooldown.with(&llm_cfg.model_name, |c| c.check_request()) {
@@ -21321,10 +21356,11 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             fixed_tokens,
             summary_preamble.as_ref(),
             Some(
-                crate::prompts::budget_for_model_with_metadata(
+                crate::prompts::budget_for_model_with_metadata_and_threshold(
                     Some(&llm_cfg.model_name),
                     llm_cfg.context_window,
                     llm_cfg.max_completion_tokens,
+                    state.pre_turn_compaction_trigger(),
                 )
                 .window_policy(),
             ),
@@ -21463,10 +21499,11 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             &mut compacted_messages,
             compact_result.boundary.is_some(),
         );
-        let budget = crate::prompts::budget_for_model_with_metadata(
+        let budget = crate::prompts::budget_for_model_with_metadata_and_threshold(
             Some(&llm_cfg.model_name),
             llm_cfg.context_window,
             llm_cfg.max_completion_tokens,
+            state.pre_turn_compaction_trigger(),
         );
         let max_output_tokens = crate::prompts::capped_output_tokens(&budget);
         let requested_output_limit = self.initial_output_limit.filter(|_| state.current_round_index == 0);
@@ -21952,6 +21989,10 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             // providers, durably staged the execution deadline.  Keep this
             // exact vector immutable through provider dispatch; only the
             // timeout is sampled at the dispatch boundary.
+            // Assembly and in-round retries can append required history
+            // after the outer loop protected its initial prefix. Only a
+            // measurement of this attempt may cover those additional frames.
+            state.last_request_message_count = Some(state.messages.len());
             let attempt_llm_messages_owned = attempt_provider_view.take()
                 .unwrap_or_else(|| llm_messages.clone());
             let attempt_llm_messages = attempt_llm_messages_owned.as_slice();
@@ -22917,6 +22958,19 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             .await;
         }
 
+        // Prose accompanying a fully filtered action is provisional. Keep
+        // the captured provider response intact, but hand the loop an empty
+        // candidate so it owns the bounded repair (or interruption).
+        // A repair can supply an answer, but a provider ending on another
+        // discarded action has still not supplied a final response.
+        if result.discarded_tool_calls
+            && result.tool_calls.is_empty()
+            && (!final_answer_settlement_text_only
+                || matches!(result.lifecycle_finish_reason(), Some("tool_calls" | "function_call" | "tool_use")))
+        {
+            result.full_text.clear();
+        }
+
         // The primary response is the final typed checkpoint before any
         // provider tool can run. A speculative Work judge may already be
         // running; if BoundaryOnly deferred it, start it now only for this
@@ -23587,9 +23641,15 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
     }
 
     fn on_compaction(&mut self, event: astra_turn_core::compaction_types::CompactionEvent) {
+        let mut data = json!(event);
+        if event.user_notice().is_some() {
+            // The live frame is sent without the journal index. Assign the ID
+            // once before fanout so the persisted copy has the same identity.
+            data["compaction_id"] = json!(uuid::Uuid::new_v4());
+        }
         self.emit_progress_event(json!({
             "type": "compaction",
-            "data": event,
+            "data": data,
         }));
     }
 
@@ -23691,17 +23751,25 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
         install_interrupted_summary_sink(client.as_mut(), &self.auxiliary_summary_usage);
         let accounted_client =
             AccountedSummaryClient::new(client.as_ref(), Arc::clone(&self.auxiliary_summary_usage));
-        let public_history = match crate::turn::llm::model_origin::public_summary_history(
+        let Some(reply_keep) = crate::turn::cloud::compaction::summary_keep_mask(
+            &state.messages,
+            spill_count,
+            crate::turn::cloud::compaction::SummaryCoverage::Semantic,
+        ) else {
+            return Err("Tool history is incomplete and cannot be summarized.");
+        };
+        let (public_history, opening) = match crate::turn::llm::model_origin::compaction_input(
             &state.messages[..spill_count],
+            &reply_keep[..spill_count],
         ) {
-            Ok(history) => history,
+            Ok(parts) => parts,
             Err(error) => {
                 tracing::warn!(%error, "skipping pre-turn compaction with incomplete tool history");
                 return Err("Tool history is incomplete and cannot be summarized.");
             }
         };
         let started_us = crate::turn::agentic_loop::host::now_us();
-        let summary_text = astra_turn_core::cloud_summary::generate_inline_summary(
+        let summary_text = astra_turn_core::cloud_summary::generate_inline_summary_with_opening(
             &system_messages,
             &public_history,
             if matches!(
@@ -23712,6 +23780,7 @@ impl AgenticLoopHost for ServerAgenticLoopHost {
             } else {
                 astra_turn_core::cloud_summary::InlineSummaryHistoryProjection::Semantic
             },
+            opening,
             &accounted_client,
         )
         .await;
@@ -39015,6 +39084,7 @@ mod tests {
             },
             model_used: "gpt-4".to_string(),
             finish_reason: Some("stop".to_string()),
+            discarded_tool_calls: false,
             effective_finish_reason: None,
         };
 
@@ -41710,6 +41780,61 @@ mod tests {
         );
     }
 
+    #[test]
+    fn server_compaction_identity_survives_indexed_replay() {
+        use crate::server::run::handlers::transform_stream_run_events_for_client;
+        use astra_turn_core::chat_turn_sse_dispatch::{
+            ChatTurnSseAccum, SseRenderEffect, dispatch_chat_turn_sse_event_block,
+        };
+
+        let mut host = ServerAgenticLoopHostBuilder::new(
+            mock_matrixone(),
+            mock_encryptor(),
+            "u".to_string(),
+            "s".to_string(),
+        )
+        .build();
+        let notice = CompactionEvent::new(
+            CompactionKind::PreTurnSummary,
+            0.8,
+            5000,
+            8000,
+            10000,
+            6,
+            4,
+            vec![],
+        );
+        host.on_compaction(notice.clone());
+        host.on_compaction(notice);
+        let live = host.emitted_events[0].clone();
+        assert!(live.get("index").is_none());
+        let mut replay = host.emitted_events.clone();
+        for (index, frame) in replay.iter_mut().enumerate() {
+            frame["index"] = json!(index + 8);
+        }
+        let replay = transform_stream_run_events_for_client("root", replay);
+        let mut accum = ChatTurnSseAccum {
+            run_id: Some("root".into()),
+            ..Default::default()
+        };
+        let mut project = |event: &Value| {
+            dispatch_chat_turn_sse_event_block(
+                &format!("data: {event}\n\n"),
+                &mut accum,
+                &mut Vec::new(),
+            )
+        };
+        assert!(matches!(
+            project(&live).as_slice(),
+            [SseRenderEffect::Compaction(_)]
+        ));
+        assert!(project(&replay[0]).is_empty(), "duplicate after reconnect");
+        assert!(matches!(
+            project(&replay[1]).as_slice(),
+            [SseRenderEffect::Compaction(_)]
+        ));
+    }
+
     struct ContinuitySummaryClient {
         requests: Arc<std::sync::Mutex<Vec<Vec<Value>>>>,
     }
@@ -42659,8 +42784,18 @@ mod tests {
             assert_eq!(links[0] == prior, blocked || denied);
             assert_eq!(
                 store.artifacts.lock().unwrap().len(),
-                usize::from(!blocked && !denied)
+                usize::from(!blocked),
+                "replaced history is durably archived whenever the store is available, even when introspect is denied"
             );
+            if !blocked && denied {
+                let artifacts = store.artifacts.lock().unwrap();
+                let record = artifacts.values().next().expect("archived history record");
+                let payload_text = serde_json::to_string(&record.content).unwrap();
+                assert!(
+                    payload_text.contains(CONTINUITY_FACT),
+                    "archived history must retain summarized tool outputs so they remain re-readable"
+                );
+            }
         }
     }
 
@@ -43282,10 +43417,35 @@ mod tests {
         assert_eq!(state.messages.last(), Some(&active_control));
     }
 
+    fn summary_archive_fixture(
+        directory: &Path,
+    ) -> (
+        AgenticLoopState,
+        Arc<crate::server::explain_analyze_artifact::tests::MemoryStore>,
+    ) {
+        use crate::server::explain_analyze_artifact::tests::MemoryStore;
+        let store = Arc::new(MemoryStore::default());
+        let mut state = create_test_state();
+        state.current_session_id = Some("session".into());
+        state.current_run_id = Some("run-archive".into());
+        state.max_turn_input_tokens = 20_000;
+        state.runtime_tool_executor = Some(Arc::new(
+            crate::server::runtime_tool_executor::RuntimeToolExecutor::new(
+                directory.to_path_buf(),
+                "owner".into(),
+                "session".into(),
+                None,
+                None,
+            )
+            .with_test_session_artifact_store(store.clone()),
+        ));
+        (state, store)
+    }
+
     #[tokio::test]
     async fn pre_turn_summary_rejects_a_summary_that_does_not_reduce_tokens() {
-        let mut state = create_test_state();
-        state.max_turn_input_tokens = 20_000;
+        let directory = tempfile::tempdir().unwrap();
+        let (mut state, store) = summary_archive_fixture(directory.path());
         state.messages.push(
             astra_turn_core::cloud::history_summary::history_summary_message(
                 "ONLY_PRIOR_SUMMARY_FACT".into(),
@@ -43306,23 +43466,105 @@ mod tests {
         let spill_count = pre_turn_summary_spill_count(&state);
         assert!(spill_count > 0);
 
-        assert!(
-            test_host_builder("owner", "session")
-                .build()
-                .apply_pre_turn_summary(
-                    &mut state,
-                    0.9,
-                    CompactionKind::PreTurnSummary,
-                    &"oversized ".repeat(2_000),
-                    false,
-                    spill_count,
-                )
-                .await
-                .is_none()
-        );
+        for can_recover in [false, true] {
+            assert!(
+                test_host_builder("owner", "session")
+                    .build()
+                    .apply_pre_turn_summary(
+                        &mut state,
+                        0.9,
+                        CompactionKind::PreTurnSummary,
+                        &"oversized ".repeat(2_000),
+                        can_recover,
+                        spill_count,
+                    )
+                    .await
+                    .is_none()
+            );
+        }
+        assert!(store.artifacts.lock().unwrap().is_empty());
         assert_eq!(state.messages, before);
         assert_eq!(state.compact_tier_applied, CompactionTier::Normal);
         assert!(!state.context_compression_triggered);
+    }
+
+    #[tokio::test]
+    async fn pre_turn_summary_archives_rereadable_tool_outputs_without_introspect() {
+        use astra_turn_core::cloud::history_summary::{
+            context_history_artifact_handles, history_summary_text,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let (mut state, store) = summary_archive_fixture(directory.path());
+        state.messages = vec![json!({"role": "user", "content": "Inspect build logs"})];
+        for index in 0..10 {
+            let call_id = format!("call-{index}");
+            state.messages.push(json!({
+                "role": "assistant",
+                "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"/app/log.txt\"}"}
+                }]
+            }));
+            state.messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "content": format!("UNIQUE_TOOL_OUTPUT_{index}: {}", "payload ".repeat(120)),
+            }));
+        }
+        let admitted = state.messages.clone();
+        state.initialize_canonical_rewrite_proof(
+            &admitted,
+            &astra_turn_types::canonical_conversation_root(&admitted),
+            0,
+        );
+        let spill_count = pre_turn_summary_spill_count(&state);
+        assert!(spill_count > 0);
+
+        // `can_recover = false` mirrors web_agent runs where `introspect` is not
+        // in the admitted tool surface while a session artifact store IS configured.
+        let event = test_host_builder("owner", "session")
+            .build()
+            .apply_pre_turn_summary(
+                &mut state,
+                0.86,
+                CompactionKind::PreTurnSummary,
+                "Summary of build log inspection.",
+                false,
+                spill_count,
+            )
+            .await
+            .expect("pre-turn summary should succeed");
+        assert!(event.tokens_freed > 0);
+
+        // No unreadable link is injected into the model-visible summary text.
+        let summary = state
+            .messages
+            .iter()
+            .find_map(history_summary_text)
+            .expect("summary message installed");
+        assert!(
+            context_history_artifact_handles(summary).next().is_none(),
+            "must not emit an unreadable introspect link when can_recover is false: {summary}"
+        );
+
+        // The replaced prefix and its tool outputs ARE durably archived and re-readable.
+        let artifacts = store.artifacts.lock().unwrap();
+        assert_eq!(
+            artifacts.len(),
+            1,
+            "replaced prefix must be archived to the configured store"
+        );
+        let (artifact_id, record) = artifacts.iter().next().unwrap();
+        let archived: astra_turn_types::ContextHistoryArtifactV1 =
+            serde_json::from_value(record.content.clone()).unwrap();
+        assert_eq!(archived.session_id, "session");
+        assert_eq!(archived.source_run_id, "run-archive");
+        assert!(
+            archived.transcript_json.contains("UNIQUE_TOOL_OUTPUT_0"),
+            "archived artifact {artifact_id:?} must preserve summarized tool output"
+        );
     }
 
     #[tokio::test]
@@ -52064,13 +52306,119 @@ mod tests {
         provider.assert_complete();
     }
 
-    #[tokio::test(flavor = "current_thread")]
-    #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
-    async fn responses_reasoning_work_retry_keeps_opaque_state_without_false_compaction() {
+    fn responses_retry_execution(
+        provider: &ProviderGateway,
+        scope: String,
+        window: u32,
+    ) -> AdmittedModelExecution {
         use astra_services::models::{
             PromptCacheCapabilityData, PromptCacheProtocolData, PromptCacheReuseScopeData,
             PromptCacheVolatileDeliveryData, PromptCacheVolatilePlacementData,
         };
+        let mut execution = test_gateway_execution("unused", Some(3_000));
+        execution.inference_protocol =
+            Some(astra_core::model_wire::LlmProviderProtocol::OpenAiResponses);
+        execution.response_scope = Some(scope);
+        execution.thinking_protocol =
+            Some(astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning);
+        execution.context_window = Some(window);
+        execution.max_completion_tokens = Some(1_024);
+        execution.base_url = format!("{}/v1", provider.base_url);
+        execution.completions_url_override = None;
+        execution.api_key = "fixture-key".into();
+        execution.cache_capability = Some(PromptCacheCapabilityData {
+            protocol: PromptCacheProtocolData::OpenAiAutoPrefix,
+            volatile_placement: PromptCacheVolatilePlacementData::AppendOnlyUserTail,
+            volatile_delivery: PromptCacheVolatileDeliveryData::RequiredOnly,
+            reuse_scope: Some(PromptCacheReuseScopeData::ConversationTurns),
+        });
+        execution
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
+    async fn responses_retry_keeps_compaction_pressure_without_borrowing_usage() {
+        use crate::turn::agentic_loop::{
+            execution_phase::{TurnExecutionControl, execute_turn_and_ingest_phase},
+            lifecycle::{TurnIterationPrep, estimate_context_pressure_with_measurement},
+        };
+        let session_id = "session-pressure-retry";
+        let event = json!({"type":"error","code":"server_error","message":"simulated failure"});
+        let provider = ProviderGateway::start(vec![ProviderScript::new(
+            "failed Responses request before output or usage",
+            |request| request.path == "/v1/responses",
+            vec![ProviderResponse::Stream {
+                content_type: "text/event-stream",
+                chunks: vec![format!("data: {event}\n\n").into_bytes()],
+                release_before_chunk: None,
+            }],
+        )])
+        .await;
+        let execution =
+            responses_retry_execution(&provider, format!("sha256:{}", "a".repeat(64)), 104_000);
+        let observations =
+            crate::server::provider_test_support::ProviderObservationsFixture::default();
+        let mut host = test_host_builder("user-pressure-retry", session_id.to_string())
+            .with_capabilities(crate::capabilities::lifecycle_server_capabilities(
+                true, false,
+            ))
+            .with_provider_observations(observations.clone())
+            .with_admitted_model_execution(Some(execution))
+            .build();
+        let mut state = create_durable_execution_test_state(session_id);
+        state.message = "Inspect and report".into();
+        state.user_intent = state.message.clone();
+        state.thinking = ThinkingConfig::ModelDefault;
+        state.remaining_turns = 3;
+        state.max_turn_input_tokens = 100_000;
+        state.messages = vec![json!({"role":"user","content":state.message})];
+        state.last_request_message_count = Some(state.messages.len());
+        state.record_prompt_measurement(Some(79_990));
+        state.messages.push(json!({
+            "role": "assistant",
+            "content": "The tool returned new evidence. Continue reviewing the updated file."
+        }));
+        let original = state.messages.clone();
+        let before = estimate_context_pressure_with_measurement(&state).1;
+        assert!(before >= 80_000);
+        let result = execute_turn_and_ingest_phase(
+            &mut host,
+            &mut state,
+            0,
+            TurnIterationPrep {
+                quiet: true,
+                turn_start_time: Instant::now(),
+            },
+        )
+        .await;
+        assert!(matches!(result, Ok(TurnExecutionControl::ContinueLoop)));
+        assert!(state.provider_adaptation.safe_recovery_pending);
+        provider.assert_complete();
+        assert_eq!(state.last_measured_prompt_tokens, None);
+        assert_eq!(state.last_request_usage, None);
+        // The failed request includes append-only runtime context that
+        // was absent from the previous measurement. Count it once, along
+        // with the assistant message, until a fresh measurement arrives.
+        assert!(state.messages.starts_with(&original));
+        let appended = &state.messages[original.len()..];
+        assert!(!appended.is_empty());
+        assert!(appended.iter().all(|frame| {
+            astra_turn_types::runtime_message_delivery(frame)
+                == Some(astra_turn_types::RuntimeMessageDelivery::AppendOnlyRequiredContext)
+        }));
+        assert_eq!(state.last_request_message_count, Some(state.messages.len()));
+        let delta = crate::prompts::estimate_message_batch_tokens(&state.messages[1..]) as u64;
+        assert_eq!(
+            estimate_context_pressure_with_measurement(&state).1,
+            79_990 + delta
+        );
+        state.record_prompt_measurement(Some(80_100));
+        assert_eq!(estimate_context_pressure_with_measurement(&state).1, 80_100);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(auxiliary_llm_capacity_policy_env)]
+    async fn responses_reasoning_work_retry_keeps_opaque_state_without_false_compaction() {
         let session_id = "session-responses-work-retry";
         let scope = format!("sha256:{}", "a".repeat(64));
         let ciphertext = "opaque-ciphertext-".repeat(3_000);
@@ -52103,23 +52451,7 @@ mod tests {
             ],
         )])
         .await;
-        let mut execution = test_gateway_execution("unused", Some(3_000));
-        execution.inference_protocol =
-            Some(astra_core::model_wire::LlmProviderProtocol::OpenAiResponses);
-        execution.response_scope = Some(scope.clone());
-        execution.thinking_protocol =
-            Some(astra_core::model_wire::thinking::ThinkingProtocol::ResponsesReasoning);
-        execution.context_window = Some(24_000);
-        execution.max_completion_tokens = Some(1_024);
-        execution.base_url = format!("{}/v1", provider.base_url);
-        execution.completions_url_override = None;
-        execution.api_key = "fixture-key".into();
-        execution.cache_capability = Some(PromptCacheCapabilityData {
-            protocol: PromptCacheProtocolData::OpenAiAutoPrefix,
-            volatile_placement: PromptCacheVolatilePlacementData::AppendOnlyUserTail,
-            volatile_delivery: PromptCacheVolatileDeliveryData::RequiredOnly,
-            reuse_scope: Some(PromptCacheReuseScopeData::ConversationTurns),
-        });
+        let execution = responses_retry_execution(&provider, scope.clone(), 24_000);
         let observations =
             crate::server::provider_test_support::ProviderObservationsFixture::default();
         let mut host = test_host_builder("user-responses-work-retry", session_id.to_string())

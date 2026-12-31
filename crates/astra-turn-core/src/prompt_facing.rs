@@ -576,6 +576,17 @@ fn canonical_text_message(
             );
         }
     }
+    // Internal pairing survives canonical restore and repeated compression.
+    // Display messages and provider requests never inherit these fields.
+    use crate::cloud::answered_history::{ANSWERED, COMPLETED_FOR, completed_answer};
+    if let Some((run, _)) = completed_answer(message) {
+        projected[COMPLETED_FOR] = json!(run);
+    }
+    if let Some(answer) = message.get(ANSWERED).and_then(Value::as_str)
+        && astra_turn_types::run_user_input_provenance(&projected).is_some_and(|p| p.opening)
+    {
+        projected[ANSWERED] = json!(answer);
+    }
     Some(projected)
 }
 

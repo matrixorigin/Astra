@@ -273,6 +273,90 @@ async fn task_output_pattern_preserves_literal_boundaries_in_results_and_receipt
     assert!(tiny.output.contains("max_bytes"));
 }
 
+async fn task_output_record(
+    executor: &ToolExecutor,
+    args: Value,
+) -> (Value, astra_services::session_journal::ToolCallRecord) {
+    use astra_services::session_journal::{ToolCallDisposition, ToolCallRecord};
+    use astra_turn_core::tool_result_storage::TASK_OUTPUT_PROJECTION_FIELD;
+
+    let reply = call(executor, "task_output", args.clone()).await;
+    assert!(!reply.is_error, "{reply:?}");
+    let receipt = serde_json::from_str(&reply.output).unwrap();
+    let projection = reply
+        .tool_result_fields
+        .and_then(|mut fields| fields.remove(TASK_OUTPUT_PROJECTION_FIELD))
+        .map(|value| serde_json::from_value(value).unwrap());
+    let record = ToolCallRecord {
+        name: "task_output".into(),
+        ok: true,
+        disposition: Some(ToolCallDisposition::Executed),
+        runtime_args_full: Some(args.to_string()),
+        runtime_model_result_full: Some(reply.output),
+        runtime_task_output_projection: projection,
+        ..Default::default()
+    };
+    (receipt, record)
+}
+
+#[tokio::test]
+async fn task_output_search_progress_tracks_delivered_lines_across_context_widths() {
+    use astra_runtime::turn::compaction_replay::{
+        CompactionConvergenceAction, CompactionEffectivenessTracker,
+    };
+    use astra_turn_core::evaluation::SettledObservations;
+
+    let (_root, executor) = fixture();
+    let id = launch(
+        &executor,
+        "printf 'before\\nhit\\nafter\\n'; printf 'isolated\\n' >&2",
+        false,
+        10.0,
+    )
+    .await;
+    terminal(&executor, &id).await;
+    let mut seen = SettledObservations::default();
+    // The executor accepts surrounding whitespace but returns the same task.
+    let padded = format!(" {id} ");
+    for pattern in ["absent", "isolated", "hit"] {
+        let mut guard = CompactionEffectivenessTracker::default();
+        let polls = [
+            (&id, 0, 512),
+            (&id, 1, 544),
+            (&id, 3, 576),
+            (&id, 0, 608),
+            (&id, 20, 640),
+            (&padded, 20, 640),
+        ];
+        for (i, (task, width, limit)) in polls.into_iter().enumerate() {
+            let args = json!({
+                "task_id": task, "pattern": pattern, "context_lines": width, "max_bytes": limit
+            });
+            let (receipt, record) = task_output_record(&executor, args.clone()).await;
+            assert!(record.runtime_task_output_projection.is_some());
+            assert_eq!(receipt["task_id"], id);
+            assert_eq!(
+                receipt["output"].as_str().unwrap().contains("before"),
+                pattern == "hit" && width > 0
+            );
+            let advanced = seen.observe(&record);
+            let last_new = usize::from(pattern == "hit");
+            assert_eq!(advanced, i <= last_new, "{args}");
+            if advanced {
+                guard.record_settled_result_evidence();
+            }
+            assert_eq!(
+                matches!(
+                    guard.record_pre_turn_summary(),
+                    CompactionConvergenceAction::Stop { .. }
+                ),
+                i >= last_new + 3,
+                "{args}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn task_output_search_keeps_execution_even_without_matching_lines() {
     let (_root, executor) = fixture();
@@ -428,6 +512,13 @@ async fn task_output_reports_only_its_window_and_acknowledges_the_terminal_fact(
             .unwrap()
             .terminal_unobserved()
     );
+
+    // A complete capture serves both requests from one addressable document.
+    let (_, current) = task_output_record(&executor, json!({"task_id":id})).await;
+    let (_, page) = task_output_record(&executor, json!({"task_id":id,"offset":0})).await;
+    let mut seen = astra_turn_core::evaluation::SettledObservations::default();
+    assert!(seen.observe(&current));
+    assert!(!seen.observe(&page));
 }
 
 #[tokio::test]
@@ -2094,14 +2185,35 @@ async fn signalled_task_output_does_not_expose_incomplete_credential() {
 
 #[tokio::test]
 async fn task_output_completion_wait_skips_unchanged_logs_without_consuming_them() {
+    use astra_services::session_journal::{ToolCallDisposition, ToolCallRecord};
+
     let (_workspace, executor) = fixture();
     let id = launch(&executor, "printf ready; sleep 60", false, 60.0).await;
     wait_for_live_bytes(&executor, &id, 5).await;
+    let mut seen = astra_turn_core::evaluation::SettledObservations::default();
+    let mut advances = |args: &Value, output: &str| {
+        seen.observe(&ToolCallRecord {
+            name: "task_output".into(),
+            args_full: Some(args.to_string()),
+            ok: true,
+            disposition: Some(ToolCallDisposition::Executed),
+            runtime_model_result_full: Some(output.into()),
+            ..Default::default()
+        })
+    };
+    let read = json!({"task_id":id});
+    let first = call(&executor, "task_output", read.clone()).await;
+    assert!(first.output.contains("ready"), "{first:?}");
+    assert!(advances(&read, &first.output));
+    let revision = serde_json::from_str::<Value>(&first.output).unwrap()["output_revision"]
+        .as_u64()
+        .unwrap();
     for args in [
         json!({"task_id":id,"block":true,"timeout_ms":100}),
         json!({"task_id":id,"timeout_ms":100}),
+        json!({"task_id":id,"timeout_ms":100,"wake_on_output":true,"after_output_revision":revision}),
     ] {
-        let wait = call(&executor, "task_output", args).await;
+        let wait = call(&executor, "task_output", args.clone()).await;
         let body: Value = serde_json::from_str(&wait.output).unwrap();
         assert_eq!(
             wait.tool_result_fields.as_ref().unwrap()["result_class"],
@@ -2110,11 +2222,19 @@ async fn task_output_completion_wait_skips_unchanged_logs_without_consuming_them
         assert_eq!(body["wait_result"], "timeout", "{body}");
         assert_eq!(body["terminal"], false);
         assert_eq!(body["status"], "running");
-        assert!(body.get("output").is_none());
+        if args.get("after_output_revision").is_some() {
+            assert_eq!(body["output"], "");
+            assert_eq!(body["output_revision"], revision);
+        } else {
+            assert!(body.get("output").is_none());
+        }
         assert!(body["controls"].is_object());
+        assert!(!advances(&args, &wait.output), "{body}");
+        let snapshot = call(&executor, "task_output", read.clone()).await;
+        assert!(snapshot.output.contains("ready"));
+        assert!(!advances(&read, &snapshot.output));
     }
     for args in [
-        json!({"task_id":id}),
         json!({"task_id":id,"block":false,"timeout_ms":1000}),
         json!({"task_id":id,"pattern":"ready","timeout_ms":1000}),
     ] {
@@ -2491,8 +2611,7 @@ async fn capture_limit_does_not_stop_the_command_or_claim_a_complete_search() {
     let fields = result.tool_result_fields.as_ref().unwrap();
     assert_eq!(fields["exit_code"], 0);
     assert_eq!(fields["bash_output_capture"]["complete"], false);
-    let latest = call(&executor, "task_output", json!({"task_id":id})).await;
-    let latest: Value = serde_json::from_str(&latest.output).unwrap();
+    let (latest, tail) = task_output_record(&executor, json!({"task_id":id})).await;
     assert_eq!(latest["terminal"], true);
     assert!(
         latest["output"]
@@ -2505,9 +2624,21 @@ async fn capture_limit_does_not_stop_the_command_or_claim_a_complete_search() {
         latest.get("next_offset").is_none(),
         "live tail is not a historical cursor"
     );
-    let page = call(&executor, "task_output", json!({"task_id":id,"offset":0})).await;
-    let page: Value = serde_json::from_str(&page.output).unwrap();
+    let (page, first) = task_output_record(&executor, json!({"task_id":id,"offset":0})).await;
     assert_eq!(page["output_complete"], false);
+    let next = page["next_offset"].as_u64().unwrap();
+    assert!(next > 0);
+
+    // Switching between two frozen views must not evict either one's coverage.
+    let mut seen = astra_turn_core::evaluation::SettledObservations::default();
+    assert!(seen.observe(&tail));
+    assert!(seen.observe(&first));
+    for previous in [&tail, &first, &tail] {
+        assert!(!seen.observe(previous));
+    }
+    let (_, second) = task_output_record(&executor, json!({"task_id":id,"offset":next})).await;
+    assert!(seen.observe(&second));
+    assert!(!seen.observe(&first));
     let search = call(
         &executor,
         "task_output",
@@ -4113,4 +4244,61 @@ async fn full_background_history_keeps_new_foreground_output_recoverable() {
     assert!(!page.is_error, "{}", page.output);
     assert!(output_chunk(&page).starts_with("start"));
     assert!(!registry.all_tasks().any(|task| task.id == id));
+}
+
+#[tokio::test]
+async fn retained_shell_capture_separates_retrieval_notice_from_command_output() {
+    let (_workspace, executor) = fixture();
+
+    let first = call(
+        &executor,
+        "bash",
+        json!({"command": "printf 'same-start%100000ssame-end'"}),
+    )
+    .await;
+    let second = call(
+        &executor,
+        "bash",
+        json!({"command": "printf 'same-start%100000ssame-end'"}),
+    )
+    .await;
+    let changed = call(
+        &executor,
+        "bash",
+        json!({"command": "printf 'diff-start%100000sdiff-end'"}),
+    )
+    .await;
+    assert!(!first.is_error && !second.is_error && !changed.is_error);
+
+    let first_fields = first.tool_result_fields.as_ref().unwrap();
+    let second_fields = second.tool_result_fields.as_ref().unwrap();
+    let changed_fields = changed.tool_result_fields.as_ref().unwrap();
+
+    let first_id = first_fields["task_id"].as_str().unwrap();
+    let second_id = second_fields["task_id"].as_str().unwrap();
+    assert_ne!(
+        first_id, second_id,
+        "each retained capture must keep its own unique retrieval handle"
+    );
+    assert!(first.output.contains(first_id));
+    assert!(second.output.contains(second_id));
+
+    use astra_tools::shell_ops::capture_notice_len;
+    let first_len = capture_notice_len(&first.output, Some(first_fields)).unwrap();
+    let second_len = capture_notice_len(&second.output, Some(second_fields)).unwrap();
+    let changed_len = capture_notice_len(&changed.output, Some(changed_fields)).unwrap();
+    assert_eq!(&first.output[first_len..], &second.output[second_len..]);
+    assert_ne!(&first.output[first_len..], &changed.output[changed_len..]);
+    assert_eq!(capture_notice_len(&first.output, Some(second_fields)), None);
+    assert_eq!(capture_notice_len(&first.output, None), None);
+
+    // Retrieval via the real handle remains intact.
+    let page = call(
+        &executor,
+        "task_output",
+        json!({"task_id": second_id, "offset": 0}),
+    )
+    .await;
+    assert!(!page.is_error, "{}", page.output);
+    assert!(output_chunk(&page).starts_with("same-start"));
 }

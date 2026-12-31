@@ -639,7 +639,7 @@ impl<'a> SuiteRunner<'a> {
         let setup_error = if let Some(ref cmd) = case.setup_cmd {
             match self.run_shell_hook("setup_cmd", case, cmd).await {
                 Ok(()) => None,
-                Err(error) => {
+                Err((_, error)) => {
                     eprintln!("[astra-test] {error}");
                     Some(error)
                 }
@@ -758,6 +758,7 @@ impl<'a> SuiteRunner<'a> {
                     steps: vec![],
                     cli_env: case.cli_env.clone(),
                     setup_cmd: None,
+                    verify_cmd: None,
                     teardown_cmd: None,
                     cleanup_memory_records: false,
                     requires_memoria: false,
@@ -1301,7 +1302,7 @@ impl<'a> SuiteRunner<'a> {
             .iter()
             .chain(step_results.iter().flat_map(|step| &step.criteria))
             .all(|c| c.passed);
-        let product_passed =
+        let criteria_passed =
             local_failure.is_none() && lifecycle_errors.is_empty() && hard_passed && steps_passed;
 
         // Classify failure.
@@ -1312,9 +1313,9 @@ impl<'a> SuiteRunner<'a> {
                 result
             }));
         }
-        let product_failure_class = if setup_failed {
+        let mut product_failure_class = if setup_failed {
             Some(crate::classify::FailureClass::PlatformSetupFailed)
-        } else if !product_passed {
+        } else if !criteria_passed {
             // The aggregate keeps the root's terminal fields even when a
             // follow-up fails. Use the failing execution for attribution.
             let failed_step = step_results
@@ -1327,6 +1328,22 @@ impl<'a> SuiteRunner<'a> {
         } else {
             None
         };
+
+        // Workspace checks observe the case's effects, even when another
+        // criterion failed. Preserve the primary failure and always clean up.
+        let verification_error = if !setup_failed
+            && let Some(cmd) = &case.verify_cmd
+            && let Err((code, detail)) = self.run_shell_hook("verify_cmd", case, cmd).await
+        {
+            product_failure_class.get_or_insert(match code {
+                Some(1) => FailureClass::BehaviorContractViolation,
+                _ => FailureClass::InfraVerificationUnavailable,
+            });
+            Some(detail)
+        } else {
+            None
+        };
+        let product_passed = product_failure_class.is_none();
 
         let reproducer = {
             let r = self.executor.reproducer(case, model);
@@ -1352,7 +1369,10 @@ impl<'a> SuiteRunner<'a> {
         // case. Previously teardown ran before the judger, destroying
         // evidence that the judger tried to independently verify.
         let teardown_error = if let Some(ref cmd) = case.teardown_cmd {
-            self.run_shell_hook("teardown_cmd", case, cmd).await.err()
+            self.run_shell_hook("teardown_cmd", case, cmd)
+                .await
+                .err()
+                .map(|(_, detail)| detail)
         } else {
             None
         };
@@ -1409,7 +1429,7 @@ impl<'a> SuiteRunner<'a> {
                 }
             }
         }
-        for error in &cleanup_errors {
+        for error in verification_error.iter().chain(&cleanup_errors) {
             if !outcome.stderr.is_empty() {
                 outcome.stderr.push('\n');
             }
@@ -1608,7 +1628,12 @@ impl<'a> SuiteRunner<'a> {
     /// failure or its diagnostic output. Hooks are part of test validity, not
     /// best-effort convenience: `sh -e` prevents a later successful command
     /// from masking an earlier failed cleanup/setup operation.
-    async fn run_shell_hook(&self, hook: &str, case: &Case, script: &str) -> Result<(), String> {
+    async fn run_shell_hook(
+        &self,
+        hook: &str,
+        case: &Case,
+        script: &str,
+    ) -> Result<(), (Option<i32>, String)> {
         let mut command = tokio::process::Command::new("sh");
         if let Some(working_dir) = &self.runner_cfg.working_dir {
             command.current_dir(working_dir);
@@ -1620,13 +1645,22 @@ impl<'a> SuiteRunner<'a> {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let detail = hook_output_detail(&stderr, &stdout);
-                Err(format!(
-                    "{hook} failed for case={} with status={}: {detail}",
-                    case.name, output.status
+                Err((
+                    output.status.code(),
+                    format!(
+                        "{hook} failed for case={} with status={}: {detail}",
+                        case.name, output.status
+                    ),
                 ))
             }
-            Ok(Err(error)) => Err(format!("{hook} error for case={}: {error}", case.name)),
-            Err(_) => Err(format!("{hook} timed out after 30s for case={}", case.name)),
+            Ok(Err(error)) => Err((
+                None,
+                format!("{hook} error for case={}: {error}", case.name),
+            )),
+            Err(_) => Err((
+                None,
+                format!("{hook} timed out after 30s for case={}", case.name),
+            )),
         }
     }
 
@@ -1826,6 +1860,7 @@ mod tests {
             steps: vec![],
             cli_env: std::collections::HashMap::new(),
             setup_cmd: None,
+            verify_cmd: None,
             teardown_cmd: None,
             cleanup_memory_records: false,
             requires_memoria: false,
@@ -3697,6 +3732,7 @@ mod tests {
         let _ = std::fs::remove_file(&marker);
         let mut case = case_with("setup-teardown", vec![]);
         case.setup_cmd = Some("false".into());
+        case.verify_cmd = Some("echo should-not-verify >&2; exit 1".into());
         case.teardown_cmd = Some(format!("printf done > {}", marker.display()));
         let runner = SuiteRunner {
             executor: &exec,
@@ -3712,6 +3748,7 @@ mod tests {
             cancel_flag: None,
         };
         let report = runner.run_all(&[case]).await;
+        assert!(!report.runs[0].outcome.stderr.contains("should-not-verify"));
         assert!(!report.runs[0].is_passed());
         assert_eq!(
             std::fs::read_to_string(&marker)
@@ -3723,7 +3760,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn teardown_cmd_failure_fails_the_harness_run() {
+    async fn verification_and_cleanup_report_distinct_failures() {
         let exec = FakeExecutor::new();
         exec.seed("c1", "m", outcome_ok("m", "text", &[]));
         let judger = FixedJudger { score: 1.0 };
@@ -3742,27 +3779,48 @@ mod tests {
             run_id: String::new(),
             cancel_flag: None,
         };
-        let mut case = case_with("c1", vec![]);
-        case.teardown_cmd = Some("false\ntrue".into());
-
-        let report = runner.run_all(&[case]).await;
-        assert_eq!(report.total(), 1);
-        assert!(
-            !report.runs[0].is_passed(),
-            "a contaminated environment must not be reported as a passing harness run"
-        );
-        assert_eq!(
-            report.runs[0].failure_class,
-            Some(FailureClass::HarnessCleanupFailed)
-        );
-        assert_eq!(report.runs[0].cleanup_errors.len(), 1);
-        assert!(
-            report.runs[0]
-                .outcome
-                .stderr
-                .contains("teardown_cmd failed for case=c1"),
-            "the persisted artifact must retain the cleanup failure reason"
-        );
+        for (verify, teardown, expected) in [
+            ("true", "true", None),
+            (
+                "false\ntrue",
+                "true",
+                Some(FailureClass::BehaviorContractViolation),
+            ),
+            (
+                "exit 2",
+                "true",
+                Some(FailureClass::InfraVerificationUnavailable),
+            ),
+            (
+                "true",
+                "false\ntrue",
+                Some(FailureClass::HarnessCleanupFailed),
+            ),
+            (
+                "false",
+                "false",
+                Some(FailureClass::BehaviorContractViolation),
+            ),
+        ] {
+            let mut case = case_with("c1", vec![]);
+            case.verify_cmd = Some(verify.into());
+            case.teardown_cmd = Some(teardown.into());
+            let report = runner.run_all(&[case]).await;
+            let run = &report.runs[0];
+            assert_eq!(run.is_passed(), expected.is_none());
+            assert_eq!(run.failure_class, expected);
+            assert_eq!(run.cleanup_errors.len(), usize::from(teardown != "true"));
+            assert_eq!(
+                run.outcome.stderr.contains("verify_cmd failed for case=c1"),
+                verify != "true"
+            );
+            assert_eq!(
+                run.outcome
+                    .stderr
+                    .contains("teardown_cmd failed for case=c1"),
+                teardown != "true"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5329,8 +5387,10 @@ mod tests {
                 .join("cases/compaction/session_evidence.yaml"),
         )
         .unwrap();
-        case.setup_cmd = None;
-        case.teardown_cmd = None;
+        // This replay ends at the diagnostic groups, before the workspace handoff.
+        assert!(case.setup_cmd.take().is_some());
+        assert!(case.verify_cmd.take().is_some());
+        assert!(case.teardown_cmd.is_none());
         case.steps.truncate(3);
         case.criteria
             .retain(|c| matches!(c, Criterion::JournalToolArgumentSet { .. }));

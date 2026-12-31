@@ -30,10 +30,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k",
       [],
     ),
-    useCallback((event) => {
-      event.preventDefault();
-      setSearchOpen((value) => !value);
-    }, []),
+    useCallback(() => setSearchOpen((value) => !value), []),
   );
   useKeyboardShortcut(
     useCallback(
@@ -44,8 +41,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       [],
     ),
     useCallback(
-      (event) => {
-        event.preventDefault();
+      () => {
         router.push("/works");
         window.setTimeout(() => {
           document
@@ -61,8 +57,7 @@ export function AppShell({ children }: { children: ReactNode }) {
       (event) => (event.metaKey || event.ctrlKey) && event.key === "/",
       [],
     ),
-    useCallback((event) => {
-      event.preventDefault();
+    useCallback(() => {
       document
         .querySelector<HTMLTextAreaElement>('[data-composer-input="true"]')
         ?.focus();

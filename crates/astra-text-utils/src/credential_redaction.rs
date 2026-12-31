@@ -1501,12 +1501,22 @@ pub fn bounded_redacted_ends(text: &str, chars: usize, bytes: usize) -> (&str, &
 /// characters; keep the same atomic-marker rules without turning a CJK/emoji
 /// boundary into a byte overrun.
 pub fn truncate_redacted_head_tail_chars(output: &str, max_chars: usize) -> String {
+    truncate_redacted_head_tail_chars_with_marker(output, max_chars).0
+}
+
+/// Return the byte span inserted by this renderer. Consumers can distinguish
+/// the omission notice from identical text in a user log without parsing it.
+pub fn truncate_redacted_head_tail_chars_with_marker(
+    output: &str,
+    max_chars: usize,
+) -> (String, Option<std::ops::Range<usize>>) {
     let total_chars = output.chars().count();
     if total_chars <= max_chars {
-        return output.to_string();
+        return (output.to_string(), None);
     }
     if max_chars == 0 {
-        return "[… truncated output …]".to_string();
+        let marker = "[… truncated output …]";
+        return (marker.to_string(), Some(0..marker.len()));
     }
     let head_chars = max_chars * 2 / 5;
     let tail_chars = max_chars.saturating_sub(head_chars);
@@ -1543,7 +1553,9 @@ pub fn truncate_redacted_head_tail_chars(output: &str, max_chars: usize) -> Stri
     let head = &output[..head_end];
     let tail = &output[tail_start..];
     let omitted = total_chars.saturating_sub(head.chars().count() + tail.chars().count());
-    format!("{head}\n\n[… truncated {omitted} characters …]\n\n{tail}")
+    let rendered = format!("{head}\n\n[… truncated {omitted} characters …]\n\n{tail}");
+    let marker = head.len()..rendered.len() - tail.len();
+    (rendered, Some(marker))
 }
 
 /// Return a bounded window from a non-owning presentation stream.

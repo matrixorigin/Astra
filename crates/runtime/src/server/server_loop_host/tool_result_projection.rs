@@ -126,12 +126,10 @@ fn project_results(
         if tokens <= threshold {
             continue;
         }
-        let preview =
-            astra_text_utils::credential_redaction::truncate_redacted_head_tail_chars(body, 512);
         if stop.is_cancelled() {
             return false;
         }
-        let Some(stored) = storage::project_tool_result_for_request(dir, message, &name, &preview)
+        let Some(stored) = storage::project_tool_result_for_request(dir, message, &name, 512)
         else {
             continue;
         };

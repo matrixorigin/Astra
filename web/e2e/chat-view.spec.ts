@@ -496,6 +496,30 @@ test('thinking transcript allows manual scrollback while streaming', async ({ pa
   );
 });
 
+test('keyboard focus follows the desktop Workbench controls', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'Only desktop has a collapsed Workbench rail');
+  await mockChatApis(page);
+  await page.goto('/e2e/chat-view?status=idle');
+
+  const surface = workSurfacePanel(page);
+  const expand = surface.getByRole('button', { name: 'Expand run workspace' });
+  const collapse = surface.getByRole('button', { name: 'Collapse activity panel' });
+  await expand.press('Enter');
+  await expect(collapse).toBeFocused();
+  await page.keyboard.press('Space');
+  await expect(expand).toBeFocused();
+
+  for (const name of ['Tools', 'Tasks']) {
+    const shortcut = surface.getByRole('button', { name: `Open ${name.toLowerCase()} workspace` });
+    await shortcut.press('Enter');
+    const selected = surface.getByRole('button', { name, exact: true });
+    await expect(selected).toBeFocused();
+    await expect(selected).toHaveAttribute('aria-pressed', 'true');
+    await collapse.press('Space');
+    await expect(expand).toBeFocused();
+  }
+});
+
 test('conversation activity opens live task, agent, and tool details', async ({ page }) => {
   await mockChatApis(page, {
     activeRunStatus: 'running',
@@ -912,6 +936,37 @@ async function initiallyPinnedTranscript(page: Page) {
   )).toBe(true);
   return scroller;
 }
+
+test('keyboard focus reveals the destination of each chat navigation dot', async ({ page, isMobile }) => {
+  test.skip(isMobile, 'Message navigation is hidden on small screens');
+  await page.setViewportSize({ width: 1600, height: 900 });
+  await mockChatApis(page);
+  await page.goto('/e2e/chat-view?status=idle&long=1');
+  await initiallyPinnedTranscript(page);
+
+  const nav = page.getByRole('navigation', { name: 'Message navigation' });
+  const first = nav.getByRole('button', { name: /^Jump to Msg 1:/ });
+  const second = nav.getByRole('button', { name: /^Jump to Msg 6:/ });
+  const firstTip = first.getByText(/^Msg 1:/);
+  const secondTip = second.getByText(/^Msg 6:/);
+  // Park the pointer in the navigator's padding, beside the first button.
+  await nav.hover({ position: { x: 5, y: 24 } });
+  await expect(nav.locator('button:hover')).toHaveCount(0);
+  await first.focus();
+  await page.keyboard.press('Tab');
+  await expect(second).toBeFocused();
+  await expect(secondTip).toHaveCSS('opacity', '1');
+
+  await first.hover();
+  await expect(firstTip).toHaveCSS('opacity', '1');
+  await expect(secondTip).toHaveCSS('opacity', '0');
+  await page.mouse.move(0, 0);
+  await expect(secondTip).toHaveCSS('opacity', '1');
+
+  await page.keyboard.press('Shift+Tab');
+  await expect(firstTip).toHaveCSS('opacity', '1');
+  await expect(secondTip).toHaveCSS('opacity', '0');
+});
 
 test('manual scrollback is preserved when a deferred message is appended', async ({ page }) => {
   await mockChatApis(page);

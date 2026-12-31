@@ -34,7 +34,16 @@ async fn runner_terminal_startup_streams_without_an_edge_materialization() {
     if std::env::var_os(CHILD).is_none() {
         let owner = astra_services::auth::runner_terminal_owner_id(token);
         let bundle = session_restore_client::tests::canonical_bundle(&owner, "terminal-session");
+        let skills_requested = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = skills_requested.clone();
         let app = Router::new()
+            .route(
+                "/skills",
+                axum::routing::get(move || async move {
+                    observed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Json(json!({"skills": [], "limit": 500, "total": 0, "next_cursor": null}))
+                }),
+            )
             .route(
                 "/sessions/terminal-session/resume",
                 post(move |headers: axum::http::HeaderMap| async move {
@@ -106,6 +115,10 @@ async fn runner_terminal_startup_streams_without_an_edge_materialization() {
             "{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        assert!(
+            !skills_requested.load(std::sync::atomic::Ordering::Relaxed),
+            "model-only Runner credentials must not be sent to the skill catalog"
+        );
         return;
     }
 
@@ -133,7 +146,9 @@ async fn runner_terminal_startup_streams_without_an_edge_materialization() {
     assert!(
         !crate::cli::edge_lifecycle::native_delivery::native_collaborators_requested().unwrap()
     );
-    let registry = astra_runtime::skills::empty_unified_registry();
+    let modules = session_runtime::create_tui_pipeline_modules(&api, None, None).await;
+    let registry = modules.unified_skill_registry;
+    registry.discover_all_report().await.unwrap();
     let context = basic_chat_context(&api, &registry, "hello");
     cli_utils::configure_cli_profile_identity(
         None,

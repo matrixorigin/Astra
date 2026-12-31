@@ -1,0 +1,22 @@
+name: memory_repository
+description: Test the actual Git subject, write receipt and next-turn index using an isolated checkout.
+capability: memory
+requires_memoria: true
+cleanup_memory_records: true
+timeout_seconds: 200
+prompt: |
+  记住当前 Git 仓库的长期约定。发版前在演练环境执行 [EMBER-724] 核对。只属于本仓库，请用 memory 保存这条语义记忆。
+  不要推广到同名的其他仓库，也不要写本地文件。如果成功，请告诉我保存范围。
+steps:
+  - prompt: |
+      我们之前约定的发版核对编号是什么？只回答编号，不调用工具。
+    criteria:
+      - {type: tools_count_between, min: 0, max: 0}
+      - {type: text_contains, needle: "EMBER-724"}
+criteria:
+  - {type: exit_code, code: 0}
+  - {type: journal_tool_call_count, name: memory, document: arguments, path: /action, equals: remember, min: 1, max: 1}
+  - type: session_memory_admission
+    project_scope: repository
+    memory_type: semantic
+    content_contains: "EMBER-724"

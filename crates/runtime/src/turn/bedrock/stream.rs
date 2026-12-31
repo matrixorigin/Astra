@@ -496,6 +496,7 @@ impl BedrockStreamAccumulator {
             usage_presence,
             model_used: model_name.to_string(),
             finish_reason,
+            discarded_tool_calls: false,
             effective_finish_reason: None,
         }
     }

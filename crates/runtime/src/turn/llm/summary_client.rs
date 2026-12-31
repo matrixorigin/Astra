@@ -483,7 +483,11 @@ impl SummaryLlmClient for RuntimeSummaryClient {
             // structured output, not a network failure. Return an empty typed
             // payload so schema-owning callers can take their one bounded
             // repair path. No call from this private adapter is executable.
-            Ok(result) if !result.tool_calls.is_empty() || result.full_text.trim().is_empty() => {
+            Ok(result)
+                if result.discarded_tool_calls
+                    || !result.tool_calls.is_empty()
+                    || result.full_text.trim().is_empty() =>
+            {
                 Ok(SummaryResponse {
                     input_was_measured,
                     unpartitioned_input_tokens,
@@ -1499,44 +1503,52 @@ mod tests {
 
     #[tokio::test]
     async fn provider_tool_call_on_no_tool_summary_is_repairable_invalid_output() {
-        let app = Router::new().route(
-            "/chat/completions",
-            post(|| async {
-                let response = serde_json::json!({
-                    "id": "invalid-summary-response",
-                    "choices": [{
-                        "message": {
-                            "role": "assistant",
-                            "content": "{\"work_lifecycle\":\"not_required\"}",
-                            "tool_calls": [{
-                                "id": "forbidden-call",
-                                "type": "function",
-                                "function": {"name": "bash", "arguments": "{\"command\":\"true\"}"}
-                            }]
-                        },
-                        "finish_reason": "tool_calls"
-                    }],
-                    "usage": {"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"prompt_tokens": 7, "completion_tokens": 3}
-                });
-                summary_provider_response(response)
-            }),
-        );
-        let execution = summary_execution(spawn_summary_test_server(app).await);
-        let client = test_client(summary_route(&execution), 64);
-        let summary = client
-            .summarize(
-                InferencePurpose::Introspection,
-                &[serde_json::json!({"role": "user", "content": "classify"})],
-            )
-            .await
-            .expect("completed transport must reach the structured repair owner");
+        let text = r#"{"work_lifecycle":"not_required"}"#;
+        let degraded = r#"<|tool_calls_section_begin|><|tool_call_begin|>functions.bash:0<|tool_call_argument_begin|>{}<|tool_call_end|><|tool_calls_section_end|>"#;
+        for (message, reason) in [
+            (
+                serde_json::json!({"role":"assistant","content":text,"tool_calls":[{
+                    "id":"forbidden-call","type":"function","function":{"name":"bash","arguments":"{}"}
+                }]}),
+                "tool_calls",
+            ),
+            (
+                serde_json::json!({"role":"assistant","content":format!("{text}\n{degraded}")}),
+                "stop",
+            ),
+        ] {
+            let response = serde_json::json!({
+                "id": "invalid-summary-response",
+                "choices": [{"message": message, "finish_reason": reason}],
+                "usage": {
+                    "prompt_tokens_details": {"cached_tokens":0,"cache_write_tokens":0},
+                    "prompt_tokens": 7, "completion_tokens": 3
+                }
+            });
+            let app = Router::new().route(
+                "/chat/completions",
+                post(move || {
+                    let response = response.clone();
+                    async move { summary_provider_response(response) }
+                }),
+            );
+            let execution = summary_execution(spawn_summary_test_server(app).await);
+            let client = test_client(summary_route(&execution), 64);
+            let summary = client
+                .summarize(
+                    InferencePurpose::Introspection,
+                    &[serde_json::json!({"role": "user", "content": "classify"})],
+                )
+                .await
+                .expect("completed transport must reach the structured repair owner");
 
-        assert!(summary.text.is_empty());
-        assert_eq!(summary.finish_reason.as_deref(), Some("tool_calls"));
-        assert_eq!(
-            summary.usage.get("input_tokens").and_then(Value::as_u64),
-            Some(7)
-        );
+            assert!(summary.text.is_empty());
+            assert_eq!(summary.finish_reason.as_deref(), Some(reason));
+            assert_eq!(
+                summary.usage.get("input_tokens").and_then(Value::as_u64),
+                Some(7)
+            );
+        }
     }
 
     /// Explicit paid-provider check. The file contains URL, key and model as

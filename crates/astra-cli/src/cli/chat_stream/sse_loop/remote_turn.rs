@@ -631,21 +631,25 @@ async fn consume_remote_turn_inner(
             state.checkpoint();
         }
     }
+    // History rewrites arrive as live notices. Wire-only reductions are
+    // reported separately in context_meta. Settle both at the turn boundary.
+    let mut tokens_freed = host.projected_compactions.take_tokens_freed();
     for observation in &turn.core.context_compactions {
         if let Some(event) = observation.record_projection(
             state.max_turn_input_tokens,
             &mut state.step_recorder,
             state.pipeline_session.as_mut(),
         ) {
-            state.telemetry.context_compression_triggered |=
-                astra_runtime::observability::record_context_savings(
-                    state.telemetry.observability_session.as_deref(),
-                    state.session_turn.max(1),
-                    event.tokens_freed,
-                );
+            tokens_freed = tokens_freed.saturating_add(event.tokens_freed);
             host.on_compaction(event);
         }
     }
+    state.telemetry.context_compression_triggered |=
+        astra_runtime::observability::record_context_savings(
+            state.telemetry.observability_session.as_deref(),
+            state.session_turn.max(1),
+            tokens_freed,
+        );
     // A thin Server stream owns only this suffix of the local conversation.
     // Capture applied root guidance before the terminal assistant message;
     // later reconciliation may replace exactly this slice, never rich or
