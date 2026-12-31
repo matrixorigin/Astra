@@ -282,43 +282,43 @@ pub(crate) fn summary_spill_count(
     preferred_keep: usize,
     minimum_cost: impl FnOnce(usize) -> usize,
 ) -> usize {
-    summary_spill_count_with_coverage(
+    summary_spill(
         messages,
         preferred_keep,
         SummaryCoverage::Semantic,
         minimum_cost,
     )
+    .map_or(0, |(count, _)| count)
 }
 
-pub(crate) fn summary_spill_count_with_coverage(
+pub(crate) fn summary_spill(
     messages: &[Value],
     preferred_keep: usize,
     coverage: SummaryCoverage,
     minimum_cost: impl FnOnce(usize) -> usize,
-) -> usize {
+) -> Option<(usize, Vec<bool>)> {
     let requested = messages.len().saturating_sub(preferred_keep);
     let count = adjust_spill_boundary_for_tool_pairs(messages, requested);
-    let Some(keep) = summary_keep_mask(messages, count, coverage) else {
-        return 0;
-    };
+    let keep = summary_keep_mask(messages, count, coverage)?;
     let minimum = minimum_cost(count);
-    let mut removable = 0;
+    let mut removable = 0usize;
     let mut new_evidence = false;
-    for (message, retained) in messages[..count].iter().zip(keep) {
-        if retained {
+    for (message, retained) in messages[..count].iter().zip(&keep) {
+        if *retained {
             continue;
         }
         new_evidence |=
             astra_turn_core::cloud::history_summary::history_summary_text(message).is_none();
         if minimum > 0 && removable <= minimum {
-            removable +=
-                crate::prompts::estimate_message_batch_tokens(std::slice::from_ref(message));
+            removable = removable.saturating_add(crate::prompts::estimate_message_batch_tokens(
+                std::slice::from_ref(message),
+            ));
         }
         if new_evidence && (minimum == 0 || removable > minimum) {
-            return count;
+            return Some((count, keep));
         }
     }
-    0
+    None
 }
 
 pub(crate) fn conversation_summary_message(count: usize, summary: &str) -> Value {

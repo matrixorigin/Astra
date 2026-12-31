@@ -36,6 +36,8 @@ pub mod tool_side_effects;
 pub mod turn_trace_collector;
 pub(crate) mod wire_assembly;
 
+pub use llm::client::strip_internal_runtime_markers;
+
 #[cfg(feature = "e2e-hooks")]
 pub mod stream_idle_test_hooks {
     pub struct StreamIdleTimeoutGuard {

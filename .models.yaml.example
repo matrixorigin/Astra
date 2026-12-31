@@ -75,11 +75,13 @@
 # Optional snapshots use canonical history, dedupe unchanged facts within a
 # human turn, and expire on supersession or a new human turn;
 # they are excluded from human speech and display.
-# A prefix-caching OpenAI-compatible deployment verified to treat marked
-# runtime context after a human message as evidence may instead select
-# `volatile_placement: tail_after_user`. Keep `volatile_delivery: all` to
-# retain optional context. This can reuse a long human message on the next
-# turn; it changes message order and requires deployment-specific validation.
+# Models registered with provider `openai` and no prompt-cache declaration
+# default to `openai_auto_prefix` + `tail_after_user` + `all` with no inferred
+# reuse scope. With default or explicit `tail_after_user`, if the last
+# non-system message is human input, ordinary runtime context follows it and
+# precedes any trailing system frames. Explicit `tail_suffix` keeps its previous order.
+# Use the maintained live probe to verify that the deployment treats marked
+# user-role context as runtime evidence. Model names never select cache policy.
 # Tail replacement does not provide complete-history reuse on strict gateways.
 # Reload with: astra admin model load .models.yaml --update-existing
 #

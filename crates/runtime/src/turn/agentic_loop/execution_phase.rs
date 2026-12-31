@@ -20121,8 +20121,7 @@ pub(super) async fn spill_old_messages_to_artifact(
     state: &mut AgenticLoopState,
 ) -> Option<(u64, usize)> {
     use crate::turn::cloud::compaction::{
-        SummaryCoverage, budgeted_summary_tail, prepare_archive_summary, summary_keep_mask,
-        summary_spill_count_with_coverage,
+        SummaryCoverage, budgeted_summary_tail, prepare_archive_summary, summary_spill,
     };
     if !host.context_history_artifacts_available(state) {
         return None;
@@ -20137,15 +20136,8 @@ pub(super) async fn spill_old_messages_to_artifact(
         SummaryCoverage::ExactArchive,
     );
     // The exact artifact reference is prepared and measured below, before I/O.
-    let count = summary_spill_count_with_coverage(
-        &state.messages,
-        keep,
-        SummaryCoverage::ExactArchive,
-        |_| 0,
-    );
-    if count == 0 {
-        return None;
-    }
+    let (count, reply_keep) =
+        summary_spill(&state.messages, keep, SummaryCoverage::ExactArchive, |_| 0)?;
     let rewrite_permit = state
         .begin_canonical_rewrite()
         .filter(|permit| permit.is_valid())?;
@@ -20156,7 +20148,6 @@ pub(super) async fn spill_old_messages_to_artifact(
         count,
     )?;
     use astra_turn_core::cloud_summary::{EARLIEST_LINK, SPILL_LINK, earliest_summary_source};
-    let reply_keep = summary_keep_mask(&state.messages, count, SummaryCoverage::ExactArchive)?;
     let prefix = &state.messages[..count];
     let summary = build_spill_summary(prefix, &reply_keep[..count]);
     let reference = format!(
