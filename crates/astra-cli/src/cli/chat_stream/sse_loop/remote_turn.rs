@@ -6,11 +6,13 @@ use astra_pipeline::step_protocol::{StepCheckpoint, WorkspaceObservationQuaranti
 use astra_pipeline::step_recorder::StepRecorder;
 use astra_runtime::turn::agentic_loop::finalization::{
     TurnTraceFinalizationInput, commit_session_continuity_checkpoint, finalize_session_turn_trace,
-    journal_writer_for_owner, same_recovery_state,
+    same_recovery_state,
 };
 use astra_runtime::turn::agentic_loop::host::{VolatileInjection, VolatileKind};
 use astra_runtime::turn::run_control::RunStatusProvider;
-use astra_services::session_journal::{JournalEvent, ToolCallRecord, TurnEventBuffer};
+use astra_services::session_journal::{
+    JournalEvent, JournalWriter, ToolCallRecord, TurnEventBuffer,
+};
 use astra_turn_core::agentic_turn_ingest::{
     AgenticTurnIngestMut, AgenticTurnIngestOutcome, ingest_remote_server_turn,
     terminal_assistant_message_to_append,
@@ -517,9 +519,9 @@ pub(super) async fn consume_remote_turn(
             && let Some(session) = state.current_session_id.as_deref()
         {
             if let Some(buffer) = state.turn_event_buffer.as_mut()
-                && !buffer.is_empty()
-                && let Err(error) =
-                    buffer.flush_for_owner(state.owner_user_id.as_deref(), session, true)
+                && let Err(error) = buffer
+                    .flush_for_owner(state.owner_user_id.as_deref(), session, true)
+                    .await
             {
                 tracing::warn!(session_id=session,%error,"failed to flush interrupted remote turn journal");
             }
@@ -534,9 +536,9 @@ pub(super) async fn consume_remote_turn(
                 if let Some(metadata) = event.metadata.as_mut() {
                     metadata["source"] = serde_json::json!("remote_stream");
                 }
-                if let Ok(writer) =
-                    journal_writer_for_owner(state.owner_user_id.as_deref(), session)
-                    && let Err(error) = writer.append(&event)
+                if let Err(error) =
+                    JournalWriter::append_for_owner(state.owner_user_id.as_deref(), session, event)
+                        .await
                 {
                     tracing::warn!(session_id=session,%error,"failed to append remote turn interruption");
                 }

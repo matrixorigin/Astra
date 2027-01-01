@@ -173,6 +173,8 @@ async fn persist_latest_context_trace_signal(
             causal_chain_id: Some(format!("{session_id}:context-trace:{turn_id}")),
             history_work_queue_reservation: None,
             ingestion_enqueued_at: None,
+            tool_call_detail: None,
+            model_call_detail: None,
         });
     }
 }
@@ -383,18 +385,6 @@ pub fn commit_session_continuity_checkpoint(
     Some((cp, snapshot))
 }
 
-pub fn journal_writer_for_owner(
-    user_id: Option<&str>,
-    session_id: &str,
-) -> std::io::Result<astra_services::session_journal::JournalWriter> {
-    match user_id {
-        Some(user_id) => {
-            astra_services::session_journal::JournalWriter::for_user(user_id, session_id)
-        }
-        None => astra_services::session_journal::JournalWriter::new(session_id),
-    }
-}
-
 /// Run the multi-turn agentic loop using the provided host.
 ///
 /// This is the runtime-portable entry point. The host handles all
@@ -501,59 +491,26 @@ pub async fn run_agentic_loop_with_host<H: AgenticLoopHost>(
 
     // Registry cleanup is handled by HarnessSlot::Drop (single ownership).
 
-    // On error, best-effort flush turn observability events.
-    if result.is_err() && !host.is_pre_admission_rejection() {
-        if let Some(sid) = state.current_session_id.as_deref() {
-            if let Some(buf) = state.turn_event_buffer.as_mut() {
-                if !buf.is_empty() {
-                    if let Err(error) =
-                        buf.flush_for_owner(state.owner_user_id.as_deref(), sid, true)
-                    {
-                        tracing::warn!(
-                            session_id = sid,
-                            error = %error,
-                            "failed to flush interrupted turn journal events after agentic loop error"
-                        );
-                    }
-                }
-            }
-        }
-    } else if host.is_pre_admission_rejection() {
+    if host.is_pre_admission_rejection() {
         // The runtime may have opened a local turn-event buffer before the
         // Server rejected admission.  Those lifecycle observations are not a
         // durable turn and must not become an interrupted StepStarted record.
         let _ = state.turn_event_buffer.take();
         state.step_recorder.discard_uncommitted();
         state.interruption = None;
-    }
-
-    // Emit structured interruption to journal if one was recorded.
-    if !host.is_pre_admission_rejection()
-        && let Some(ref interruption) = state.interruption
+    } else if (result.is_err() || state.interruption.is_some())
+        && let Some(sid) = state.current_session_id.as_deref()
     {
-        if let Some(ref sid) = state.current_session_id {
-            // `JournalWriter::append` auto-prepends `SessionStart` under
-            // the same file lock; the eager `ensure_session_start_event`
-            // call previously here re-acquired flock + re-stat'd the
-            // journal solely to recheck a condition the append path
-            // rechecks atomically. See `prepend_session_start_if_needed`.
-            // Best-effort flush of turn observability events on interruption.
-            if let Some(buf) = state.turn_event_buffer.as_mut() {
-                if !buf.is_empty() {
-                    if let Err(error) =
-                        buf.flush_for_owner(state.owner_user_id.as_deref(), sid, true)
-                    {
-                        tracing::warn!(
-                            session_id = sid,
-                            error = %error,
-                            "failed to flush interrupted turn journal events"
-                        );
-                    }
-                }
-            }
-
+        // An interrupted error has one batch and one interruption marker.
+        let user = state.owner_user_id.as_deref();
+        if let Some(buf) = state.turn_event_buffer.as_mut()
+            && let Err(error) = buf.flush_for_owner(user, sid, true).await
+        {
+            tracing::warn!(session_id = sid, %error, "failed to flush interrupted turn journal events");
+        }
+        if let Some(interruption) = &state.interruption {
             let mut evt = astra_services::session_journal::JournalEvent::interruption_recorded(
-                Some(sid.as_str()),
+                Some(sid),
                 session_turn_number(state),
                 interruption.to_json(),
             )
@@ -567,14 +524,11 @@ pub async fn run_agentic_loop_with_host<H: AgenticLoopHost>(
             if let Some(metadata) = evt.metadata.as_mut() {
                 metadata["source"] = serde_json::json!("agentic_loop");
             }
-            if let Ok(writer) = journal_writer_for_owner(state.owner_user_id.as_deref(), sid) {
-                if let Err(error) = writer.append(&evt) {
-                    tracing::warn!(
-                        session_id = sid,
-                        error = %error,
-                        "failed to append interruption record to session journal"
-                    );
-                }
+            if let Err(error) =
+                astra_services::session_journal::JournalWriter::append_for_owner(user, sid, evt)
+                    .await
+            {
+                tracing::warn!(session_id = sid, %error, "failed to append interruption record to session journal");
             }
         }
     }

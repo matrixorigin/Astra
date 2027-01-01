@@ -262,6 +262,24 @@ The standalone Agent configuration catalog and its CRUD service are retired.
 Edge registration, heartbeat, AgentBindings and Run execution retain their
 canonical owners; no replacement Agent metadata projection is stored.
 
+### Trace 调用记录
+
+新库契约 `2026-12-30-v144` 在首次建库时创建四张调用记录表。
+`agent_sessions.trace_scope_id` 由数据库为每个会话生成独立 UUID。MOI 订阅用它区分同名会话，源端仍以用户 ID 校验归属。
+`agent_events.llm_model_used` 与模型明细的 `model` 均为 VARCHAR(255)。结束原因保留前 64 个字符，超长的响应 ID 不落库。
+模型事件 ID 包含 Run 的执行代次。同一次执行重放仍可去重，续跑的同轮调用单独记录。
+转义后的事件超过写入上限时先舍弃正文，保留原字节数、截断状态和调用事实。
+参数解析失败时，历史占位对象不进入 Trace。工具日志仅保留首尾片段时，结果标记为截断并保留原字节数。
+同一行的正文共享清理时间，只有实际保存过文本的列才会变为 `expired`。
+`agent_tool_call_details` 同行保存工具日志结果和模型侧工具文本，两者内容相同时只保留一份。
+`agent_model_call_details` 记录逻辑模型调用，`agent_model_attempts` 记录每次物理请求。
+两表的 `measured_input_tokens` 单独保存包含缓存的输入量，未观测时为 NULL。
+不改变计费分项的含义，缺少缓存拆分时不把输入总量当成非缓存输入。
+Run 终态提交后，若当前批次新写入了本次执行全部剩余调用，`agent_run_trace_coverage` 与调用明细共用事务。
+仅在全部调用都有投递结果后，执行方才会单独写入未能随批次提交的回执。超时后，仍在处理的批次可以补写回执。
+缺少回执时，投递结果未知。两条路径都校验会话和 Run 代次，回执失败不修改 Run 终态。
+再次启动时按同一契约检查表、列和索引。不同版本的数据库会被拒绝，须另行准备新库，旧数据不会自动迁移。
+
 ### Trace 租户归属
 
 从新库契约 `2026-12-16-v141` 开始，`agent_sessions`、`agent_runs` 和

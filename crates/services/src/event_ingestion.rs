@@ -34,9 +34,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc};
 
 pub mod measurement;
+mod packed_result;
 use measurement::{
     DeliveryGuard, IngestionDeliveryTerminal, IngestionDeliveryToken, IngestionMeasurementPhase,
     IngestionRejectionReason, IngestionUnknownReason,
@@ -113,7 +115,8 @@ pub struct IngestionConfig {
     /// This is also the process-local maximum accepted resident event count;
     /// the physical channel reserves a small part of it for deferred senders.
     pub channel_capacity: usize,
-    /// Maximum compact-JSON bytes retained across sender admission, deferred
+    /// Maximum queue bytes (compact JSON less packed result savings)
+    /// retained across sender admission, deferred
     /// sends, the channel, scheduler queues, retries, and in-flight attempts.
     pub max_resident_bytes: u64,
     /// Maximum compact-JSON bytes accepted for one event.
@@ -138,6 +141,45 @@ pub struct IngestionConfig {
     /// instead of the raw text. Default: `true` so cloud ingestion is
     /// privacy-safe unless a caller explicitly opts out.
     pub redact_content: bool,
+    /// Include ordinary non-workspace Runs in call capture. This does not
+    /// grant body access or change which events have a tenant.
+    pub trace_all_runs: bool,
+    /// When true, tool call terminals carry the governed arguments, result
+    /// and error message in `agent_tool_call_details`. Default: `false`;
+    /// execution facts are independent of body capture. Independent of `redact_content`,
+    /// which only governs the `content` column.
+    pub trace_bodies: bool,
+}
+
+/// Opt-in switch for [`IngestionConfig::trace_bodies`].
+pub const TRACE_BODIES_ENV: &str = "ASTRA_TRACE_BODIES";
+
+impl IngestionConfig {
+    /// Read [`TRACE_BODIES_ENV`].
+    pub fn trace_bodies_from_env() -> bool {
+        trace_bodies_switch(std::env::var(TRACE_BODIES_ENV).ok().as_deref())
+    }
+}
+
+/// `1`/`true` enables; unset, empty, `0` or `false` disables. Any other value
+/// disables and is reported.
+fn trace_bodies_switch(value: Option<&str>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" => true,
+        "" | "0" | "false" => false,
+        other => {
+            tracing::error!(
+                target: "astra_services::event_ingestion",
+                env = TRACE_BODIES_ENV,
+                value = other,
+                "invalid tool call body switch; tool call bodies stay disabled"
+            );
+            false
+        }
+    }
 }
 
 impl Default for IngestionConfig {
@@ -156,6 +198,8 @@ impl Default for IngestionConfig {
             max_concurrent_session_flushes: DEFAULT_INGESTION_SESSION_CONCURRENCY,
             db_attempt_timeout_secs: DEFAULT_INGESTION_DB_ATTEMPT_TIMEOUT_SECS,
             redact_content: true,
+            trace_bodies: false,
+            trace_all_runs: false,
         }
     }
 }
@@ -249,6 +293,7 @@ pub struct IngestionQueueReservation {
     history_work: Option<Arc<astra_core::history_work::QueueBytesReservation>>,
     admission: Option<IngestionAdmissionLease>,
     observation: Option<Arc<DeliveryGuard>>,
+    packed_result: Option<Arc<packed_result::PackedResult>>,
 }
 
 impl std::fmt::Debug for IngestionQueueReservation {
@@ -303,6 +348,738 @@ pub struct IngestionEvent {
     #[doc(hidden)]
     #[serde(skip)]
     pub ingestion_enqueued_at: Option<std::time::Instant>,
+    /// Publishable body and execution facts of one tool terminal event,
+    /// persisted 1:1 in `agent_tool_call_details` with the inserted event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_detail: Option<ToolCallDetail>,
+    /// Facts of one `model_invocation` event, persisted 1:1 in
+    /// `agent_model_call_details` with its attempts in `agent_model_attempts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_call_detail: Option<ModelCallDetail>,
+}
+
+/// Inline limit for each tool body. Two bodies plus metadata must stay below
+/// [`DEFAULT_INGESTION_MAX_EVENT_BYTES`] so a large result does not drop the
+/// whole terminal event at admission.
+pub const TRACE_BODY_MAX_BYTES: usize = 256 * 1024;
+
+/// Why a tool body column holds what it holds. `text` is NULL unless the
+/// status is `available` or `truncated`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceBodyStatus {
+    /// Credential or private fields were withheld.
+    Redacted,
+    /// The complete body is stored.
+    Available,
+    /// A prefix or no text is stored. `bytes` is the original length.
+    Truncated,
+    /// The body lives in an out-of-line tool result artifact.
+    Artifact,
+    /// Body capture was not enabled when the call was recorded.
+    Disabled,
+    /// The body was stored and later cleared by the retention window.
+    Expired,
+    /// The producer did not record this body.
+    NotCaptured,
+    /// Provisional visible text arrived but the model stream did not succeed.
+    Incomplete,
+    /// The call never produced this body.
+    NotApplicable,
+}
+
+impl TraceBodyStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Redacted => "redacted",
+            Self::Available => "available",
+            Self::Truncated => "truncated",
+            Self::Artifact => "artifact",
+            Self::Disabled => "disabled",
+            Self::Expired => "expired",
+            Self::NotCaptured => "not_captured",
+            Self::Incomplete => "incomplete",
+            Self::NotApplicable => "not_applicable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceBody {
+    pub text: Option<String>,
+    pub status: TraceBodyStatus,
+    /// Original UTF-8 length when known.
+    pub bytes: Option<u64>,
+}
+
+impl TraceBody {
+    pub(crate) fn of(status: TraceBodyStatus, bytes: Option<u64>) -> Self {
+        Self {
+            text: None,
+            status,
+            bytes,
+        }
+    }
+
+    /// Apply the deployment body policy while the producer still borrows
+    /// the response. With capture off only the byte length is retained.
+    pub fn captured(text: &str, capture: bool) -> Self {
+        if !capture {
+            return Self::of(TraceBodyStatus::Disabled, Some(text.len() as u64));
+        }
+        Self::bounded(text, TRACE_BODY_MAX_BYTES)
+    }
+
+    // A diagnostic preview has the same partial-value hazards as a tool body.
+    fn bounded(text: &str, limit: usize) -> Self {
+        let bytes = Some(text.len() as u64);
+        use astra_text_utils::credential_redaction::{
+            redact_credentials_for_display_streaming,
+            redact_credentials_in_json_with_embedded_json, redact_unparsed_credential_json,
+        };
+
+        let end = text.floor_char_boundary(limit);
+        let (body, status) = if end < text.len() {
+            // The boundary can split a credential or a structured field.
+            // Never publish a partial secret by inspecting a prefix as a complete value.
+            let Ok((mut preview, 0)) =
+                redact_credentials_for_display_streaming(&text[..end], limit)
+            else {
+                return Self::of(TraceBodyStatus::Redacted, bytes);
+            };
+            if redact_unparsed_credential_json(&mut preview, true) != 0 {
+                return Self::of(TraceBodyStatus::Redacted, bytes);
+            }
+            // Both plaintext and incomplete JSON have already been scanned.
+            // Only a potentially encoded JSON value needs recursive inspection.
+            if !preview.trim_start().starts_with(['{', '[', '"']) {
+                return Self {
+                    text: Some(preview),
+                    status: TraceBodyStatus::Truncated,
+                    bytes,
+                };
+            }
+            (preview, TraceBodyStatus::Truncated)
+        } else {
+            (text.to_owned(), TraceBodyStatus::Available)
+        };
+        let mut value = Value::String(body);
+        if redact_credentials_in_json_with_embedded_json(&mut value) != 0 {
+            return Self::of(TraceBodyStatus::Redacted, bytes);
+        }
+        let Value::String(body) = value else {
+            return Self::of(TraceBodyStatus::Redacted, bytes);
+        };
+        Self {
+            text: Some(body),
+            status,
+            bytes,
+        }
+    }
+}
+
+/// Publishable facts of one tool call terminal. Arguments are the
+/// credential-redacted journal projection. Keep the journal result separate
+/// from the projection actually delivered to the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallDetail {
+    /// `ToolInvocationIdentity::storage_key`, shared with the invocation ledger.
+    pub invocation_key: Option<String>,
+    pub provider_tool_call_id: Option<String>,
+    pub disposition: crate::session_journal::ToolCallDisposition,
+    /// Executor outcome; only set for executed calls.
+    pub execution_ok: Option<bool>,
+    pub failure_stage: Option<ToolCallFailureStage>,
+    pub error_kind: Option<String>,
+    pub error_message: Option<String>,
+    pub arguments: TraceBody,
+    pub result: TraceBody,
+    /// A model-visible result is present only with body consent and delivery evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_result: Option<ModelToolResult>,
+    pub batch_id: Option<String>,
+    pub dispatched_in_parallel: Option<bool>,
+}
+
+/// Equal projections share the governed journal bytes and their expiry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelToolResult {
+    SameAsResult,
+    Projection(TraceBody),
+}
+
+/// Where an unsuccessful call stopped. Derived only from typed producer facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallFailureStage {
+    /// The executor rejected the arguments before dispatch.
+    ArgumentValidation,
+    /// The executor reported the capability unavailable before dispatch.
+    CapabilityUnavailable,
+    /// Admission, permission, binding or policy rejected the call.
+    Admission,
+    /// Delivery was attempted but whether execution started is unknown.
+    Dispatch,
+    /// The executor started, then failed or lost the outcome.
+    Execution,
+    /// The executor succeeded but its result was not delivered.
+    Delivery,
+}
+
+impl ToolCallFailureStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ArgumentValidation => "argument_validation",
+            Self::CapabilityUnavailable => "capability_unavailable",
+            Self::Admission => "admission",
+            Self::Dispatch => "dispatch",
+            Self::Execution => "execution",
+            Self::Delivery => "delivery",
+        }
+    }
+}
+
+fn bounded_id(value: &mut Option<String>, width: usize) {
+    if value
+        .as_ref()
+        .is_some_and(|v| v.chars().nth(width).is_some())
+    {
+        *value = None;
+    }
+}
+
+fn bound_label(value: &mut String, width: usize) {
+    if let Some((end, _)) = value.char_indices().nth(width) {
+        value.truncate(end);
+    }
+}
+
+impl ToolCallDetail {
+    /// Whether this row stores any body text that the retention window must
+    /// later clear.
+    pub fn holds_body(&self) -> bool {
+        self.arguments.text.is_some()
+            || self.result.text.is_some()
+            || self.error_message.is_some()
+            || matches!(self.model_result.as_ref(), Some(ModelToolResult::Projection(body)) if body.text.is_some())
+    }
+
+    pub fn from_record(
+        record: &crate::session_journal::ToolCallRecord,
+        capture_bodies: bool,
+    ) -> Self {
+        use crate::session_journal::{ToolCallDisposition, ToolPreDispatchRejection};
+        let disposition = record.effective_disposition();
+        let executed = disposition == ToolCallDisposition::Executed;
+        let execution_ok = (executed && !record.outcome_is_unknown())
+            .then(|| record.execution_ok.unwrap_or(record.ok));
+        let failure_stage = match (record.pre_dispatch_rejection, disposition) {
+            (_, ToolCallDisposition::Reused)
+            | (_, ToolCallDisposition::Suppressed)
+            | (_, ToolCallDisposition::Deferred) => None,
+            (Some(ToolPreDispatchRejection::ProviderSchemaValidation), _) => {
+                Some(ToolCallFailureStage::ArgumentValidation)
+            }
+            (Some(ToolPreDispatchRejection::CapabilityUnavailable), _) => {
+                Some(ToolCallFailureStage::CapabilityUnavailable)
+            }
+            (None, ToolCallDisposition::Rejected) => Some(ToolCallFailureStage::Admission),
+            (None, ToolCallDisposition::Unknown) => Some(ToolCallFailureStage::Dispatch),
+            (None, ToolCallDisposition::Executed) if record.outcome_is_unknown() => {
+                Some(ToolCallFailureStage::Execution)
+            }
+            (None, ToolCallDisposition::Executed) => match (execution_ok, record.ok) {
+                (Some(false), _) => Some(ToolCallFailureStage::Execution),
+                (Some(true), false) => Some(ToolCallFailureStage::Delivery),
+                _ => None,
+            },
+        };
+        let arguments = match record.args_full.as_deref() {
+            Some(args) => TraceBody::captured(args, capture_bodies),
+            None => TraceBody::of(
+                TraceBodyStatus::NotCaptured,
+                record.input_bytes.map(u64::from),
+            ),
+        };
+        let result = match (&record.result_artifact, record.result_full.as_deref()) {
+            (Some(artifact), _) => {
+                TraceBody::of(TraceBodyStatus::Artifact, Some(artifact.byte_len))
+            }
+            // A journal head/tail preview is neither the original body nor a safe prefix.
+            (None, _) if record.result_truncated => TraceBody::of(
+                if capture_bodies {
+                    TraceBodyStatus::Truncated
+                } else {
+                    TraceBodyStatus::Disabled
+                },
+                record.output_bytes.map(u64::from),
+            ),
+            (None, Some(result)) => TraceBody::captured(result, capture_bodies),
+            // The journal omits an empty result but retains its measured length.
+            (None, None)
+                if executed && record.output_bytes == Some(0) && !record.outcome_is_unknown() =>
+            {
+                TraceBody::captured("", capture_bodies)
+            }
+            (None, None)
+                if matches!(
+                    disposition,
+                    ToolCallDisposition::Suppressed | ToolCallDisposition::Deferred
+                ) =>
+            {
+                TraceBody::of(TraceBodyStatus::NotApplicable, None)
+            }
+            (None, None) => TraceBody::of(TraceBodyStatus::NotCaptured, None),
+        };
+        let model_result = if capture_bodies {
+            record.runtime_model_result_full.as_deref().map(|text| {
+                // Compare original bytes, including the suffix beyond the cap.
+                // Equal truncated or redacted projections reuse the first scan.
+                if record.result_artifact.is_none()
+                    && !record.result_truncated
+                    && (record.result_full.as_deref() == Some(text)
+                        || (text.is_empty() && result.bytes == Some(0)))
+                {
+                    ModelToolResult::SameAsResult
+                } else {
+                    ModelToolResult::Projection(TraceBody::captured(text, true))
+                }
+            })
+        } else {
+            None
+        };
+        Self {
+            invocation_key: record
+                .invocation_identity
+                .as_ref()
+                .map(astra_turn_types::ToolInvocationIdentity::storage_key),
+            provider_tool_call_id: record
+                .provider_tool_call_id
+                .as_ref()
+                .filter(|v| v.chars().nth(512).is_none())
+                .cloned(),
+            disposition,
+            execution_ok,
+            failure_stage,
+            error_kind: record
+                .error_kind
+                .and_then(|kind| serde_json::to_value(kind).ok())
+                .and_then(|kind| kind.as_str().map(|label| label.chars().take(64).collect())),
+            error_message: record
+                .error
+                .as_deref()
+                .filter(|_| capture_bodies)
+                .map(bounded_error_message),
+            arguments,
+            result,
+            model_result,
+            batch_id: record
+                .batch_id
+                .as_ref()
+                .filter(|v| v.chars().nth(128).is_none())
+                .cloned(),
+            dispatched_in_parallel: record.parallel,
+        }
+    }
+}
+
+/// Bound for provider error text kept with a model invocation or attempt.
+const MODEL_ERROR_MESSAGE_MAX_BYTES: usize = 4 * 1024;
+
+fn bounded_error_message(message: &str) -> String {
+    TraceBody::bounded(message, MODEL_ERROR_MESSAGE_MAX_BYTES)
+        .text
+        .unwrap_or_else(|| "[REDACTED]".into())
+}
+
+/// Token lanes of one invocation or attempt. `None` is unknown, never zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelUsage {
+    /// Inclusive context size. Overlaps the disjoint billing lanes below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_input_tokens: Option<u64>,
+    pub input_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_creation_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+}
+
+impl ModelUsage {
+    pub fn from_canonical(usage: Option<astra_turn_types::CanonicalTokenUsage>) -> Self {
+        usage.map_or_else(Self::default, |usage| Self {
+            measured_input_tokens: usage.measured_input_tokens(),
+            input_tokens: usage.input_tokens(),
+            cache_read_tokens: usage.cached_input_tokens(),
+            cache_creation_tokens: usage.cache_creation_tokens(),
+            output_tokens: usage.output_tokens(),
+        })
+    }
+
+    /// `provider_exact` when every lane is known, `provider_partial` when
+    /// some are, `unavailable` when none is.
+    pub fn status(&self) -> &'static str {
+        let lanes = [
+            self.input_tokens,
+            self.cache_read_tokens,
+            self.cache_creation_tokens,
+            self.output_tokens,
+        ];
+        match lanes.iter().filter(|lane| lane.is_some()).count() {
+            4 => "provider_exact",
+            0 if self.measured_input_tokens.is_none() => "unavailable",
+            _ => "provider_partial",
+        }
+    }
+}
+
+/// How one logical model invocation ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCallStatus {
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl ModelCallStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// A tool call the model requested, by the model's own id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelToolCall {
+    pub provider_tool_call_id: Option<String>,
+    pub name: String,
+}
+
+/// One physical provider request of an invocation, as Astra observed it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelAttemptDetail {
+    pub http_status: Option<u16>,
+    pub upstream_request_id: Option<String>,
+
+    pub attempt_index: u32,
+    /// Astra's per-request id; never sent to the provider.
+    pub request_id: String,
+    pub protocol: String,
+    pub request_hash: String,
+    pub wire_bytes: u64,
+    pub dispatch_started: bool,
+    /// `None` when the request has no observed terminal.
+    pub status: Option<String>,
+    pub error_kind: Option<String>,
+    pub error_message: Option<String>,
+    pub usage: ModelUsage,
+    pub provider_response_id: Option<String>,
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Facts of one logical model invocation, persisted 1:1 with its
+/// `model_invocation` event in `agent_model_call_details`, and its physical
+/// attempts in `agent_model_attempts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCallDetail {
+    pub operation_id: String,
+    pub logical_attempt: u32,
+    pub purpose: String,
+    pub model: String,
+    pub provider: String,
+    pub status: ModelCallStatus,
+    /// The provider's raw finish reason; `None` when it sent none.
+    pub finish_reason: Option<String>,
+    /// The reason that drove lifecycle decisions when it differs.
+    pub effective_finish_reason: Option<String>,
+    pub error_kind: Option<String>,
+    pub error_message: Option<String>,
+    pub usage: ModelUsage,
+    pub provider_response_id: Option<String>,
+    pub ttft_ms: Option<u64>,
+    pub duration_ms: u64,
+    pub tool_calls: Vec<ModelToolCall>,
+    pub output: TraceBody,
+    pub input: TraceBody,
+    pub attempts: Vec<ModelAttemptDetail>,
+}
+
+impl ModelCallDetail {
+    // The database key includes a signed INT. Never collapse two physical
+    // requests into one row or poison other deliveries in the same batch.
+    fn valid_attempt_ids(&self) -> bool {
+        let valid = |attempt: &ModelAttemptDetail| i32::try_from(attempt.attempt_index).is_ok();
+        match self.attempts.as_slice() {
+            [] => true,
+            [only] => valid(only),
+            attempts => {
+                let mut seen = HashSet::with_capacity(attempts.len());
+                attempts
+                    .iter()
+                    .all(|a| valid(a) && seen.insert(a.attempt_index))
+            }
+        }
+    }
+
+    /// Whether this invocation stores any body text that the retention
+    /// window must later clear.
+    pub fn holds_body(&self) -> bool {
+        self.output.text.is_some() || self.input.text.is_some() || self.error_message.is_some()
+    }
+
+    pub fn failed_attempt_count(&self) -> usize {
+        self.attempts
+            .iter()
+            .filter(|attempt| {
+                attempt
+                    .status
+                    .as_deref()
+                    .is_some_and(|status| status != "succeeded")
+            })
+            .count()
+    }
+
+    fn attempt_error_kinds(&self) -> impl Iterator<Item = &str> {
+        self.attempts
+            .iter()
+            .filter_map(|attempt| attempt.error_kind.as_deref())
+    }
+
+    pub fn first_attempt_error_kind(&self) -> Option<&str> {
+        self.attempt_error_kinds().next()
+    }
+
+    pub fn last_attempt_error_kind(&self) -> Option<&str> {
+        self.attempt_error_kinds().last()
+    }
+}
+
+/// Producer facts of one logical model invocation, before the body policy.
+#[derive(Debug, Clone)]
+pub struct ModelInvocationRecord {
+    pub run_generation: u64,
+    pub run_id: Option<String>,
+    pub turn: Option<u32>,
+    pub round: u32,
+    pub operation_id: String,
+    pub logical_attempt: u32,
+    pub purpose: String,
+    pub model: String,
+    pub provider: String,
+    pub status: ModelCallStatus,
+    pub finish_reason: Option<String>,
+    pub effective_finish_reason: Option<String>,
+    pub error_kind: Option<String>,
+    pub error_message: Option<String>,
+    pub usage: ModelUsage,
+    pub provider_response_id: Option<String>,
+    pub ttft_ms: Option<u64>,
+    pub duration_ms: u64,
+    pub tool_calls: Vec<ModelToolCall>,
+    /// Visible output text. Reasoning is never recorded.
+    pub output: Option<TraceBody>,
+    pub input: Option<TraceBody>,
+    pub attempts: Vec<ModelAttemptDetail>,
+    pub created_at: String,
+}
+
+impl IngestionEvent {
+    // Size the actual JSON envelope. Individually bounded text can still
+    // exceed admission after escaping. Preserve call identity and outcomes.
+    fn fit_trace_payload(&mut self, queue_limit: u64) -> Result<u64, serde_json::Error> {
+        use astra_core::history_work::serialized_bytes;
+        // Only combine individually admissible bodies. A single raw body
+        // that consumes the whole queue limit still fails before packing.
+        let limit = queue_limit.min(DEFAULT_INGESTION_MAX_EVENT_BYTES);
+        let oversized = |body: &TraceBody| {
+            body.text
+                .as_ref()
+                .is_some_and(|text| text.len() as u64 >= queue_limit)
+        };
+        let size = serialized_bytes(self)?;
+        if size <= limit {
+            return Ok(size);
+        }
+        fn withhold(body: &mut TraceBody) {
+            if body.text.take().is_some() {
+                body.status = TraceBodyStatus::Truncated;
+            }
+        }
+        if let Some(detail) = self.tool_call_detail.as_mut() {
+            if oversized(&detail.arguments)
+                || oversized(&detail.result)
+                || matches!(&detail.model_result, Some(ModelToolResult::Projection(body)) if oversized(body))
+            {
+                return Ok(size);
+            }
+            withhold(&mut detail.arguments);
+            withhold(&mut detail.result);
+            if let Some(ModelToolResult::Projection(body)) = &mut detail.model_result {
+                withhold(body);
+            }
+        } else if let Some(detail) = self.model_call_detail.as_mut() {
+            if oversized(&detail.input) || oversized(&detail.output) {
+                return Ok(size);
+            }
+            // Preserve the answer when the optional context caused overflow.
+            let input = detail.input.text.take();
+            let input_status = detail.input.status;
+            if input.is_some() {
+                detail.input.status = TraceBodyStatus::Truncated;
+            }
+            let output_size = serialized_bytes(self)?;
+            if output_size <= limit {
+                return Ok(output_size);
+            }
+            if let Some(detail) = self.model_call_detail.as_mut() {
+                withhold(&mut detail.output);
+                detail.input.text = input;
+                detail.input.status = input_status;
+            }
+            let input_size = serialized_bytes(self)?;
+            if input_size <= limit {
+                return Ok(input_size);
+            }
+            if let Some(detail) = self.model_call_detail.as_mut() {
+                withhold(&mut detail.input);
+            }
+        } else {
+            return Ok(size);
+        }
+        serialized_bytes(self)
+    }
+
+    /// The id is derived from the Run-scoped invocation coordinates, so a
+    /// replay of the same invocation resolves to the same row.
+    pub fn model_invocation_event_id(record: &ModelInvocationRecord, session_id: &str) -> String {
+        let turn = record.turn.map(|turn| turn.to_string()).unwrap_or_default();
+        let round = record.round.to_string();
+        let logical_attempt = record.logical_attempt.to_string();
+        stable_event_id(&[
+            "model_invocation",
+            session_id,
+            record.run_id.as_deref().unwrap_or_default(),
+            &record.operation_id,
+            &record.run_generation.to_string(),
+            &turn,
+            &round,
+            &logical_attempt,
+        ])
+    }
+
+    /// The `model_invocation` event of one logical model request.
+    pub fn model_invocation(
+        mut record: ModelInvocationRecord,
+        user_id: &str,
+        session_id: &str,
+        capture_bodies: bool,
+    ) -> Self {
+        let event_id = Self::model_invocation_event_id(&record, session_id);
+        // Bound provider-controlled fields before sizing, hashing or enqueueing.
+        // An overlong opaque ID must not alias a different response.
+        bound_label(&mut record.model, 255);
+        bound_label(&mut record.provider, 64);
+        for reason in [
+            &mut record.finish_reason,
+            &mut record.effective_finish_reason,
+            &mut record.error_kind,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            bound_label(reason, 64);
+        }
+        bounded_id(&mut record.provider_response_id, 255);
+        for attempt in &mut record.attempts {
+            bounded_id(&mut attempt.provider_response_id, 255);
+            bounded_id(&mut attempt.upstream_request_id, 512);
+            if let Some(kind) = &mut attempt.error_kind {
+                bound_label(kind, 64);
+            }
+        }
+        let content = format!(
+            "{} {} in {}ms",
+            record.model,
+            record.status.as_str(),
+            record.duration_ms
+        );
+        let output = match record.output {
+            // Never export provisional text as an answer, even with body capture.
+            Some(body) if body.status == TraceBodyStatus::Incomplete => {
+                TraceBody::of(TraceBodyStatus::Incomplete, body.bytes)
+            }
+            Some(body) if capture_bodies => body,
+            Some(body) => TraceBody::of(TraceBodyStatus::Disabled, body.bytes),
+            None => TraceBody::of(TraceBodyStatus::NotApplicable, None),
+        };
+        let attempts = record
+            .attempts
+            .into_iter()
+            .map(|mut attempt| {
+                attempt.error_message = attempt
+                    .error_message
+                    .filter(|_| capture_bodies)
+                    .map(|message| bounded_error_message(&message));
+                attempt
+            })
+            .collect();
+        let detail = ModelCallDetail {
+            operation_id: record.operation_id,
+            logical_attempt: record.logical_attempt,
+            purpose: record.purpose,
+            model: record.model.clone(),
+            provider: record.provider,
+            status: record.status,
+            finish_reason: record.finish_reason,
+            effective_finish_reason: record.effective_finish_reason,
+            error_kind: record.error_kind,
+            error_message: record
+                .error_message
+                .filter(|_| capture_bodies)
+                .map(|message| bounded_error_message(&message)),
+            usage: record.usage,
+            provider_response_id: record.provider_response_id,
+            ttft_ms: record.ttft_ms,
+            duration_ms: record.duration_ms,
+            tool_calls: record.tool_calls,
+            output,
+            input: record
+                .input
+                .filter(|_| capture_bodies)
+                .unwrap_or_else(|| TraceBody::of(TraceBodyStatus::Disabled, None)),
+            attempts,
+        };
+        Self {
+            event_id,
+            session_id: session_id.to_owned(),
+            run_id: record.run_id,
+            parent_run_id: None,
+            turn_seq: record.turn,
+            user_id: user_id.to_owned(),
+            event_type: "model_invocation".into(),
+            content: Some(content),
+            // Usage lives in the detail; agent_runs keeps the only aggregate.
+            token_usage: None,
+            llm_model_used: Some(record.model),
+            skill_name: None,
+            metadata: Some(serde_json::json!({
+                "duration_ms": detail.duration_ms,
+                "round": record.round,
+            })),
+            created_at: record.created_at,
+            parent_event_id: None,
+            parent_event_ids: Vec::new(),
+            causal_chain_id: None,
+            history_work_queue_reservation: None,
+            ingestion_enqueued_at: None,
+            tool_call_detail: None,
+            model_call_detail: Some(detail),
+        }
+    }
 }
 
 fn ingestion_queue_reservation(
@@ -319,6 +1096,7 @@ fn ingestion_queue_reservation(
         history_work,
         admission: Some(admission),
         observation: None,
+        packed_result: None,
     }
 }
 
@@ -434,6 +1212,9 @@ fn ingestion_event_priority_for_type(event_type: &str) -> IngestionEventPriority
         | "llm_request_full"
         | "llm_response_full"
         | "llm_round"
+        | "model_invocation"
+        | "tool_call_suppressed"
+        | "tool_call_deferred"
         | "pipeline_alert"
         | "pipeline_compaction_audit"
         | "pipeline_feedback"
@@ -443,6 +1224,10 @@ fn ingestion_event_priority_for_type(event_type: &str) -> IngestionEventPriority
 }
 
 impl IngestionEvent {
+    fn session_key(&self) -> (&str, &str) {
+        (&self.user_id, &self.session_id)
+    }
+
     pub fn priority(&self) -> IngestionEventPriority {
         ingestion_event_priority_for_type(&self.event_type)
     }
@@ -636,7 +1421,10 @@ impl IngestionEvent {
             event_type,
             content,
             token_usage,
-            llm_model_used: event.model.clone(),
+            llm_model_used: event.model.clone().map(|mut name| {
+                bound_label(&mut name, 255);
+                name
+            }),
             skill_name: None,
             metadata: merged_metadata_from_journal_event(event),
             created_at: event.ts.clone(),
@@ -645,63 +1433,93 @@ impl IngestionEvent {
             causal_chain_id,
             history_work_queue_reservation: None,
             ingestion_enqueued_at: None,
+            tool_call_detail: None,
+            model_call_detail: None,
         })
     }
 
-    /// Expand a JournalEvent into one or more IngestionEvents.
-    ///
-    /// For Turn events that contain tool_call_records, this produces:
-    /// 1. The main turn event (same as `from_journal_event`)
-    /// 2. One canonical terminal/disposition event per tool record
-    ///
-    /// This ensures tool-level granularity reaches the DB regardless of
-    /// whether the request came through the HTTP bridge or CLI path.
-    pub fn expand_journal_event(
-        event: &crate::session_journal::JournalEvent,
-        user_id: &str,
-    ) -> Result<Vec<Self>, String> {
-        Self::expand_journal_event_with_redact(event, user_id, false)
-    }
-
-    /// Like [`expand_journal_event`] but applies privacy redaction to both the
-    /// main event and any tool_call expansion content when enabled.
-    pub fn expand_journal_event_with_redact(
+    /// The canonical tool terminal events of one `llm_round`, without the
+    /// round itself. Server runs persist every tool call this way; the round
+    /// event stays a local journal fact.
+    pub fn tool_call_terminals_from_llm_round(
         event: &crate::session_journal::JournalEvent,
         user_id: &str,
         redact_content: bool,
+        capture_tool_bodies: bool,
     ) -> Result<Vec<Self>, String> {
-        let main_event = Self::from_journal_event_raw_with_redact(event, user_id, redact_content)?;
-        let session_id = main_event.session_id.clone();
-        let uid = main_event.user_id.clone();
-        let main_event_id = main_event.event_id.clone();
+        if event.event_type != crate::session_journal::JournalEventType::LlmRound
+            || event.tool_calls.as_ref().is_none_or(Vec::is_empty)
+        {
+            return Ok(Vec::new());
+        }
+        let session = event
+            .session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .ok_or("missing session_id for tool terminals")?;
+        let mut terminals = Vec::with_capacity(event.tool_calls.as_ref().map_or(0, Vec::len));
+        Self::append_tool_terminals(
+            event,
+            user_id,
+            session,
+            None,
+            redact_content,
+            capture_tool_bodies,
+            &mut terminals,
+        )?;
+        Ok(terminals)
+    }
+
+    fn append_tool_terminals(
+        event: &crate::session_journal::JournalEvent,
+        user_id: &str,
+        session_id: &str,
+        journal_id: Option<&str>,
+        redact_content: bool,
+        capture_tool_bodies: bool,
+        events: &mut Vec<Self>,
+    ) -> Result<(), String> {
         let (run_id, parent_run_id, turn_seq) = journal_observation_scope(event);
-        let main_parent_event_id = main_event.parent_event_id.clone();
-        let main_parent_event_ids = main_event.parent_event_ids.clone();
-
-        let mut events = vec![main_event];
-
+        // Only legacy records lacking a producer identity need a journal digest.
+        let mut synthetic_scope = None;
         // Expand embedded records into the same canonical lifecycle dialect
         // emitted by the live runtime. A journal record is already terminal,
         // so synthesizing a second `started` event would be inaccurate.
         if let Some(ref tool_calls) = event.tool_calls {
             for (i, tc) in tool_calls.iter().enumerate() {
-                let Some(tool_name) = normalize_optional_name(Some(tc.name.clone())) else {
+                let Some(mut tool_name) = normalize_optional_name(Some(tc.name.clone())) else {
                     continue;
                 };
                 let disposition = tc.effective_disposition();
                 let event_type = tc.canonical_terminal_event_type();
-                let index = i.to_string();
                 let producer_tool_call_id = tc
                     .tool_call_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|value| !value.is_empty());
                 let synthetic_tool_call_id = producer_tool_call_id.is_none();
-                let tool_call_id = producer_tool_call_id.map(str::to_owned).unwrap_or_else(|| {
-                    stable_event_id(&["tool_call", &main_event_id, &index, &tool_name])
-                });
-                let tc_event_id =
-                    stable_event_id(&[event_type, &main_event_id, &index, &tool_name]);
+                let (tool_call_id, tc_event_id) = if let Some(id) = producer_tool_call_id {
+                    (
+                        id.to_owned(),
+                        stable_event_id(&["tool_call_terminal", session_id, id]),
+                    )
+                } else {
+                    let index = i.to_string();
+                    if journal_id.is_none() && synthetic_scope.is_none() {
+                        let digest = stable_json_digest(event)?;
+                        synthetic_scope = Some(stable_event_id(&["journal", session_id, &digest]));
+                    }
+                    let scope = journal_id
+                        .or(synthetic_scope.as_deref())
+                        .expect("journal identity");
+                    (
+                        stable_event_id(&["tool_call", scope, &index, &tool_name]),
+                        stable_event_id(&[event_type, scope, &index, &tool_name]),
+                    )
+                };
+                // Derive identity from the original name before bounding display columns.
+                bound_label(&mut tool_name, 255);
+                let parent = tc.model_invocation_event_id.as_deref().or(journal_id);
                 let raw_content = match disposition {
                     crate::session_journal::ToolCallDisposition::Executed
                         if tc.outcome_is_unknown() =>
@@ -710,6 +1528,11 @@ impl IngestionEvent {
                     }
                     crate::session_journal::ToolCallDisposition::Executed if tc.ok => {
                         format!("{} completed in {}ms", tool_name, tc.ms)
+                    }
+                    crate::session_journal::ToolCallDisposition::Executed
+                        if journal_id.is_none() =>
+                    {
+                        format!("{} failed in {}ms", tool_name, tc.ms)
                     }
                     crate::session_journal::ToolCallDisposition::Executed => format!(
                         "{} failed in {}ms: {}",
@@ -748,6 +1571,9 @@ impl IngestionEvent {
                     );
                 }
                 metadata.insert("tool_name".into(), Value::String(tool_name.clone()));
+                if let Some(round) = tc.round.or(event.round) {
+                    metadata.insert("round".into(), Value::from(round));
+                }
                 metadata.insert("tool_call_id".into(), Value::String(tool_call_id));
                 if synthetic_tool_call_id {
                     // Reflection keeps this stable local reference, but it is
@@ -778,18 +1604,15 @@ impl IngestionEvent {
                         Value::String(exit_semantics.clone()),
                     );
                 }
-                metadata.insert(
-                    "error".into(),
-                    tc.error
-                        .as_ref()
-                        .map(|error| Value::String(error.clone()))
-                        .unwrap_or(Value::Null),
-                );
+                // Free-form failures are governed by body consent and expiry in
+                // the detail table. Event metadata must not retain a second copy.
                 metadata.insert(
                     "turn".into(),
                     event.turn.map(Value::from).unwrap_or(Value::Null),
                 );
-                if let Some(ask_user) = tc.ask_user.clone() {
+                if journal_id.is_some()
+                    && let Some(ask_user) = tc.ask_user.clone()
+                {
                     metadata.insert("ask_user".into(), ask_user);
                 }
 
@@ -798,8 +1621,8 @@ impl IngestionEvent {
                     parent_run_id: parent_run_id.map(ToOwned::to_owned),
                     turn_seq,
                     event_id: tc_event_id,
-                    session_id: session_id.clone(),
-                    user_id: uid.clone(),
+                    session_id: session_id.to_owned(),
+                    user_id: user_id.to_owned(),
                     event_type: event_type.to_string(),
                     content: Some(content),
                     token_usage: None,
@@ -807,14 +1630,60 @@ impl IngestionEvent {
                     skill_name: Some(tool_name),
                     metadata: Some(Value::Object(metadata)),
                     created_at: event.ts.clone(),
-                    parent_event_id: Some(main_event_id.clone()),
-                    parent_event_ids: vec![main_event_id.clone()],
-                    causal_chain_id: Some(main_event_id.clone()),
+                    parent_event_id: parent.map(str::to_owned),
+                    parent_event_ids: parent.into_iter().map(str::to_owned).collect(),
+                    causal_chain_id: parent.map(str::to_owned),
                     history_work_queue_reservation: None,
                     ingestion_enqueued_at: None,
+                    tool_call_detail: Some(ToolCallDetail::from_record(tc, capture_tool_bodies)),
+                    model_call_detail: None,
                 });
             }
         }
+
+        Ok(())
+    }
+
+    /// Expand a JournalEvent into one or more IngestionEvents.
+    ///
+    /// For Turn events that contain tool_call_records, this produces:
+    /// 1. The main turn event (same as `from_journal_event`)
+    /// 2. One canonical terminal/disposition event per tool record
+    ///
+    /// This ensures tool-level granularity reaches the DB regardless of
+    /// whether the request came through the HTTP bridge or CLI path.
+    pub fn expand_journal_event(
+        event: &crate::session_journal::JournalEvent,
+        user_id: &str,
+    ) -> Result<Vec<Self>, String> {
+        Self::expand_journal_event_with_redact(event, user_id, false)
+    }
+
+    /// Like [`expand_journal_event`] but applies privacy redaction to both the
+    /// main event and any tool_call expansion content when enabled.
+    pub fn expand_journal_event_with_redact(
+        event: &crate::session_journal::JournalEvent,
+        user_id: &str,
+        redact_content: bool,
+    ) -> Result<Vec<Self>, String> {
+        // A journal upload has no live trace body consent.
+        let main_event = Self::from_journal_event_raw_with_redact(event, user_id, redact_content)?;
+        let session_id = main_event.session_id.clone();
+        let main_event_id = main_event.event_id.clone();
+        let main_parent_event_id = main_event.parent_event_id.clone();
+        let main_parent_event_ids = main_event.parent_event_ids.clone();
+
+        let mut events = vec![main_event];
+
+        Self::append_tool_terminals(
+            event,
+            user_id,
+            &session_id,
+            Some(&main_event_id),
+            redact_content,
+            false,
+            &mut events,
+        )?;
 
         // `ToolCallError` is a journal envelope around exactly the same
         // failed call represented by its embedded record. Persist only the
@@ -842,7 +1711,10 @@ impl IngestionEvent {
 /// Handle for sending events to the ingestion worker.
 #[derive(Clone)]
 pub struct IngestionSender {
+    pub(crate) coverage_tasks: tokio_util::task::TaskTracker,
+    pub(crate) db_limiter: IngestionDbLimiter,
     tx: mpsc::Sender<IngestionEvent>,
+    flush_tx: mpsc::Sender<IngestionSessionKey>,
     admission: Arc<IngestionAdmission>,
     overflow_count: Arc<AtomicU64>,
     dropped_before_acceptance_count: Arc<AtomicU64>,
@@ -850,6 +1722,12 @@ pub struct IngestionSender {
     pending_deferrals: Arc<AtomicUsize>,
     max_pending_deferrals: usize,
     scheduler_notify: Arc<tokio::sync::Notify>,
+    /// The worker's content privacy switch, applied by producers that expand
+    /// journal events before enqueueing them.
+    redact_content: bool,
+    /// The worker's [`IngestionConfig::trace_bodies`] switch.
+    trace_bodies: bool,
+    trace_all_runs: bool,
 }
 
 struct PendingDeferralGuard {
@@ -865,6 +1743,70 @@ impl Drop for PendingDeferralGuard {
 }
 
 impl IngestionSender {
+    /// A terminal Run is waiting for accepted deliveries. Scheduling hints
+    /// are bounded and never change admission, retry or delivery semantics.
+    pub(crate) fn request_session_flush(&self, user: &str, session: &str) {
+        let Ok(permit) = self.flush_tx.try_reserve() else {
+            return;
+        };
+        permit.send(IngestionSessionKey {
+            user_id: user.to_owned(),
+            session_id: session.to_owned(),
+        });
+        self.scheduler_notify.notify_one();
+    }
+
+    pub(crate) fn record_coverage_timing(
+        &self,
+        settlement: Duration,
+        write: Option<Duration>,
+        result: &Result<(), sqlx::Error>,
+    ) {
+        let mut stats = astra_core::sync_poison::recover_mutex_lock(&self.admission.stats);
+        stats.max_coverage_settlement = stats.max_coverage_settlement.max(settlement);
+        if let Some(write) = write {
+            stats.max_coverage_write = stats.max_coverage_write.max(write);
+        }
+        if let Err(error) = result {
+            stats.errors = stats.errors.saturating_add(1);
+            let message = match (write, error) {
+                (None, _) => "Run trace coverage timed out waiting for call delivery",
+                (_, sqlx::Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    "Run trace coverage write was not confirmed before the deadline"
+                }
+                _ => "Run trace coverage write failed",
+            };
+            stats.last_error = Some(message.into());
+        }
+    }
+
+    /// Whether content bodies must be withheld from events sent here.
+    pub fn redact_content(&self) -> bool {
+        self.redact_content
+    }
+
+    /// Select the call sink once after Run admission. The runtime supplies
+    /// the admitted owner, never an event payload or client-supplied tenant.
+    /// The writer still validates the actual session and Run under lock.
+    pub fn for_admitted_run(
+        &self,
+        user: &str,
+        owner: Option<&crate::runs::ProviderRunOwner>,
+        explain: bool,
+    ) -> Option<Self> {
+        (self.trace_all_runs
+            || explain
+            || owner
+                .and_then(|o| crate::auth::session::trace_tenant_id(user, o))
+                .is_some())
+        .then(|| self.clone())
+    }
+
+    /// Whether tool call terminals sent here may carry their bodies.
+    pub fn trace_bodies(&self) -> bool {
+        self.trace_bodies
+    }
+
     /// Handle with no worker: [`Self::enqueue`] is a no-op (disconnected channel). Tests only.
     pub fn disconnected() -> Self {
         let (tx, _rx) = mpsc::channel(1);
@@ -876,6 +1818,7 @@ impl IngestionSender {
         let stats = Arc::new(Mutex::new(IngestionStats::default()));
         Self {
             tx,
+            flush_tx: mpsc::channel(1).0,
             admission: IngestionAdmission::new(&config, stats),
             overflow_count: Arc::new(AtomicU64::new(0)),
             dropped_before_acceptance_count: Arc::new(AtomicU64::new(0)),
@@ -883,6 +1826,11 @@ impl IngestionSender {
             pending_deferrals: Arc::new(AtomicUsize::new(0)),
             max_pending_deferrals: DISCONNECTED_PENDING_DEFERRAL_LIMIT,
             scheduler_notify: Arc::new(tokio::sync::Notify::new()),
+            redact_content: config.redact_content,
+            trace_bodies: config.trace_bodies,
+            coverage_tasks: tokio_util::task::TaskTracker::new(),
+            db_limiter: IngestionDbLimiter::new(1),
+            trace_all_runs: config.trace_all_runs,
         }
     }
 
@@ -902,6 +1850,7 @@ impl IngestionSender {
         (
             Self {
                 tx,
+                flush_tx: mpsc::channel(1).0,
                 admission: IngestionAdmission::new(&config, stats),
                 overflow_count: Arc::new(AtomicU64::new(0)),
                 dropped_before_acceptance_count: Arc::new(AtomicU64::new(0)),
@@ -909,6 +1858,11 @@ impl IngestionSender {
                 pending_deferrals: Arc::new(AtomicUsize::new(0)),
                 max_pending_deferrals: capacity.max(1),
                 scheduler_notify: Arc::new(tokio::sync::Notify::new()),
+                redact_content: config.redact_content,
+                trace_bodies: config.trace_bodies,
+                coverage_tasks: tokio_util::task::TaskTracker::new(),
+                db_limiter: IngestionDbLimiter::new(1),
+                trace_all_runs: config.trace_all_runs,
             },
             rx,
         )
@@ -931,11 +1885,32 @@ impl IngestionSender {
         self.enqueue_inner(event, Some(token.into_observation()));
     }
 
-    fn enqueue_inner(&self, mut event: IngestionEvent, observation: Option<Arc<DeliveryGuard>>) {
+    /// A projected request can be a delta parent only after admission.
+    pub(crate) fn enqueue_call(&self, event: IngestionEvent, delivery: DeliveryGuard) -> bool {
+        self.enqueue_inner(event, Some(Arc::new(delivery)))
+    }
+
+    fn enqueue_inner(
+        &self,
+        mut event: IngestionEvent,
+        observation: Option<Arc<DeliveryGuard>>,
+    ) -> bool {
         if let Some(observation) = &observation {
             observation.mark(IngestionMeasurementPhase::Submitted);
         }
         let priority = event.priority();
+        if event
+            .model_call_detail
+            .as_ref()
+            .is_some_and(|detail| !detail.valid_attempt_ids())
+        {
+            reject_observation(
+                observation.as_deref(),
+                IngestionRejectionReason::IdentityCollision,
+            );
+            self.record_drop_before_acceptance(priority);
+            return false;
+        }
         if priority == IngestionEventPriority::Telemetry {
             let reserve_slots = telemetry_channel_reserve_slots(self.tx.max_capacity());
             let available_slots = self.tx.capacity();
@@ -953,10 +1928,40 @@ impl IngestionSender {
                     dropped_before_acceptance_count = dropped,
                     "ingestion telemetry event shed to reserve capacity for critical audit events"
                 );
-                return;
+                return false;
             }
         }
-        let bytes = match astra_core::history_work::serialized_bytes(&event) {
+        let reject_pressure = |rejection: IngestionAdmissionRejection, bytes: Option<u64>| {
+            reject_observation(
+                observation.as_deref(),
+                IngestionRejectionReason::ResidentLimit,
+            );
+            let dropped = self.record_drop_before_acceptance(priority);
+            self.overflow_count.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                target: "astra_services::event_ingestion",
+                priority = priority.as_label(),
+                reason = rejection.as_label(),
+                event_bytes = bytes,
+                max_event_bytes = self.admission.limits.max_event_bytes,
+                dropped_before_acceptance_count = dropped,
+                "ingestion event rejected before acceptance"
+            );
+        };
+        // Avoid sizing and compressing a large result when even a zero-byte
+        // event would exceed a resident limit. Never hold the lock during
+        // encoding. The lease below rechecks all limits with the actual cost.
+        if self.trace_bodies && packed_result::PackedResult::candidate(&event) {
+            let capacity = {
+                let state = astra_core::sync_poison::recover_mutex_lock(&self.admission.state);
+                self.admission.check_capacity(&state, &event, 0, priority)
+            };
+            if let Err(reason) = capacity {
+                reject_pressure(reason, None);
+                return false;
+            }
+        }
+        let bytes = match event.fit_trace_payload(self.admission.limits.max_event_bytes) {
             Ok(bytes) => bytes,
             Err(error) => {
                 reject_observation(
@@ -971,31 +1976,30 @@ impl IngestionSender {
                     error = %error,
                     "ingestion event could not be sized and was rejected before acceptance"
                 );
-                return;
+                return false;
             }
         };
-        let lease = match self.admission.try_acquire(&event, bytes, priority) {
+        let retained_input = event.model_call_detail.as_ref().is_some_and(|d| {
+            d.input.status == TraceBodyStatus::Available && d.input.text.is_some()
+        });
+        // Never admit an oversized event just because it compresses well.
+        let packed = if self.trace_bodies && bytes <= self.admission.limits.max_event_bytes {
+            packed_result::PackedResult::take(&mut event, bytes)
+        } else {
+            None
+        };
+        let resident = packed
+            .as_ref()
+            .map_or(bytes, |result| result.resident_bytes());
+        let lease = match self.admission.try_acquire(&event, resident, priority) {
             Ok(lease) => lease,
             Err(rejection) => {
-                reject_observation(
-                    observation.as_deref(),
-                    IngestionRejectionReason::ResidentLimit,
-                );
-                let dropped = self.record_drop_before_acceptance(priority);
-                self.overflow_count.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(
-                    target: "astra_services::event_ingestion",
-                    priority = priority.as_label(),
-                    reason = rejection.as_label(),
-                    event_bytes = bytes,
-                    max_event_bytes = self.admission.limits.max_event_bytes,
-                    dropped_before_acceptance_count = dropped,
-                    "ingestion event rejected before acceptance"
-                );
-                return;
+                reject_pressure(rejection, Some(bytes));
+                return false;
             }
         };
-        let mut reservation = ingestion_queue_reservation(bytes, lease);
+        let mut reservation = ingestion_queue_reservation(resident, lease);
+        reservation.packed_result = packed;
         if let Some(observation) = &observation {
             observation.mark(IngestionMeasurementPhase::ResidentAdmitted);
             reservation.observation = Some(Arc::clone(observation));
@@ -1011,6 +2015,7 @@ impl IngestionSender {
                     observation.mark(IngestionMeasurementPhase::ChannelAccepted);
                 }
                 permit.send(event);
+                retained_input
             }
             Err(mpsc::error::TrySendError::Full(())) => {
                 let priority = event.priority();
@@ -1049,7 +2054,7 @@ impl IngestionSender {
                                 observation.as_deref(),
                                 IngestionRejectionReason::DeferredLimit,
                             );
-                            return;
+                            return false;
                         }
                         if let Some(observation) = &observation {
                             observation.mark(IngestionMeasurementPhase::Deferred);
@@ -1087,6 +2092,7 @@ impl IngestionSender {
                                 }
                             };
                         }));
+                        retained_input
                     }
                     Err(_) => {
                         reject_observation(
@@ -1100,6 +2106,7 @@ impl IngestionSender {
                             "ingestion channel full outside a Tokio runtime; event dropped"
                         );
                         self.record_drop_before_acceptance(priority);
+                        false
                     }
                 }
             }
@@ -1117,6 +2124,7 @@ impl IngestionSender {
                     priority = priority.as_label(),
                     "ingestion channel closed; event dropped"
                 );
+                false
             }
         }
     }
@@ -1191,6 +2199,13 @@ pub struct IngestionStats {
     pub resident_bytes_peak: u64,
     pub db_attempts_current: u64,
     pub db_attempts_peak: u64,
+    /// Oldest accepted event at batch dispatch, including any retry delay.
+    pub max_dispatch_age: Duration,
+    /// Time from dispatch through the attempt, including limiter and pool waits.
+    pub max_batch_attempt: Duration,
+    pub max_coverage_settlement: Duration,
+    pub max_coverage_write: Duration,
+    pub coverage_in_batch: u64,
     pub flush_count: u64,
     pub errors: u64,
     pub last_error: Option<String>,
@@ -1199,23 +2214,37 @@ pub struct IngestionStats {
 }
 
 struct IngestionDbAttemptGuard {
+    dispatched: Instant,
     stats: Arc<Mutex<IngestionStats>>,
 }
 
 impl IngestionDbAttemptGuard {
-    fn begin(stats: Arc<Mutex<IngestionStats>>) -> Self {
+    fn begin(
+        stats: Arc<Mutex<IngestionStats>>,
+        dispatched: Instant,
+        events: &[IngestionEvent],
+    ) -> Self {
+        let oldest = events
+            .iter()
+            .filter_map(|e| e.ingestion_enqueued_at)
+            .min()
+            .unwrap_or(dispatched);
         {
             let mut snapshot = astra_core::sync_poison::recover_mutex_lock(&stats);
+            snapshot.max_dispatch_age = snapshot
+                .max_dispatch_age
+                .max(dispatched.saturating_duration_since(oldest));
             snapshot.db_attempts_current = snapshot.db_attempts_current.saturating_add(1);
             snapshot.db_attempts_peak = snapshot.db_attempts_peak.max(snapshot.db_attempts_current);
         }
-        Self { stats }
+        Self { dispatched, stats }
     }
 }
 
 impl Drop for IngestionDbAttemptGuard {
     fn drop(&mut self) {
         let mut snapshot = astra_core::sync_poison::recover_mutex_lock(&self.stats);
+        snapshot.max_batch_attempt = snapshot.max_batch_attempt.max(self.dispatched.elapsed());
         snapshot.db_attempts_current = snapshot.db_attempts_current.saturating_sub(1);
     }
 }
@@ -1374,17 +2403,13 @@ impl IngestionAdmission {
         })
     }
 
-    fn try_acquire(
-        self: &Arc<Self>,
+    fn check_capacity(
+        &self,
+        state: &IngestionAdmissionState,
         event: &IngestionEvent,
         bytes: u64,
         priority: IngestionEventPriority,
-    ) -> Result<IngestionAdmissionLease, IngestionAdmissionRejection> {
-        if bytes > self.limits.max_event_bytes {
-            return Err(IngestionAdmissionRejection::Oversized);
-        }
-
-        let mut state = astra_core::sync_poison::recover_mutex_lock(&self.state);
+    ) -> Result<(String, String), IngestionAdmissionRejection> {
         let global_event_limit = if priority == IngestionEventPriority::Telemetry {
             self.limits
                 .max_events
@@ -1438,7 +2463,21 @@ impl IngestionAdmission {
         ) {
             return Err(IngestionAdmissionRejection::SessionPressure);
         }
+        Ok(session_key)
+    }
 
+    fn try_acquire(
+        self: &Arc<Self>,
+        event: &IngestionEvent,
+        bytes: u64,
+        priority: IngestionEventPriority,
+    ) -> Result<IngestionAdmissionLease, IngestionAdmissionRejection> {
+        if bytes > self.limits.max_event_bytes {
+            return Err(IngestionAdmissionRejection::Oversized);
+        }
+
+        let mut state = astra_core::sync_poison::recover_mutex_lock(&self.state);
+        let session_key = self.check_capacity(&state, event, bytes, priority)?;
         add_usage(&mut state.global, bytes);
         add_usage(
             state.owners.entry(event.user_id.clone()).or_default(),
@@ -1563,6 +2602,19 @@ struct IngestionSessionQueue {
     retry_deadline: Option<tokio::time::Instant>,
 }
 
+impl IngestionSessionQueue {
+    // Each Run waits for its own call records. Keep that head and any retry
+    // independent of another session's locks, rollback and batch deadline.
+    fn can_share_batch(&self, batch_size: usize) -> bool {
+        self.retry_head.is_none()
+            && self
+                .pending
+                .iter()
+                .take(batch_size)
+                .all(|event| event.model_call_detail.is_none() && event.tool_call_detail.is_none())
+    }
+}
+
 #[derive(Default)]
 struct FairSessionReadyQueue {
     owners: VecDeque<String>,
@@ -1627,12 +2679,25 @@ type IngestionAttemptFuture =
 ///
 /// `2025-01-15T10:30:00.123456+00:00` → `2025-01-15 10:30:00.123456`
 ///
-/// Falls back to the original string if parsing fails (MySQL will use
-/// its own default or reject it, which is better than silent data loss).
-fn iso8601_to_mysql_datetime(ts: &str) -> String {
+/// Preserve non-RFC3339 input for separate validation of native DATETIME
+/// strings. A borrowed value has not yet been validated.
+fn iso8601_to_mysql_datetime(ts: &str) -> std::borrow::Cow<'_, str> {
     chrono::DateTime::parse_from_rfc3339(ts)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string())
-        .unwrap_or_else(|_| ts.to_string())
+        .map(|dt| std::borrow::Cow::Owned(dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string()))
+        .unwrap_or(std::borrow::Cow::Borrowed(ts))
+}
+
+fn ingestion_created_at(ts: &str) -> Result<String, String> {
+    // INSERT IGNORE can silently coerce a malformed timestamp to a zero
+    // date. Reject it through the same per-session error path as a failed
+    // insert, without re-parsing normal journal timestamps.
+    let timestamp = iso8601_to_mysql_datetime(ts);
+    if matches!(&timestamp, std::borrow::Cow::Borrowed(value)
+        if chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f").is_err())
+    {
+        return Err("invalid event creation timestamp".into());
+    }
+    Ok(timestamp.into_owned())
 }
 
 fn ingestion_event_has_parent_edges(event: &IngestionEvent) -> bool {
@@ -1698,6 +2763,7 @@ struct IngestionEventInsertValues<'a> {
     tool_call_id: Option<String>,
     meta_tool_name: Option<String>,
     meta_duration_ms: Option<i32>,
+    round_index: Option<i64>,
     token_input: Option<i64>,
     token_output: Option<i64>,
     token_total: Option<i64>,
@@ -1737,7 +2803,8 @@ impl<'a> IngestionEventInsertValues<'a> {
         };
         let token_fields = canonical_token_usage_db_fields_or_null(usage);
         let metadata = event.metadata.as_ref();
-        let tool_call_id = metadata_tool_call_id(metadata);
+        let mut tool_call_id = metadata_tool_call_id(metadata);
+        bounded_id(&mut tool_call_id, 128);
         let meta_tool_name = metadata_tool_name(metadata).or_else(|| {
             event
                 .event_type
@@ -1746,6 +2813,14 @@ impl<'a> IngestionEventInsertValues<'a> {
                 .flatten()
         });
         let meta_duration_ms = metadata_duration_ms(metadata);
+        let round_index = if event.model_call_detail.is_some() || event.tool_call_detail.is_some() {
+            metadata
+                .and_then(|value| value.get("round")?.as_u64())
+                .and_then(|round| u32::try_from(round).ok())
+                .map(i64::from)
+        } else {
+            None
+        };
         Ok(Self {
             event,
             tenant_id: None,
@@ -1756,14 +2831,15 @@ impl<'a> IngestionEventInsertValues<'a> {
             tool_call_id,
             meta_tool_name,
             meta_duration_ms,
+            round_index,
             token_input: token_fields.token_input,
             token_output: token_fields.token_output,
             token_total: token_fields.token_total,
-            created_at: iso8601_to_mysql_datetime(&event.created_at),
+            created_at: ingestion_created_at(&event.created_at)?,
         })
     }
 
-    fn nullable_shape(&self) -> [bool; 17] {
+    fn nullable_shape(&self) -> [bool; 18] {
         [
             self.event.content.is_some(),
             self.token_usage_json.is_some(),
@@ -1781,6 +2857,7 @@ impl<'a> IngestionEventInsertValues<'a> {
             self.event.run_id.is_some(),
             self.event.parent_run_id.is_some(),
             self.event.turn_seq.is_some(),
+            self.round_index.is_some(),
             self.tenant_id.is_some(),
         ]
     }
@@ -1804,9 +2881,9 @@ pub(crate) fn canonical_token_usage_db_fields_or_null(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct IngestionCaptureAttempt {
-    event_id: String,
-    payload_hash: String,
+struct IngestionCaptureAttempt<'a> {
+    event_id: &'a str,
+    payload_hash: &'a str,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1816,7 +2893,7 @@ struct IngestionCaptureReadback {
 }
 
 fn classify_ingestion_capture_attempts(
-    attempts: &[IngestionCaptureAttempt],
+    attempts: &[IngestionCaptureAttempt<'_>],
     readbacks: &HashMap<String, IngestionCaptureReadback>,
     attempted_write_id: &str,
 ) -> Result<Vec<DurableCaptureOutcome>, String> {
@@ -1824,7 +2901,7 @@ fn classify_ingestion_capture_attempts(
     attempts
         .iter()
         .map(|attempt| {
-            let stored = readbacks.get(&attempt.event_id).ok_or_else(|| {
+            let stored = readbacks.get(attempt.event_id).ok_or_else(|| {
                 format!(
                     "event_ingestion.capture_readback: missing owner-scoped row for event_id={}",
                     attempt.event_id
@@ -1833,11 +2910,11 @@ fn classify_ingestion_capture_attempts(
             let outcome = classify_capture(
                 &stored.payload_hash,
                 &stored.ingestion_write_id,
-                &attempt.payload_hash,
+                attempt.payload_hash,
                 attempted_write_id,
             );
             if outcome == DurableCaptureOutcome::Inserted
-                && !inserted_effects.insert(attempt.event_id.clone())
+                && !inserted_effects.insert(attempt.event_id)
             {
                 return Ok(DurableCaptureOutcome::Replayed);
             }
@@ -1849,11 +2926,11 @@ fn classify_ingestion_capture_attempts(
 async fn read_back_ingestion_captures(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     user_id: &str,
-    attempts: &[IngestionCaptureAttempt],
+    attempts: &[IngestionCaptureAttempt<'_>],
 ) -> Result<HashMap<String, IngestionCaptureReadback>, String> {
     let event_ids = attempts
         .iter()
-        .map(|attempt| attempt.event_id.as_str())
+        .map(|attempt| attempt.event_id)
         .collect::<std::collections::BTreeSet<_>>();
     let mut builder = sqlx::QueryBuilder::<sqlx::MySql>::new(
         "SELECT event_id, payload_hash, ingestion_write_id FROM agent_events WHERE user_id = ",
@@ -1897,11 +2974,11 @@ const INGESTION_EVENT_INSERT_PREFIX: &str = "INSERT IGNORE INTO agent_events \
       created_at, parent_event_id, causal_chain_id, \
       tool_call_id, meta_tool_name, meta_duration_ms, \
       token_input, token_output, token_total, payload_hash, \
-      ingestion_write_id, run_id, parent_run_id, turn_seq, tenant_id) ";
+      ingestion_write_id, run_id, parent_run_id, turn_seq, round_index, tenant_id) ";
 
 async fn insert_ingestion_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
-    values: &[&IngestionEventInsertValues<'_>],
+    values: &[IngestionEventInsertValues<'_>],
     ingestion_write_id: &str,
     operation: &str,
 ) -> Result<u64, String> {
@@ -1910,7 +2987,7 @@ async fn insert_ingestion_rows(
     }
 
     let mut builder = sqlx::QueryBuilder::<sqlx::MySql>::new(INGESTION_EVENT_INSERT_PREFIX);
-    builder.push_values(values.iter().copied(), |mut row, values| {
+    builder.push_values(values, |mut row, values| {
         let event = values.event;
         row.push_bind(&event.event_id)
             .push_bind(&event.session_id)
@@ -1935,12 +3012,12 @@ async fn insert_ingestion_rows(
             .push_bind(&event.run_id)
             .push_bind(&event.parent_run_id)
             .push_bind(event.turn_seq.map(i64::from))
+            .push_bind(values.round_index)
             .push_bind(values.tenant_id);
     });
     builder.push(matrixone_null_shape_comment(
         values
             .iter()
-            .copied()
             .flat_map(IngestionEventInsertValues::nullable_shape),
     ));
 
@@ -1976,7 +3053,7 @@ impl IngestionDbLimiter {
         self.max_concurrent_attempts
     }
 
-    async fn acquire(&self) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+    pub(crate) async fn acquire(&self) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
         Arc::clone(&self.permits)
             .acquire_owned()
             .await
@@ -2052,6 +3129,7 @@ impl Drop for BoundedIngestionDbConnection {
 /// The background worker that batches and flushes events to MatrixOne.
 pub struct EventIngestionWorker {
     rx: mpsc::Receiver<IngestionEvent>,
+    flush_rx: mpsc::Receiver<IngestionSessionKey>,
     pool: sqlx::Pool<sqlx::MySql>,
     config: IngestionConfig,
     stats: Arc<std::sync::Mutex<IngestionStats>>,
@@ -2136,6 +3214,7 @@ impl EventIngestionWorker {
             .saturating_sub(telemetry_channel_reserve_slots(config.channel_capacity))
             .max(1);
         let (tx, rx) = mpsc::channel(physical_channel_capacity);
+        let (flush_tx, flush_rx) = mpsc::channel(config.channel_capacity);
         let notify = Arc::new(tokio::sync::Notify::new());
         let scheduler_notify = Arc::new(tokio::sync::Notify::new());
         let pending_deferrals = Arc::new(AtomicUsize::new(0));
@@ -2154,24 +3233,39 @@ impl EventIngestionWorker {
             "event ingestion worker spawned"
         );
 
+        let redact_content = config.redact_content;
+        let trace_bodies = config.trace_bodies;
+        let trace_all_runs = config.trace_all_runs;
         let worker = Self {
             rx,
+            flush_rx,
             pool,
             config,
             stats,
             pending_deferrals: Arc::clone(&pending_deferrals),
             scheduler_notify: Arc::clone(&scheduler_notify),
-            db_limiter,
+            db_limiter: db_limiter.clone(),
         };
         // Share the same Arc so the handle can signal the worker.
         let shutdown_handle = IngestionShutdownHandle {
             notify: Arc::clone(&notify),
         };
 
-        let handle = tokio::spawn(worker.run_with_shutdown(notify));
+        // Flush the workers before awaiting receipts. Receipts themselves
+        // need the delivery notifications emitted by that flush.
+        let coverage_tasks = tokio_util::task::TaskTracker::new();
+        let drain = coverage_tasks.clone();
+        let handle = tokio::spawn(async move {
+            worker.run_with_shutdown(notify).await;
+            drain.close();
+            drain.wait().await;
+        });
 
         let sender = IngestionSender {
+            coverage_tasks,
+            db_limiter,
             tx,
+            flush_tx,
             admission,
             overflow_count: Arc::new(AtomicU64::new(0)),
             dropped_before_acceptance_count: Arc::new(AtomicU64::new(0)),
@@ -2179,6 +3273,9 @@ impl EventIngestionWorker {
             pending_deferrals,
             max_pending_deferrals,
             scheduler_notify,
+            redact_content,
+            trace_bodies,
+            trace_all_runs,
         };
         (sender, shutdown_handle, stats_clone, handle)
     }
@@ -2248,7 +3345,8 @@ impl EventIngestionWorker {
         now: tokio::time::Instant,
         draining: bool,
     ) {
-        let mut promoted = Vec::new();
+        let mut sparse = Vec::new();
+        let mut eligible = 0;
         for (key, queue) in sessions.iter_mut() {
             if queue.in_flight || ready.contains(key) {
                 continue;
@@ -2256,31 +3354,24 @@ impl EventIngestionWorker {
             if draining || queue.retry_deadline.is_some_and(|deadline| deadline <= now) {
                 queue.retry_deadline = None;
             }
-            let retry_waiting =
-                !draining && queue.retry_head.is_some() && queue.retry_deadline.is_some();
-            let flush_due = queue.flush_deadline.is_some_and(|deadline| deadline <= now);
-            let has_work = queue.retry_head.is_some() || !queue.pending.is_empty();
-            if has_work && !retry_waiting && (draining || queue.retry_head.is_some() || flush_due) {
-                promoted.push(key.clone());
+            if queue.retry_deadline.is_some() {
+                continue;
+            }
+            if queue.retry_head.is_some()
+                || (!queue.pending.is_empty()
+                    && (draining || queue.flush_deadline.is_some_and(|deadline| deadline <= now)))
+            {
+                ready.push(key.clone());
+            } else if !queue.pending.is_empty() && queue.can_share_batch(self.config.batch_size) {
+                eligible += queue.pending.len();
+                sparse.push(key);
             }
         }
-        for key in promoted {
-            ready.push(key);
-        }
-        // A due head or an aggregate full batch may borrow other eligible
-        // heads. Sparse sessions need not each reach their own count/deadline.
-        let eligible_events = sessions
-            .values()
-            .filter(|queue| {
-                !queue.in_flight && queue.retry_deadline.is_none() && queue.retry_head.is_none()
-            })
-            .map(|queue| queue.pending.len())
-            .sum::<usize>();
-        if !ready.is_empty() || eligible_events >= self.config.batch_size {
-            for (key, queue) in sessions.iter() {
-                if !queue.in_flight && queue.retry_deadline.is_none() && !queue.pending.is_empty() {
-                    ready.push(key.clone());
-                }
+        // An isolated flush never makes another session due. Only promote
+        // sparse heads together if they can actually fill a shared batch.
+        if eligible >= self.config.batch_size {
+            for key in sparse {
+                ready.push(key.clone());
             }
         }
     }
@@ -2308,11 +3399,11 @@ impl EventIngestionWorker {
                 if queue.in_flight || queue.retry_deadline.is_some() {
                     continue;
                 }
-                if queue.retry_head.is_some() && !groups.is_empty() {
+                let isolated = !queue.can_share_batch(self.config.batch_size);
+                if isolated && !groups.is_empty() {
                     ready.push(key);
                     break;
                 }
-                let retry = queue.retry_head.is_some();
                 let start = events.len();
                 if let Some(head) = queue.retry_head.take() {
                     events.extend(head);
@@ -2321,9 +3412,8 @@ impl EventIngestionWorker {
                         let Some(next) = queue.pending.front() else {
                             break;
                         };
-                        // Production events already carry their charged size.
-                        let bytes = delivery_lease(next)
-                            .map_or(self.config.max_event_bytes, |lease| lease.bytes);
+                        // Bound SQL work and temporary expansion by the original size.
+                        let bytes = next.batch_bytes(self.config.max_event_bytes);
                         if !events.is_empty() && batch_bytes.saturating_add(bytes) > byte_limit {
                             break;
                         }
@@ -2340,7 +3430,7 @@ impl EventIngestionWorker {
                 }
                 queue.in_flight = true;
                 groups.push((key, events.len() - start));
-                if retry {
+                if isolated {
                     break;
                 }
             }
@@ -2352,6 +3442,7 @@ impl EventIngestionWorker {
             let stats = Arc::clone(&self.stats);
             let db_attempt_timeout_secs = self.config.db_attempt_timeout_secs;
             in_flight.push(Box::pin(async move {
+                let dispatched = Instant::now();
                 for observation in events.iter().filter_map(delivery_observation) {
                     observation.mark(IngestionMeasurementPhase::Dispatched);
                     observation.start_attempt();
@@ -2362,13 +3453,21 @@ impl EventIngestionWorker {
                 drop(limiter_timer);
                 let result = match permit {
                     Ok(_permit) => {
-                        let _attempt = IngestionDbAttemptGuard::begin(stats);
-                        EventIngestionWorker::insert_batch_on_pool(
-                            &pool,
-                            &events,
-                            db_attempt_timeout_secs,
-                        )
-                        .await
+                        let _attempt = IngestionDbAttemptGuard::begin(stats, dispatched, &events);
+                        // Only a permitted attempt owns expanded bytes. Restore
+                        // before hashing, and never carry the scratch into backoff.
+                        let outcome = match events.iter_mut().try_for_each(IngestionEvent::expand_result) {
+                            Ok(()) => EventIngestionWorker::insert_batch_on_pool(
+                                &pool,
+                                &events,
+                                db_attempt_timeout_secs,
+                            ).await,
+                            Err(error) => Err(error),
+                        };
+                        for event in &mut events {
+                            event.release_expanded_result();
+                        }
+                        outcome
                     }
                     Err(error) => Err(error),
                 };
@@ -2543,6 +3642,7 @@ impl EventIngestionWorker {
         let mut in_flight = FuturesUnordered::<IngestionAttemptFuture>::new();
         let mut draining = false;
         let mut channel_drained = false;
+        let mut flush_requests = Vec::new();
 
         tracing::debug!(
             target: "astra_services::event_ingestion",
@@ -2552,6 +3652,14 @@ impl EventIngestionWorker {
 
         loop {
             let now = tokio::time::Instant::now();
+            // Take hints first, then drain the data channel. An already
+            // enqueued call must not miss a wake-up racing this iteration.
+            for _ in 0..self.config.channel_capacity {
+                let Ok(key) = self.flush_rx.try_recv() else {
+                    break;
+                };
+                flush_requests.push(key);
+            }
             // Observe already accepted work before choosing batch heads. This
             // bounded drain avoids dispatching a partial sparse head while its
             // dense tail is already in the channel, and avoids rescanning all
@@ -2571,6 +3679,15 @@ impl EventIngestionWorker {
                         draining = true;
                         break;
                     }
+                }
+            }
+            for key in flush_requests.drain(..) {
+                if let Some(queue) = sessions.get_mut(&key)
+                    && !queue.pending.is_empty()
+                {
+                    // A flush hint only shortens the sparse batch deadline.
+                    // In-flight heads, retry backoff and fairness stay intact.
+                    queue.flush_deadline = Some(now);
                 }
             }
             self.promote_due_sessions(&mut sessions, &mut ready, now, draining);
@@ -2667,6 +3784,12 @@ impl EventIngestionWorker {
         db_attempt_timeout_secs: u64,
     ) -> Result<IngestionBatchOutcome, String> {
         let deadline = IngestionDbDeadline::after(db_attempt_timeout_secs);
+        // JSON projection and canonical hashing need neither a connection
+        // nor a session lock. Defer per-row errors until after scope admission.
+        let prepared = events
+            .iter()
+            .map(IngestionEventInsertValues::from_event)
+            .collect::<Vec<_>>();
         let pool_timer = ObservedAttemptTimer::start(events, ObservedAttemptPhase::Pool);
         let connection = BoundedIngestionDbConnection::acquire(pool, deadline).await;
         drop(pool_timer);
@@ -2675,7 +3798,7 @@ impl EventIngestionWorker {
             ObservedAttemptTimer::start(events, ObservedAttemptPhase::Transaction);
         let result = tokio::time::timeout_at(
             deadline.at,
-            Self::insert_batch_on_connection(connection.connection_mut(), events),
+            Self::insert_batch_on_connection(connection.connection_mut(), events, prepared),
         )
         .await;
         drop(transaction_timer);
@@ -2687,6 +3810,7 @@ impl EventIngestionWorker {
     async fn insert_batch_on_connection(
         connection: &mut sqlx::MySqlConnection,
         events: &[IngestionEvent],
+        prepared: Vec<Result<IngestionEventInsertValues<'_>, String>>,
     ) -> Result<IngestionBatchOutcome, String> {
         if events.is_empty() {
             return Err("event_ingestion.batch: empty event batch".into());
@@ -2697,29 +3821,25 @@ impl EventIngestionWorker {
             .map_err(|e| format!("begin ingestion tx: {e}"))?;
         let session_event_count = events.len();
         let mut admitted = BTreeMap::new();
-        for key in events
+        for (user, session) in events
             .iter()
-            .map(IngestionSessionKey::from_event)
+            .map(IngestionEvent::session_key)
             .collect::<std::collections::BTreeSet<_>>()
         {
-            match crate::storage::admit_session_event_write_with_facts(
-                &mut tx,
-                &key.session_id,
-                &key.user_id,
-                true,
-            )
-            .await
+            match crate::storage::admit_session_event_write_with_facts(&mut tx, session, user, true)
+                .await
             {
                 Ok(facts) => {
-                    admitted.insert(key, facts);
+                    admitted.insert((user, session), facts);
                 }
                 Err(sqlx::Error::RowNotFound) => {
                     tx.rollback().await.map_err(|error| {
                         format!("rollback durable admission rejection: {error}")
                     })?;
-                    for event in events.iter().filter(|event| {
-                        event.user_id == key.user_id && event.session_id == key.session_id
-                    }) {
+                    for event in events
+                        .iter()
+                        .filter(|event| event.session_key() == (user, session))
+                    {
                         if let Some(lease) = delivery_lease(event) {
                             lease.finish(false);
                         }
@@ -2733,7 +3853,10 @@ impl EventIngestionWorker {
                             );
                             events.len()
                         ]),
-                        rejected_session: Some(key.clone()),
+                        rejected_session: Some(IngestionSessionKey {
+                            user_id: user.to_owned(),
+                            session_id: session.to_owned(),
+                        }),
                     });
                 }
                 Err(error) => return Err(format!("session admission check: {error}")),
@@ -2754,21 +3877,20 @@ impl EventIngestionWorker {
             ];
         let mut accepted = Vec::with_capacity(events.len());
         let mut event_rows = Vec::with_capacity(events.len());
-        for (index, event) in events.iter().enumerate() {
-            let session = &admitted[&IngestionSessionKey::from_event(event)];
+        for (index, (event, row)) in events.iter().zip(prepared).enumerate() {
+            let session = &admitted[&event.session_key()];
             if !runs.matches(session, event.run_id.as_deref()) {
                 continue;
             }
-            let mut row = IngestionEventInsertValues::from_event(event)?;
+            let mut row = row?;
             row.tenant_id = session.tenant_id();
             accepted.push(index);
             event_rows.push(row);
         }
-        let rows = event_rows.iter().collect::<Vec<_>>();
         let reported_rows_inserted = crate::storage::rows_affected_to_i64(
             insert_ingestion_rows(
                 &mut tx,
-                &rows,
+                &event_rows,
                 &ingestion_write_id,
                 "ingestion batch insert",
             )
@@ -2777,24 +3899,15 @@ impl EventIngestionWorker {
         )
         .map_err(|error| error.to_string())?;
 
-        let capture_attempts = event_rows
-            .iter()
-            .map(|values| IngestionCaptureAttempt {
-                event_id: values.event.event_id.clone(),
-                payload_hash: values.payload_hash.clone(),
-            })
-            .collect::<Vec<_>>();
         let mut capture_outcomes = if crate::observation_capture::all_agent_event_rows_were_inserted(
             reported_rows_inserted as u64,
-            capture_attempts
-                .iter()
-                .map(|attempt| attempt.event_id.as_str()),
+            event_rows.iter().map(|row| row.event.event_id.as_str()),
         ) {
             // INSERT IGNORE reports one affected row per newly inserted row.
             // When every distinct, untruncated identity was inserted, there is
             // no existing row to classify. Partial insertion and retries after
             // an actually committed attempt take the owner-scoped readback path.
-            vec![DurableCaptureOutcome::Inserted; capture_attempts.len()]
+            vec![DurableCaptureOutcome::Inserted; event_rows.len()]
         } else {
             let mut owners = BTreeMap::<&str, Vec<usize>>::new();
             for (index, row) in event_rows.iter().enumerate() {
@@ -2804,7 +3917,10 @@ impl EventIngestionWorker {
             for (user_id, indices) in owners {
                 let attempts = indices
                     .iter()
-                    .map(|&index| capture_attempts[index].clone())
+                    .map(|&index| IngestionCaptureAttempt {
+                        event_id: &event_rows[index].event.event_id,
+                        payload_hash: &event_rows[index].payload_hash,
+                    })
                     .collect::<Vec<_>>();
                 let readbacks = read_back_ingestion_captures(&mut tx, user_id, &attempts).await?;
                 let classified = classify_ingestion_capture_attempts(
@@ -2824,7 +3940,7 @@ impl EventIngestionWorker {
         let mut inserted_ids = HashSet::new();
         for (row, outcome) in event_rows.iter().zip(&mut capture_outcomes) {
             let event = row.event;
-            let stored = &admitted[&IngestionSessionKey::from_event(event)];
+            let stored = &admitted[&event.session_key()];
             if *outcome == DurableCaptureOutcome::Inserted
                 && !inserted_ids.insert((&stored.user_id, &event.event_id))
             {
@@ -2893,12 +4009,20 @@ impl EventIngestionWorker {
             );
         }
 
-        let mut deltas = BTreeMap::<(String, String), (i64, bool)>::new();
+        let mut deltas = BTreeMap::<(&str, &str), (i64, bool)>::new();
         let mut edges = Vec::new();
-        for event in &inserted_events {
-            let stored = &admitted[&IngestionSessionKey::from_event(event)];
+        let mut producers = BTreeMap::new();
+        for &event in &inserted_events {
+            // Parent and child Runs can interleave. Only rows inserted for
+            // the same live producer can settle its outstanding deliveries.
+            if let Some(owner) = delivery_observation(event).and_then(DeliveryGuard::coverage) {
+                let key = std::ptr::from_ref(owner).addr();
+                let (_, _, count) = producers.entry(key).or_insert((event, owner, 0));
+                *count += 1;
+            }
+            let stored = &admitted[&event.session_key()];
             let delta = deltas
-                .entry((stored.user_id.clone(), stored.session_id.clone()))
+                .entry((&stored.user_id, &stored.session_id))
                 .or_default();
             delta.0 += 1;
             delta.1 |= event.event_type == SESSION_END_EVENT_TYPE;
@@ -2915,14 +4039,63 @@ impl EventIngestionWorker {
         crate::storage::insert_agent_event_edges_batch(&mut tx, &edges)
             .await
             .map_err(|error| format!("ingestion edge insert: {error}"))?;
+        // Details exist only for rows this transaction inserted; a replayed
+        // terminal already has its detail row.
+        let details = inserted_events
+            .iter()
+            .filter_map(|event| {
+                event.tool_call_detail.as_ref().map(|detail| {
+                    crate::storage::AgentToolCallDetailInsert {
+                        user_id: &event.user_id,
+                        session_id: &event.session_id,
+                        event_id: &event.event_id,
+                        detail,
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        crate::storage::insert_agent_tool_call_details_batch(&mut tx, &details)
+            .await
+            .map_err(|error| format!("ingestion tool call detail insert: {error}"))?;
+        let model_details = inserted_events
+            .iter()
+            .filter_map(|event| {
+                event.model_call_detail.as_ref().map(|detail| {
+                    crate::storage::AgentModelCallDetailInsert {
+                        user_id: &event.user_id,
+                        session_id: &event.session_id,
+                        event_id: &event.event_id,
+                        detail,
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        crate::storage::insert_agent_model_call_details_batch(&mut tx, &model_details)
+            .await
+            .map_err(|error| format!("ingestion model call detail insert: {error}"))?;
         crate::storage::apply_ingestion_session_effects(&mut tx, &deltas)
             .await
             .map_err(|error| format!("ingestion session effects: {error}"))?;
 
+        let receipts = crate::session_journal::RunCoverage::insert_with_calls(
+            &mut tx,
+            producers.into_values(),
+        )
+        .await
+        .map_err(|error| format!("ingestion call receipt: {error}"))?;
         for observation in events.iter().filter_map(delivery_observation) {
             observation.commit_started();
         }
         tx.commit().await.map_err(|e| format!("commit tx: {e}"))?;
+        for (coverage, event) in receipts {
+            coverage.committed();
+            // The owner may already have stopped waiting. Only the writer
+            // knows whether this transaction actually included the receipt.
+            if let Some(lease) = delivery_lease(event) {
+                let mut stats = astra_core::sync_poison::recover_mutex_lock(&lease.admission.stats);
+                stats.coverage_in_batch = stats.coverage_in_batch.saturating_add(1);
+            }
+        }
         // Settle before returning to the scheduler: cancellation after the
         // acknowledgement must not relabel a known commit as unresolved.
         for lease in events.iter().filter_map(delivery_lease) {
@@ -2947,6 +4120,240 @@ impl EventIngestionWorker {
 mod tests {
     use super::*;
 
+    #[test]
+    fn inclusive_input_is_evidence_but_not_an_extra_billing_lane() {
+        use astra_turn_types::CanonicalTokenUsage;
+        let prompt = CanonicalTokenUsage::from_json(&serde_json::json!({
+            "measured_input_tokens": 0
+        }))
+        .unwrap();
+        let measured = ModelUsage::from_canonical(Some(prompt));
+        assert_eq!(measured.status(), "provider_partial");
+        assert_eq!(measured.measured_input_tokens, Some(0));
+        assert_eq!(measured.input_tokens, None);
+        let exact = ModelUsage::from_canonical(Some(
+            CanonicalTokenUsage::new(Some(9), Some(4), Some(2), Some(3)).unwrap(),
+        ));
+        assert_eq!(exact.measured_input_tokens, Some(15));
+        assert_eq!(exact.input_tokens, Some(9));
+        assert_eq!(exact.status(), "provider_exact");
+        assert_eq!(ModelUsage::from_canonical(None).status(), "unavailable");
+    }
+
+    #[test]
+    fn trace_bodies_withhold_credentials_in_structured_and_truncated_values() {
+        let embedded = serde_json::json!({"password": "synthetic-only"}).to_string();
+        let body = TraceBody::captured(&embedded, true);
+        assert_eq!(body.status, TraceBodyStatus::Redacted);
+        assert!(body.text.is_none());
+        assert_eq!(bounded_error_message(&embedded), "[REDACTED]");
+        let oversized =
+            serde_json::json!({"password":"x".repeat(TRACE_BODY_MAX_BYTES)}).to_string();
+        let preview = TraceBody::captured(&oversized, true);
+        assert_eq!(preview.status, TraceBodyStatus::Redacted);
+        assert!(preview.text.is_none());
+    }
+
+    #[test]
+    fn trace_input_preserves_schema_properties_but_withholds_private_values() {
+        use crate::session_journal::{TurnEventBuffer, reconstruct_model_input};
+        use serde_json::json;
+
+        let mut sender = IngestionSender::disconnected();
+        sender.trace_bodies = true;
+        let mut buffer = TurnEventBuffer::begin_turn(Some("session"), 1);
+        buffer
+            .bind_trace_ingestion("owner", "session", 1, sender, false)
+            .unwrap();
+        let request = json!({
+            "messages": [{"role":"user","content":"hello"}],
+            "tools": [{"type":"function","function":{"name":"agent","parameters":{
+                "type":"object","properties":{
+                    "reasoning":{"type":"object","properties":{"mode":{"type":"string"}}},
+                    "metadata":{"type":"object","properties":{"internal":{"type":"boolean"}}}
+                }
+            }}}]
+        });
+        let first = buffer.capture_model_input("run", "first", request.clone());
+        assert_eq!(first.status, TraceBodyStatus::Available);
+        let records = std::collections::HashMap::from([("first".to_owned(), first.text.unwrap())]);
+        assert_eq!(
+            reconstruct_model_input("first", &records),
+            Ok(request.clone())
+        );
+
+        for (path, value) in [
+            (
+                "/messages/0",
+                json!({"role":"assistant","reasoning_content":"private"}),
+            ),
+            (
+                "/messages/0/content",
+                json!([{"type":"thinking","thinking":"private"}]),
+            ),
+            (
+                "/messages/0/content",
+                json!({"tools":[{"function":{"parameters":{"reasoning":"private"}}}]}),
+            ),
+            (
+                "/messages/0/content",
+                json!({"password":"synthetic-only"}).to_string().into(),
+            ),
+            (
+                "/tools/0/function/parameters/properties/metadata",
+                json!({"default":{"password":"synthetic-only"}}),
+            ),
+        ] {
+            let mut sensitive = request.clone();
+            *sensitive.pointer_mut(path).unwrap() = value;
+            let body = buffer.capture_model_input("run", "withheld", sensitive);
+            assert_eq!(body.status, TraceBodyStatus::Redacted);
+            assert!(body.text.is_none());
+            let clean = buffer.capture_model_input("run", "clean", request.clone());
+            assert_eq!(clean.status, TraceBodyStatus::Available);
+            let delta: Value = serde_json::from_str(clean.text.as_deref().unwrap()).unwrap();
+            assert!(delta["parent"].is_null());
+            assert_eq!(delta["request"], request);
+        }
+    }
+
+    #[test]
+    fn ordinary_error_preview_preserves_complete_characters() {
+        let prefix = "x".repeat(MODEL_ERROR_MESSAGE_MAX_BYTES - 1);
+        assert_eq!(bounded_error_message(&format!("{prefix}界")), prefix);
+        assert_eq!(bounded_error_message("provider 429"), "provider 429");
+    }
+
+    #[test]
+    fn call_trace_selection_requires_workspace_scope_or_explicit_capture() {
+        use crate::runs::ProviderRunOwner;
+        let mut sender = IngestionSender::disconnected();
+        let user = "provider_authorized:moi:chat";
+        let mut owner = ProviderRunOwner {
+            provider_id: "moi".into(),
+            provider_scope_id: uuid::Uuid::new_v4().to_string(),
+        };
+        assert!(sender.for_admitted_run(user, Some(&owner), false).is_some());
+        assert!(
+            sender
+                .for_admitted_run("native", Some(&owner), false)
+                .is_none()
+        );
+        assert!(sender.for_admitted_run(user, None, false).is_none());
+        owner.provider_scope_id = "service".into();
+        assert!(sender.for_admitted_run(user, Some(&owner), false).is_none());
+        assert!(sender.for_admitted_run("native", None, true).is_some());
+        sender.trace_bodies = true;
+        assert!(sender.for_admitted_run("native", None, false).is_none());
+        sender.trace_all_runs = true;
+        assert!(sender.for_admitted_run("native", None, false).is_some());
+    }
+
+    #[test]
+    fn trace_bodies_switch_is_off_unless_explicitly_enabled() {
+        assert!(!IngestionConfig::default().trace_bodies);
+        assert!(!trace_bodies_switch(None));
+        for enabled in ["1", "true", " TRUE "] {
+            assert!(trace_bodies_switch(Some(enabled)), "{enabled}");
+        }
+        for disabled in ["", "0", "false", "yes"] {
+            assert!(!trace_bodies_switch(Some(disabled)), "{disabled}");
+        }
+    }
+
+    #[test]
+    fn tool_call_detail_names_the_stage_and_body_source_from_typed_facts() {
+        use crate::session_journal::{
+            ToolCallDisposition, ToolCallRecord, ToolResultArtifactDescriptor,
+        };
+        let executed = |ok: bool| ToolCallRecord {
+            name: "write".into(),
+            ok,
+            disposition: Some(ToolCallDisposition::Executed),
+            ..Default::default()
+        };
+
+        let mut delivered_late = executed(false);
+        delivered_late.execution_ok = Some(true);
+        let detail = ToolCallDetail::from_record(&delivered_late, false);
+        assert_eq!(detail.execution_ok, Some(true));
+        assert_eq!(detail.failure_stage, Some(ToolCallFailureStage::Delivery));
+
+        let mut unknown = executed(false);
+        unknown.error_kind = Some(astra_core::ErrorKind::ToolOutcomeUnknown);
+        let started = ToolCallDetail::from_record(&unknown, false);
+        assert_eq!(started.execution_ok, None);
+        assert_eq!(started.failure_stage, Some(ToolCallFailureStage::Execution));
+        unknown.disposition = Some(ToolCallDisposition::Unknown);
+        let detail = ToolCallDetail::from_record(&unknown, false);
+        assert_eq!(detail.failure_stage, Some(ToolCallFailureStage::Dispatch));
+        assert_eq!(detail.error_kind.as_deref(), Some("tool_outcome_unknown"));
+
+        let mut policy = executed(false);
+        policy.disposition = Some(ToolCallDisposition::Rejected);
+        let detail = ToolCallDetail::from_record(&policy, false);
+        assert_eq!(detail.execution_ok, None);
+        assert_eq!(detail.failure_stage, Some(ToolCallFailureStage::Admission));
+
+        let mut deferred = executed(false);
+        deferred.disposition = Some(ToolCallDisposition::Deferred);
+        let detail = ToolCallDetail::from_record(&deferred, false);
+        assert_eq!(detail.failure_stage, None);
+        assert_eq!(detail.result.status, TraceBodyStatus::NotApplicable);
+
+        let mut stored = executed(true);
+        stored.result_full = Some("see artifact".into());
+        stored.result_artifact = Some(ToolResultArtifactDescriptor {
+            document_kind: Default::default(),
+            version: 1,
+            call_id: "call".into(),
+            run_id: "run".into(),
+            byte_len: 9_000_000,
+            content_sha256: "0".repeat(64),
+        });
+        let detail = ToolCallDetail::from_record(&stored, false);
+        assert_eq!(detail.failure_stage, None);
+        assert_eq!(
+            detail.result,
+            TraceBody {
+                text: None,
+                status: TraceBodyStatus::Artifact,
+                bytes: Some(9_000_000),
+            }
+        );
+    }
+
+    #[test]
+    fn a_producer_call_id_gives_one_terminal_identity_per_session() {
+        use crate::session_journal::{JournalEvent, ToolCallDisposition, ToolCallRecord};
+        let record = ToolCallRecord {
+            tool_call_id: Some("canonical".into()),
+            name: "search".into(),
+            ok: true,
+            disposition: Some(ToolCallDisposition::Executed),
+            ..Default::default()
+        };
+        let round = |session: &str, ok: bool| {
+            let mut record = record.clone();
+            record.ok = ok;
+            JournalEvent::turn(Some(session), 1, None, "", "", 1, 0, 0, 1)
+                .with_tool_calls(vec![record])
+        };
+        let terminal_id = |event: &JournalEvent| {
+            IngestionEvent::expand_journal_event(event, "u1").unwrap()[1]
+                .event_id
+                .clone()
+        };
+        // A replay with another outcome or timestamp must collide, not add a row.
+        assert_eq!(
+            terminal_id(&round("s1", true)),
+            terminal_id(&round("s1", false))
+        );
+        assert_ne!(
+            terminal_id(&round("s1", true)),
+            terminal_id(&round("s2", true))
+        );
+    }
     #[test]
     fn journal_columns_keep_root_and_child_turn_namespaces_separate() {
         use crate::session_journal::{JournalEvent, JournalProducerScope};
@@ -2985,7 +4392,7 @@ mod tests {
         assert_eq!(projected.turn_seq, None);
     }
 
-    fn test_event(event_id: &str, session_id: &str, event_type: &str) -> IngestionEvent {
+    pub(super) fn test_event(event_id: &str, session_id: &str, event_type: &str) -> IngestionEvent {
         IngestionEvent {
             run_id: None,
             parent_run_id: None,
@@ -3005,6 +4412,8 @@ mod tests {
             causal_chain_id: None,
             history_work_queue_reservation: None,
             ingestion_enqueued_at: None,
+            tool_call_detail: None,
+            model_call_detail: None,
         }
     }
 
@@ -3106,7 +4515,10 @@ mod tests {
         }
         .normalized();
         IngestionSender {
+            coverage_tasks: tokio_util::task::TaskTracker::new(),
+            db_limiter: IngestionDbLimiter::new(1),
             tx,
+            flush_tx: mpsc::channel(1).0,
             admission: IngestionAdmission::new(
                 &config,
                 Arc::new(Mutex::new(IngestionStats::default())),
@@ -3117,6 +4529,9 @@ mod tests {
             pending_deferrals: Arc::new(AtomicUsize::new(0)),
             max_pending_deferrals,
             scheduler_notify: Arc::new(tokio::sync::Notify::new()),
+            redact_content: true,
+            trace_bodies: false,
+            trace_all_runs: false,
         }
     }
 
@@ -3577,6 +4992,7 @@ mod tests {
         let (_tx, rx) = mpsc::channel(1);
         let worker = EventIngestionWorker {
             rx,
+            flush_rx: mpsc::channel(1).1,
             pool: dummy_pool(),
             config: IngestionConfig {
                 batch_size: 100,
@@ -3741,6 +5157,23 @@ mod tests {
     }
 
     #[test]
+    fn ingestion_accepts_native_and_journal_times_but_rejects_invalid_dates() {
+        let native = "2026-12-26 11:31:09.123456";
+        assert_eq!(ingestion_created_at(native).unwrap(), native);
+        assert_eq!(
+            ingestion_created_at("2026-12-26T11:31:09.123456Z").unwrap(),
+            native
+        );
+        for invalid in [
+            "not-a-datetime",
+            "0000-00-00 00:00:00",
+            "2026-02-30 10:00:00",
+        ] {
+            assert!(ingestion_created_at(invalid).is_err());
+        }
+    }
+
+    #[test]
     fn ingestion_event_json_roundtrip() {
         let mut event = test_event("evt-1", "sess-1", "turn_complete");
         event.user_id = "user-1".into();
@@ -3797,6 +5230,9 @@ mod tests {
             "llm_request_full",
             "llm_response_full",
             "llm_round",
+            "model_invocation",
+            "tool_call_suppressed",
+            "tool_call_deferred",
             "pipeline_feedback",
             "trace_span",
         ] {
@@ -3805,6 +5241,44 @@ mod tests {
                 IngestionEventPriority::Telemetry,
                 "{event_type} should not consume critical ingestion backlog"
             );
+        }
+    }
+
+    #[test]
+    fn observations_preserve_audit_headroom_in_the_channel_and_in_flight() {
+        for kind in [
+            "model_invocation",
+            "tool_call_suppressed",
+            "tool_call_deferred",
+        ] {
+            for drain in [false, true] {
+                let (sender, mut rx) = IngestionSender::for_tests(5);
+                // Draining the channel does not settle a lease. Simulate a busy writer.
+                let mut pending = Vec::new();
+                let capacity = if drain { 10 } else { 5 };
+                for i in 0..capacity {
+                    let mut event = test_event(&format!("call-{i}"), "session", kind);
+                    event.user_id = format!("user-{i}");
+                    sender.enqueue(event);
+                    if drain && let Ok(event) = rx.try_recv() {
+                        pending.push(event);
+                    }
+                }
+                sender.enqueue(test_event("approval", "outside", "approval_decision"));
+                assert_eq!(
+                    sender.dropped_telemetry_before_acceptance_count(),
+                    1,
+                    "{kind}"
+                );
+                assert_eq!(sender.dropped_critical_before_acceptance_count(), 0);
+                assert_eq!(
+                    std::iter::from_fn(|| rx.try_recv().ok())
+                        .last()
+                        .unwrap()
+                        .event_id,
+                    "approval"
+                );
+            }
         }
     }
 
@@ -3848,7 +5322,10 @@ mod tests {
         let admission = IngestionAdmission::new(&config, Arc::clone(&stats));
         let (tx, mut rx) = mpsc::channel(4);
         let sender = IngestionSender {
+            coverage_tasks: tokio_util::task::TaskTracker::new(),
+            db_limiter: IngestionDbLimiter::new(1),
             tx,
+            flush_tx: mpsc::channel(1).0,
             admission,
             overflow_count: Arc::new(AtomicU64::new(0)),
             dropped_before_acceptance_count: Arc::new(AtomicU64::new(0)),
@@ -3856,6 +5333,9 @@ mod tests {
             pending_deferrals: Arc::new(AtomicUsize::new(0)),
             max_pending_deferrals: 4,
             scheduler_notify: Arc::new(tokio::sync::Notify::new()),
+            redact_content: true,
+            trace_bodies: false,
+            trace_all_runs: false,
         };
 
         let mut oversized = test_event("oversized", "session", "turn");
@@ -5112,28 +6592,28 @@ mod tests {
     fn capture_classification_isolates_collisions_and_deduplicates_inserted_effects() {
         let attempts = vec![
             IngestionCaptureAttempt {
-                event_id: "inserted".to_string(),
-                payload_hash: "hash-inserted".to_string(),
+                event_id: "inserted",
+                payload_hash: "hash-inserted",
             },
             IngestionCaptureAttempt {
-                event_id: "inserted".to_string(),
-                payload_hash: "hash-inserted".to_string(),
+                event_id: "inserted",
+                payload_hash: "hash-inserted",
             },
             IngestionCaptureAttempt {
-                event_id: "replayed".to_string(),
-                payload_hash: "hash-replayed".to_string(),
+                event_id: "replayed",
+                payload_hash: "hash-replayed",
             },
             IngestionCaptureAttempt {
-                event_id: "collision".to_string(),
-                payload_hash: "hash-attempted".to_string(),
+                event_id: "collision",
+                payload_hash: "hash-attempted",
             },
             IngestionCaptureAttempt {
-                event_id: "same-attempt-conflict".to_string(),
-                payload_hash: "hash-winner".to_string(),
+                event_id: "same-attempt-conflict",
+                payload_hash: "hash-winner",
             },
             IngestionCaptureAttempt {
-                event_id: "same-attempt-conflict".to_string(),
-                payload_hash: "hash-loser".to_string(),
+                event_id: "same-attempt-conflict",
+                payload_hash: "hash-loser",
             },
         ];
         let readbacks = HashMap::from([
@@ -5201,8 +6681,8 @@ mod tests {
     fn capture_classification_retries_when_owner_scoped_readback_is_missing() {
         let error = classify_ingestion_capture_attempts(
             &[IngestionCaptureAttempt {
-                event_id: "missing".to_string(),
-                payload_hash: "hash".to_string(),
+                event_id: "missing",
+                payload_hash: "hash",
             }],
             &HashMap::new(),
             "attempt",
@@ -5487,6 +6967,7 @@ mod tests {
         .normalized();
         let worker = EventIngestionWorker {
             rx,
+            flush_rx: mpsc::channel(1).1,
             pool: dummy_pool(),
             config: config.clone(),
             stats: Arc::clone(&stats),
@@ -5495,7 +6976,10 @@ mod tests {
             db_limiter: IngestionDbLimiter::new(1),
         };
         let sender = IngestionSender {
+            coverage_tasks: tokio_util::task::TaskTracker::new(),
+            db_limiter: IngestionDbLimiter::new(1),
             tx,
+            flush_tx: mpsc::channel(1).0,
             admission: IngestionAdmission::new(&config, Arc::clone(&stats)),
             overflow_count: Arc::new(AtomicU64::new(0)),
             dropped_before_acceptance_count: Arc::new(AtomicU64::new(0)),
@@ -5503,6 +6987,9 @@ mod tests {
             pending_deferrals,
             max_pending_deferrals: 1,
             scheduler_notify,
+            redact_content: true,
+            trace_bodies: false,
+            trace_all_runs: false,
         };
 
         sender.enqueue(test_event("e1", "s1", "turn"));
@@ -5556,6 +7043,7 @@ mod tests {
         let stats = Arc::new(std::sync::Mutex::new(IngestionStats::default()));
         let worker = EventIngestionWorker {
             rx,
+            flush_rx: mpsc::channel(1).1,
             pool: dummy_pool(),
             config: IngestionConfig {
                 max_retries: 1,
@@ -5618,6 +7106,7 @@ mod tests {
         let stats = Arc::new(std::sync::Mutex::new(IngestionStats::default()));
         let worker = EventIngestionWorker {
             rx,
+            flush_rx: mpsc::channel(1).1,
             pool: dummy_pool(),
             config: IngestionConfig::default().normalized(),
             stats: Arc::clone(&stats),

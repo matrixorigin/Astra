@@ -14,7 +14,7 @@ pub fn journal_record_with_documents(
     response: &str,
 ) -> ToolCallRecord {
     record.args_full = arguments;
-    record.result_full = Some(bounded_journal_result(response));
+    record_journal_result(&mut record, response);
     record
 }
 
@@ -205,7 +205,7 @@ pub fn journal_record_invocation_replay_with_evidence(
     delivered_body: Option<&str>,
 ) -> ToolCallRecord {
     let preview = format_invocation_replay_preview(output_len, cached_body);
-    ToolCallRecord {
+    let mut record = ToolCallRecord {
         tool_call_id: Some(tool_call_id),
         name,
         ok: true,
@@ -220,15 +220,14 @@ pub fn journal_record_invocation_replay_with_evidence(
         original_tool_name: None,
         result_class: Some(NOOP_OR_CACHED_RESULT_CLASS.to_string()),
         args_full,
-        runtime_model_result_full: delivered_body
-            .filter(|body| !body.is_empty())
-            .map(ToString::to_string),
-        result_full: delivered_body
-            .filter(|body| !body.is_empty())
-            .map(bounded_journal_result),
+        runtime_model_result_full: delivered_body.map(str::to_owned),
         disposition: Some(ToolCallDisposition::Reused),
         ..Default::default()
+    };
+    if let Some(body) = delivered_body {
+        record_journal_result(&mut record, body);
     }
+    record
 }
 
 fn format_invocation_replay_preview(output_len: u32, cached_body: Option<&str>) -> String {
@@ -425,62 +424,52 @@ pub fn journal_record_executed_tool_call(
     file_path: Option<String>,
     args_full: Option<String>,
 ) -> ToolCallRecord {
-    // Truncate to 500 chars for cloud audit (up from 200, multi-line)
-    let preview: String = result_str.chars().take(500).collect();
-    let result_preview = if preview.is_empty() {
-        None
-    } else {
-        Some(if result_str.chars().count() > 500 {
-            format!("{preview}…")
-        } else {
-            preview
-        })
-    };
-
-    // The caller supplies the final model-visible value, which is either an
-    // inline governed result or an owner-scoped artifact reference. Enforce
-    // the shared durable boundary again here so alternate callers cannot put
-    // an unbounded body into the journal.
-    let result_full = if result_str.is_empty() {
-        None
-    } else {
-        Some(bounded_journal_result(result_str))
-    };
-
-    ToolCallRecord {
+    let mut preview: String = result_str.chars().take(500).collect();
+    if preview.len() < result_str.len() {
+        preview.push('…');
+    }
+    let mut record = ToolCallRecord {
         name,
         ok: failure.is_none(),
         ms: tool_elapsed_ms,
         error: failure.map(|body| body.chars().take(500).collect()),
         input_bytes: Some(args_size),
-        output_bytes: Some(u32::try_from(result_str.len()).unwrap_or(u32::MAX)),
         args_preview,
-        result_preview,
+        result_preview: (!preview.is_empty()).then_some(preview),
         file_path,
         surgically_removed: None,
         original_tool_name: None,
         args_full,
-        result_full,
         disposition: Some(ToolCallDisposition::Executed),
         ..Default::default()
-    }
+    };
+    record_journal_result(&mut record, result_str);
+    record
 }
 
-fn bounded_journal_result(result: &str) -> String {
+/// Measure once, before the durable projection can replace the body with a preview.
+fn record_journal_result(record: &mut ToolCallRecord, result: &str) {
+    record.output_bytes = u32::try_from(result.len()).ok();
+    if result.is_empty() {
+        record.result_truncated = false;
+        record.result_full =
+            (record.disposition != Some(ToolCallDisposition::Executed)).then(String::new);
+        return;
+    }
     let projection = astra_turn_types::ToolInvocationResultPayload::bounded_projection(
         result.to_string(),
         Default::default(),
         None,
     );
-    let Some(evidence) = projection.metadata.get("astraResultProjection") else {
-        return projection.output;
-    };
-    let evidence = serde_json::to_string(evidence)
-        .expect("bounded result projection evidence must serialize to JSON");
-    format!(
-        "{}\n<astra-result-projection>{evidence}</astra-result-projection>",
-        projection.output
-    )
+    let evidence = projection.metadata.get("astraResultProjection");
+    record.result_truncated = evidence.is_some();
+    record.result_full = Some(match evidence {
+        Some(evidence) => format!(
+            "{}\n<astra-result-projection>{evidence}</astra-result-projection>",
+            projection.output
+        ),
+        None => projection.output,
+    });
 }
 
 #[cfg(test)]
@@ -1060,6 +1049,46 @@ mod tests {
             journal_record_executed_tool_call("bash".into(), None, 5, 10, "ok", None, None, None);
         assert!(r.args_full.is_none());
         assert_eq!(r.result_full.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn trace_keeps_original_size_across_journal_projections() {
+        use astra_services::event_ingestion::{ToolCallDetail, TraceBodyStatus};
+        use astra_turn_types::TOOL_INVOCATION_RESULT_OUTPUT_MAX_BYTES as LIMIT;
+        let record = |body: &str| {
+            journal_record_executed_tool_call("read".into(), None, 1, 2, body, None, None, None)
+        };
+        let mut body = "<astra-result-projection>".to_owned();
+        body.push_str(&"x".repeat(LIMIT - body.len()));
+        let full = ToolCallDetail::from_record(&record(&body), true).result;
+        assert_eq!(full.status, TraceBodyStatus::Available);
+        assert_eq!(full.text.as_deref(), Some(body.as_str()));
+        body.push('中');
+        let bytes = Some(body.len() as u64);
+        let replay = journal_record_invocation_replay_with_evidence(
+            "cached".into(),
+            "read".into(),
+            body.len() as u32,
+            None,
+            None,
+            None,
+            Some(&body),
+        );
+        let early = journal_record_with_documents(ToolCallRecord::default(), None, &body);
+        for r in [record(&body), replay, early] {
+            let journal: ToolCallRecord =
+                serde_json::from_slice(&serde_json::to_vec(&r).unwrap()).unwrap();
+            for (capture, status) in [
+                (true, TraceBodyStatus::Truncated),
+                (false, TraceBodyStatus::Disabled),
+            ] {
+                let result = ToolCallDetail::from_record(&journal, capture).result;
+                assert_eq!(
+                    (result.status, result.bytes, result.text),
+                    (status, bytes, None)
+                );
+            }
+        }
     }
 
     #[test]

@@ -665,9 +665,10 @@ impl ToolInvocationResultPayload {
             )?;
         }
         validate_result_metadata(&self.metadata)?;
-        let encoded_bytes = serde_json::to_vec(self)
+        let encoded_bytes = crate::json_serialized_len(self)
             .map_err(|error| ToolInvocationContractError::ResultSerialization(error.to_string()))?
-            .len();
+            .try_into()
+            .unwrap_or(usize::MAX);
         if encoded_bytes > TOOL_INVOCATION_RESULT_MAX_BYTES {
             return Err(ToolInvocationContractError::ResultPayloadTooLarge {
                 actual_bytes: encoded_bytes,
@@ -686,27 +687,27 @@ impl ToolInvocationResultPayload {
         metadata: BTreeMap<String, Value>,
         exit_semantics: Option<String>,
     ) -> Self {
-        if let Ok(payload) = Self::new(output.clone(), metadata.clone(), exit_semantics.clone()) {
+        let payload = Self {
+            output,
+            metadata,
+            exit_semantics,
+        };
+        if payload.validate().is_ok() {
             return payload;
         }
-
-        let artifact_reference = metadata
-            .get(TOOL_INVOCATION_RESULT_ARTIFACT_METADATA_KEY)
-            .cloned();
-        let output_too_large = output.len() > TOOL_INVOCATION_RESULT_OUTPUT_MAX_BYTES;
+        let Self {
+            output,
+            mut metadata,
+            exit_semantics,
+        } = payload;
+        let artifact_key = TOOL_INVOCATION_RESULT_ARTIFACT_METADATA_KEY;
         let metadata_error = validate_result_metadata(&metadata).err();
         let exit_too_large = exit_semantics
             .as_ref()
             .is_some_and(|value| value.len() > TOOL_INVOCATION_RESULT_CLASSIFIER_MAX_BYTES);
-        let projected_output = if output_too_large {
-            truncate_utf8_head_tail(
-                &output,
-                TOOL_INVOCATION_RESULT_PROJECTED_OUTPUT_BYTES,
-                "\n[… durable result projection omitted bytes; see astraResultProjection …]\n",
-            )
-        } else {
-            output.clone()
-        };
+        // A valid UTF-8 byte count can still overflow the JSON envelope.
+        // Only a failed payload pays for sizing a preview and its evidence.
+        let projected_output = projected_result_output(&output);
 
         let mut projection = serde_json::Map::new();
         projection.insert(
@@ -715,9 +716,9 @@ impl ToolInvocationResultPayload {
         );
         projection.insert(
             "artifactRequired".to_string(),
-            Value::Bool(artifact_reference.is_none()),
+            Value::Bool(!metadata.contains_key(artifact_key)),
         );
-        if output_too_large {
+        if projected_output.len() != output.len() {
             projection.insert(
                 "output".to_string(),
                 projection_evidence(
@@ -753,26 +754,14 @@ impl ToolInvocationResultPayload {
             );
         }
 
-        let mut projected_metadata = if metadata_error.is_some() {
-            BTreeMap::new()
-        } else {
-            metadata
-        };
-        if let Some(reference) = artifact_reference.clone() {
-            projected_metadata.insert(
-                TOOL_INVOCATION_RESULT_ARTIFACT_METADATA_KEY.to_string(),
-                reference,
-            );
+        if metadata_error.is_some() {
+            metadata.retain(|key, _| key == artifact_key);
         }
-        projected_metadata.insert(
-            "astraResultProjection".to_string(),
-            Value::Object(projection.clone()),
-        );
-        let projected_exit = (!exit_too_large).then_some(exit_semantics).flatten();
-        let candidate = Self {
-            output: projected_output.clone(),
-            metadata: projected_metadata,
-            exit_semantics: projected_exit.clone(),
+        metadata.insert("astraResultProjection".into(), Value::Object(projection));
+        let mut candidate = Self {
+            output: projected_output,
+            metadata,
+            exit_semantics: exit_semantics.filter(|_| !exit_too_large),
         };
         if candidate.validate().is_ok() {
             return candidate;
@@ -781,31 +770,32 @@ impl ToolInvocationResultPayload {
         // Near-limit valid metadata may no longer fit after adding the
         // mandatory projection evidence. Replace it with its content address
         // rather than silently dropping the explanation.
-        projection.entry("metadata".to_string()).or_insert_with(|| {
-            projection_evidence(
+        let mut projection = candidate
+            .metadata
+            .remove("astraResultProjection")
+            .expect("inserted above");
+        if projection.get("metadata").is_none() {
+            projection["metadata"] = projection_evidence(
                 stable_metadata_size_hint(&candidate.metadata),
                 stable_metadata_digest(&candidate.metadata),
                 "projection_budget",
                 "structural",
-            )
-        });
-        let mut fallback_metadata = BTreeMap::from([(
-            "astraResultProjection".to_string(),
-            Value::Object(projection),
-        )]);
-        if let Some(reference) = artifact_reference {
-            fallback_metadata.insert(
-                TOOL_INVOCATION_RESULT_ARTIFACT_METADATA_KEY.to_string(),
-                reference,
             );
         }
-        let fallback = Self {
-            output: projected_output,
-            metadata: fallback_metadata,
-            exit_semantics: projected_exit,
-        };
-        debug_assert!(fallback.validate().is_ok());
-        fallback
+        candidate.metadata.retain(|key, _| key == artifact_key);
+        candidate
+            .metadata
+            .insert("astraResultProjection".into(), projection);
+        // An oversized reference cannot be durable evidence either.
+        if candidate.validate().is_err() {
+            candidate.metadata.remove(artifact_key);
+            candidate
+                .metadata
+                .get_mut("astraResultProjection")
+                .expect("inserted above")["artifactRequired"] = Value::Bool(true);
+        }
+        debug_assert!(candidate.validate().is_ok());
+        candidate
     }
 }
 
@@ -1437,26 +1427,32 @@ fn validate_optional_classifier(
     })
 }
 
-fn truncate_utf8_head_tail(value: &str, max_bytes: usize, marker: &str) -> String {
-    if value.len() <= max_bytes {
-        return value.to_string();
+fn projected_result_output(value: &str) -> String {
+    const GAP: &str =
+        "\n[… durable result projection omitted bytes; see astraResultProjection …]\n";
+    // Count the two JSON quotes separately. Leave space for escaped
+    // newlines in ordinary head/tail previews. Each UTF-8 byte expands to
+    // at most six JSON bytes, so three reductions always suffice.
+    const ENCODED_LIMIT: u64 = TOOL_INVOCATION_RESULT_OUTPUT_MAX_BYTES as u64 + 2;
+    let mut budget = if value.len() <= TOOL_INVOCATION_RESULT_OUTPUT_MAX_BYTES {
+        value.len()
+    } else {
+        TOOL_INVOCATION_RESULT_PROJECTED_OUTPUT_BYTES
+    };
+    loop {
+        let preview = if value.len() <= budget {
+            value.to_owned()
+        } else {
+            let room = budget - GAP.len();
+            let head = &value[..value.floor_char_boundary(room / 2)];
+            let tail = &value[value.ceil_char_boundary(value.len() - room.div_ceil(2))..];
+            format!("{head}{GAP}{tail}")
+        };
+        if crate::json_serialized_fits(&preview, ENCODED_LIMIT).expect("a string serializes") {
+            return preview;
+        }
+        budget /= 2;
     }
-    let content_budget = max_bytes.saturating_sub(marker.len());
-    let head_budget = content_budget / 2;
-    let tail_budget = content_budget.saturating_sub(head_budget);
-    let mut head_end = head_budget.min(value.len());
-    while !value.is_char_boundary(head_end) {
-        head_end = head_end.saturating_sub(1);
-    }
-    let mut tail_start = value.len().saturating_sub(tail_budget);
-    while tail_start < value.len() && !value.is_char_boundary(tail_start) {
-        tail_start = tail_start.saturating_add(1);
-    }
-    let mut projected = String::with_capacity(max_bytes);
-    projected.push_str(&value[..head_end]);
-    projected.push_str(marker);
-    projected.push_str(&value[tail_start..]);
-    projected
 }
 
 fn projection_evidence(
@@ -1604,6 +1600,9 @@ fn validate_bounded_string(
 fn validate_result_metadata(
     metadata: &BTreeMap<String, Value>,
 ) -> Result<(), ToolInvocationContractError> {
+    if metadata.is_empty() {
+        return Ok(());
+    }
     let mut nodes = metadata.len();
     let mut pending = metadata
         .values()
@@ -1646,9 +1645,10 @@ fn validate_result_metadata(
             Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
         }
     }
-    let encoded_bytes = serde_json::to_vec(metadata)
+    let encoded_bytes = crate::json_serialized_len(metadata)
         .map_err(|error| ToolInvocationContractError::ResultSerialization(error.to_string()))?
-        .len();
+        .try_into()
+        .unwrap_or(usize::MAX);
     if encoded_bytes > TOOL_INVOCATION_RESULT_METADATA_MAX_BYTES {
         return Err(ToolInvocationContractError::ResultMetadataTooLarge {
             actual_bytes: encoded_bytes,
@@ -2116,7 +2116,8 @@ mod tests {
             None,
         );
         projected.validate().unwrap();
-        assert!(projected.output.len() <= TOOL_INVOCATION_RESULT_PROJECTED_OUTPUT_BYTES);
+        let budget = TOOL_INVOCATION_RESULT_PROJECTED_OUTPUT_BYTES;
+        assert!((budget - 4..=budget).contains(&projected.output.len()));
         assert!(projected.output.contains("durable result projection"));
         let evidence = &projected.metadata["astraResultProjection"];
         assert_eq!(evidence["artifactRequired"], true);
@@ -2131,6 +2132,29 @@ mod tests {
             evidence["metadata"]["contentHash"],
             stable_metadata_digest(&raw_metadata)
         );
+    }
+
+    #[test]
+    fn bounded_projection_accounts_for_escaped_output_and_overlarge_references() {
+        let key = TOOL_INVOCATION_RESULT_ARTIFACT_METADATA_KEY;
+        let oversized = BTreeMap::from([(
+            key.into(),
+            json!("x".repeat(TOOL_INVOCATION_RESULT_METADATA_MAX_BYTES)),
+        )]);
+        for (body, metadata) in [
+            ("\u{1}".repeat(80_000), BTreeMap::new()),
+            ("\"".repeat(190_000), oversized),
+        ] {
+            let original = format!("开头{body}结尾");
+            let hash = digest_bytes(original.as_bytes());
+            let result = ToolInvocationResultPayload::bounded_projection(original, metadata, None);
+            result.validate().unwrap();
+            assert!(result.output.starts_with("开头") && result.output.ends_with("结尾"));
+            let evidence = &result.metadata["astraResultProjection"];
+            assert_eq!(evidence["output"]["contentHash"], hash);
+            assert_eq!(evidence["artifactRequired"], true);
+            assert!(!result.metadata.contains_key(key));
+        }
     }
 
     #[test]

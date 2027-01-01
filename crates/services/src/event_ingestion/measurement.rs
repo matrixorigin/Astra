@@ -8,6 +8,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::session_journal::RunCoverage;
 use astra_core::sync_poison::recover_mutex_lock;
 use tokio::sync::mpsc;
 
@@ -111,16 +112,18 @@ impl IngestionMeasurementSink {
             }
         };
 
-        let state = Arc::new(DeliveryState::new());
-        let guard = Arc::new(DeliveryGuard {
+        let measurement = Arc::new(Mutex::new(Measurement {
             key,
-            state: Arc::clone(&state),
-            permit: Mutex::new(Some(permit)),
+            permit: Some(permit),
+            progress: IngestionDeliveryProgress::default(),
+        }));
+        let observation = Arc::new(DeliveryGuard {
+            target: DeliveryTarget::Measured(Arc::clone(&measurement)),
+            commit: Mutex::default(),
         });
-
         Ok((
-            IngestionDeliveryToken { observation: guard },
-            IngestionDeliveryProbe { state },
+            IngestionDeliveryToken { observation },
+            IngestionDeliveryProbe { measurement },
         ))
     }
 }
@@ -156,7 +159,7 @@ impl IngestionDeliveryToken {
 
 /// Read-only access to live delivery progress.
 pub struct IngestionDeliveryProbe {
-    state: Arc<DeliveryState>,
+    measurement: Arc<Mutex<Measurement>>,
 }
 
 impl fmt::Debug for IngestionDeliveryProbe {
@@ -170,58 +173,115 @@ impl fmt::Debug for IngestionDeliveryProbe {
 
 impl IngestionDeliveryProbe {
     pub fn snapshot(&self) -> IngestionDeliveryProgress {
-        self.state.snapshot()
+        recover_mutex_lock(&self.measurement).progress.clone()
     }
 }
 
+// Both consumers observe the same commit and cancellation boundaries. Only
+// explicitly measured deliveries allocate a timeline and reserve a report.
+enum DeliveryTarget {
+    Run(Arc<RunCoverage>),
+    Measured(Arc<Mutex<Measurement>>),
+}
+
+struct Measurement {
+    key: IngestionDeliveryKey,
+    progress: IngestionDeliveryProgress,
+    permit: Option<mpsc::OwnedPermit<IngestionDeliveryReport>>,
+}
+
+#[derive(Default)]
+struct CommitState {
+    in_progress: bool,
+    uncertain: bool,
+    finished: bool,
+}
+
+pub(crate) struct DeliveryGuard {
+    target: DeliveryTarget,
+    commit: Mutex<CommitState>,
+}
+
 impl DeliveryGuard {
+    pub(crate) fn for_run(coverage: Arc<RunCoverage>) -> Self {
+        Self {
+            target: DeliveryTarget::Run(coverage),
+            commit: Mutex::default(),
+        }
+    }
+
+    pub(super) fn coverage(&self) -> Option<&RunCoverage> {
+        match &self.target {
+            DeliveryTarget::Run(run) => Some(run),
+            DeliveryTarget::Measured(_) => None,
+        }
+    }
+
+    fn update(&self, change: impl FnOnce(&mut IngestionDeliveryProgress)) {
+        if let DeliveryTarget::Measured(measurement) = &self.target {
+            let mut m = recover_mutex_lock(measurement);
+            if m.permit.is_some() {
+                change(&mut m.progress);
+            }
+        }
+    }
+
     pub(super) fn mark(&self, phase: IngestionMeasurementPhase) {
-        self.state.mark(phase);
+        self.update(|progress| {
+            let timestamp = match phase {
+                IngestionMeasurementPhase::Submitted => &mut progress.submitted_at,
+                IngestionMeasurementPhase::ResidentAdmitted => &mut progress.resident_admitted_at,
+                IngestionMeasurementPhase::Deferred => &mut progress.deferred_at,
+                IngestionMeasurementPhase::ChannelAccepted => &mut progress.channel_accepted_at,
+                IngestionMeasurementPhase::WorkerReceived => &mut progress.worker_received_at,
+                IngestionMeasurementPhase::Dispatched => &mut progress.first_dispatched_at,
+            };
+            timestamp.get_or_insert_with(Instant::now);
+        });
     }
 
     pub(super) fn start_attempt(&self) {
-        self.state.start_attempt();
+        self.update(|p| p.attempt_count = p.attempt_count.saturating_add(1));
     }
 
     pub(super) fn add_limiter_wait(&self, duration: Duration) {
-        self.state.add_limiter_wait(duration);
+        self.update(|p| p.limiter_wait = p.limiter_wait.saturating_add(duration));
     }
 
     pub(super) fn add_pool_wait(&self, duration: Duration) {
-        self.state.add_pool_wait(duration);
+        self.update(|p| p.pool_wait = p.pool_wait.saturating_add(duration));
     }
 
     pub(super) fn add_transaction_time(&self, duration: Duration) {
-        self.state.add_transaction_time(duration);
+        self.update(|p| p.transaction_time = p.transaction_time.saturating_add(duration));
     }
 
     pub(super) fn commit_started(&self) {
-        self.state.commit_started();
+        recover_mutex_lock(&self.commit).in_progress = true;
     }
 
     pub(super) fn commit_acknowledged(&self) {
-        self.state.commit_acknowledged();
+        recover_mutex_lock(&self.commit).in_progress = false;
     }
 
     pub(super) fn commit_failed(&self) {
-        self.state.commit_failed();
+        let mut commit = recover_mutex_lock(&self.commit);
+        if std::mem::take(&mut commit.in_progress) && !commit.finished {
+            commit.uncertain = true;
+            self.update(|p| p.commit_was_uncertain = true);
+        }
     }
-}
 
-pub(super) struct DeliveryGuard {
-    key: IngestionDeliveryKey,
-    state: Arc<DeliveryState>,
-    permit: Mutex<Option<mpsc::OwnedPermit<IngestionDeliveryReport>>>,
-}
-
-impl DeliveryGuard {
     pub(super) fn finish(&self, terminal: IngestionDeliveryTerminal) {
-        let Some((terminal_at, progress)) = self.state.finish() else {
+        let mut commit = recover_mutex_lock(&self.commit);
+        if std::mem::replace(&mut commit.finished, true) {
             return;
-        };
+        }
+        let uncertain = commit.uncertain || commit.in_progress;
+        drop(commit);
         // A session fence can prevent a retry from checking a prior lost-ack
         // commit. Preserve uncertainty instead of asserting non-persistence.
-        let terminal = if progress.commit_was_uncertain
+        let terminal = if uncertain
             && matches!(
                 terminal,
                 IngestionDeliveryTerminal::Rejected(IngestionRejectionReason::SessionAdmission)
@@ -232,14 +292,22 @@ impl DeliveryGuard {
         } else {
             terminal
         };
-        let permit = recover_mutex_lock(&self.permit).take();
-        if let Some(permit) = permit {
-            let _sender = permit.send(IngestionDeliveryReport {
-                key: self.key,
-                terminal,
-                terminal_at,
-                progress,
-            });
+        match &self.target {
+            DeliveryTarget::Run(run) => run.account(terminal),
+            DeliveryTarget::Measured(measurement) => {
+                let mut m = recover_mutex_lock(measurement);
+                if let Some(permit) = m.permit.take() {
+                    m.progress.commit_was_uncertain = uncertain;
+                    let report = IngestionDeliveryReport {
+                        key: m.key,
+                        terminal,
+                        terminal_at: Instant::now(),
+                        progress: m.progress.clone(),
+                    };
+                    drop(m);
+                    permit.send(report);
+                }
+            }
         }
     }
 }
@@ -249,112 +317,6 @@ impl Drop for DeliveryGuard {
         self.finish(IngestionDeliveryTerminal::Unknown(
             IngestionUnknownReason::DeliveryDropped,
         ));
-    }
-}
-
-struct DeliveryState {
-    inner: Mutex<DeliveryStateInner>,
-}
-
-struct DeliveryStateInner {
-    progress: IngestionDeliveryProgress,
-    commit_in_progress: bool,
-    finished: bool,
-}
-
-impl DeliveryState {
-    fn new() -> Self {
-        Self {
-            inner: Mutex::new(DeliveryStateInner {
-                progress: IngestionDeliveryProgress::default(),
-                commit_in_progress: false,
-                finished: false,
-            }),
-        }
-    }
-
-    fn snapshot(&self) -> IngestionDeliveryProgress {
-        recover_mutex_lock(&self.inner).progress.clone()
-    }
-
-    fn update(&self, update: impl FnOnce(&mut DeliveryStateInner)) {
-        let mut inner = recover_mutex_lock(&self.inner);
-        if !inner.finished {
-            update(&mut inner);
-        }
-    }
-
-    fn mark(&self, phase: IngestionMeasurementPhase) {
-        let now = Instant::now();
-        let mut inner = recover_mutex_lock(&self.inner);
-        if inner.finished {
-            return;
-        }
-        let timestamp = match phase {
-            IngestionMeasurementPhase::Submitted => &mut inner.progress.submitted_at,
-            IngestionMeasurementPhase::ResidentAdmitted => &mut inner.progress.resident_admitted_at,
-            IngestionMeasurementPhase::Deferred => &mut inner.progress.deferred_at,
-            IngestionMeasurementPhase::ChannelAccepted => &mut inner.progress.channel_accepted_at,
-            IngestionMeasurementPhase::WorkerReceived => &mut inner.progress.worker_received_at,
-            IngestionMeasurementPhase::Dispatched => &mut inner.progress.first_dispatched_at,
-        };
-        timestamp.get_or_insert(now);
-    }
-
-    fn start_attempt(&self) {
-        self.update(|inner| {
-            inner.progress.attempt_count = inner.progress.attempt_count.saturating_add(1);
-        });
-    }
-
-    fn add_limiter_wait(&self, duration: Duration) {
-        self.update(|inner| {
-            inner.progress.limiter_wait = inner.progress.limiter_wait.saturating_add(duration);
-        });
-    }
-
-    fn add_pool_wait(&self, duration: Duration) {
-        self.update(|inner| {
-            inner.progress.pool_wait = inner.progress.pool_wait.saturating_add(duration);
-        });
-    }
-
-    fn add_transaction_time(&self, duration: Duration) {
-        self.update(|inner| {
-            inner.progress.transaction_time =
-                inner.progress.transaction_time.saturating_add(duration);
-        });
-    }
-
-    fn commit_started(&self) {
-        self.update(|inner| inner.commit_in_progress = true);
-    }
-
-    fn commit_acknowledged(&self) {
-        self.update(|inner| inner.commit_in_progress = false);
-    }
-
-    fn commit_failed(&self) {
-        self.update(|inner| {
-            if inner.commit_in_progress {
-                inner.commit_in_progress = false;
-                inner.progress.commit_was_uncertain = true;
-            }
-        });
-    }
-
-    fn finish(&self) -> Option<(Instant, IngestionDeliveryProgress)> {
-        let terminal_at = Instant::now();
-        let mut inner = recover_mutex_lock(&self.inner);
-        if inner.finished {
-            return None;
-        }
-        inner.finished = true;
-        if inner.commit_in_progress {
-            inner.commit_in_progress = false;
-            inner.progress.commit_was_uncertain = true;
-        }
-        Some((terminal_at, inner.progress.clone()))
     }
 }
 

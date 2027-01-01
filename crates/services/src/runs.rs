@@ -2464,6 +2464,15 @@ impl DurableRunOpening {
         &self.events
     }
 
+    /// Read the opening identity used for provider scope admission and resume.
+    pub fn provider_run_owner(&self) -> Result<Option<ProviderRunOwner>, serde_json::Error> {
+        self.events
+            .first()
+            .and_then(|event| event.pointer("/data/provider_run_owner"))
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+    }
+
     fn encode(&self) -> Result<EncodedRunOpening, String> {
         self.validate()?;
         let events = serde_json::to_value(&self.events).map_err(|error| error.to_string())?;
@@ -6400,6 +6409,13 @@ pub trait RunStartTransactionParticipant: Send + Sync {
     ) -> Result<(), String>;
 }
 
+/// Independent settings from the locked Session at Run start.
+#[derive(Clone, Copy)]
+pub(crate) struct SessionCaptureOptions {
+    pub full_llm_capture: Option<bool>,
+    pub trace_model_input: bool,
+}
+
 /// Exact run facts read under session/execution/run locks. This value may only
 /// be consumed in its admitting transaction, before that transaction changes
 /// run metadata or appends run events. It is not a cache or execution grant.
@@ -6411,7 +6427,7 @@ pub struct RunMutationAdmission {
     opening_hash: Option<String>,
     context_admission_hash: Option<String>,
     operation: RunMutationOperation,
-    session_capture_override: Option<Option<bool>>,
+    session_capture: Option<SessionCaptureOptions>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -6431,7 +6447,7 @@ impl RunMutationAdmission {
             opening_hash: run.opening_hash.clone(),
             context_admission_hash: run.context_admission_hash.clone(),
             operation,
-            session_capture_override: None,
+            session_capture: None,
         }
     }
 
@@ -6442,7 +6458,13 @@ impl RunMutationAdmission {
     /// The outer option proves a Session was read under the opening fence;
     /// the inner option is its explicit capture override, if any.
     pub fn session_capture_override(&self) -> Option<Option<bool>> {
-        self.session_capture_override
+        self.session_capture.map(|capture| capture.full_llm_capture)
+    }
+
+    /// Independent of the diagnostic override and its deployment default.
+    pub fn trace_model_input_enabled(&self) -> bool {
+        self.session_capture
+            .is_some_and(|capture| capture.trace_model_input)
     }
 
     /// Only a freshly claimed terminal can skip raw-history membership reads.
@@ -12417,6 +12439,9 @@ impl OwnerRenewalDiagnostic {
 }
 const RUN_START_TIMEOUT_RECEIPT_TIMEOUT: Duration = Duration::from_secs(2);
 const RUN_CONTROL_LOCK_WAIT_TIMEOUT_SECS: i64 = 3;
+// MatrixOne reports this variable as text or an unsigned integer depending
+// on the server build. Keep the wire type stable and validate before SET.
+const READ_RUN_CONTROL_LOCK_WAIT_TIMEOUT: &str = "SELECT CAST(@@session.lock_wait_timeout AS CHAR)";
 
 #[derive(Clone, Copy)]
 struct RunControlDeadline {
@@ -12471,7 +12496,7 @@ impl BoundedRunControlConnection {
             acquire_cancellation_safe_connection(pool, deadline, operation, entity).await?;
         let original_lock_wait_timeout = match tokio::time::timeout_at(
             deadline.at,
-            sqlx::query_scalar::<_, String>("SELECT @@session.lock_wait_timeout")
+            sqlx::query_scalar::<_, String>(READ_RUN_CONTROL_LOCK_WAIT_TIMEOUT)
                 .fetch_one(connection.connection_mut()),
         )
         .await
@@ -16610,7 +16635,7 @@ impl DatabaseRunStateStore {
                 db_error("insert_run_session_admission", &record.run_id, source).into()
             }
         })?;
-        let (session_capture_override, provider_scope) = match session_admission {
+        let (session_capture, provider_scope) = match session_admission {
             RunSessionAdmission::Active(capture, scope) => (capture, scope),
             RunSessionAdmission::Busy => return Err(RunAdmissionError::SessionBusy),
             RunSessionAdmission::Inactive => {
@@ -16620,11 +16645,10 @@ impl DatabaseRunStateStore {
         let provider_owner = record
             .opening
             .loaded()?
-            .and_then(|opening| opening.events().first())
-            .and_then(|event| event.pointer("/data/provider_run_owner"))
-            .map(|value| serde_json::from_value::<ProviderRunOwner>(value.clone()))
+            .map(DurableRunOpening::provider_run_owner)
             .transpose()
-            .map_err(|error| RunAdmissionError::Persistence(error.to_string()))?;
+            .map_err(|error| RunAdmissionError::Persistence(error.to_string()))?
+            .flatten();
         let requirement =
             crate::session_fork_coordinator::ProviderSessionScopeRequirement::ExistingConversation;
         let tenant_id = provider_scope
@@ -16699,9 +16723,7 @@ impl DatabaseRunStateStore {
         if let Some(participant) = participant.as_mut() {
             let mut admission =
                 RunMutationAdmission::from_record(&record, RunMutationOperation::Opening);
-            if independent {
-                admission.session_capture_override = Some(session_capture_override);
-            }
+            admission.session_capture = session_capture;
             participant
                 .stage(&mut tx, &admission, record.opening.loaded_mut()?)
                 .await
@@ -34276,7 +34298,7 @@ mod tests {
     }
 
     async fn database_session_lock_wait_timeout(connection: &mut sqlx::MySqlConnection) -> i64 {
-        let raw: String = sqlx::query_scalar("SELECT @@session.lock_wait_timeout")
+        let raw: String = sqlx::query_scalar(READ_RUN_CONTROL_LOCK_WAIT_TIMEOUT)
             .fetch_one(connection)
             .await
             .expect("read MatrixOne session lock timeout");

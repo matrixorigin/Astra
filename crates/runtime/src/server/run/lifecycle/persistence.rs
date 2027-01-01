@@ -4016,6 +4016,7 @@ mod tests {
                 prepared: None,
                 rejection: None,
                 full_llm_capture: None,
+                trace_model_input: false,
             };
             service
                 .run_engine
@@ -4170,6 +4171,7 @@ mod tests {
                 prepared: None,
                 rejection: None,
                 full_llm_capture: None,
+                trace_model_input: false,
             };
             service
                 .run_engine
@@ -4354,6 +4356,7 @@ mod tests {
             prepared: None,
             rejection: None,
             full_llm_capture: None,
+            trace_model_input: false,
         };
         assert!(matches!(
             service
@@ -5071,6 +5074,7 @@ mod tests {
                     prepared: None,
                     rejection: None,
                     full_llm_capture: None,
+                    trace_model_input: false,
                 };
                 assert!(matches!(
                     service

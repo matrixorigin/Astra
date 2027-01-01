@@ -708,11 +708,16 @@ impl AgenticRunLifecycleService {
             Some(run.run_generation),
             &facts.hooks,
         );
-        let opening_input = run
+        let opening = run
             .opening
             .loaded()
             .map_err(invalid_resume)?
-            .and_then(astra_services::runs::DurableRunOpening::input)
+            .ok_or_else(|| invalid_resume("original Run opening is missing"))?;
+        let trace_owner = opening
+            .provider_run_owner()
+            .map_err(|_| invalid_resume("invalid provider Run owner"))?;
+        let opening_input = opening
+            .input()
             .ok_or_else(|| invalid_resume("original user input is missing"))?;
         let mut state = Self::assemble_loop_state(environment, facts);
         if let Some(origins) = canonical.authorized_session_ids.as_ref() {
@@ -769,17 +774,17 @@ impl AgenticRunLifecycleService {
             (**token).clone(),
             lease_lost.clone(),
         );
+        let explain = astra_services::runs::run_requested_explain_analyze(run);
         configure_runtime_controllers(
             &self.matrixone,
-            self.shared_pool
-                .as_ref()
-                .filter(|_| astra_services::runs::run_requested_explain_analyze(run)),
+            self.shared_pool.as_ref().filter(|_| explain),
             &mut state,
             &run.user_id,
             &run.session_id,
-            self.trace_ingestion
-                .clone()
-                .filter(|_| astra_services::runs::run_requested_explain_analyze(run)),
+            self.trace_ingestion.as_ref().and_then(|sender| {
+                sender.for_admitted_run(&run.user_id, trace_owner.as_ref(), explain)
+            }),
+            explain,
         )
         .await;
         let mut executor = self.build_root_runtime_tool_executor(
@@ -796,6 +801,7 @@ impl AgenticRunLifecycleService {
             &runtime,
             None,
         );
+        executor.set_provider_run_owner(trace_owner.clone());
         executor.set_execution_binding_snapshot(bindings.clone());
         host.set_execution_metadata(executor.binding_metadata());
         let _fanout = entry.spawner.fanout_parent(&run.run_id);
@@ -839,7 +845,7 @@ impl AgenticRunLifecycleService {
                 },
             )),
             execution_metadata: None,
-            provider_run_owner: None,
+            provider_run_owner: trace_owner,
             spawner: Arc::downgrade(&entry.spawner),
             pause_flag: Some(pause.clone()),
             cancel_token: Some(token.clone()),

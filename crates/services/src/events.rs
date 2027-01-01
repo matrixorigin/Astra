@@ -1647,7 +1647,7 @@ impl EventService for DatabaseEventService {
             .await
             .map_err(internal_error)?;
         let mut rows = query(
-            "SELECT session_id, ingestion_write_id
+            "SELECT session_id, ingestion_write_id, event_type
              FROM agent_events
              WHERE event_id = ? AND user_id = ?",
         )
@@ -1669,6 +1669,9 @@ impl EventService for DatabaseEventService {
         let ingestion_write_id = row
             .try_get::<String, _>("ingestion_write_id")
             .map_err(internal_error)?;
+        let event_type = row
+            .try_get::<String, _>("event_type")
+            .map_err(internal_error)?;
 
         let mut tx = connection
             .connection_mut()
@@ -1685,6 +1688,27 @@ impl EventService for DatabaseEventService {
         .execute(&mut *tx)
         .await
         .map_err(internal_error)?;
+        // Only invocation and terminal tool events own call details. The write-id
+        // check below rolls back this cleanup if the event was replaced.
+        let detail_deletes: &[&str] = match event_type.as_str() {
+            "model_invocation" => &[
+                // Match the session cleanup and invocation writer lock order.
+                "DELETE FROM agent_model_call_details WHERE user_id = ? AND event_id = ?",
+                "DELETE FROM agent_model_attempts WHERE user_id = ? AND invocation_event_id = ?",
+            ],
+            kind if crate::session_journal::ToolCallDisposition::is_terminal_event_type(kind) => {
+                &["DELETE FROM agent_tool_call_details WHERE user_id = ? AND event_id = ?"]
+            }
+            _ => &[],
+        };
+        for &statement in detail_deletes {
+            query(statement)
+                .bind(&user_id)
+                .bind(&event_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(internal_error)?;
+        }
         let delete_result = query(
             "DELETE FROM agent_events
              WHERE event_id = ? AND user_id = ? AND session_id = ? AND ingestion_write_id = ?",

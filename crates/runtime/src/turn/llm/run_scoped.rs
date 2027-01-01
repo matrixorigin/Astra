@@ -127,15 +127,24 @@ impl RunScopedProviderObserver {
                     fact.measured_input_tokens = (!presence.input_invalid)
                         .then_some(presence.measured_input_tokens)
                         .flatten();
-                    fact.qualified_usage =
-                        Some(terminal_usage.or(*live).map_or(unknown, |usage| {
+                    fact.qualified_usage = Some(terminal_usage.or(*live).map_or_else(
+                        || {
+                            TokenUsagePresence {
+                                measured_input_tokens: fact.measured_input_tokens,
+                                ..Default::default()
+                            }
+                            .qualified_usage(Default::default(), 0)
+                            .unwrap_or(unknown)
+                        },
+                        |usage| {
                             presence
                                 .qualified_usage(
                                     usage.normalized_prompt_cache_usage(),
                                     usage.output_tokens,
                                 )
                                 .unwrap_or(unknown)
-                        }));
+                        },
+                    ));
                 }
                 fact
             })
@@ -210,6 +219,8 @@ impl ProviderAttemptObserver for RunScopedProviderObserver {
                 index,
                 (
                     ProviderAttemptObservation {
+                        http_status: None,
+                        upstream_request_id: None,
                         request: ProviderRequestObservation::from_wire(
                             uuid::Uuid::new_v4().to_string(),
                             index,
@@ -219,6 +230,8 @@ impl ProviderAttemptObserver for RunScopedProviderObserver {
                         terminal: None,
                         qualified_usage: None,
                         measured_input_tokens: None,
+                        started_at: Some(chrono::Utc::now()),
+                        ended_at: None,
                     },
                     TokenUsagePresence::default(),
                     None,
@@ -264,6 +277,9 @@ impl ProviderAttemptObserver for RunScopedProviderObserver {
                 "model attempt terminal changed after it was observed",
             ));
         }
+        if fact.terminal.is_none() {
+            fact.ended_at = Some(chrono::Utc::now());
+        }
         fact.terminal = Some(terminal.clone());
         Ok(())
     }
@@ -299,6 +315,22 @@ impl ProviderAttemptObserver for RunScopedProviderObserver {
             .get_mut(&index)
         {
             observed.merge(presence);
+        }
+    }
+
+    fn note_http_response(&self, index: u32, status: u16, request_id: Option<&str>) {
+        if let Some((fact, _, _)) = self
+            .attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&index)
+        {
+            fact.http_status = Some(status);
+            fact.upstream_request_id = request_id
+                .filter(|id| {
+                    !id.is_empty() && id.len() <= 512 && id.bytes().all(|b| b.is_ascii_graphic())
+                })
+                .map(str::to_owned);
         }
     }
 
@@ -482,6 +514,10 @@ mod tests {
             .unwrap();
         let facts = observer.facts();
         assert_eq!(facts[0].measured_input_tokens, Some(17));
+        assert_eq!(
+            facts[0].qualified_usage.unwrap().measured_input_tokens(),
+            Some(17)
+        );
         assert_eq!(facts[0].qualified_usage.unwrap().input_tokens(), None);
         assert_eq!(facts[1].qualified_usage.unwrap().input_tokens(), Some(10));
         assert_eq!(facts[2].measured_input_tokens, None);

@@ -134,6 +134,17 @@ pub enum ProviderResponse {
     },
 }
 
+impl ProviderResponse {
+    /// Emit the usual OpenAI stream only after the test signals progress.
+    pub fn gated_openai(body: &Value, release: Arc<Notify>) -> Self {
+        Self::Stream {
+            content_type: "text/event-stream",
+            chunks: openai_events(body),
+            release_before_chunk: Some((0, release)),
+        }
+    }
+}
+
 pub struct ProviderScript {
     name: String,
     matches: Arc<dyn Fn(&ProviderRequest) -> bool + Send + Sync>,

@@ -6190,6 +6190,41 @@ fn only_work_item_children_receive_the_typed_settlement_contract() {
     assert!(prompt.contains("Do not use `delivered` merely because most components work"));
 }
 
+#[test]
+fn resumed_provider_owner_admits_dynamic_child_trace_without_explain() {
+    let user = "provider_authorized:moi:chat";
+    let owner = astra_services::runs::ProviderRunOwner {
+        provider_id: "moi".into(),
+        provider_scope_id: Uuid::new_v4().to_string(),
+    };
+    let opening = astra_services::runs::DurableRunOpening::new(vec![json!({
+        "event_type":"run_started", "data":{"provider_run_owner":owner}
+    })])
+    .unwrap();
+    let sender = astra_services::event_ingestion::IngestionSender::disconnected();
+    let mut parent = test_spawn_runtime_context("resumed-root", user);
+    let mut child = HashMap::new();
+    parent.inherit_provider_owner(&mut child);
+    assert!(
+        sender
+            .for_admitted_run(
+                user,
+                inherited_provider_run_owner(&child).unwrap().as_ref(),
+                false
+            )
+            .is_none()
+    );
+    parent.provider_run_owner = opening.provider_run_owner().unwrap();
+    parent.inherit_provider_owner(&mut child);
+    let inherited = inherited_provider_run_owner(&child).unwrap();
+    assert_eq!(inherited.as_ref(), Some(&owner));
+    assert!(
+        sender
+            .for_admitted_run(user, inherited.as_ref(), false)
+            .is_some()
+    );
+}
+
 fn test_spawn_runtime_context(parent_run_id: &str, user_id: &str) -> ServerSpawnRuntimeContext {
     let execution_owner_generation = Arc::new(ExecutionOwnerGenerationSink::preparing(0));
     execution_owner_generation.publish(0);
@@ -13760,19 +13795,24 @@ async fn install_live_run_state(
 }
 
 async fn setup_lifecycle_run_db_it() -> SharedPool {
+    let mut settings = lifecycle_run_db_settings().await.clone();
+    settings.db_pool_max_connections = settings.db_pool_max_connections.min(8);
+    settings.db_pool_min_connections = settings
+        .db_pool_min_connections
+        .min(settings.db_pool_max_connections);
+    SharedPool::new(&settings).await.expect("SharedPool::new")
+}
+
+async fn lifecycle_run_db_settings() -> &'static MatrixOneSettings {
     let _ = dotenvy::dotenv();
     assert_eq!(
         std::env::var("ASTRA_TEST_DB_IT").as_deref(),
         Ok("1"),
         "set ASTRA_TEST_DB_IT=1 for ignored integration tests"
     );
-    let settings = LIFECYCLE_RUN_DB
+    LIFECYCLE_RUN_DB
         .get_or_init(|| async {
-            let mut settings = MatrixOneSettings::from_env();
-            settings.db_pool_max_connections = settings.db_pool_max_connections.min(8);
-            settings.db_pool_min_connections = settings
-                .db_pool_min_connections
-                .min(settings.db_pool_max_connections);
+            let settings = MatrixOneSettings::from_env();
             let catalog = std::env::var("ASTRA_DATABASE_BOOTSTRAP_CATALOG")
                 .unwrap_or_else(|_| "mysql".to_string());
             astra_services::ensure_core_schema(&settings, &catalog)
@@ -13780,8 +13820,7 @@ async fn setup_lifecycle_run_db_it() -> SharedPool {
                 .expect("ensure_core_schema");
             settings
         })
-        .await;
-    SharedPool::new(settings).await.expect("SharedPool::new")
+        .await
 }
 
 pub(super) fn db_backed_test_service(
@@ -13869,6 +13908,7 @@ async fn db_root_start_owns_input_without_controller_state_and_rolls_back_failur
             prepared: None,
             rejection: None,
             full_llm_capture: None,
+            trace_model_input: false,
         };
         let mut participant = RejectAfterInput(make_participant());
         let result = service
@@ -16739,7 +16779,16 @@ async fn server_subrun_initializes_descendant_admission_identity_from_owned_run(
     admitted.base_url = format!("{}/v1", gateway.base_url);
     let owner = crate::server::model_execution_admission::inheritance_test_support::USER_ID;
     let pool = setup_lifecycle_run_db_it().await;
+    let (sender, shutdown, _, worker) =
+        astra_services::event_ingestion::EventIngestionWorker::spawn(
+            pool.get().clone(),
+            astra_services::event_ingestion::IngestionConfig {
+                trace_all_runs: true,
+                ..Default::default()
+            },
+        );
     let svc = db_backed_test_service(&pool, "nested-admission-owner")
+        .with_trace_ingestion(Some(sender.clone()))
         .with_fixture_workspace_provider(
             Arc::new(tempfile::tempdir().unwrap()),
             "nested-admission-executor",
@@ -16864,6 +16913,26 @@ async fn server_subrun_initializes_descendant_admission_identity_from_owned_run(
         admission["child_requirements"][0]["source"]["user_id"],
         owner
     );
+    shutdown.signal();
+    sender.shutdown();
+    worker.await.unwrap();
+    let trace: Option<(String, i64, i64, i64)> = sqlx::query_as(
+        "SELECT c.delivery_status,c.expected_models,c.expected_tools,COUNT(e.event_id)
+         FROM agent_run_trace_coverage c JOIN agent_events e
+         ON e.user_id=c.user_id AND e.session_id=c.session_id AND e.run_id=c.run_id
+         WHERE c.user_id=? AND c.session_id=? AND c.run_id=? AND e.event_type='model_invocation'
+         GROUP BY c.delivery_status,c.expected_models,c.expected_tools",
+    )
+    .bind(owner)
+    .bind(&session)
+    .bind(&run)
+    .fetch_optional(pool.get())
+    .await
+    .unwrap();
+    let (status, models, tools, observed) = trace.expect("durable child delivery receipt");
+    assert_eq!(status, "complete");
+    assert_eq!(models, observed);
+    assert_eq!(tools, 1, "child issued one nested call");
     cleanup_lifecycle_run_fixture(&pool, owner, descendant).await;
     cleanup_lifecycle_run_fixture(&pool, owner, &run).await;
     cleanup_lifecycle_run_fixture(&pool, owner, &parent).await;
@@ -40480,6 +40549,7 @@ async fn db_early_terminal_openings_remain_visible_without_transcript_writes() {
             prepared: None,
             rejection: None,
             full_llm_capture: None,
+            trace_model_input: false,
         };
         assert!(matches!(
             service

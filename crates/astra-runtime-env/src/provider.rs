@@ -273,7 +273,7 @@ impl CapacityProviderDeclaration {
         provider_type: CapacityProviderType,
         provider_id: impl Into<String>,
         registry: &ToolRegistry,
-        mut predicate: impl FnMut(&ToolSpec) -> bool,
+        predicate: impl FnMut(&ToolSpec) -> bool,
     ) -> Self {
         let provider_id = canonical_provider_id(provider_id);
         let mut declaration = Self {
@@ -283,13 +283,13 @@ impl CapacityProviderDeclaration {
             tool_schema_digests: BTreeMap::new(),
             tool_native_ids: BTreeMap::new(),
         };
-        for spec in registry.iter().filter(|spec| predicate(spec)) {
+        for (spec, digest) in registry.provider_specs(predicate) {
             let tool_name =
                 canonical_declared_tool_name_for_provider(provider_type, spec.name.clone());
             declaration.tool_names.insert(tool_name.clone());
             declaration
                 .tool_schema_digests
-                .insert(tool_name.clone(), canonical_tool_spec_digest(spec));
+                .insert(tool_name.clone(), digest.to_owned());
             declaration
                 .tool_native_ids
                 .insert(tool_name, spec.name.clone());

@@ -62,6 +62,10 @@ impl<'a> ToolBindingAdmissionSnapshot<'a> {
         }
     }
 
+    pub(super) fn providers(&self) -> &[astra_runtime_env::CapacityProviderDeclaration] {
+        &self.providers
+    }
+
     pub(crate) fn decision(&self, tool_name: &str) -> ToolAdmissionDecision {
         resolve_tool_visibility_for_providers_with_context_and_schemas(
             tool_name,

@@ -184,7 +184,7 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         .await
         .expect("load generated core schema table authority");
     assert!(
-        contracts.len() == 66,
+        contracts.len() == 70,
         "bootstrap must publish the complete generated authority, got {} claims",
         contracts.len()
     );
@@ -208,6 +208,10 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
         "session_handoffs",
         "auth_refresh_tokens",
         "runner_model_binding_publications",
+        "agent_tool_call_details",
+        "agent_model_call_details",
+        "agent_model_attempts",
+        "agent_run_trace_coverage",
     ] {
         assert!(
             contracts.iter().any(|table| table.name == expected),
@@ -393,6 +397,28 @@ async fn core_schema_catalog_matches_live_idempotent_bootstrap() {
     .try_get::<i64, _>("count")
     .unwrap();
     assert_eq!(contracts, 1, "repeated bootstrap must remain idempotent");
+
+    // Content subscribers depend on the projection even when capture is off.
+    // A matching version marker must not conceal an incomplete tool detail.
+    sqlx::query("ALTER TABLE agent_tool_call_details RENAME COLUMN model_result TO missing_result")
+        .execute(pool.get())
+        .await
+        .unwrap();
+    let missing = ensure_core_schema(&settings, &bootstrap_catalog)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        missing.contains("agent_tool_call_details.model_result"),
+        "{missing}"
+    );
+    sqlx::query("ALTER TABLE agent_tool_call_details RENAME COLUMN missing_result TO model_result")
+        .execute(pool.get())
+        .await
+        .unwrap();
+    ensure_core_schema(&settings, &bootstrap_catalog)
+        .await
+        .unwrap();
 
     // A crashed bootstrap may leave incomplete tables and an expired lease.
     // The same component row owns the lease and publishes readiness atomically.

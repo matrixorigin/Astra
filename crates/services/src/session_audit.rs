@@ -1372,7 +1372,9 @@ async fn load_tool_totals(
     } else {
         sql.push("NULL, NULL");
     }
-    sql.push(", CAST(COALESCE(MAX(e.meta_duration_ms),0) AS CHAR), CAST(CAST(COALESCE(SUM(e.meta_duration_ms),0) AS SIGNED) AS CHAR)) AS CHAR), NULL, NULL, COALESCE(AVG(e.meta_duration_ms),0)").push(JOURNAL_TOOL_JOIN);
+    // MatrixOne can return DECIMAL for AVG(INT). Preserve fractional milliseconds
+    // in the floating-point column expected by tool_analytics_from_row.
+    sql.push(", CAST(COALESCE(MAX(e.meta_duration_ms),0) AS CHAR), CAST(CAST(COALESCE(SUM(e.meta_duration_ms),0) AS SIGNED) AS CHAR)) AS CHAR), NULL, NULL, CAST(COALESCE(AVG(e.meta_duration_ms),0) AS DOUBLE)").push(JOURNAL_TOOL_JOIN);
     tool_scope_sql(&mut sql, "e", user, sessions, since, until);
     sql.push(" AND e.event_type IN ('tool_call_completed','tool_call_failed') AND NOT (")
         .push(JOURNAL_TOOL_MATCHABLE).push(") GROUP BY e.session_id, e.meta_tool_name UNION ALL \

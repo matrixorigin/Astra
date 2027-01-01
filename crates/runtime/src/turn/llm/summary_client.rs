@@ -85,6 +85,7 @@ pub(crate) struct RuntimeSummaryClient {
     cache_capability: Option<astra_turn_core::cache_placement::CacheCapability>,
     authority: DurableInferenceRunAuthority,
     device: Option<super::client::RunDeviceInference>,
+    trace: Option<Arc<astra_services::session_journal::AuxiliaryTrace>>,
     interrupted_usage_sink: Option<astra_turn_core::cloud_summary::InterruptedSummaryUsageSink>,
     #[cfg(any(test, feature = "e2e-hooks"))]
     observations: Option<(
@@ -107,10 +108,19 @@ impl RuntimeSummaryClient {
             cache_capability: None,
             authority,
             device: None,
+            trace: None,
             interrupted_usage_sink: None,
             #[cfg(any(test, feature = "e2e-hooks"))]
             observations: None,
         }
+    }
+
+    pub(crate) fn with_trace(
+        mut self,
+        trace: Option<astra_services::session_journal::AuxiliaryTrace>,
+    ) -> Self {
+        self.trace = trace.map(Arc::new);
+        self
     }
 
     pub(crate) fn with_device_transport(
@@ -257,18 +267,61 @@ impl RuntimeSummaryClient {
 
 /// The observer already owns per-attempt snapshots; dropping a call transfers
 /// those facts synchronously to the existing accounting owner, once.
-struct InterruptedUsageGuard<'a> {
+struct SummaryGuard<'a> {
     observer: &'a RunScopedProviderObserver,
-    sink: Option<&'a astra_turn_core::cloud_summary::InterruptedSummaryUsageSink>,
+    client: &'a RuntimeSummaryClient,
+    purpose: InferencePurpose,
+    request_id: &'a str,
+    started: std::time::Instant,
+    trace: Option<astra_services::session_journal::AuxiliaryInvocation<'a>>,
     armed: bool,
 }
 
-impl Drop for InterruptedUsageGuard<'_> {
+impl SummaryGuard<'_> {
+    fn finish(
+        &mut self,
+        result: &Result<super::client::LlmCallResult, astra_core::ClassifiedError>,
+        facts: &[super::client::ProviderAttemptObservation],
+    ) -> Option<astra_turn_types::CanonicalTokenUsage> {
+        self.armed = false;
+        let usage = super::trace::qualified_usage(facts);
+        if let Some(trace) = self.trace.take() {
+            trace.record(|site| {
+                super::trace::ModelInvocation {
+                    site,
+                    operation_id: self.request_id,
+                    logical_attempt: 0,
+                    purpose: self.purpose,
+                    model: &self.client.route.model_name,
+                    provider: &self.client.route.provider,
+                    capture_bodies: false,
+                    ttft_ms: None,
+                    duration_ms: self.started.elapsed().as_nanos().div_ceil(1_000_000) as u64,
+                    ended_at: chrono::Utc::now(),
+                }
+                .record(result, facts, usage)
+            });
+        }
+        usage
+    }
+}
+
+impl Drop for SummaryGuard<'_> {
     fn drop(&mut self) {
-        let Some(sink) = self.sink.filter(|_| self.armed) else {
+        if !self.armed || (self.trace.is_none() && self.client.interrupted_usage_sink.is_none()) {
             return;
-        };
-        sink(interrupted_usage(&self.observer.facts()));
+        }
+        let facts = self.observer.facts();
+        if let Some(sink) = &self.client.interrupted_usage_sink {
+            sink(interrupted_usage(&facts));
+        }
+        if self.trace.is_some() {
+            let cancelled = astra_core::ClassifiedError::new(
+                astra_core::ErrorKind::Cancelled,
+                "summary interrupted",
+            );
+            self.finish(&Err(cancelled), &facts);
+        }
     }
 }
 
@@ -397,9 +450,14 @@ impl SummaryLlmClient for RuntimeSummaryClient {
             Some((observations, scope)) => observer.with_observations(observations, scope),
             None => observer,
         };
-        let mut interrupted_guard = InterruptedUsageGuard {
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let mut guard = SummaryGuard {
             observer: &observer,
-            sink: self.interrupted_usage_sink.as_ref(),
+            client: self,
+            purpose,
+            request_id: &request_id,
+            started: std::time::Instant::now(),
+            trace: self.trace.as_ref().and_then(|trace| trace.begin()),
             armed: true,
         };
         let call = LlmCall {
@@ -412,7 +470,6 @@ impl SummaryLlmClient for RuntimeSummaryClient {
             temperature,
             thinking,
         };
-        let request_id = uuid::Uuid::new_v4().to_string();
         let execute = async {
             if self.route.provider == "typesafe" {
                 super::client::call_llm_nonstream_with_attempt_observer_and_tool_choice(
@@ -445,14 +502,15 @@ impl SummaryLlmClient for RuntimeSummaryClient {
             error = self.authority.wait_for_local_fence("auxiliary model request") => (Err(error), true),
             result = execute => (result, false),
         };
+        let facts = observer.facts();
+        let qualified_usage = guard.finish(&result, &facts);
+        drop(guard);
         let execution_provenance =
             Some(astra_turn_core::cloud_summary::SummaryExecutionProvenance {
                 invocation_id: request_id,
                 model_name: self.route.model_name.clone(),
                 provider: self.route.provider.clone(),
             });
-        let facts = observer.facts();
-        interrupted_guard.armed = false;
         let input_was_measured = facts
             .iter()
             .any(|fact| fact.measured_input_tokens.is_some());
@@ -468,15 +526,6 @@ impl SummaryLlmClient for RuntimeSummaryClient {
             || summary_unpartitioned_input(observed_input_tokens, &result),
             |usage| usage.unpartitioned_input_tokens,
         );
-        let qualified_usage = facts
-            .into_iter()
-            .filter_map(|fact| fact.qualified_usage)
-            .reduce(|left, right| {
-                left.checked_add(right).unwrap_or_else(|_| {
-                    astra_turn_types::CanonicalTokenUsage::new(None, None, None, None)
-                        .expect("unknown usage is valid")
-                })
-            });
         match result {
             // A no-tool provider response that nevertheless contains a native
             // or degraded call is a completed transport with invalid
@@ -484,7 +533,7 @@ impl SummaryLlmClient for RuntimeSummaryClient {
             // payload so schema-owning callers can take their one bounded
             // repair path. No call from this private adapter is executable.
             Ok(result)
-                if result.discarded_tool_calls
+                if result.requests_before_filter.is_some()
                     || !result.tool_calls.is_empty()
                     || result.full_text.trim().is_empty() =>
             {

@@ -325,6 +325,404 @@ fallback_available
 failed_at
 ```
 
+### Server call capture scope
+
+The Server records calls for admitted MOI workspace Runs and for explicit
+`explain` Runs. A workspace is identified by the same authenticated provider
+owner and canonical workspace UUID used to assign the Trace tenant. Resume
+uses the durable opening and children use their inherited provider owner.
+The database still checks session and Run ownership before writing events.
+
+Ordinary native chat and service-only scopes leave call capture off by
+default. They incur no call-detail or receipt writes. Enabling body capture
+alone never selects additional Runs. An embedding that explicitly sets
+`IngestionConfig.trace_all_runs` can record calls outside this default
+scope. This does not grant body access, change tenant ownership or enable
+explain spans. The capacity probe uses this option for its synthetic owner.
+
+A receipt covers one agent loop. It includes that loop's primary requests,
+inline compaction and model judgments made through its bound summary client.
+Each child Run owns its own receipt. Standalone inference and control-plane
+decisions outside the loop, including delegation slot selection, have separate
+owners and are outside this count.
+
+### Server tool call terminals and `agent_tool_call_details`
+
+A successfully ingested Server tool call has one terminal row in `agent_events`
+(`tool_call_completed`, `tool_call_failed`, `tool_call_rejected`,
+`tool_call_reused`, `tool_call_suppressed` or `tool_call_deferred`) and one
+`agent_tool_call_details` row with the same `(user_id, event_id)`. The turn
+buffer enqueues them when the tool round is recorded. Later interruption or
+eviction from the bounded turn window leaves the queued calls intact.
+Queue rejection or a write failure can leave a gap. Check the Run delivery
+receipt before treating a trace as complete. Workspace call capture does not require
+`explain`. Only explain Runs also persist trace spans.
+
+The terminal `event_id` is derived from the session and the canonical
+`tool_call_id`, which is already scoped to user, session, Run, turn chain and
+model round. A replay, recovery or duplicate delivery therefore resolves to the
+same row: an identical payload is a replay and a different one a collision.
+Neither adds a row, an edge, a detail or a session event count.
+
+| Column | Meaning |
+| --- | --- |
+| `invocation_key` | `ToolInvocationIdentity::storage_key()`, shared with the invocation ledger. NULL when the producer recorded no identity, such as a wire-schema rejection. |
+| `provider_tool_call_id` | The id the model sent, including calls suppressed before dispatch. `agent_events.tool_call_id` is the canonical runtime id. NULL when unavailable. |
+| `disposition` | `executed`, `unknown`, `rejected`, `reused`, `suppressed` or `deferred`. |
+| `execution_ok` | Known executor outcome for executed calls. NULL when the call never ran or its outcome remains unknown. A delivery failure after a successful execution keeps `true`. |
+| `failure_stage` | `argument_validation`, `capability_unavailable`, `admission`, `dispatch`, `execution` or `delivery`; NULL when the call did not fail or never needed to run. Derived from typed producer facts only. |
+| `error_kind`, `error_message` | Typed `ErrorKind` (snake_case) and the producer error (at most 500 characters). The message is stored only with bodies enabled and is cleared with them. |
+| `arguments` | Credential-redacted arguments recorded in the journal. A malformed call with a synthetic transcript placeholder has NULL arguments and status `not_captured`. A genuine empty object remains distinguishable. |
+| `result` | Governed result from the tool journal. The model-facing projection can differ. |
+| `*_status` | `available`, `truncated` (a prefix of up to 256 KiB or NULL), `artifact` (out-of-line result), `redacted` (sensitive content withheld), `disabled` (body capture off), `expired` (cleared by retention), `not_captured` or `not_applicable`. The body is non-NULL only for `available` and `truncated`. |
+| `*_bytes` | Original UTF-8 length when known, including for malformed argument strings and withheld journal previews. NULL if unknown. |
+| `batch_id`, `dispatched_in_parallel` | Scheduler batch facts; NULL when execution did not start. |
+| `body_captured_at` | Database time the bodies were stored; NULL when none were stored or after retention cleared them. |
+
+With bodies enabled, the tool detail also holds the final text tool message
+in `model_result` after tool result budgeting, including pre-resolved results.
+This records the local model context. It cannot establish whether a later
+request reached the provider. Non-text and unobserved results have no
+projection. When `model_result_status` is `same_as_result`, read `result`
+and its current `result_status`, including expiry. Distinct text is bounded
+and redacted separately. All bodies on the row share one retention timestamp.
+With capture disabled the model-facing columns are NULL. Error text is
+excluded from terminal metadata.
+
+Journal previews that join the head and tail of a result have status
+`truncated` with NULL text. A distinct model-facing result keeps its own status.
+An available body preserves an empty string, `[]` and JSON `null` as
+distinct values. Recognized credentials in a body suppress the body.
+Error previews are limited to 4096 bytes and sensitive values are withheld.
+The following settings control capture and retention.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| `ASTRA_TRACE_BODIES` | off | `1` or `true` stores tool arguments, results, model-visible text and error messages. Any other value except `0`/`false`/empty is logged and treated as off. `redact_content` keeps governing only the `content` column. |
+| `ASTRA_TRACE_BODY_RETENTION_DAYS` | 15 | Bodies captured longer ago are cleared, oldest first, by the leader-leased runtime sweeper (hourly, bounded batches). Their status becomes `expired`; the execution facts and the terminal event stay. A value that is not a positive integer is logged and uses the default. |
+
+The database clock that stamped `body_captured_at` determines eligibility.
+Only a column that held text changes to `expired`, including a stored prefix
+or an empty string. A withheld body keeps its original status.
+
+Each hourly sweep clears up to 100 batches of 1,000 rows per table.
+Sustained expiry above 100,000 rows per hour in any table can build a backlog.
+The window sets the earliest cleanup time. For capacity checks, monitor the
+backlog warning and compare the oldest non-NULL `body_captured_at` in each
+table with the database clock and the configured window.
+
+The terminal rows themselves follow `agent_events`: session hard delete and the
+single-event delete API remove the detail with its event. A QUERY publication
+reads the live rows, so a consumer that needs bodies beyond the window must
+copy them within it.
+
+A trace per Run joins the 1:1 row; no JSON functions are needed. Include
+`session_id` in the join so MatrixOne reads only that session's details
+through `idx_agent_tool_call_details_owner_session`:
+
+```sql
+SELECT e.run_id, e.event_type, e.meta_tool_name,
+       e.tool_call_id, d.provider_tool_call_id, d.disposition,
+       d.execution_ok, d.failure_stage, d.error_kind,
+       d.arguments_status, d.arguments, d.result_status, d.result,
+       e.meta_duration_ms, e.created_at
+FROM agent_events e
+JOIN agent_tool_call_details d
+  ON d.user_id = e.user_id AND d.session_id = e.session_id
+ AND d.event_id = e.event_id
+WHERE e.user_id = ? AND e.session_id = ? AND e.run_id = ?
+ORDER BY e.created_at;
+```
+
+A downstream projection can `LEFT JOIN` the details into its events
+projection or publish the details separately. A previous QUERY publication
+benchmark on MatrixOne `nightly-a310f816` used one workspace of 100k
+events and 30k details. It predates the combined model-result columns.
+A Run's trace took 8.5 ms with the join and
+11.8 ms with a subscriber-side join of two publications; a workspace-wide
+count over event columns rose from 21 ms to 34 ms with the join, because
+MatrixOne keeps an unused `LEFT JOIN` and reads every detail row; failures
+by stage took 24.5 ms through the join and 6.1 ms from a separate details
+publication.
+
+Failures by stage within completed Runs count each call once:
+
+```sql
+SELECT d.failure_stage, COUNT(*) AS calls
+FROM agent_events e
+JOIN agent_runs r
+  ON r.user_id = e.user_id AND r.session_id = e.session_id AND r.run_id = e.run_id
+JOIN agent_tool_call_details d
+  ON d.user_id = e.user_id AND d.session_id = e.session_id
+ AND d.event_id = e.event_id
+WHERE e.user_id = ? AND r.status = 'completed' AND d.failure_stage IS NOT NULL
+GROUP BY d.failure_stage;
+```
+
+### Server model invocations, `agent_model_call_details` and `agent_model_attempts`
+
+Each successfully ingested logical request leaves one `model_invocation` row in
+`agent_events`, one `agent_model_call_details` row with the same
+`(user_id, event_id)`, and one `agent_model_attempts` row per physical
+provider request keyed by `(user_id, invocation_event_id, attempt_index)`.
+A logical request is one `(Run, operation, turn, round, logical_attempt)`;
+`logical_attempt` increases for an output-cap continuation or another request
+the host issues within the same round. The physical attempts are the HTTP
+retries inside that request (at most `LLM_MAX_RETRIES + 1`). A Run that MOI
+resubmits is a new Run and gets its own invocations.
+
+The host records the invocation after the provider call stops, including a
+failure or cancellation, and the turn buffer enqueues it at once. The event id
+is derived from the session and those coordinates, so a replay adds no row.
+An inline auxiliary request uses its summary invocation ID as the operation
+ID. Its attempts, usage, timing and typed outcome share the Run receipt.
+Its input, output text and error messages stay private even with body
+capture enabled. It never replaces the active tool batch or input prefix.
+
+Model invocations, suppressed calls and deferred calls use the telemetry
+budget. Under pressure this reserves space for execution outcomes, decisions
+and lifecycle events. A shed observation counts as a rejected delivery.
+The tool terminals of the following tool round set
+`parent_event_id` only for an original provider id in that invocation's
+request batch and the same Run. Runtime-generated dispatches stay unlinked.
+The invocation timestamp is the provider completion time. Its trace duration
+rounds up to milliseconds so a derived start encloses sub-millisecond attempts.
+
+Usage is recorded in the detail and the attempts only. `agent_events.token_*`
+stays NULL for invocation events; `agent_runs` keeps the only aggregate.
+Reasoning text is never recorded.
+
+`agent_model_call_details`:
+
+| Column | Meaning |
+| --- | --- |
+| `operation_id`, `logical_attempt` | The inference operation and the logical request within the round. |
+| `purpose`, `model`, `provider` | `InferencePurpose` (snake_case) and the admitted model and provider. |
+| `status` | `succeeded`, `failed` or `cancelled`. |
+| `finish_reason` | The provider's raw finish reason; NULL when it sent none. |
+| `effective_finish_reason` | The reason that drove lifecycle decisions, only when it differs from `finish_reason`. |
+| `error_kind`, `error_message` | Typed `ErrorKind` of a failed or cancelled request and its message (at most 4096 bytes). The message is stored only with bodies enabled. |
+| `usage_status`, `input_tokens`, `cache_read_tokens`, `cache_creation_tokens`, `output_tokens` | Qualified usage summed over the attempts. A lane is NULL, never 0, when any dispatched attempt did not report it, so a retry after an unreported failure leaves the total unknown while the successful attempt keeps its own count. `provider_exact` when every lane is known, `provider_partial` when some are, `unavailable` when none are. |
+| `provider_response_id` | The response id, or the last one an attempt reported. |
+| `ttft_ms`, `duration_ms` | Time to the first stream update and the whole request, across its attempts. |
+| `attempt_count`, `failed_attempt_count` | Physical attempts and those whose terminal was not `succeeded`. |
+| `first_attempt_error_kind`, `last_attempt_error_kind` | Error kind of the first and the last attempt that reported one. |
+| `tool_call_count`, `tool_calls` | Ordered requests before tool admission, including refusals and duplicates. The JSON list holds `provider_tool_call_id` (null for an invalid ID) and `name` (empty for an invalid name). The column is NULL for no calls. Arguments live in `agent_tool_call_details`. |
+| `output_text`, `output_status`, `output_bytes` | The answer text uses the same limits as tool bodies. An interrupted stream with provisional visible text has status `incomplete` and the observed byte count. Its text is withheld, including with body capture enabled. `not_applicable` means the request produced no output. A tool-only answer stores an empty string with capture enabled. |
+| `body_captured_at` | As for tool call details. |
+
+`agent_model_attempts`:
+
+| Column | Meaning |
+| --- | --- |
+| `attempt_index` | 0-based physical attempt within the invocation. |
+| `http_status`, `upstream_request_id` | Response status and an optional bounded request id. Both are NULL without response headers. Only the status is exposed to MOI. |
+| `request_id`, `protocol`, `request_hash`, `wire_bytes` | Identity of the exact serialized provider payload. |
+| `dispatch_started` | Whether transport started; a prepared request that never left has `false`. |
+| `status`, `error_kind`, `error_message` | The attempt terminal; NULL when none was observed. The message follows the body setting. |
+| `usage_status` and the token lanes | Usage the attempt reported, as above. |
+| `provider_response_id`, `started_at`, `ended_at` | Response id and the times the runtime admitted the request and saw its terminal. |
+| `body_captured_at` | Set when an error message was stored. |
+
+`ASTRA_TRACE_BODIES` and `ASTRA_TRACE_BODY_RETENTION_DAYS` govern these bodies
+as well: the sweeper clears `output_text` and the error messages, sets
+`output_status` to `expired`, and keeps every fact and token count. Session
+hard delete and the single-event delete API remove both tables with the event.
+
+A Run's model requests and their retries:
+
+```sql
+SELECT e.event_id, d.logical_attempt, d.status, d.usage_status,
+       d.input_tokens, d.output_tokens, d.attempt_count,
+       a.attempt_index, a.status AS attempt_status, a.error_kind
+FROM agent_events e
+JOIN agent_model_call_details d
+  ON d.user_id = e.user_id AND d.session_id = e.session_id
+ AND d.event_id = e.event_id
+LEFT JOIN agent_model_attempts a
+  ON a.user_id = d.user_id AND a.session_id = d.session_id
+ AND a.invocation_event_id = d.event_id
+WHERE e.user_id = ? AND e.session_id = ? AND e.run_id = ?
+  AND e.event_type = 'model_invocation'
+ORDER BY e.created_at, a.attempt_index;
+```
+
+### What a Run delivery receipt proves
+
+Astra publishes one terminal per observed tool call and one event per logical
+model invocation. An invocation can have zero or more physical attempts.
+Only the client transport can observe those attempts. An HTTP 200 records
+receipt of headers, even if the response stream subsequently fails. A gateway
+retry that never reaches this client is unobservable. Never infer its count
+from a response id, latency or the eventual Run outcome.
+
+The producer counts calls before queue admission. Each original tool
+request needs a matching terminal from the same Run and response. A missing
+terminal counts as a rejected delivery when the round closes, the next
+primary invocation arrives or the Run ends. This includes malformed requests
+and whole batches rejected before dispatch. The producer never invents an
+execution ID or a tool outcome to fill the gap. Runtime-generated dispatches
+also count toward `expected_tools` and have no issuing model.
+
+Private requests reserve their delivery before provider I/O. Sealing stops
+new reservations. An abandoned reservation leaves an unresolved delivery.
+Duplicate or out-of-range physical attempt indices reject that invocation
+before batching. Valid peers can still commit. Only parent events classify
+replays. Conflicting detail rows roll back the transaction.
+
+The worker accounts for each delivery once in fixed-size counters shared by
+the producing execution. Only explicit measurement probes reserve report
+channel capacity and record individual timings. The event queue still
+enforces global, owner and session limits.
+
+After the terminal commit and the final call handoff, the winning owner
+seals the counters. For a streaming root Run this happens before optional
+projections. Sealing performs no I/O. A session batch can contain calls
+from several Runs. The worker counts newly inserted calls separately for
+each producer. When the batch includes all of a producer's outstanding
+calls, it can append that producer's `agent_run_trace_coverage` row in
+the same transaction. The insert requires a visible terminal for the same
+user, session, Run and generation. A stale producer cannot certify a peer.
+Only commit acknowledgement confirms the receipts. If a receipt statement
+fails, the worker retries the events without those receipts.
+
+The owner releases the loop state before waiting for delivery. If calls
+remain, it requests a flush for that session. This bounded hint respects
+admission, retry backoff and busy writers. Only after
+all calls settle can it write a separate receipt for an earlier flush,
+replay, rejection or unknown delivery. Commit acknowledgement precedes
+settlement, so the two writers cannot race. The overall deadline is six
+seconds, including at most three seconds to obtain an ingestion permit and
+a database connection. Waiting for delivery holds neither.
+
+A timeout increments the worker error count and leaves the Run outcome
+unchanged. Diagnostics distinguish waiting for call delivery, an unconfirmed
+write and a failed write. A late batch can still commit its receipt after
+the owner stops waiting. The worker counts that receipt at commit without
+erasing the timeout. Missing coverage remains unknown. Root and child Runs
+use the same protocol.
+
+| Delivery state | Meaning |
+| --- | --- |
+| `complete` | All observed calls were newly inserted in this generation. |
+| `incomplete` | At least one delivery was rejected. |
+| `unknown` or no row | Missing terminal, replay ambiguity, resumed execution, uncertain delivery, timeout or loss of the producer. |
+
+A receipt describes delivery at commit time. Check current row counts against
+`expected_models` and `expected_tools`, verify the attempt counts and tool
+parents, and check each body state before export. A later single-event delete
+can invalidate an example. Successful delivery does not certify that a
+request succeeded, that a tool ran, or that its content remains available.
+Session deletion removes the receipts and all child records. A new Run is
+never linked by guessing from proximity, session order or equal text.
+
+### Optional model input
+
+For a newly admitted independent root Run, input projection requires an
+eligible Trace sender, `ASTRA_TRACE_BODIES=true` and the JSON boolean
+`trace_model_input: true` in Session metadata. The server reads the setting
+under the existing Session lock at Run start. Missing, false and non-boolean
+values disable projection. Changes apply to the next Run. Child and resumed
+hosts do not inherit the opt-in. The source column
+`agent_model_call_details.input_delta` contains only the pre-client
+projection. It does not represent the exact provider wire bytes.
+
+The diagnostic `full_llm_capture` setting and its deployment default remain
+independent, with separate access controls. To collect only projected input,
+use `{"trace_model_input":true,"full_llm_capture":false}` in Session metadata.
+Diagnostics alone no longer enable projection. Enabling both retains the
+projection and the complete diagnostic snapshots in the journal and artifacts.
+
+A projection stores the changed suffix of messages, a reference to the
+previous invocation in the same Run when a prefix or the tool list is reused,
+and the digest of the reconstructed projection. Each sixteenth record ends
+a chain. A missing or inconsistent parent invalidates reconstruction.
+`input_bytes` measures the projected request before delta encoding. A delta
+over 256 KiB has status `truncated`, no partial JSON and no reusable prefix.
+Tool parameter schemas retain property names such as `reasoning` and
+`metadata`. Credential checks include schema descriptions and defaults.
+Private message content or a credential match gives status `redacted`,
+with no body or reusable prefix. Only `available` is eligible for
+exact reconstruction of the projection. Retention clears input, output
+and error bodies. Do not join expired references to another owner or Run.
+
+The source reader must first authorize one owner, session and Run. Fetch
+only that scope, including the live session check, then pass its event-id
+map to `reconstruct_model_input`. A missing, invalid or expired reference yields
+`ModelInputError::InvalidReference` and no reconstructed payload.
+No workspace SQL permission grants access to input deltas, snapshots,
+reasoning, request identifiers, request hashes or raw provider metadata.
+The MOI content permission covers user/assistant transcript text, governed
+tool bodies, model output and selected error text. It does not grant access
+to the system prompt or the model input.
+
+```sql
+SELECT d.event_id, d.input_status, d.input_delta
+FROM agent_model_call_details d
+JOIN agent_events e ON e.user_id=d.user_id AND e.session_id=d.session_id
+                   AND e.event_id=d.event_id
+JOIN agent_sessions s ON s.user_id=e.user_id AND s.session_id=e.session_id
+WHERE s.user_id=? AND s.session_id=? AND e.run_id=?
+  AND s.delete_requested_at IS NULL AND e.event_type='model_invocation';
+```
+
+### Local performance qualification
+
+The proposed budget for facts is no missing deliveries under nominal load,
+no body bytes, and at most 10% or 10 ms additional P99 (whichever is larger)
+for both first text and completed turns. The proposed full-input budget is
+at most 25% or 25 ms additional P99 and 256 KiB per stored input delta.
+Both tiers must sustain at least 90% and 75%, respectively, of baseline
+completed turns per second including drain. These are proposed thresholds
+for review. A small development smoke run cannot approve either budget.
+
+Use a disposable MatrixOne catalog with the normal Astra DB test settings.
+Prebuild the runtime test binary and run the test separately for each tier
+under the platform's process time and peak RSS tool. Use 100 or more samples
+per cell on a dedicated machine, alternate tier order and repeat with the
+same provider and database versions. Every tier uses the configured SQL
+pool, a connected ingestion worker and deterministic streaming responses.
+Compare the same workload on a production baseline build before changing
+defaults.
+
+- `off` runs ordinary chat with call capture off.
+- `mixed` enables `explain` for one in four users with bodies off.
+- `facts` captures call facts for every Run with bodies off.
+- `input` collects projected input and Trace bodies with diagnostics off.
+- `full` also enables diagnostic capture.
+
+The concurrent scenarios use a different user and session per request, with
+both short chat and six tool requests per turn. Set `ASTRA_TRACE_CONCURRENCY`
+to the in-flight limit (default 32). Choose at least that many samples.
+The large-result probe
+measures ingestion separately and does not report provider latency. The
+repeated-tool scenario also checks each terminal against the issuing model
+in the same owner, session and Run. A complete receipt alone cannot prove
+that the model linkage survived suppression.
+
+```sh
+export ASTRA_TEST_DB_IT=1 ASTRA_TRACE_SAMPLES=128 ASTRA_TRACE_CONCURRENCY=32
+for tier in off mixed facts input full; do
+    ASTRA_TRACE_BENCH="$tier" cargo test --locked -p astra-runtime --lib \
+        db_call_capture_capacity -- --ignored --nocapture --test-threads=1
+done
+cargo test --locked -p astra-services --test model_call_details_db_it \
+    measure_large_tool_capture -- --ignored --nocapture --test-threads=1
+```
+
+Record `TRACE_PROBE` and `TRACE_LARGE` aggregate output only. Timings use
+microseconds except the delivery histogram's P99 upper bound in milliseconds.
+Percentile arrays give P50, P95 and P99. Compare foreground and drained wall
+time, the oldest event at dispatch, batch attempt duration including waits,
+and separate maxima for receipt settlement and standalone writing. These
+maxima can come from different Runs. `batched_receipts` counts receipts
+confirmed with a call batch, including late commits. Count one event and
+one detail per call, one additional row per physical attempt, and one
+receipt per settled Run with observed calls. The body byte count measures
+stored values, excluding keys, indexes, database framing and diagnostic
+artifacts. The wire size is a provider traffic reference. Neither is the
+physical database size.
+
 ## Model request attribution and usage
 
 For local CLI child runs, the existing `agent_spawned` journal and Trace event
@@ -479,6 +877,14 @@ counts, contradictory totals, and overflowing known subtotals are rejected at
 the shared parsing boundary. An observed but unavailable accounting sample is
 distinct from absence of an accounting sample.
 
+The model invocation and attempt tables retain `measured_input_tokens` from
+canonical usage for context analysis. It includes cache reads and writes.
+Use it on its own, never add it to the disjoint lanes or mix attempts with
+invocations. A measured prompt without a full billing split is
+`provider_partial`, including an explicitly measured zero. It does not
+complete a missing billing lane or qualify the canonical total. The value is
+bound in each existing batched insert, independently of body capture.
+
 Journal numeric evidence stays in the existing nullable token fields. Only an
 all-unknown sample carries `metadata.qualified_usage: {}` as a presence witness;
 this metadata field must not duplicate numeric lanes. Invalid witnesses or
@@ -529,35 +935,37 @@ durable owners. Trusted owner/session and the captured execution generation bind
 the process-local sink once; this is not per-fact generation verification.
 Generic trace IDs need not be run IDs. Typed semantic readers validate their
 own run correlation. Historical facts may flush after waiting, cancellation or owner
-transfer without granting the old execution new authority. Local IO failure
+transfer without granting the old execution new authority. The owner enqueues
+the prepared spans before opening the local journal. The runtime releases
+the shared Run map before waiting for a journal write. It awaits file locks
+and durability operations on the blocking pool in the same owner scope,
+including on interruption. Local I/O failure
 does not suppress enqueue or consume the retained buffer; missing/closed/full
 ingestion does not suppress local persistence. Exact batch replay retains the
 content-addressed storage ID. Changed interruption/eviction annotations change
 that ID; semantic readers reconcile equivalent observation identities, while
 generic trace readers must not assume annotation-changing retries are unique.
-The shared ingestion queue is bounded and prioritizes critical audit traffic;
-it does not promise per-owner telemetry fairness or complete trace capture.
-One flush partitions accepted facts by authenticated `(owner, session)` and
-commits each partition in its own transaction. Per worker, active partition
-transactions are capped by the configured ceiling, one half of the pool,
-and the pool maximum minus a two-connection reserve. Each term has a minimum
-of one so one-connection test or emergency pools can still make progress; that
-small-pool exception cannot reserve foreground capacity. Event rows, causal
-edges, the exact session counter delta, inserted session-end effects, and
-config-version projections share that partition transaction. A blocked or
-retryable partition therefore cannot retain locks for, roll back, or replay an
-unrelated session. Successful and permanently rejected partitions leave the
-retry set immediately; only unresolved partitions retain their already-
-accounted queue payloads. This per-worker cap limits connection amplification
-but is not a shared-pool reservation or a fairness guarantee across workers or
-server processes.
+The shared queue prioritizes critical audit traffic. Delivery remains
+best-effort. The scheduler groups events by authenticated owner and session.
+A batch head containing call details gets its own transaction. Sparse ordinary
+events may share a transaction when due or when they fill a batch together.
+If a shared transaction rolls back, the worker retries unresolved heads
+individually. Event rows, details, causal edges, session counters and end
+effects commit together.
+
+By default event batches and coverage writes share a process-local limit.
+It is the smallest of the configured concurrency, half the pool, and the
+pool maximum minus two. Each term has a floor of one for small pools.
+A single connection cannot provide foreground headroom. Multiple workers
+over the same pool should use one explicit limiter sized for that pool.
+There is no cross-process reservation.
 
 The worker coordinator keeps database attempts and retry timers outside its
 receive path. Accepted facts enter a per-owner/per-session FIFO; only one
 attempt for that key may be active, and a failed head remains ahead of later
 facts for the same session. Runnable owners rotate first, then their runnable
 sessions, so one owner with many hot sessions cannot consume every dispatch
-turn. `batch_size` bounds one session transaction. A sparse session becomes
+turn. `batch_size` bounds one transaction. A sparse session becomes
 runnable at an absolute deadline established by its oldest buffered fact;
 later arrivals do not reset that deadline. Retry backoff consumes neither a
 database slot nor the receive loop. This is process-local dispatch fairness,
@@ -565,9 +973,19 @@ not equal SQL execution time or cluster-wide fairness.
 
 Every accepted fact owns one admission lease from before channel entry through
 queued, retrying, and in-flight states. Global, per-owner, and per-session
-limits apply to both event count and compact-JSON bytes; one blocked session or
-owner therefore cannot consume all process-local headroom. A maximum event size
-rejects oversized payloads before acceptance. Lease release is tied to terminal
+limits apply to event count and retained bytes. Before sizing a large tool
+result eligible for compression, the sender checks for exhausted event slots.
+It releases the queue lock before encoding and rechecks all limits when
+acquiring the lease. The charge starts at the compact JSON size. With body
+capture enabled, the queue can losslessly compress a governed tool result
+of at least 64 KiB when it fits in half its original size. Only the saved
+UTF-8 bytes are deducted from the charge.
+Oversized events are still rejected using their original size. SQL batches
+also use the original size, so compression cannot enlarge a transaction.
+Only a permitted database attempt expands a batch, before payload hashing
+and connection acquisition. The expanded bytes are released before retry
+backoff. Uncompressible bursts can still exceed the queue budget and must
+be reported as incomplete. Lease release is tied to terminal
 drop rather than scheduler bookkeeping, so cancellation and closed-channel
 paths return capacity as well.
 
@@ -577,11 +995,10 @@ transaction work, and commit. If an exchange times out, the physical connection
 is detached and closed rather than returned to the idle pool; acknowledged
 commits remain terminal even if later cleanup fails. The limiter and deadline
 do not establish cross-process fairness or database-cluster capacity.
-The client deadline also does not establish a server-side rollback deadline:
-discarding a timed-out connection can restore logical pool capacity before the
-server releases transaction locks. Consequently, unrelated session writes must
-not share a transaction on the assumption that socket cancellation bounds their
-lock coupling. Independent session transactions preserve that isolation boundary.
+Discarding a timed-out connection can restore logical pool capacity before
+the server releases transaction locks. An ordinary shared batch can therefore
+delay its peers until rollback. A call awaiting a Run receipt never shares
+that transaction with another session.
 
 Enqueue-to-terminal latency uses a fixed-size process-local histogram rather
 than retaining per-event samples. A terminal outcome is commit, durable

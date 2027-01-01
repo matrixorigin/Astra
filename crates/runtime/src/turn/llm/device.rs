@@ -883,6 +883,12 @@ async fn collect_response(
         RunnerInferenceTransportStatus,
     };
 
+    // The runner preserves HTTP evidence on rejection. Successful custody
+    // alone does not establish an HTTP status or upstream request ID.
+    if let (Some((observer, index)), Some(http)) = (usage_observer, &response.transport.http_error)
+    {
+        observer.note_http_response(index, http.status, http.request_id.as_deref());
+    }
     let model_name = route.model_name;
     let is_responses = route.inference_protocol == Some(LlmProviderProtocol::OpenAiResponses);
     let has_responses_terminal = is_responses
@@ -1408,6 +1414,42 @@ mod tests {
         }
     }
 
+    async fn observed_device_attempt() -> (
+        super::super::super::run_scoped::RunScopedProviderObserver,
+        u32,
+    ) {
+        use super::super::super::run_scoped::RunScopedProviderObserver;
+        let authority = super::super::super::durable::DurableInferenceRunAuthority::new(
+            1,
+            "synthetic-owner",
+            0,
+            None,
+            None,
+            None,
+        );
+        let observer = RunScopedProviderObserver::new(authority);
+        let prepared = prepare_streaming_call(
+            LlmCall {
+                purpose: astra_turn_types::InferencePurpose::RequiredCompaction,
+                messages: &[],
+                tools: &[],
+                cache_capability: None,
+                route: route(),
+                max_output_tokens: Some(100),
+                temperature: None,
+                thinking: &ThinkingConfig::ModelDefault,
+            },
+            RuntimeToolChoice::None,
+        )
+        .unwrap();
+        let index = begin_observed_provider_attempt(Some(&observer), prepared.request.identity())
+            .await
+            .unwrap()
+            .unwrap();
+        observer.note_dispatch_started(index);
+        (observer, index)
+    }
+
     #[tokio::test]
     #[ignore = "requires isolated MatrixOne: ASTRA_TEST_DB_IT=1"]
     async fn dropped_device_cancellation_retains_its_slot_until_database_capacity_returns() {
@@ -1807,40 +1849,11 @@ mod tests {
 
     #[tokio::test]
     async fn device_custody_preserves_qualified_usage_through_run_observer() {
-        use super::super::super::run_scoped::RunScopedProviderObserver;
         for status in [
             RunnerInferenceTransportStatus::Complete,
             RunnerInferenceTransportStatus::Transport,
         ] {
-            let authority = super::super::super::durable::DurableInferenceRunAuthority::new(
-                1,
-                "synthetic-owner",
-                0,
-                None,
-                None,
-                None,
-            );
-            let observer = RunScopedProviderObserver::new(authority);
-            let prepared = prepare_streaming_call(
-                LlmCall {
-                    purpose: astra_turn_types::InferencePurpose::RequiredCompaction,
-                    messages: &[],
-                    tools: &[],
-                    cache_capability: None,
-                    route: route(),
-                    max_output_tokens: Some(100),
-                    temperature: None,
-                    thinking: &ThinkingConfig::ModelDefault,
-                },
-                RuntimeToolChoice::None,
-            )
-            .unwrap();
-            let index =
-                begin_observed_provider_attempt(Some(&observer), prepared.request.identity())
-                    .await
-                    .unwrap()
-                    .unwrap();
-            observer.note_dispatch_started(index);
+            let (observer, index) = observed_device_attempt().await;
             let result = collect_custody_response(
                 response(vec![terminal(json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"summary"}]}])), RunnerInferenceProviderEvent::Eof], status),
                 route(), Instant::now(), CustodyTools::default(), Some(100), None, None,
@@ -2365,7 +2378,7 @@ mod tests {
             .unwrap();
             for result in [http, replay] {
                 assert_eq!(result.full_text.trim(), plan);
-                assert!(!result.discarded_tool_calls);
+                assert!(result.requests_before_filter.is_none());
                 let [attempt] = result.tool_calls.as_slice() else {
                     panic!("expected a single rejected attempt")
                 };
@@ -2505,6 +2518,7 @@ mod tests {
                 json!({"status":status, "code":code, "request_id":"req_0123456789abcdef"}),
             )
             .unwrap();
+            let (observer, index) = observed_device_attempt().await;
             let error = collect_response(
                 input,
                 route(),
@@ -2512,10 +2526,16 @@ mod tests {
                 CustodyTools::default(),
                 None,
                 None,
-                None,
+                Some((&observer, index)),
             )
             .await
             .expect_err("provider rejected the request");
+            let facts = observer.facts();
+            assert_eq!(facts[0].http_status, Some(status));
+            assert_eq!(
+                facts[0].upstream_request_id.as_deref(),
+                Some("req_0123456789abcdef")
+            );
             assert_eq!(error.kind, kind);
             let details: Value = serde_json::from_str(&error.details_json.unwrap()).unwrap();
             assert_eq!(details["request_id"], "req_0123456789abcdef");
