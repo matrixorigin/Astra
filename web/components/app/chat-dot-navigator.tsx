@@ -38,11 +38,7 @@ function computeStep(total: number) {
 }
 
 function formatMessageNumber(index: number) {
-  const number = index + 1;
-  if (number >= 1000) {
-    return `${(number / 1000).toFixed(number % 1000 === 0 ? 0 : 1)}k`;
-  }
-  return `Msg ${number}`;
+  return `Msg ${index + 1}`;
 }
 
 function compactUserInput(input: string) {

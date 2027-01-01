@@ -89,6 +89,22 @@ describe('ChatDotNavigator', () => {
     expect(screen.getByRole('button', { name: 'Jump to Msg 3: Explain retries' })).toBeInTheDocument();
   });
 
+  it('distinguishes nearby four-digit anchors that share a user preview', () => {
+    renderNavigator([
+      ...Array.from({ length: 1000 }, (_, index) => userMessage(index + 1)),
+      message('user', 'Explain retries'),
+      message('assistant', 'Use backoff'),
+    ]);
+
+    const [question, answer] = screen.getAllByRole('button').slice(-2);
+    expect([question.textContent, answer.textContent]).toEqual([
+      'Msg 1001: Explain retries',
+      'Msg 1002: Explain retries',
+    ]);
+    expect(question).toHaveAccessibleName('Jump to Msg 1001: Explain retries');
+    expect(answer).toHaveAccessibleName('Jump to Msg 1002: Explain retries');
+  });
+
   it('compacts long user inputs in labels', () => {
     renderNavigator([
       message(
