@@ -1,14 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { explainAnalyzeMaxConcurrency, reduceExplainAnalyzeEvents } from "../index";
+import {
+  explainAnalyzeMaxConcurrency,
+  reduceExplainAnalyzeEvents,
+  renderExplainAnalyzeHtml,
+  renderExplainAnalyzeText,
+} from "../index";
 import {
   explainAnalyzeFactFingerprint,
   explainAnalyzeAuxiliaryDetailsLines,
   explainAnalyzeAuxiliaryUsageLines,
   explainAnalyzeTurnOutcome,
   isExplainAnalyzeEventV1,
-  renderExplainAnalyzeHtml,
 } from "../explain-analyze";
-import { renderExplainAnalyzeText } from "../explain-analyze-text";
 import type { ExplainAnalyzeEventV1 } from "../types";
 
 const identity = {
@@ -619,11 +622,28 @@ describe("context facts", () => {
     ]) expect(isExplainAnalyzeEventV1({ ...finished("c", "context_assembly", 0, 10), context: { assembly: { ...assembly, sources } } })).toBe(false);
   });
 
-  it("flags changed context on a repeated terminal as a conflicting fact", () => {
+  it.each([false, true])("withholds conflicting context estimates in exports (reused event ID: %s)", (reuseId) => {
     const event = finished("p", "preparation", 0, 10, { context: { budget } });
-    const graph = reduceExplainAnalyzeEvents([event, { ...event, event_id: "other", context: { budget: { ...budget, requested_output_tokens: 4000 } } }]);
-    expect(graph.integrity).toBe("unknown");
-    expect(graph.conflictedNodeIds).toContain("p");
+    const replay = finished("p", "preparation", 0, 10, {
+      event_id: reuseId ? event.event_id : "other",
+      context: { budget: { ...budget, requested_output_tokens: 4000 } },
+    });
+    const known = finished("c", "context_assembly", 0, 10, { context: { assembly } });
+
+    for (const facts of [[event, replay, known], [replay, event, known]]) {
+      const graph = reduceExplainAnalyzeEvents(facts);
+      expect(graph.integrity).toBe("unknown");
+      expect(graph.conflictedNodeIds).toEqual(["p"]);
+      const text = renderExplainAnalyzeText(facts);
+      const html = renderExplainAnalyzeHtml(facts);
+      expect(text).toContain("unknown (conflicting facts)");
+      expect(html).toContain("Conflicting facts");
+      for (const report of [text, html]) {
+        expect(report).not.toMatch(/\b[24],000 tokens/);
+        expect(report).toContain("210 tokens");
+      }
+      expect(graph.nodes.find(node => node.nodeId === "p")?.context).toBeUndefined();
+    }
   });
 });
 
