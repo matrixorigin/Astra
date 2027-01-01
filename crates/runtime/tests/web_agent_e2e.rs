@@ -2206,24 +2206,8 @@ async fn structured_spawn_journey(pool: Option<astra_core::SharedPool>) {
     }
     let child_entered = Arc::new(tokio::sync::Notify::new());
     let child_response = primary("child review result: no critical issues", Vec::new());
-    let child_response = {
-        let ProviderResponse::OpenAi(response) = child_response else {
-            unreachable!()
-        };
-        let chunk = json!({"id":response["id"],"model":response["model"],
-            "choices":[{"index":0,"delta":{"content":"child review result: no critical issues"},"finish_reason":null}]});
-        let finish = json!({"id":response["id"],"model":response["model"],
-            "choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":response["usage"]});
-        ProviderResponse::Stream {
-            content_type: "text/event-stream",
-            chunks: vec![
-                format!("data: {chunk}\n\n").into_bytes(),
-                format!("data: {finish}\n\n").into_bytes(),
-                b"data: [DONE]\n\n".to_vec(),
-            ],
-            release_before_chunk: Some((0, release_child.clone())),
-        }
-    };
+    let ProviderResponse::OpenAi(body) = child_response else { unreachable!() };
+    let child_response = ProviderResponse::gated_openai(&body, release_child.clone());
     let entered = child_entered.clone();
     let gateway = ProviderGateway::start(vec![
         ProviderScript::new("root discovery, spawn, wait, synthesis", |request|
@@ -2592,50 +2576,122 @@ async fn structured_spawn_journey(pool: Option<astra_core::SharedPool>) {
 #[tokio::test]
 async fn web_agent_parallel_fanout_without_auxiliary_admission_uses_typed_carrier() {
     init_env();
-    let (app,gateway,inference)=build_native_test_app(vec![ProviderScript::new("parent actual execution", |request| primary_request_for(request,"Use two independent child agents and combine their findings.") && delegation_assessment(&request.body).is_none(),vec![ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"","tool_calls":[
-                            tool_call(
-                                "call-select-agent-parallel",
-                                "tool_search",
-                                json!({"names":["agent_fanout", "agent"]})
-                            )
-                        ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"","tool_calls":[
-                            tool_call("call-fanout", "invoke_tool", json!({
-                                "name": "agent_fanout",
-                                "arguments": {
-                                    "action": "start",
-                                    "target_count": 2,
-                                    "slots": [
-                                        {
-                                            "id": "concern-a",
-                                            "description": "parallel child A",
-                                            "prompt": "Review one independent concern.",
-                                            "agent_type": "code-review"
-                                        },
-                                        {
-                                            "id": "concern-b",
-                                            "description": "parallel child B",
-                                            "prompt": "Review another independent concern.",
-                                            "agent_type": "code-review"
-                                        }
-                                    ]
-                                }
-                            }))
-                        ]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"","tool_calls":[tool_call("call-join-fanout","invoke_tool",json!({"name":"agent","arguments":{"action":"wait","timeout_ms":10000}}))]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"combined findings from both children","reasoning_content":"","tool_calls":[]},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))]),ProviderScript::new("delegated child actual execution", |request| request.path=="/v1/chat/completions" && request.body["model"]=="test-model" && delegation_assessment(&request.body).is_none() && !primary_request_for(request,"Use two independent child agents and combine their findings."),vec![ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"child review completed","reasoning_content":"","tool_calls":[]},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}})),ProviderResponse::OpenAi(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"child review completed","reasoning_content":"","tool_calls":[]},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}}))])]).await;
-
-    let events = chat_stream_collect(
-        &app,
+    const ROOT: &str = "Use two independent child agents and combine their findings.";
+    const FIRST: &str = "first child review completed";
+    const SECOND: &str = "second child review completed";
+    let has_result = |r: &ProviderRequest, result: &str| {
+        r.body["messages"].as_array().unwrap().iter().any(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|text| text.contains(result))
+        })
+    };
+    let response = |text: &str, calls: Vec<Value>| {
+        let finish = if calls.is_empty() {
+            "stop"
+        } else {
+            "tool_calls"
+        };
         json!({
-            "message": "Use two independent child agents and combine their findings.",
-            "execution_policy": {"turn_intent":"fixed_default", "skill_auto_route":"disabled"},
-            "context": {
-
+            "choices":[{"index":0, "message":{"role":"assistant","content":text,
+                "reasoning_content":"","tool_calls":calls}, "finish_reason":finish}],
+            "usage":{"prompt_tokens":42,"completion_tokens":7,"total_tokens":49}
+        })
+    };
+    let select = tool_call(
+        "call-select-agent-parallel",
+        "tool_search",
+        json!({"names":["agent_fanout", "agent"]}),
+    );
+    let launch = tool_call(
+        "call-fanout",
+        "invoke_tool",
+        json!({
+            "name": "agent_fanout",
+            "arguments": {
+                "action": "start", "target_count": 2,
+                "slots": [
+                    {"id":"concern-a", "description":"parallel child A",
+                     "prompt":"Review one independent concern.", "agent_type":"code-review"},
+                    {"id":"concern-b", "description":"parallel child B",
+                     "prompt":"Review another independent concern.", "agent_type":"code-review"}
+                ]
             }
         }),
-    )
+    );
+    let wait = |id: &str| {
+        ProviderResponse::OpenAi(response(
+            "",
+            vec![tool_call(
+                id,
+                "invoke_tool",
+                json!({"name":"agent","arguments":{"action":"wait","timeout_ms":10000}}),
+            )],
+        ))
+    };
+    // A wait wakes on the first available result. Keep both children in flight
+    // until launch, then deliver one result per parent observation.
+    let first = Arc::new(tokio::sync::Notify::new());
+    let second = Arc::new(tokio::sync::Notify::new());
+    let replies = vec![
+        ProviderResponse::gated_openai(&response(FIRST, vec![]), first.clone()),
+        ProviderResponse::gated_openai(&response(SECOND, vec![]), second.clone()),
+    ];
+    let (app, gateway, inference) = build_native_test_app(vec![
+        ProviderScript::new(
+            "parent actual execution",
+            move |request| {
+                if !primary_request_for(request, ROOT)
+                    || delegation_assessment(&request.body).is_some()
+                {
+                    return false;
+                }
+                let messages = request.body["messages"].as_array().unwrap();
+                if messages.iter().any(|m| m["tool_call_id"] == "call-fanout") {
+                    first.notify_one();
+                }
+                if has_result(request, FIRST) {
+                    second.notify_one();
+                }
+                true
+            },
+            vec![
+                ProviderResponse::OpenAi(response("", vec![select])),
+                ProviderResponse::OpenAi(response("", vec![launch])),
+                wait("call-join-first"),
+                wait("call-join-second"),
+                ProviderResponse::OpenAi(response("combined findings from both children", vec![])),
+            ],
+        ),
+        ProviderScript::new(
+            "delegated child actual execution",
+            |request| {
+                request.path == "/v1/chat/completions"
+                    && request.body["model"] == "test-model"
+                    && delegation_assessment(&request.body).is_none()
+                    && !primary_request_for(request, ROOT)
+            },
+            replies,
+        ),
+    ])
     .await;
+
+    let events = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        chat_stream_collect(
+            &app,
+            json!({
+                "message": ROOT,
+                "execution_policy": {"turn_intent":"fixed_default", "skill_auto_route":"disabled"},
+                "context": {}
+            }),
+        ),
+    )
+    .await
+    .expect("both waits must consume their child result");
     assert_native_delegation_without_auxiliary_selector(
         &gateway,
-        "Use two independent child agents and combine their findings.",
+        ROOT,
         &[
             ("parallel child A", "Review one independent concern."),
             ("parallel child B", "Review another independent concern."),
@@ -2675,12 +2731,20 @@ async fn web_agent_parallel_fanout_without_auxiliary_admission_uses_typed_carrie
     );
     let spawned = find_event_type(&events, "agent_spawned");
     assert_eq!(spawned.len(), 2);
-    assert_eq!(find_event_type(&events, "agent_completed").len(), 2);
+    let completed = find_event_type(&events, "agent_completed");
+    assert_eq!(completed.len(), 2);
+    assert_eq!(completed[0]["result_summary"], FIRST);
+    assert_eq!(completed[1]["result_summary"], SECOND);
+    assert_ne!(completed[0]["agent_id"], completed[1]["agent_id"]);
     for child in spawned {
         assert_child_joined_before_parent(
             &events,
             &child["agent_id"],
-            "child review completed",
+            if child["agent_id"] == completed[0]["agent_id"] {
+                FIRST
+            } else {
+                SECOND
+            },
             "combined findings from both children",
         );
         assert_eq!(child["workspace"]["kind"], "none");
@@ -2689,8 +2753,20 @@ async fn web_agent_parallel_fanout_without_auxiliary_admission_uses_typed_carrie
 
     gateway.assert_complete();
     inference.assert_quiescent();
-    assert_eq!(gateway.requests.lock().await.len(), 6);
-    assert_eq!(inference.attempt_count(), 6);
+    let requests = gateway.requests.lock().await;
+    let parent: Vec<_> = requests
+        .iter()
+        .filter(|r| primary_request_for(r, ROOT))
+        .collect();
+    let [_, _, first_wait, second_wait, synthesis] = parent.as_slice() else {
+        panic!("expected discovery, launch, two distinct waits and synthesis");
+    };
+    assert!(!has_result(first_wait, FIRST));
+    assert!(has_result(second_wait, FIRST));
+    assert!(!has_result(second_wait, SECOND));
+    assert!(has_result(synthesis, SECOND));
+    assert_eq!(requests.len(), 7);
+    assert_eq!(inference.attempt_count(), 7);
 }
 
 #[tokio::test]
