@@ -71,12 +71,25 @@ pub async fn build_server_state(
     let state = core::install_turn_persistence_services(state, &settings, &shared_pool);
     let state =
         core::install_admin_services(state, &settings, &shared_pool, control_pool.as_ref())?;
-    let state = core::install_execution_services(state, &shared_pool)?
-        .with_memoria_config(
-            settings.memoria.base_url.clone(),
-            settings.memoria.master_key.clone(),
-        )
-        .with_self_hosted_memoria_fallback(settings.memoria.allows_self_hosted_master_fallback());
+    let state = core::install_execution_services(state, &shared_pool)?;
+    let inline_memory = state
+        .auth_service
+        .memoria_credentials()
+        .and_then(|resolver| resolver.provider.inline_memory().cloned());
+    let state = match inline_memory {
+        Some(memory) => state.with_inline_memory(memory),
+        None if settings.memoria.is_inline() => {
+            return Err("inline memory was selected but not installed".into());
+        }
+        None => state
+            .with_memoria_config(
+                settings.memoria.base_url.clone(),
+                settings.memoria.master_key.clone(),
+            )
+            .with_self_hosted_memoria_fallback(
+                settings.memoria.allows_self_hosted_master_fallback(),
+            ),
+    };
 
     let wiring = runtime::build_runtime_wiring(
         &settings,

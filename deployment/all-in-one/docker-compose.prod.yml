@@ -1,7 +1,8 @@
 # Astra single-host production profile.
 #
-# This profile runs only published Astra and Nginx images. MatrixOne and
-# Memoria are external managed services supplied through .env.production.
+# This profile runs only published Astra and Nginx images. MatrixOne and,
+# unless ASTRA_MEMORY_MODE=inline-memory, Memoria are external managed services
+# supplied through .env.production.
 #
 # Usage from this directory:
 #   docker compose --env-file ../../.env.production \
@@ -32,8 +33,10 @@ services:
       ASTRA_ALLOW_INSECURE_DEFAULTS: "0"
       ASTRA_API_HOST: 0.0.0.0
       ASTRA_API_PORT: 17001
-      MEMORIA_BASE_URL: ${MEMORIA_BASE_URL:?Set MEMORIA_BASE_URL}
-      MEMORIA_MASTER_KEY: ${MEMORIA_MASTER_KEY:?Set MEMORIA_MASTER_KEY}
+      ASTRA_MEMORY_MODE: ${ASTRA_MEMORY_MODE:-memoria}
+      # validate_production_env.sh requires both values in memoria mode.
+      MEMORIA_BASE_URL: ${MEMORIA_BASE_URL:-}
+      MEMORIA_MASTER_KEY: ${MEMORIA_MASTER_KEY:-}
       MEMORIA_SELF_HOSTED_MASTER_ACCESS: ${MEMORIA_SELF_HOSTED_MASTER_ACCESS:-0}
       RUST_LOG: ${RUST_LOG:-warn,astra_runtime=info}
     expose:

@@ -2241,6 +2241,7 @@ async fn provider_session_memory_preserves_owner_scope_and_grant() {
                 .unwrap(),
             ))
             .with_memoria_settings(&MemoriaSettings {
+                mode: Default::default(),
                 base_url: base.clone(),
                 master_key: Some("lifecycle-memory-key".into()),
                 self_hosted_master_access: false,

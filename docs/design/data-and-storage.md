@@ -353,6 +353,13 @@ Session deletion no longer issues a query for this retired table. The model uses
 the ordinary authorized memory tool. This follows the fresh-database contract:
 v135 and earlier databases require an explicit cutover and are not migrated.
 
+Fresh schema contract `2026-12-31-v145` adds the inline memory tables
+`inline_memory_owners`, `inline_memory_records`, `inline_memory_branches`,
+`inline_memory_snapshots` and `inline_memory_feedback`. They exist in both
+memory modes and stay empty in `memoria` mode. v144 and earlier databases
+require an explicit cutover and are not migrated. Every key starts with
+`owner_id`. [Memory](memory.md#backend-boundary) owns their behavior.
+
 The CLI's composite checkpoint index is committed atomically with its local
 checkpoint. It is not mirrored into `session_artifacts`: Server recovery uses
 canonical Run checkpoints and conversation state, and CLI debug reads the local

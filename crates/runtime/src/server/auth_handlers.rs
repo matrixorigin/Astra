@@ -558,10 +558,7 @@ enum MemoriaUserAuthority {
         owner: String,
     },
     Scoped {
-        base_url: String,
-        key: String,
-        owner: String,
-        owner_scoped_master: bool,
+        transport: astra_memoria::MemoriaToolTransport,
         access: astra_services::auth::memoria::MemoryAccess,
     },
     SelfHosted {
@@ -582,9 +579,8 @@ impl MemoriaUserAuthority {
 
     fn owner(&self) -> &str {
         match self {
-            Self::Override { owner } | Self::Scoped { owner, .. } | Self::SelfHosted { owner } => {
-                owner
-            }
+            Self::Override { owner } | Self::SelfHosted { owner } => owner,
+            Self::Scoped { transport, .. } => &transport.owner_user_id,
         }
     }
 }
@@ -677,11 +673,8 @@ async fn resolve_memoria_user_authority(
                 require_memoria_consent(credential.access, true, credential.owner_scoped_master)?;
             }
             Ok(MemoriaUserAuthority::Scoped {
-                base_url: resolver.provider.base_url,
-                key: credential.key,
-                owner: credential.owner,
-                owner_scoped_master: credential.owner_scoped_master,
                 access: credential.access,
+                transport: resolver.provider.transport(credential),
             })
         }
         crate::turn::cloud::memoria_compact::MemoriaAuthoritySelection::SelfHosted => {
@@ -718,49 +711,33 @@ async fn forward_memoria_with_authority(
             .forward_with_status(method, endpoint, body)
             .await;
     }
-    let MemoriaUserAuthority::Scoped {
-        base_url,
-        key,
-        owner,
-        owner_scoped_master,
-        ..
-    } = authority
-    else {
+    let MemoriaUserAuthority::Scoped { transport, .. } = authority else {
         unreachable!("non-scoped authorities return through the configured forwarder")
     };
     if let Some(object) = body.as_object_mut() {
         object.remove("user_id");
     }
-    let url = format!("{}{}", base_url.trim_end_matches('/'), endpoint);
+    let url = format!("{}{}", transport.base_url.trim_end_matches('/'), endpoint);
     let mut request = astra_core::net::client_builder_for_target(&url)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "Memoria HTTP client unavailable")?
         .request(method.clone(), url)
-        .header(
-            "Authorization",
-            format!(
-                "{} {key}",
-                if *owner_scoped_master {
-                    "Memoria-Owner"
-                } else {
-                    "Bearer"
-                }
-            ),
-        )
+        .header("Authorization", transport.authorization_header())
         .header("X-Memoria-Tool", "astra")
         .timeout(std::time::Duration::from_secs(30));
-    if *owner_scoped_master {
-        request = request.header("X-User-Id", owner);
+    if transport.owner_scoped_master {
+        request = request.header("X-User-Id", &transport.owner_user_id);
     }
-    let response = if method == reqwest::Method::GET {
+    let request = if method == reqwest::Method::GET {
         request.query(&body)
     } else {
         request.json(&body)
-    }
-    .send()
-    .await
-    .map_err(|error| format!("Memoria request failed: {error}"))?;
+    };
+    let response = transport
+        .send(request)
+        .await
+        .map_err(|error| format!("Memoria request failed: {error}"))?;
     let status = response.status();
     let text = crate::app_state::read_memoria_response(response, &method, endpoint).await?;
     if !status.is_success() {

@@ -412,6 +412,17 @@ impl AppState {
         self
     }
 
+    /// Report the health of in-process memory. Memory requests themselves reach
+    /// it through the owner authority resolved for each call.
+    pub fn with_inline_memory(mut self, memory: Arc<dyn astra_memoria::InlineMemory>) -> Self {
+        self = self.with_memoria_config("inline-memory", None);
+        self.memoria_forwarder = Arc::new(InlineMemoryHealth(memory));
+        self.memoria_health = Arc::new(MemoriaHealthProbe::new(MemoriaHealth::Unavailable(
+            "probe pending".to_string(),
+        )));
+        self
+    }
+
     pub fn with_self_hosted_memoria_fallback(mut self, enabled: bool) -> Self {
         self.memoria_self_hosted_fallback_enabled = enabled
             && self
@@ -1022,6 +1033,30 @@ impl MemoriaForwarder for ReqwestMemoriaForwarder {
                 MemoriaHealth::Unavailable(format!("status={status}, body={body}"))
             }
             Err(error) => MemoriaHealth::Unavailable(error.to_string()),
+        }
+    }
+}
+
+/// Inline memory has no deployment-wide owner, so nothing can be forwarded
+/// without a resolved account.
+struct InlineMemoryHealth(Arc<dyn astra_memoria::InlineMemory>);
+
+#[async_trait]
+impl MemoriaForwarder for InlineMemoryHealth {
+    async fn forward(
+        &self,
+        _method: reqwest::Method,
+        _endpoint: &str,
+        _body: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err("Inline memory requires a resolved account".to_string())
+    }
+
+    async fn health(&self) -> MemoriaHealth {
+        match tokio::time::timeout(Duration::from_secs(5), self.0.health()).await {
+            Ok(Ok(())) => MemoriaHealth::Connected,
+            Ok(Err(error)) => MemoriaHealth::Unavailable(error),
+            Err(_) => MemoriaHealth::Unavailable("memory storage probe timed out".to_string()),
         }
     }
 }

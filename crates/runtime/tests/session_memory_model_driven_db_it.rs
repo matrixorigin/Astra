@@ -143,6 +143,7 @@ async fn session_lifecycle_never_enqueues_memory_but_explicit_tool_can_remember(
         .with_pool(pool.clone())
         .with_encryptor(FernetTokenEncryptor::new("fixture-token-encryption").unwrap())
         .with_memoria_settings(&MemoriaSettings {
+            mode: Default::default(),
             base_url: backend_url.clone(),
             master_key: Some("fixture-memory-key".into()),
             self_hosted_master_access: true,

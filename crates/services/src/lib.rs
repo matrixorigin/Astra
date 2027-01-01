@@ -17,6 +17,7 @@ pub mod execution_grant;
 pub mod external_artifacts;
 pub mod image_input;
 pub mod inference_execution;
+pub mod inline_memory;
 pub mod interaction_contract;
 pub mod introspection;
 pub mod judgment_presentation;

@@ -1138,14 +1138,7 @@ impl AppSettings {
                 port: parse_or_default(&lookup, "ASTRA_API_PORT", DEFAULT_API_PORT)?,
                 cors_origins: lookup("ASTRA_CORS_ORIGINS"),
             },
-            memoria: MemoriaSettings {
-                base_url: value_or_default(&lookup, "MEMORIA_BASE_URL", DEFAULT_MEMORIA_URL),
-                master_key: lookup("MEMORIA_MASTER_KEY"),
-                self_hosted_master_access: lookup("MEMORIA_SELF_HOSTED_MASTER_ACCESS")
-                    .is_some_and(|value| value == "1"),
-                issuer: lookup("MEMORIA_ISSUER"),
-                web_url: lookup("MEMORIA_WEB_URL"),
-            },
+            memoria: MemoriaSettings::from_lookup(&lookup)?,
             uc_native: UcNativeSettings::from_lookup(&lookup)?,
             runtime_root_secret: required_value(
                 &lookup,
@@ -1620,8 +1613,34 @@ impl fmt::Debug for ApiSettings {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+/// Selects the one backend that owns persistent memory for this deployment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemoryMode {
+    /// Call an external Memoria service over HTTP.
+    #[default]
+    Memoria,
+    /// Serve the same operations in process from Astra's own database.
+    InlineMemory,
+}
+
+impl MemoryMode {
+    fn from_lookup<F>(lookup: &F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        match lookup("ASTRA_MEMORY_MODE").as_deref() {
+            None | Some("" | "memoria") => Ok(Self::Memoria),
+            Some("inline-memory") => Ok(Self::InlineMemory),
+            Some(_) => Err(ConfigError::Validation(
+                "ASTRA_MEMORY_MODE must be 'memoria' or 'inline-memory'".into(),
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct MemoriaSettings {
+    pub mode: MemoryMode,
     pub base_url: String,
     pub master_key: Option<String>,
     pub self_hosted_master_access: bool,
@@ -1630,17 +1649,36 @@ pub struct MemoriaSettings {
 }
 
 impl MemoriaSettings {
-    /// Read Memoria connection config from environment.
+    fn from_lookup<F>(lookup: &F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mode = MemoryMode::from_lookup(lookup)?;
+        Ok(Self {
+            mode,
+            base_url: value_or_default(lookup, "MEMORIA_BASE_URL", DEFAULT_MEMORIA_URL),
+            // Inline memory must never reach an external service through a
+            // leftover deployment credential.
+            master_key: lookup("MEMORIA_MASTER_KEY").filter(|_| mode == MemoryMode::Memoria),
+            self_hosted_master_access: lookup("MEMORIA_SELF_HOSTED_MASTER_ACCESS")
+                .is_some_and(|value| value == "1"),
+            issuer: lookup("MEMORIA_ISSUER"),
+            web_url: lookup("MEMORIA_WEB_URL"),
+        })
+    }
+
+    /// Read memory connection config from environment. Startup validates the
+    /// same variables; an invalid mode here only withholds the credential.
     pub fn from_env() -> Self {
-        Self {
-            base_url: env::var("MEMORIA_BASE_URL")
-                .unwrap_or_else(|_| DEFAULT_MEMORIA_URL.to_string()),
-            master_key: env::var("MEMORIA_MASTER_KEY").ok(),
-            self_hosted_master_access: env::var("MEMORIA_SELF_HOSTED_MASTER_ACCESS")
-                .is_ok_and(|value| value == "1"),
-            issuer: env::var("MEMORIA_ISSUER").ok(),
-            web_url: env::var("MEMORIA_WEB_URL").ok(),
-        }
+        let lookup = |key: &str| env::var(key).ok();
+        Self::from_lookup(&lookup).unwrap_or_else(|_| Self {
+            base_url: value_or_default(&lookup, "MEMORIA_BASE_URL", DEFAULT_MEMORIA_URL),
+            ..Self::default()
+        })
+    }
+
+    pub fn is_inline(&self) -> bool {
+        self.mode == MemoryMode::InlineMemory
     }
 
     /// Returns `true` when a master key is configured (Memoria is usable).
@@ -1668,6 +1706,7 @@ impl MemoriaSettings {
 impl fmt::Debug for MemoriaSettings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemoriaSettings")
+            .field("mode", &self.mode)
             .field("base_url", &self.base_url)
             .field(
                 "master_key",
@@ -1887,9 +1926,7 @@ mod tests {
         let mut settings = MemoriaSettings {
             base_url: "http://memoria.local".into(),
             master_key: Some("configured".into()),
-            self_hosted_master_access: false,
-            issuer: None,
-            web_url: None,
+            ..Default::default()
         };
         assert!(!settings.allows_self_hosted_master_fallback());
 
@@ -1902,6 +1939,31 @@ mod tests {
         settings.web_url = None;
         settings.master_key = None;
         assert!(!settings.allows_self_hosted_master_fallback());
+    }
+
+    #[test]
+    fn memory_mode_is_explicit_and_inline_mode_withholds_the_memoria_credential() {
+        let parse = |extra: &[(&str, &str)]| {
+            let mut values = HashMap::from([
+                ("ASTRA_ALLOW_INSECURE_DEFAULTS".to_string(), "1".to_string()),
+                ("MEMORIA_MASTER_KEY".to_string(), "leftover".to_string()),
+                (
+                    "MEMORIA_SELF_HOSTED_MASTER_ACCESS".to_string(),
+                    "1".to_string(),
+                ),
+            ]);
+            values.extend(extra.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+            AppSettings::from_map(&values).map(|settings| settings.memoria)
+        };
+        for extra in [&[][..], &[("ASTRA_MEMORY_MODE", "memoria")][..]] {
+            let settings = parse(extra).unwrap();
+            assert_eq!(settings.mode, MemoryMode::Memoria);
+            assert!(settings.allows_self_hosted_master_fallback());
+        }
+        let settings = parse(&[("ASTRA_MEMORY_MODE", "inline-memory")]).unwrap();
+        assert!(settings.is_inline() && settings.master_key.is_none());
+        assert!(!settings.allows_self_hosted_master_fallback());
+        assert!(parse(&[("ASTRA_MEMORY_MODE", "inline")]).is_err());
     }
 
     #[test]

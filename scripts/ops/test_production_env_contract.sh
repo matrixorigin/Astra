@@ -69,6 +69,18 @@ if [[ "$(grep -c 'ASTRA_BRIDGE_SECRET:.*ASTRA_RUNTIME_ROOT_SECRET' "$production_
     exit 1
 fi
 
+# Inline memory needs no Memoria service; the default mode still does.
+set_env_value "$production_env" MEMORIA_BASE_URL ""
+set_env_value "$production_env" MEMORIA_MASTER_KEY ""
+expect_rejected "$production_env"
+set_env_value "$production_env" ASTRA_MEMORY_MODE inline-memory
+"$repo_root/scripts/ops/validate_production_env.sh" "$production_env" >/dev/null
+set_env_value "$production_env" ASTRA_MEMORY_MODE inline
+expect_rejected "$production_env"
+set_env_value "$production_env" ASTRA_MEMORY_MODE memoria
+set_env_value "$production_env" MEMORIA_BASE_URL https://memoria.internal
+set_env_value "$production_env" MEMORIA_MASTER_KEY 3456789abcdef0123456789abcdef012
+
 set_env_value "$production_env" ASTRA_IMAGE matrixorigin/astra:latest
 expect_rejected "$production_env"
 set_env_value "$production_env" ASTRA_IMAGE matrixorigin/astra:0.1.0

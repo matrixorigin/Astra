@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod inline;
+pub use inline::{InlineMemory, InlineMemoryReply, InlineMemoryRequest};
+
 /// Maximum semantic results exposed by a strict recall.
 pub const MAX_STRICT_RECALL_RESULTS: usize = 100;
 /// Maximum working-memory rows read for strict recall reconciliation.
@@ -35,7 +38,7 @@ pub fn validate_recall_filters(request: &Value) -> Result<(), &'static str> {
     }
 }
 
-/// Per-operation HTTP authority resolved by the composition-owned memory port.
+/// Per-operation authority resolved by the composition-owned memory port.
 ///
 /// The credential is intentionally short-lived at the call site: user-scoped
 /// implementations resolve it again for every operation so revocation and
@@ -48,6 +51,9 @@ pub struct MemoriaToolTransport {
     /// Authenticate a deployment master secret through Memoria's attenuated
     /// owner-only scheme instead of unrestricted Bearer master authority.
     pub owner_scoped_master: bool,
+    /// Serve requests in process instead of over HTTP. Send every request
+    /// through [`MemoriaToolTransport::send`] so this choice always applies.
+    pub inline: Option<Arc<dyn InlineMemory>>,
 }
 
 impl MemoriaToolTransport {

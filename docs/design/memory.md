@@ -81,6 +81,38 @@ and redaction policy.
 
 The design does not require one physical backend. Vector, fulltext, graph, tabular, or MCP-backed memory can coexist as long as they satisfy the same provenance, confidence, deletion, and trace contract.
 
+`ASTRA_MEMORY_MODE` selects one backend for the whole server at startup:
+
+- `memoria` (default) calls the Memoria v1 HTTP API.
+- `inline-memory` runs `astra_services::inline_memory` in process, on Astra's
+  own MatrixOne database and connection pool. It needs no second service.
+
+Both modes serve the same v1 requests behind `MemoriaToolTransport`. Owner
+resolution, session ownership, permission and receipt checks are shared and do
+not depend on the mode. In inline mode an active account owns its memory by its
+Astra `user_id`. An MOI session stays bound to its verified workspace
+credential, and UC accounts keep their built-in memory owner. An unresolved
+owner is an error, never a shared default. The CLI reaches inline memory through
+the server; it has no direct local connection to it.
+
+Inline records are versions with a revision range. Each mutation locks its
+owner's row and creates one revision. A snapshot names a revision and a branch
+copies current records, so neither copies or locks tables. Replaced and deleted
+text is removed at once unless a snapshot can still see it. Each owner has at
+most 20 snapshots and 20 branches. Creating a snapshot at the limit evicts the
+oldest generated safety snapshot, never a named one.
+
+Inline mode deliberately differs from Memoria in these ways:
+
+- Recall matches query terms with owner-scoped SQL `LIKE`, then ranks by term
+  rarity, recency, confidence, feedback and session. It has no embeddings or
+  entity graph, so a query without a shared term finds nothing.
+- Only identical text replaces an earlier record automatically.
+- Rollback restores the checked-out branch.
+- `consolidate` reports overlapping records and changes nothing; `reflect`
+  supports only `candidates`.
+- Switching modes does not move existing records.
+
 ## Model-directed memory
 
 The model decides when to use the `memory` tool in the current conversation.

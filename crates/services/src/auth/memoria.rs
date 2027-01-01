@@ -85,6 +85,9 @@ pub struct MemoriaProvider {
     // Never exposed by discovery or Debug. Only the explicit UC product policy
     // may select this credential; it does not change scoped login or fallback.
     deployment_key: Option<String>,
+    /// Set only in inline-memory mode. Login with Memoria still uses the URLs
+    /// above, but no memory operation leaves this process.
+    inline: Option<std::sync::Arc<dyn astra_memoria::InlineMemory>>,
 }
 
 impl std::fmt::Debug for MemoriaProvider {
@@ -136,12 +139,34 @@ impl MemoriaProvider {
         }
         Ok(Self {
             deployment_key: settings.master_key.clone().filter(|key| !key.is_empty()),
+            inline: None,
             provider_id: format!("memoria:{}", sha256_hex(&issuer)),
             base_url,
             issuer,
             web_url,
         })
     }
+
+    pub fn inline_memory(&self) -> Option<&std::sync::Arc<dyn astra_memoria::InlineMemory>> {
+        self.inline.as_ref()
+    }
+
+    /// Bind one resolved credential to the delivery this deployment selected.
+    pub fn transport(&self, credential: MemoriaCredential) -> astra_memoria::MemoriaToolTransport {
+        match &self.inline {
+            Some(backend) => {
+                astra_memoria::MemoriaToolTransport::in_process(credential.owner, backend.clone())
+            }
+            None => astra_memoria::MemoriaToolTransport {
+                base_url: self.base_url.clone(),
+                credential: credential.key,
+                owner_user_id: credential.owner,
+                owner_scoped_master: credential.owner_scoped_master,
+                inline: None,
+            },
+        }
+    }
+
     async fn verify(&self, key: &str) -> Result<VerifiedMemoriaIdentity, AuthHttpError> {
         if key.trim().is_empty() || key.len() > 4096 {
             return Err(error_response(
@@ -396,15 +421,16 @@ impl MemoriaCredentialResolver {
         if memoria.web_url.is_some() {
             return Err("UC built-in memory cannot use a Memoria login website".into());
         }
-        let key = memoria
-            .deployment_key
-            .as_ref()
-            .ok_or("UC built-in memory is not configured")?;
+        let key = match (&memoria.inline, &memoria.deployment_key) {
+            (Some(_), _) => String::new(),
+            (None, Some(key)) => key.clone(),
+            (None, None) => return Err("UC built-in memory is not configured".into()),
+        };
         if !uc.memory_account_active(subject).await? {
             return Ok(MemoriaCredentialResolution::Denied);
         }
         Ok(MemoriaCredentialResolution::Scoped(MemoriaCredential {
-            key: key.clone(),
+            key,
             owner: uc.memory_owner(subject),
             generation: format!("uc:{}", uc.settings.issuer),
             access,
@@ -645,6 +671,21 @@ impl MemoriaCredentialResolver {
         let Some(snapshot) = self.load_authority_snapshot(user).await? else {
             return Ok(MemoriaCredentialResolution::Denied);
         };
+        if self.provider.inline.is_some() {
+            // A Memoria binding grants access to records in Memoria. Here the
+            // active Astra account owns its records in Astra's own database.
+            if let Some(resolution) = self.resolve_uc_builtin(&snapshot).await? {
+                return Ok(resolution);
+            }
+            return Ok(MemoriaCredentialResolution::Scoped(MemoriaCredential {
+                key: String::new(),
+                owner: user.to_string(),
+                generation: "inline-memory".into(),
+                access: MemoryAccess::ReadWrite,
+                owner_scoped_master: false,
+                connection_generation: None,
+            }));
+        }
         if let Some(credential) = self.scoped_credential(&snapshot)? {
             return Ok(MemoriaCredentialResolution::Scoped(credential));
         }
@@ -795,23 +836,30 @@ impl DatabaseAuthService {
             .uc_provider
             .as_ref()
             .is_some_and(|p| p.settings.builtin_memory)
-            && (!settings.is_configured()
-                || settings.web_url.is_some()
-                || settings.base_url.is_empty())
+            && (settings.web_url.is_some()
+                || (!settings.is_inline()
+                    && (!settings.is_configured() || settings.base_url.is_empty())))
         {
             return Err("UC built-in memory requires MEMORIA_BASE_URL and MEMORIA_MASTER_KEY, without MEMORIA_WEB_URL".into());
         }
         self.authentication_cache = std::sync::Arc::default();
-        self.memoria_provider = Some(MemoriaProvider::new(settings)?);
+        let mut provider = MemoriaProvider::new(settings)?;
+        if settings.is_inline() {
+            let pool = self
+                .pool
+                .clone()
+                .ok_or("Inline memory requires the Astra database pool")?;
+            provider.inline = Some(std::sync::Arc::new(crate::inline_memory::SqlMemory::new(
+                pool,
+            )));
+        }
+        self.memoria_provider = Some(provider);
         Ok(self)
     }
     pub fn with_memoria_base_url(self, base_url: String) -> Self {
         self.with_memoria_settings(&MemoriaSettings {
             base_url,
-            master_key: None,
-            self_hosted_master_access: false,
-            issuer: None,
-            web_url: None,
+            ..Default::default()
         })
         .expect("valid Memoria URL")
     }
@@ -1066,6 +1114,7 @@ async fn verify_connection(
     key_id: &str,
 ) -> Result<(), AuthHttpError> {
     let provider = MemoriaProvider::new(&MemoriaSettings {
+        mode: Default::default(),
         base_url: base_url.into(),
         master_key: None,
         self_hosted_master_access: false,
@@ -1252,6 +1301,7 @@ mod provider_contract_tests {
     use super::*;
     fn settings(base: &str, web: Option<&str>) -> MemoriaSettings {
         MemoriaSettings {
+            mode: Default::default(),
             base_url: base.into(),
             master_key: None,
             self_hosted_master_access: false,
@@ -1448,6 +1498,7 @@ mod moi_memory_tests {
             })
             .unwrap();
         let memoria = MemoriaProvider::new(&MemoriaSettings {
+            mode: Default::default(),
             base_url: "https://memory.example.test".into(),
             master_key: Some("test-deployment-key".into()),
             self_hosted_master_access: false,

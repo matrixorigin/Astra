@@ -10,8 +10,10 @@ description = "Canonical Memoria port, records, and per-session runtime state"
 astra-turn-types.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
+http = "1"
 lru = "0.18.3"
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 uuid.workspace = true
