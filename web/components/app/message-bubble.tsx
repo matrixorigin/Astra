@@ -34,6 +34,7 @@ import type { ChatArtifactRef, ChatMessage } from "@/lib/api/types";
 import { safeArtifactDownloadUrl } from "@/lib/api/stream-artifacts";
 import { isChatScrolledToBottom } from "@/lib/chat-scroll-state";
 import { cn } from "@/lib/utils/cn";
+import { graphemePrefix } from "@/lib/utils/graphemes";
 
 const markdownRemarkPlugins = [remarkGfm, remarkMath];
 const markdownRehypePlugins = [rehypeKatex, rehypeHighlight];
@@ -896,7 +897,7 @@ function firstLine(text: string) {
   if (!line) {
     return "Done";
   }
-  return line.length > 56 ? `${line.slice(0, 53)}...` : line;
+  return line.length > 56 ? `${graphemePrefix(line, 53)}...` : line;
 }
 
 function parseTimestampMs(value: string | null | undefined) {
