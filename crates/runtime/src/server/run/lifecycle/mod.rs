@@ -4312,36 +4312,27 @@ fn discard_root_turn_diagnostics(events: &mut [Value], run_id: &str) {
     }
 }
 
-fn persist_turn_diagnostics_journal(
+async fn persist_turn_diagnostics_journal(
     user_id: &str,
     session_id: &str,
-    event: &astra_services::session_journal::JournalEvent,
+    event: astra_services::session_journal::JournalEvent,
 ) {
     if session_id.is_empty() {
         return;
     }
-    match astra_services::session_journal::JournalWriter::for_user(user_id, session_id) {
-        Ok(journal) => {
-            if let Err(err) = journal.append(event) {
-                tracing::warn!(
-                    target: "astra_runtime::run_lifecycle",
-                    session_id = %session_id,
-                    error = %err,
-                    "turn evaluation journal append failed"
-                );
-            }
-        }
-        Err(err) => tracing::warn!(
-            target: "astra_runtime::run_lifecycle",
-            session_id = %session_id,
-            error = %err,
-            "turn evaluation journal init failed"
-        ),
+    if let Err(error) = astra_services::session_journal::JournalWriter::append_for_owner(
+        Some(user_id),
+        session_id,
+        event,
+    )
+    .await
+    {
+        tracing::warn!(target: "astra_runtime::run_lifecycle", session_id, %error, "turn evaluation journal append failed");
     }
 }
 
 /// Best-effort flush of turn observability events to local journal.
-fn flush_turn_observability(
+async fn flush_turn_observability(
     state: &mut AgenticLoopState,
     user_id: &str,
     session_id: &str,
@@ -4373,7 +4364,10 @@ fn flush_turn_observability(
             tracing::warn!(error, "turn trace sink binding rejected");
         }
     }
-    if let Err(error) = buf.flush_for_owner(Some(user_id), session_id, interrupted) {
+    if let Err(error) = buf
+        .flush_for_owner(Some(user_id), session_id, interrupted)
+        .await
+    {
         tracing::warn!(%error, "turn observability flush failed");
     }
 }
@@ -15463,7 +15457,7 @@ impl AgenticRunLifecycleService {
                 // live facts, but a candidate evaluation has no
                 // authority until this owner wins the durable terminal CAS.
                 discard_root_turn_diagnostics(&mut terminal_state_events, &bg_run_id);
-                if let Some(run) = runs.write().await.get_mut(&bg_run_id) {
+                let journal_flush = if let Some(run) = runs.write().await.get_mut(&bg_run_id) {
                     // Keep the sole local execution lifetime through its
                     // canonical terminal attempt; durable Run/Session fences own remote exclusion.
                     if run.status == RunStatus::Cancelled {
@@ -15475,14 +15469,7 @@ impl AgenticRunLifecycleService {
                         if final_status != RunStatus::Waiting {
                             run.live_tx = None;
                         }
-                        flush_turn_observability(
-                            &mut state,
-                            &bg_user_id,
-                            &bg_session_id,
-                            true,
-                            bg_trace_ingestion.as_ref(),
-                            Some(execution_owner_generation),
-                        );
+                        Some(true)
                     } else {
                         run.events.append(&mut terminal_state_events);
                         if should_preserve_manual_pause_on_completion(
@@ -15503,17 +15490,23 @@ impl AgenticRunLifecycleService {
                         if !run.status.is_resumable() {
                             run.live_tx = None;
                         }
-                        if streaming {
-                            flush_turn_observability(
-                                &mut state,
-                                &bg_user_id,
-                                &bg_session_id,
-                                false,
-                                bg_trace_ingestion.as_ref(),
-                                Some(execution_owner_generation),
-                            );
-                        }
+                        streaming.then_some(false)
                     }
+                } else {
+                    None
+                };
+                // A busy journal belongs to this session. Never hold the shared
+                // Run map across a file lock or a durability fence.
+                if let Some(interrupted) = journal_flush {
+                    flush_turn_observability(
+                        &mut state,
+                        &bg_user_id,
+                        &bg_session_id,
+                        interrupted,
+                        bg_trace_ingestion.as_ref(),
+                        Some(execution_owner_generation),
+                    )
+                    .await;
                 }
 
                 let mut durable_status_committed = !persist_status_update && live_events_flushed;
@@ -15825,6 +15818,29 @@ impl AgenticRunLifecycleService {
                     drop(control_watcher.take());
                 }
                 let settlement_terminal_elapsed = settlement_timing_started.elapsed();
+                // Seal once the winner has submitted its final calls. Optional
+                // projections can take longer than a batch deadline. Forming
+                // this future does no I/O and the owner awaits it after SSE.
+                let seal_coverage = |state: &mut AgenticLoopState| {
+                    if !owner_terminal_committed {
+                        return None;
+                    }
+                    let pool = persist_ctx.shared_pool.as_ref()?;
+                    let buffer = state.turn_event_buffer.as_mut()?;
+                    Some(buffer.persist_trace_coverage(
+                        pool.get(),
+                        &bg_user_id,
+                        &bg_session_id,
+                        &bg_run_id,
+                        execution_owner_generation,
+                    ))
+                };
+                let mut coverage = if streaming {
+                    seal_coverage(&mut state)
+                } else {
+                    None
+                };
+
                 if owner_terminal_committed {
                     if let Some(run) = runs.write().await.get_mut(&bg_run_id)
                         && let Some(data) = run.events.iter_mut().rev().find_map(|event| {
@@ -16046,15 +16062,18 @@ impl AgenticRunLifecycleService {
                         false,
                         bg_trace_ingestion.as_ref(),
                         Some(execution_owner_generation),
-                    );
+                    )
+                    .await;
+                    coverage = seal_coverage(&mut state);
                 }
                 run_owner_fenced_terminal_projections(owner_terminal_committed, || async {
                     if streaming || persist_streaming_events {
                         persist_turn_diagnostics_journal(
                             &bg_user_id,
                             &bg_session_id,
-                            &turn_diagnostics,
-                        );
+                            turn_diagnostics,
+                        )
+                        .await;
                     }
                     if let (Some(pool), Some(binding), Some(workspace)) = (
                         persist_ctx.shared_pool.clone(),
@@ -16126,21 +16145,6 @@ impl AgenticRunLifecycleService {
                         .settle(owner_terminal_committed.then_some(persisted_status))
                         .await;
                 }
-                let coverage = if owner_terminal_committed
-                    && let (Some(pool), Some(buffer)) = (
-                        persist_ctx.shared_pool.as_ref(),
-                        state.turn_event_buffer.as_mut(),
-                    ) {
-                    Some(buffer.persist_trace_coverage(
-                        pool.get(),
-                        &bg_user_id,
-                        &bg_session_id,
-                        &bg_run_id,
-                        execution_owner_generation,
-                    ))
-                } else {
-                    None
-                };
                 drop(state);
                 drop(bg_root_runtime_context_guard);
                 // The owned task retains cleanup custody without holding stream
@@ -27465,13 +27469,13 @@ impl ServerSubRunExecutor {
         )
         .await;
         if durable_terminal_committed && control_authority.is_none()
-            && let Some(event) = turn_diagnostics.as_ref()
+            && let Some(event) = turn_diagnostics
         {
-            persist_turn_diagnostics_journal(&config.user_id, &config.session_id, event);
+            persist_turn_diagnostics_journal(&config.user_id, &config.session_id, event).await;
         }
         flush_turn_observability(&mut loop_state, &config.user_id, &config.session_id,
             control_authority == Some(DurableSubrunControlAuthority::Cancelled),
-            trace_ingestion.as_ref(), execution_owner_generation);
+            trace_ingestion.as_ref(), execution_owner_generation).await;
 
         if let Some(pool) = self.shared_pool.as_ref()
             && let Err(error) = materialize_server_run_transcript_evidence(

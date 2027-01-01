@@ -50,9 +50,53 @@ fn state_for(owner: &str, session: &str, run: &str, events: &[JournalEvent]) -> 
     state
 }
 
-#[test]
+#[tokio::test]
 #[serial_test::serial(session_journal_dir)]
-fn trace_flush_owner_session_scope_replay_and_local_independence() {
+async fn locked_journal_does_not_block_trace_delivery_or_other_sessions() {
+    use astra_services::session_journal::{JournalDirGuard, JournalWriter};
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = JournalDirGuard::new(dir.path());
+    let writer = JournalWriter::for_user("owner", "busy").unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(writer.path())
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    // Bound a regression that blocks this test's sole Tokio thread.
+    let (unlock, wait) = std::sync::mpsc::channel();
+    let watchdog = std::thread::spawn(move || {
+        let _ = wait.recv_timeout(std::time::Duration::from_secs(5));
+        drop(lock);
+    });
+    let (sender, mut received) = IngestionSender::for_tests(8);
+    let mut state = state_for("owner", "busy", "run", &[trace("busy", "run", "first")]);
+    let flush =
+        flush_turn_observability(&mut state, "owner", "busy", false, Some(&sender), Some(7));
+    tokio::pin!(flush);
+    tokio::select! {
+        biased;
+        _ = &mut flush => panic!("the locked journal must still be pending"),
+        event = received.recv() => assert_eq!(event.unwrap().session_id, "busy"),
+    }
+    let other = trace("other", "peer", "second");
+    persist_turn_diagnostics_journal("peer", "other", other).await;
+    assert!(
+        JournalWriter::for_user("peer", "other")
+            .unwrap()
+            .path()
+            .is_file()
+    );
+    unlock.send(()).unwrap();
+    watchdog.join().unwrap();
+    flush.await;
+    assert!(writer.path().metadata().unwrap().len() > 0);
+    assert!(received.try_recv().is_err());
+}
+
+#[tokio::test]
+#[serial_test::serial(session_journal_dir)]
+async fn trace_flush_owner_session_scope_replay_and_local_independence() {
     let dir = tempfile::tempdir().unwrap();
     let _guard = astra_services::session_journal::JournalDirGuard::new(dir.path());
     let (sender, mut receiver) = IngestionSender::for_tests(64);
@@ -70,7 +114,8 @@ fn trace_flush_owner_session_scope_replay_and_local_independence() {
                 "run",
                 &[event.clone(), forged_session, nontrace],
             );
-            flush_turn_observability(&mut state, owner, &session, true, Some(&sender), Some(7));
+            flush_turn_observability(&mut state, owner, &session, true, Some(&sender), Some(7))
+                .await;
             let actual = receiver.try_recv().unwrap();
             assert_eq!(actual.user_id, owner);
             assert_eq!(actual.session_id, session);
@@ -81,10 +126,12 @@ fn trace_flush_owner_session_scope_replay_and_local_independence() {
                 "same span across sessions must not share storage identity"
             );
             let mut replay = state_for(owner, &session, "run", &[event]);
-            flush_turn_observability(&mut replay, owner, &session, true, Some(&sender), Some(7));
+            flush_turn_observability(&mut replay, owner, &session, true, Some(&sender), Some(7))
+                .await;
             assert_eq!(receiver.try_recv().unwrap().event_id, actual.event_id);
             let mut stale = state_for(owner, &session, "run", &[trace(&session, "run", "stale")]);
-            flush_turn_observability(&mut stale, owner, &session, false, Some(&sender), Some(8));
+            flush_turn_observability(&mut stale, owner, &session, false, Some(&sender), Some(8))
+                .await;
             assert!(receiver.try_recv().is_err());
             assert!(
                 stale.turn_event_buffer.as_ref().unwrap().is_empty(),
@@ -105,7 +152,8 @@ fn trace_flush_owner_session_scope_replay_and_local_independence() {
         false,
         Some(&sender),
         Some(7),
-    );
+    )
+    .await;
     assert!(receiver.try_recv().is_err());
     assert!(!wrong_owner.turn_event_buffer.as_ref().unwrap().is_empty());
     for sender in [None, Some(IngestionSender::disconnected())] {
@@ -117,7 +165,8 @@ fn trace_flush_owner_session_scope_replay_and_local_independence() {
             false,
             sender.as_ref(),
             Some(7),
-        );
+        )
+        .await;
         assert!(state.turn_event_buffer.as_ref().unwrap().is_empty());
     }
     let (full, mut retained_receiver) = IngestionSender::for_tests(1);
@@ -133,15 +182,15 @@ fn trace_flush_owner_session_scope_replay_and_local_independence() {
         "run",
         &[trace("full", "run", "overflow")],
     );
-    flush_turn_observability(&mut state, "owner-a", "full", false, Some(&full), Some(7));
+    flush_turn_observability(&mut state, "owner-a", "full", false, Some(&full), Some(7)).await;
     assert!(state.turn_event_buffer.as_ref().unwrap().is_empty());
     assert!(retained_receiver.try_recv().is_ok());
     assert!(retained_receiver.try_recv().is_err());
 }
 
-#[test]
+#[tokio::test]
 #[serial_test::serial(session_journal_dir)]
-fn non_explain_flush_persists_tool_terminals_but_keeps_spans_local() {
+async fn non_explain_flush_persists_tool_terminals_but_keeps_spans_local() {
     use astra_services::event_ingestion::TraceBodyStatus;
     use astra_services::session_journal::{LlmRoundRecord, ToolCallDisposition, ToolCallRecord};
 
@@ -168,7 +217,7 @@ fn non_explain_flush_persists_tool_terminals_but_keeps_spans_local() {
         .unwrap()
         .record_llm_round(round);
 
-    flush_turn_observability(&mut state, "owner", "tools", false, Some(&sender), Some(7));
+    flush_turn_observability(&mut state, "owner", "tools", false, Some(&sender), Some(7)).await;
 
     let terminal = receiver.try_recv().unwrap();
     assert_eq!(terminal.event_type, "tool_call_completed");
@@ -183,9 +232,9 @@ fn non_explain_flush_persists_tool_terminals_but_keeps_spans_local() {
     assert!(state.turn_event_buffer.as_ref().unwrap().is_empty());
 }
 
-#[test]
+#[tokio::test]
 #[serial_test::serial(session_journal_dir)]
-fn trace_flush_failed_local_write_keeps_batch_and_annotation_retry_is_not_exact_replay() {
+async fn trace_flush_failed_local_write_keeps_batch_and_annotation_retry_is_not_exact_replay() {
     let blocked = tempfile::NamedTempFile::new().unwrap();
     let _guard = astra_services::session_journal::JournalDirGuard::new(blocked.path());
     let (sender, mut receiver) = IngestionSender::for_tests(32);
@@ -202,7 +251,8 @@ fn trace_flush_failed_local_write_keeps_batch_and_annotation_retry_is_not_exact_
         false,
         Some(&sender),
         Some(7),
-    );
+    )
+    .await;
     let first = receiver.try_recv().unwrap();
     assert!(!state.turn_event_buffer.as_ref().unwrap().is_empty());
     flush_turn_observability(
@@ -212,9 +262,10 @@ fn trace_flush_failed_local_write_keeps_batch_and_annotation_retry_is_not_exact_
         false,
         Some(&sender),
         Some(7),
-    );
+    )
+    .await;
     assert_eq!(first.event_id, receiver.try_recv().unwrap().event_id);
-    flush_turn_observability(&mut state, "owner", "session", true, Some(&sender), Some(7));
+    flush_turn_observability(&mut state, "owner", "session", true, Some(&sender), Some(7)).await;
     let partial = receiver.try_recv().unwrap();
     assert_ne!(
         first.event_id, partial.event_id,
@@ -237,9 +288,9 @@ fn trace_flush_failed_local_write_keeps_batch_and_annotation_retry_is_not_exact_
     );
 }
 
-#[test]
+#[tokio::test]
 #[serial_test::serial(session_journal_dir)]
-fn trace_flush_early_canonical_sink_preserves_historical_generation_and_generic_ids() {
+async fn trace_flush_early_canonical_sink_preserves_historical_generation_and_generic_ids() {
     let dir = tempfile::tempdir().unwrap();
     let _guard = astra_services::session_journal::JournalDirGuard::new(dir.path());
     let (sender, mut receiver) = IngestionSender::for_tests(32);
@@ -272,6 +323,7 @@ fn trace_flush_early_canonical_sink_preserves_historical_generation_and_generic_
     // without calling the later lifecycle cleanup or requiring terminal CAS.
     buffer
         .flush_for_owner(Some("owner"), "session", true)
+        .await
         .unwrap();
     let first = receiver.try_recv().unwrap();
     let fact = astra_services::semantic_judgment_observation::decode_semantic_judgment_trace(
@@ -288,6 +340,7 @@ fn trace_flush_early_canonical_sink_preserves_historical_generation_and_generic_
     assert!(receiver.try_recv().is_err());
     buffer
         .flush_for_owner(Some("owner"), "session", false)
+        .await
         .unwrap();
     assert!(receiver.try_recv().is_err());
 }
@@ -324,9 +377,9 @@ async fn trace_flush_worker_public_reflect_multi_owner_db() {
         // same batch for the replay, not newly produced facts.
         let replay = events;
         let mut state = state_for(owner, session, session, &replay);
-        flush_turn_observability(&mut state, owner, session, true, Some(&sender), Some(7));
+        flush_turn_observability(&mut state, owner, session, true, Some(&sender), Some(7)).await;
         let mut state = state_for(owner, session, session, &replay);
-        flush_turn_observability(&mut state, owner, session, true, Some(&sender), Some(7));
+        flush_turn_observability(&mut state, owner, session, true, Some(&sender), Some(7)).await;
     }
     shutdown.signal();
     tokio::time::timeout(std::time::Duration::from_secs(30), worker)

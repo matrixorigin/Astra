@@ -575,18 +575,20 @@ the producing execution. Only explicit measurement probes reserve report
 channel capacity and record individual timings. The event queue still
 enforces global, owner and session limits.
 
-After the Run terminal commits, its owner seals the counters and requests
-a flush for that session if calls remain. This bounded hint cannot bypass
-admission, retry backoff or a busy writer. When a batch inserts every
-remaining call from that producer, the worker can append its
-`agent_run_trace_coverage` row under the same session lock. The row requires
-a visible terminal for the same user, session, Run and generation. Both
-writers check this condition in the insert because the Run can finish
-after the worker reads its owner. Only an acknowledged commit confirms
-the batch. A failed combined write retries the
-events under the existing retry policy without reattaching the receipt.
+After the terminal commit and the final call handoff, the winning owner
+seals the counters. For a streaming root Run this happens before optional
+projections. Sealing performs no I/O. A session batch can contain calls
+from several Runs. The worker counts newly inserted calls separately for
+each producer. When the batch includes all of a producer's outstanding
+calls, it can append that producer's `agent_run_trace_coverage` row in
+the same transaction. The insert requires a visible terminal for the same
+user, session, Run and generation. A stale producer cannot certify a peer.
+Only commit acknowledgement confirms the receipts. If a receipt statement
+fails, the worker retries the events without those receipts.
 
-The owner releases the loop state before waiting for delivery. Only after
+The owner releases the loop state before waiting for delivery. If calls
+remain, it requests a flush for that session. This bounded hint respects
+admission, retry backoff and busy writers. Only after
 all calls settle can it write a separate receipt for an earlier flush,
 replay, rejection or unknown delivery. Commit acknowledgement precedes
 settlement, so the two writers cannot race. The overall deadline is six
@@ -933,7 +935,11 @@ durable owners. Trusted owner/session and the captured execution generation bind
 the process-local sink once; this is not per-fact generation verification.
 Generic trace IDs need not be run IDs. Typed semantic readers validate their
 own run correlation. Historical facts may flush after waiting, cancellation or owner
-transfer without granting the old execution new authority. Local IO failure
+transfer without granting the old execution new authority. The owner enqueues
+the prepared spans before opening the local journal. The runtime releases
+the shared Run map before waiting for a journal write. It awaits file locks
+and durability operations on the blocking pool in the same owner scope,
+including on interruption. Local I/O failure
 does not suppress enqueue or consume the retained buffer; missing/closed/full
 ingestion does not suppress local persistence. Exact batch replay retains the
 content-addressed storage ID. Changed interruption/eviction annotations change

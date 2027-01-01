@@ -168,29 +168,41 @@ impl RunCoverage {
         }
     }
 
-    pub(crate) async fn insert_with_calls(
-        &self,
+    pub(crate) async fn insert_with_calls<'a>(
         tx: &mut sqlx::MySqlConnection,
-        user: &str,
-        session: &str,
-        inserted: usize,
-    ) -> Result<bool, sqlx::Error> {
-        let (mut snapshot, generation) = {
-            let mut c = recover_mutex_lock(&self.counts);
-            if c.combined_attempted || c.pending != inserted as i64 {
-                return Ok(false);
+        producers: impl Iterator<Item = (&'a IngestionEvent, &'a Self, usize)>,
+    ) -> Result<Vec<(&'a Self, &'a IngestionEvent)>, sqlx::Error> {
+        // Claim all eligible producers before the first statement. If any
+        // insert fails, retry the calls alone and let each owner fall back.
+        let candidates = producers
+            .filter_map(|(event, owner, count)| {
+                let (receipt, generation) = owner.receipt_for_calls(count)?;
+                Some((event, owner, receipt, generation))
+            })
+            .collect::<Vec<_>>();
+        let mut receipts = Vec::new();
+        for (event, owner, receipt, generation) in candidates {
+            if receipt
+                .insert(tx, &event.user_id, &event.session_id, generation)
+                .await?
+            {
+                receipts.push((owner, event));
             }
-            // Try once. A failed receipt statement must never trap the call
-            // batch in a retry loop. The owner still has the fallback below.
-            let Some(generation) = c.terminal_generation else {
-                return Ok(false);
-            };
-            c.combined_attempted = true;
-            (c.clone(), generation)
-        };
-        // Only a private SQL snapshot can count these inserts before commit.
+        }
+        Ok(receipts)
+    }
+
+    fn receipt_for_calls(&self, inserted: usize) -> Option<(Counts, u64)> {
+        let mut c = recover_mutex_lock(&self.counts);
+        if c.combined_attempted || c.pending != inserted as i64 {
+            return None;
+        }
+        let generation = c.terminal_generation?;
+        c.combined_attempted = true;
+        // Only the transaction's private copy may count uncommitted inserts.
+        let mut snapshot = c.clone();
         snapshot.pending = 0;
-        snapshot.insert(tx, user, session, generation).await
+        Some((snapshot, generation))
     }
 
     pub(crate) fn committed(&self) {

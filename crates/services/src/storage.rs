@@ -1657,7 +1657,7 @@ where
 /// entry per row. The surrounding transaction owns their lifecycle fences.
 pub(crate) async fn apply_ingestion_session_effects(
     tx: &mut sqlx::Transaction<'_, MySql>,
-    deltas: &std::collections::BTreeMap<(String, String), (i64, bool)>,
+    deltas: &std::collections::BTreeMap<(&str, &str), (i64, bool)>,
 ) -> Result<(), sqlx::Error> {
     if deltas.is_empty() {
         return Ok(());

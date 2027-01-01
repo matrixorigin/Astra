@@ -2413,6 +2413,40 @@ impl JournalWriter {
         self.append_locked(event).map(drop)
     }
 
+    // Open, lock and sync on the blocking pool. Return the input with any
+    // filesystem error so a failed flush can restore its original window.
+    async fn write_turn<T: Send + 'static>(
+        user: Option<&str>,
+        session: &str,
+        payload: T,
+        write: impl FnOnce(&Self, &T) -> std::io::Result<()> + Send + 'static,
+    ) -> std::io::Result<(T, std::io::Result<()>)> {
+        let dir = current_journal_dir_override();
+        let user = user.map(str::to_owned);
+        let session = session.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _dir = dir.map(JournalDirGuard::new);
+            let writer = match user {
+                Some(user) => Self::for_user(&user, &session),
+                None => Self::new(&session),
+            };
+            let result = writer.and_then(|writer| write(&writer, &payload));
+            (payload, result)
+        })
+        .await
+        .map_err(std::io::Error::other)
+    }
+
+    /// Append a terminal observation without blocking the async executor.
+    pub async fn append_for_owner(
+        user: Option<&str>,
+        session: &str,
+        event: JournalEvent,
+    ) -> std::io::Result<()> {
+        let (_, result) = Self::write_turn(user, session, event, Self::append).await?;
+        result
+    }
+
     /// Byte boundary the outbox cursor must reach to confirm this marker.
     pub fn append_with_end_offset(&self, event: &JournalEvent) -> std::io::Result<u64> {
         use std::io::Seek;
@@ -3734,7 +3768,7 @@ impl TurnEventBuffer {
     }
 
     /// Flush at the canonical owner boundary; enqueue survives local writer initialization failure.
-    pub fn flush_for_owner(
+    pub async fn flush_for_owner(
         &mut self,
         user: Option<&str>,
         session: &str,
@@ -3761,17 +3795,11 @@ impl TurnEventBuffer {
         }
         let batch = self.take_prepared(interrupted);
         self.enqueue_traces(&batch.events);
-        let result = match user {
-            Some(user) => JournalWriter::for_user(user, session),
-            None => JournalWriter::new(session),
-        }
-        .and_then(|writer| {
-            if interrupted {
-                writer.append_bulk_no_sync(&batch.events)
-            } else {
-                writer.append_bulk(&batch.events)
-            }
-        });
+        let (batch, result) =
+            JournalWriter::write_turn(user, session, batch, move |writer, batch| {
+                writer.append_bulk_inner(&batch.events, !interrupted)
+            })
+            .await?;
         self.finish_flush(batch, result)
     }
 
@@ -12753,8 +12781,8 @@ mod turn_event_buffer_tests {
         assert!(buf.is_empty());
     }
 
-    #[test]
-    fn remote_projection_observes_window_loss_without_extra_trace_writes() {
+    #[tokio::test]
+    async fn remote_projection_observes_window_loss_without_extra_trace_writes() {
         use crate::semantic_judgment_observation::{
             SemanticJudgmentCaptureGap, SemanticJudgmentTraceRow,
             project_semantic_judgment_observations,
@@ -12779,7 +12807,9 @@ mod turn_event_buffer_tests {
                     .end_us(index as u64 + 1),
             );
         }
-        buf.flush_for_owner(Some(owner), session, false).unwrap();
+        buf.flush_for_owner(Some(owner), session, false)
+            .await
+            .unwrap();
         let mut remote = Vec::new();
         while let Ok(event) = receiver.try_recv() {
             remote.push(event);
@@ -12818,8 +12848,8 @@ mod turn_event_buffer_tests {
         assert_eq!(newest.event_id, expected.event_id);
     }
 
-    #[test]
-    fn remote_projection_keeps_the_loss_marker_when_telemetry_is_shed() {
+    #[tokio::test]
+    async fn remote_projection_keeps_the_loss_marker_when_telemetry_is_shed() {
         use crate::semantic_judgment_observation::{
             SemanticJudgmentCaptureGap, SemanticJudgmentTraceRow,
             project_semantic_judgment_observations,
@@ -12843,7 +12873,9 @@ mod turn_event_buffer_tests {
                     .end_us(index as u64 + 1),
             );
         }
-        buf.flush_for_owner(Some(owner), session, false).unwrap();
+        buf.flush_for_owner(Some(owner), session, false)
+            .await
+            .unwrap();
         let mut rows = Vec::new();
         while let Ok(event) = receiver.try_recv() {
             rows.push(SemanticJudgmentTraceRow {

@@ -1224,6 +1224,10 @@ fn ingestion_event_priority_for_type(event_type: &str) -> IngestionEventPriority
 }
 
 impl IngestionEvent {
+    fn session_key(&self) -> (&str, &str) {
+        (&self.user_id, &self.session_id)
+    }
+
     pub fn priority(&self) -> IngestionEventPriority {
         ingestion_event_priority_for_type(&self.event_type)
     }
@@ -3791,29 +3795,25 @@ impl EventIngestionWorker {
             .map_err(|e| format!("begin ingestion tx: {e}"))?;
         let session_event_count = events.len();
         let mut admitted = BTreeMap::new();
-        for key in events
+        for (user, session) in events
             .iter()
-            .map(IngestionSessionKey::from_event)
+            .map(IngestionEvent::session_key)
             .collect::<std::collections::BTreeSet<_>>()
         {
-            match crate::storage::admit_session_event_write_with_facts(
-                &mut tx,
-                &key.session_id,
-                &key.user_id,
-                true,
-            )
-            .await
+            match crate::storage::admit_session_event_write_with_facts(&mut tx, session, user, true)
+                .await
             {
                 Ok(facts) => {
-                    admitted.insert(key, facts);
+                    admitted.insert((user, session), facts);
                 }
                 Err(sqlx::Error::RowNotFound) => {
                     tx.rollback().await.map_err(|error| {
                         format!("rollback durable admission rejection: {error}")
                     })?;
-                    for event in events.iter().filter(|event| {
-                        event.user_id == key.user_id && event.session_id == key.session_id
-                    }) {
+                    for event in events
+                        .iter()
+                        .filter(|event| event.session_key() == (user, session))
+                    {
                         if let Some(lease) = delivery_lease(event) {
                             lease.finish(false);
                         }
@@ -3827,7 +3827,10 @@ impl EventIngestionWorker {
                             );
                             events.len()
                         ]),
-                        rejected_session: Some(key.clone()),
+                        rejected_session: Some(IngestionSessionKey {
+                            user_id: user.to_owned(),
+                            session_id: session.to_owned(),
+                        }),
                     });
                 }
                 Err(error) => return Err(format!("session admission check: {error}")),
@@ -3849,7 +3852,7 @@ impl EventIngestionWorker {
         let mut accepted = Vec::with_capacity(events.len());
         let mut event_rows = Vec::with_capacity(events.len());
         for (index, (event, row)) in events.iter().zip(prepared).enumerate() {
-            let session = &admitted[&IngestionSessionKey::from_event(event)];
+            let session = &admitted[&event.session_key()];
             if !runs.matches(session, event.run_id.as_deref()) {
                 continue;
             }
@@ -3911,7 +3914,7 @@ impl EventIngestionWorker {
         let mut inserted_ids = HashSet::new();
         for (row, outcome) in event_rows.iter().zip(&mut capture_outcomes) {
             let event = row.event;
-            let stored = &admitted[&IngestionSessionKey::from_event(event)];
+            let stored = &admitted[&event.session_key()];
             if *outcome == DurableCaptureOutcome::Inserted
                 && !inserted_ids.insert((&stored.user_id, &event.event_id))
             {
@@ -3980,12 +3983,20 @@ impl EventIngestionWorker {
             );
         }
 
-        let mut deltas = BTreeMap::<(String, String), (i64, bool)>::new();
+        let mut deltas = BTreeMap::<(&str, &str), (i64, bool)>::new();
         let mut edges = Vec::new();
-        for event in &inserted_events {
-            let stored = &admitted[&IngestionSessionKey::from_event(event)];
+        let mut producers = BTreeMap::new();
+        for &event in &inserted_events {
+            // Parent and child Runs can interleave. Only rows inserted for
+            // the same live producer can settle its outstanding deliveries.
+            if let Some(owner) = delivery_observation(event).and_then(DeliveryGuard::coverage) {
+                let key = std::ptr::from_ref(owner).addr();
+                let (_, _, count) = producers.entry(key).or_insert((event, owner, 0));
+                *count += 1;
+            }
+            let stored = &admitted[&event.session_key()];
             let delta = deltas
-                .entry((stored.user_id.clone(), stored.session_id.clone()))
+                .entry((&stored.user_id, &stored.session_id))
                 .or_default();
             delta.0 += 1;
             delta.1 |= event.event_type == SESSION_END_EVENT_TYPE;
@@ -4040,29 +4051,17 @@ impl EventIngestionWorker {
             .await
             .map_err(|error| format!("ingestion session effects: {error}"))?;
 
-        // A session can carry multiple executions. Share the transaction only
-        // with the producer that owns every remaining call in its receipt.
-        let mut receipt = None;
-        let mut calls = inserted_events
-            .iter()
-            .filter_map(|event| Some((*event, delivery_observation(event)?.coverage()?)));
-        if let Some((event, coverage)) = calls.next() {
-            let inserted = 1 + calls
-                .filter(|(_, owner)| std::ptr::eq(*owner, coverage))
-                .count();
-            if coverage
-                .insert_with_calls(&mut tx, &event.user_id, &event.session_id, inserted)
-                .await
-                .map_err(|error| format!("ingestion call receipt: {error}"))?
-            {
-                receipt = Some((coverage, event));
-            }
-        }
+        let receipts = crate::session_journal::RunCoverage::insert_with_calls(
+            &mut tx,
+            producers.into_values(),
+        )
+        .await
+        .map_err(|error| format!("ingestion call receipt: {error}"))?;
         for observation in events.iter().filter_map(delivery_observation) {
             observation.commit_started();
         }
         tx.commit().await.map_err(|e| format!("commit tx: {e}"))?;
-        if let Some((coverage, event)) = receipt {
+        for (coverage, event) in receipts {
             coverage.committed();
             // The owner may already have stopped waiting. Only the writer
             // knows whether this transaction actually included the receipt.

@@ -61,6 +61,29 @@ impl Owner {
         owner
     }
 
+    async fn completed_child(&self, pool: &sqlx::MySqlPool, suffix: &str, generation: i64) -> Self {
+        let child = Self {
+            user_id: self.user_id.clone(),
+            session_id: self.session_id.clone(),
+            run_id: format!("{}-{suffix}", self.run_id),
+        };
+        sqlx::query(
+            "INSERT INTO agent_runs
+            (user_id,session_id,run_id,root_run_id,ancestor_path,status,run_generation,terminal_at)
+            VALUES (?,?,?,?,?,'completed',?,NOW(6))",
+        )
+        .bind(&child.user_id)
+        .bind(&child.session_id)
+        .bind(&child.run_id)
+        .bind(&self.run_id)
+        .bind(&self.run_id)
+        .bind(generation)
+        .execute(pool)
+        .await
+        .unwrap();
+        child
+    }
+
     fn buffer(&self, sender: IngestionSender) -> TurnEventBuffer {
         let mut buffer = TurnEventBuffer::begin_turn(Some(&self.session_id), 1);
         buffer
@@ -1002,6 +1025,58 @@ async fn measure_large_tool_capture() {
 
 #[tokio::test]
 #[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
+async fn interleaved_runs_share_the_call_commit_without_sharing_coverage() {
+    let shared = common::setup_pool().await;
+    let pool = shared.get();
+    let parent = Owner::create(pool, "same-session").await;
+    parent.complete(pool).await;
+    let current = parent.completed_child(pool, "current", 1).await;
+    let resumed = parent.completed_child(pool, "resumed", 2).await;
+    let (sender, shutdown, stats, worker) =
+        EventIngestionWorker::spawn(pool.clone(), IngestionConfig::default());
+    let mut root = parent.buffer(sender.clone());
+    let mut live = current.buffer(sender.clone());
+    let mut old = resumed.buffer(sender.clone());
+    // No yield on this single-thread runtime until all producers have sealed.
+    // The first producer lost its generation and cannot confirm any peer.
+    old.record_model_invocation(resumed.invocation(0, retried_attempts()));
+    root.record_model_invocation(parent.invocation(0, retried_attempts()));
+    live.record_model_invocation(current.invocation(0, retried_attempts()));
+    root.record_model_invocation(parent.invocation(1, retried_attempts()));
+    let receipts = [
+        (&mut old, &resumed),
+        (&mut root, &parent),
+        (&mut live, &current),
+    ]
+    .map(|(buf, owner)| {
+        buf.persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1)
+    });
+    for receipt in receipts {
+        receipt.await.unwrap();
+    }
+    shutdown.signal();
+    sender.shutdown();
+    worker.await.unwrap();
+    assert_eq!(
+        parent.model_receipt(pool).await,
+        ("complete".into(), 2, 0, 0)
+    );
+    assert_eq!(
+        current.model_receipt(pool).await,
+        ("complete".into(), 1, 0, 0)
+    );
+    assert_eq!(parent.count(pool, "agent_run_trace_coverage").await, 2);
+    assert_eq!(parent.count(pool, "agent_model_call_details").await, 4);
+    let stats = stats.lock().unwrap().clone();
+    assert_eq!(
+        (stats.flush_count, stats.coverage_in_batch, stats.errors),
+        (1, 2, 0)
+    );
+    delete_session(&shared, &parent).await;
+}
+
+#[tokio::test]
+#[ignore = "ASTRA_TEST_DB_IT=1 and live MatrixOne"]
 async fn last_batch_confirms_the_backlog_and_distinguishes_replays_from_conflicts() {
     let shared = common::setup_pool().await;
     let pool = shared.get();
@@ -1196,13 +1271,22 @@ async fn a_receipt_conflict_cannot_block_delivery_or_overwrite_prior_evidence() 
     .await
     .unwrap();
 
+    let peer = owner.completed_child(pool, "peer", 1).await;
     let (sender, shutdown, stats, worker) =
         EventIngestionWorker::spawn(pool.clone(), IngestionConfig::default());
     let mut buffer = owner.buffer(sender.clone());
     buffer.record_model_invocation(owner.invocation(0, retried_attempts()));
-    let result = buffer
-        .persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1)
-        .await;
+    let mut other = peer.buffer(sender.clone());
+    other.record_model_invocation(peer.invocation(0, retried_attempts()));
+    // Both receipts are eligible before the worker starts. The conflict
+    // rolls back both inserts. Only the peer's fallback may succeed.
+    let conflict =
+        buffer.persist_trace_coverage(pool, &owner.user_id, &owner.session_id, &owner.run_id, 1);
+    let fallback =
+        other.persist_trace_coverage(pool, &peer.user_id, &peer.session_id, &peer.run_id, 1);
+    let (result, recovered) = tokio::join!(conflict, fallback);
+    recovered.unwrap();
+    assert_eq!(peer.model_receipt(pool).await, ("complete".into(), 1, 0, 0));
     // Check before shutdown, so a final drain cannot mask a stuck retry.
     let calls = owner.count(pool, "agent_model_call_details").await;
     let receipt = owner.model_receipt(pool).await;
@@ -1218,7 +1302,7 @@ async fn a_receipt_conflict_cannot_block_delivery_or_overwrite_prior_evidence() 
         Some("Run trace coverage write failed")
     );
     assert_eq!(stats.coverage_in_batch, 0);
-    assert_eq!(calls, 1);
+    assert_eq!(calls, 2);
     assert_eq!(receipt, ("unknown".into(), 1, 0, 1));
 }
 
