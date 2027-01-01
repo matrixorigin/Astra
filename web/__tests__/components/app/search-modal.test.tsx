@@ -50,6 +50,7 @@ test('shows project-description and chat-preview matches from the workspace sear
   fireEvent.change(input, { target: { value: 'Kyoto' } });
   await waitFor(() => expect(searchWorkspace).toHaveBeenCalledWith('Kyoto', expect.any(AbortSignal)));
   expect(await screen.findByRole('option', { name: /Atlas/ })).toBeVisible();
+  expect(input).toHaveAccessibleName('Search chats and projects');
   const row = screen.getByRole('option', { name: /This discussion/ });
   fireEvent.click(row);
   expect(push).toHaveBeenCalledWith(`/chats/${chat.chatId}`);
