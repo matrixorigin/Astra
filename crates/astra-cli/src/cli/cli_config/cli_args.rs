@@ -91,7 +91,7 @@ pub(crate) struct Cli {
     /// Additional directories to allow tool access to
     #[arg(long = "add-dir", num_args = 1..)]
     pub add_dir: Vec<String>,
-    /// Enable verbose output (overrides config setting)
+    /// Accepted for compatibility; has no effect
     #[arg(long = "verbose")]
     pub verbose: bool,
     /// Load MCP server config from JSON file(s) or inline JSON strings
@@ -1495,7 +1495,7 @@ pub(crate) struct ConfigVersionDiffArgs {
 
 #[derive(Args, Debug)]
 pub(crate) struct ConfigGetArgs {
-    /// Setting key (e.g. default_model, verbose, api_url)
+    /// Setting key (e.g. default_model, permission_mode, api_url)
     pub key: String,
 }
 
