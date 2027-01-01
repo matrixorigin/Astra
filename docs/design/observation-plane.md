@@ -973,10 +973,13 @@ not equal SQL execution time or cluster-wide fairness.
 
 Every accepted fact owns one admission lease from before channel entry through
 queued, retrying, and in-flight states. Global, per-owner, and per-session
-limits apply to event count and retained bytes. The charge starts at the
-compact JSON size. With body capture enabled, the queue can losslessly
-compress a governed tool result of at least 64 KiB when it fits in half its
-original size. Only the saved UTF-8 bytes are deducted from the charge.
+limits apply to event count and retained bytes. Before sizing a large tool
+result eligible for compression, the sender checks for exhausted event slots.
+It releases the queue lock before encoding and rechecks all limits when
+acquiring the lease. The charge starts at the compact JSON size. With body
+capture enabled, the queue can losslessly compress a governed tool result
+of at least 64 KiB when it fits in half its original size. Only the saved
+UTF-8 bytes are deducted from the charge.
 Oversized events are still rejected using their original size. SQL batches
 also use the original size, so compression cannot enlarge a transaction.
 Only a permitted database attempt expands a batch, before payload hashing

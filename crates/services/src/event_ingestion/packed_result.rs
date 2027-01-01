@@ -12,14 +12,21 @@ pub(super) struct PackedResult {
 }
 
 impl PackedResult {
+    pub(super) fn candidate(event: &IngestionEvent) -> bool {
+        event
+            .tool_call_detail
+            .as_ref()
+            .and_then(|detail| detail.result.text.as_ref())
+            .is_some_and(|text| (64 * 1024..=TRACE_BODY_MAX_BYTES).contains(&text.len()))
+    }
+
     pub(super) fn take(event: &mut IngestionEvent, event_bytes: u64) -> Option<Arc<Self>> {
-        let result = &mut event.tool_call_detail.as_mut()?.result.text;
-        let text = result.as_deref()?;
-        // Keep the common small-result path allocation-free. Stop after half
-        // the original length, including for incompressible input.
-        if !(64 * 1024..=TRACE_BODY_MAX_BYTES).contains(&text.len()) {
+        if !Self::candidate(event) {
             return None;
         }
+        let result = &mut event.tool_call_detail.as_mut()?.result.text;
+        let text = result.as_deref()?;
+        // Stop after half the original length, including for incompressible input.
         let mut data = Vec::with_capacity(text.len() / 2);
         let mut encoder = Compress::new(Compression::fast(), true);
         if encoder
@@ -167,6 +174,37 @@ mod tests {
         }
         drop(event);
         assert_eq!(stats.lock().unwrap().resident_bytes_current, 0);
+    }
+
+    #[test]
+    fn large_result_pressure_is_session_scoped_and_recovers_after_drain() {
+        let (mut sender, mut rx) = IngestionSender::for_tests(8);
+        sender.trace_bodies = true;
+        let config = IngestionConfig {
+            max_session_resident_events: 1,
+            ..Default::default()
+        };
+        sender.admission =
+            super::super::IngestionAdmission::new(&config, sender.admission.stats.clone());
+        let large = || event_with_result("A".repeat(64 * 1024));
+        sender.enqueue(large());
+        let pending = rx.try_recv().unwrap();
+        sender.enqueue(large());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(sender.dropped_critical_before_acceptance_count(), 1);
+        assert_eq!(sender.overflow_count(), 1);
+        let mut other = large();
+        other.session_id = "independent".into();
+        sender.enqueue(other);
+        assert_eq!(rx.try_recv().unwrap().session_id, "independent");
+        drop(pending);
+        sender.enqueue(large());
+        let mut recovered = rx.try_recv().unwrap();
+        recovered.expand_result().unwrap();
+        assert_eq!(
+            recovered.tool_call_detail.unwrap().result.text,
+            Some("A".repeat(64 * 1024))
+        );
     }
 
     #[test]

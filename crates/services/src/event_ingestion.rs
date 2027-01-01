@@ -1931,6 +1931,36 @@ impl IngestionSender {
                 return false;
             }
         }
+        let reject_pressure = |rejection: IngestionAdmissionRejection, bytes: Option<u64>| {
+            reject_observation(
+                observation.as_deref(),
+                IngestionRejectionReason::ResidentLimit,
+            );
+            let dropped = self.record_drop_before_acceptance(priority);
+            self.overflow_count.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                target: "astra_services::event_ingestion",
+                priority = priority.as_label(),
+                reason = rejection.as_label(),
+                event_bytes = bytes,
+                max_event_bytes = self.admission.limits.max_event_bytes,
+                dropped_before_acceptance_count = dropped,
+                "ingestion event rejected before acceptance"
+            );
+        };
+        // Avoid sizing and compressing a large result when even a zero-byte
+        // event would exceed a resident limit. Never hold the lock during
+        // encoding. The lease below rechecks all limits with the actual cost.
+        if self.trace_bodies && packed_result::PackedResult::candidate(&event) {
+            let capacity = {
+                let state = astra_core::sync_poison::recover_mutex_lock(&self.admission.state);
+                self.admission.check_capacity(&state, &event, 0, priority)
+            };
+            if let Err(reason) = capacity {
+                reject_pressure(reason, None);
+                return false;
+            }
+        }
         let bytes = match event.fit_trace_payload(self.admission.limits.max_event_bytes) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -1964,21 +1994,7 @@ impl IngestionSender {
         let lease = match self.admission.try_acquire(&event, resident, priority) {
             Ok(lease) => lease,
             Err(rejection) => {
-                reject_observation(
-                    observation.as_deref(),
-                    IngestionRejectionReason::ResidentLimit,
-                );
-                let dropped = self.record_drop_before_acceptance(priority);
-                self.overflow_count.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(
-                    target: "astra_services::event_ingestion",
-                    priority = priority.as_label(),
-                    reason = rejection.as_label(),
-                    event_bytes = bytes,
-                    max_event_bytes = self.admission.limits.max_event_bytes,
-                    dropped_before_acceptance_count = dropped,
-                    "ingestion event rejected before acceptance"
-                );
+                reject_pressure(rejection, Some(bytes));
                 return false;
             }
         };
@@ -2387,17 +2403,13 @@ impl IngestionAdmission {
         })
     }
 
-    fn try_acquire(
-        self: &Arc<Self>,
+    fn check_capacity(
+        &self,
+        state: &IngestionAdmissionState,
         event: &IngestionEvent,
         bytes: u64,
         priority: IngestionEventPriority,
-    ) -> Result<IngestionAdmissionLease, IngestionAdmissionRejection> {
-        if bytes > self.limits.max_event_bytes {
-            return Err(IngestionAdmissionRejection::Oversized);
-        }
-
-        let mut state = astra_core::sync_poison::recover_mutex_lock(&self.state);
+    ) -> Result<(String, String), IngestionAdmissionRejection> {
         let global_event_limit = if priority == IngestionEventPriority::Telemetry {
             self.limits
                 .max_events
@@ -2451,7 +2463,21 @@ impl IngestionAdmission {
         ) {
             return Err(IngestionAdmissionRejection::SessionPressure);
         }
+        Ok(session_key)
+    }
 
+    fn try_acquire(
+        self: &Arc<Self>,
+        event: &IngestionEvent,
+        bytes: u64,
+        priority: IngestionEventPriority,
+    ) -> Result<IngestionAdmissionLease, IngestionAdmissionRejection> {
+        if bytes > self.limits.max_event_bytes {
+            return Err(IngestionAdmissionRejection::Oversized);
+        }
+
+        let mut state = astra_core::sync_poison::recover_mutex_lock(&self.state);
+        let session_key = self.check_capacity(&state, event, bytes, priority)?;
         add_usage(&mut state.global, bytes);
         add_usage(
             state.owners.entry(event.user_id.clone()).or_default(),
