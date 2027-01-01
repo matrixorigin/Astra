@@ -115,6 +115,17 @@ impl CaptureState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureWriteError;
+
+impl std::fmt::Display for CaptureWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("shell output capture write failed")
+    }
+}
+
+impl std::error::Error for CaptureWriteError {}
+
 pub struct CaptureWriter {
     file: File,
     state: CaptureState,
@@ -122,7 +133,7 @@ pub struct CaptureWriter {
 }
 
 impl CaptureWriter {
-    pub async fn write(&mut self, bytes: &[u8]) -> Result<(), ()> {
+    pub async fn write(&mut self, bytes: &[u8]) -> Result<(), CaptureWriteError> {
         if bytes.is_empty() {
             return Ok(());
         }
@@ -135,7 +146,7 @@ impl CaptureWriter {
             }
             CAPTURE_IO => {
                 self.state.observe_activity(self.stream, bytes);
-                return Err(());
+                return Err(CaptureWriteError);
             }
             _ => {}
         }
@@ -144,7 +155,7 @@ impl CaptureWriter {
             return if self.state.failure.load(Ordering::Acquire) == CAPTURE_LIMIT {
                 Ok(())
             } else {
-                Err(())
+                Err(CaptureWriteError)
             };
         }
         let mut remaining = bytes;
@@ -154,13 +165,13 @@ impl CaptureWriter {
                 Err(_) => {
                     self.state.mark_io_failure();
                     self.state.observe_activity(self.stream, remaining);
-                    return Err(());
+                    return Err(CaptureWriteError);
                 }
             };
             if written == 0 {
                 self.state.mark_io_failure();
                 self.state.observe_activity(self.stream, remaining);
-                return Err(());
+                return Err(CaptureWriteError);
             }
             if self.state.activity.receiver_count() > 0 {
                 // A live observation must not lead the readable file or its
@@ -168,7 +179,7 @@ impl CaptureWriter {
                 if self.file.flush().await.is_err() {
                     self.state.mark_io_failure();
                     self.state.observe_activity(self.stream, remaining);
-                    return Err(());
+                    return Err(CaptureWriteError);
                 }
                 self.state
                     .observe_activity(self.stream, &remaining[..written]);
@@ -178,9 +189,10 @@ impl CaptureWriter {
         Ok(())
     }
 
-    pub async fn finish(mut self) -> Result<(), ()> {
+    pub async fn finish(mut self) -> Result<(), CaptureWriteError> {
         self.file.flush().await.map_err(|_| {
             self.state.mark_io_failure();
+            CaptureWriteError
         })
     }
 }

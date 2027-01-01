@@ -5713,12 +5713,15 @@ mod tests {
         std::fs::write(&small, "shown").unwrap();
         let executor = test_executor_in(dir.path());
         let empty = executor
-            .execute_with_metadata("bash", &json!({"command":"head -c 0 small"}))
+            .execute_with_metadata("bash", &json!({"command":"head -c 1 small >/dev/null"}))
             .await;
         assert!(!empty.is_error);
         assert!(executor.recently_read_files(2).is_empty());
         let result = executor
-            .execute_with_metadata("bash", &json!({"command":"head -c 0 big && cat small"}))
+            .execute_with_metadata(
+                "bash",
+                &json!({"command":"head -c 1 big >/dev/null && cat small"}),
+            )
             .await;
         assert!(!result.is_error && result.output.contains("shown"));
         assert!(executor.file_state.lock().unwrap().is_empty());
@@ -5746,7 +5749,7 @@ mod tests {
         let original = "one\ntwo\n";
         std::fs::write(&file, original).unwrap();
         for command in [
-            "head -c 0 target.txt",
+            "head -c 1 target.txt >/dev/null",
             "head -n 1 target.txt",
             "sed -n '2p' target.txt",
             "cat target.txt | head -n 1",

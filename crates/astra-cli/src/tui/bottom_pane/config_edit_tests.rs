@@ -303,7 +303,13 @@ fn save_prompt_shows_absolute_project_path_not_relative_sugar() {
     // destination of a project-scope save.
     let mut v = make_view();
     enter_dirty_state(&mut v);
-    let area = Rect::new(0, 0, 120, 12);
+    let project_path = std::env::current_dir()
+        .expect("cwd")
+        .join(".astra/config/runtime.toml")
+        .display()
+        .to_string();
+    let width = u16::try_from(project_path.len() + 40).expect("test path fits in a terminal row");
+    let area = Rect::new(0, 0, width, 12);
     let mut buf = Buffer::empty(area);
     v.render(area, &mut buf);
     let mut text = String::new();
@@ -312,17 +318,9 @@ fn save_prompt_shows_absolute_project_path_not_relative_sugar() {
             text.push_str(buf[(x, y)].symbol());
         }
     }
-    let cwd = std::env::current_dir().expect("cwd").display().to_string();
-    // The cwd is a long path; render truncates. Check a leading
-    // component (first 20 chars of cwd) appears AND the filename.
-    let lead: String = cwd.chars().take(20).collect();
     assert!(
-        text.contains(&lead),
-        "save prompt must show the real project path prefix; got: {text}"
-    );
-    assert!(
-        text.contains("runtime.toml"),
-        "save prompt must show the target filename: {text}"
+        text.contains(&project_path),
+        "save prompt must show the complete absolute project path; got: {text}"
     );
 }
 
