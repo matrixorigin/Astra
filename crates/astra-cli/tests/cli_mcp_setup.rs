@@ -25,6 +25,67 @@ fn text(output: &Output) -> String {
     )
 }
 
+/// `mcp remove` defaults to project scope, so advice that leaves the scope out
+/// can delete the project's definition when the duplicate is in user scope.
+#[test]
+fn duplicate_add_suggests_removing_the_entry_that_blocked_it() {
+    let root = tempfile::tempdir().unwrap();
+    for dir in ["project", "home"] {
+        std::fs::create_dir(root.path().join(dir)).unwrap();
+    }
+    let root = root.path();
+    let config = |scope: &str| {
+        let path = match scope {
+            "user" => root.join("user/mcp.json"),
+            _ => root.join("project/.astra/mcp.json"),
+        };
+        std::fs::read_to_string(path).unwrap()
+    };
+    for (name, scope, other) in [
+        ("remote", "user", "project"),
+        ("remote", "project", "user"),
+        ("shared tools", "user", "project"),
+    ] {
+        for target in [scope, other] {
+            // A later case may find the name already present; either way both have it.
+            run(root, &["mcp", "add", "-s", target, name, "original"]);
+        }
+        let untouched = config(other);
+        for add in [
+            ["mcp", "add", "-s", scope, name, "replacement"],
+            [
+                "mcp",
+                "add-json",
+                "-s",
+                scope,
+                name,
+                r#"{"command":"replacement"}"#,
+            ],
+        ] {
+            let rejected = run(root, &add);
+            assert_eq!(rejected.status.code(), Some(3), "{}", text(&rejected));
+            let message = text(&rejected);
+            let suggested = message
+                .split(['`', '\u{1b}', '\n'])
+                .find_map(|part| part.find("astra mcp remove").map(|start| &part[start..]))
+                .unwrap_or_else(|| panic!("no removal command in: {message}"));
+
+            // Follow the advice exactly as printed, then retry.
+            let words = shell_words::split(suggested).unwrap();
+            let args = words[1..].iter().map(String::as_str).collect::<Vec<_>>();
+            let removed = run(root, &args);
+            assert!(removed.status.success(), "{suggested}: {}", text(&removed));
+            assert_eq!(
+                config(other),
+                untouched,
+                "`{suggested}` changed the {other} configuration"
+            );
+            let added = run(root, &add);
+            assert!(added.status.success(), "{}", text(&added));
+        }
+    }
+}
+
 #[test]
 fn local_setup_reuses_scopes_and_preserves_secrets_on_failures() {
     let root = tempfile::tempdir().unwrap();

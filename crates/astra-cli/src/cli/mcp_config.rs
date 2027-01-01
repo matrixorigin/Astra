@@ -280,9 +280,18 @@ fn transport_name(transport: &astra_mcp::Transport) -> &'static str {
     }
 }
 
+/// `mcp remove` defaults to project scope. Name the scope that holds the entry,
+/// or following the advice can remove another scope's definition instead.
+fn duplicate_server_error(name: &str, scope: &str) -> String {
+    format!(
+        "Server '{name}' already exists in {scope} scope. Remove it first with: `astra mcp remove -s {scope} {}`",
+        shell_words::quote(name)
+    )
+}
+
 fn mcp_add(name: &str, command: &str, args: &[String], scope: &str) -> Result<(), String> {
     let path = mcp_json_path_for_scope(scope)?;
-    mcp_add_at_path(name, command, args, &path)
+    mcp_add_at_path(name, command, args, &path, scope)
 }
 
 fn mcp_add_at_path(
@@ -290,6 +299,7 @@ fn mcp_add_at_path(
     command: &str,
     args: &[String],
     path: &std::path::Path,
+    scope: &str,
 ) -> Result<(), String> {
     let config_lock = lock_mcp_config(path)?;
     let mut config = read_mcp_config(path)?;
@@ -297,9 +307,7 @@ fn mcp_add_at_path(
     // Check for duplicate
     if let Some(servers) = config.get("mcpServers").and_then(|v| v.as_object()) {
         if servers.contains_key(name) {
-            return Err(format!(
-                "Server '{name}' already exists. Remove it first with: astra mcp remove {name}"
-            ));
+            return Err(duplicate_server_error(name, scope));
         }
     }
 
@@ -329,10 +337,15 @@ fn mcp_add_at_path(
 
 fn mcp_add_json(name: &str, json: &str, scope: &str) -> Result<(), String> {
     let path = mcp_json_path_for_scope(scope)?;
-    mcp_add_json_at_path(name, json, &path)
+    mcp_add_json_at_path(name, json, &path, scope)
 }
 
-fn mcp_add_json_at_path(name: &str, json: &str, path: &std::path::Path) -> Result<(), String> {
+fn mcp_add_json_at_path(
+    name: &str,
+    json: &str,
+    path: &std::path::Path,
+    scope: &str,
+) -> Result<(), String> {
     let entry: serde_json::Value =
         serde_json::from_str(json).map_err(|e| json_parse_error("MCP server JSON", &e))?;
     if !entry.is_object() {
@@ -344,9 +357,7 @@ fn mcp_add_json_at_path(name: &str, json: &str, path: &std::path::Path) -> Resul
 
     if let Some(servers) = config.get("mcpServers").and_then(|v| v.as_object()) {
         if servers.contains_key(name) {
-            return Err(format!(
-                "Server '{name}' already exists. Remove it first with: astra mcp remove {name}"
-            ));
+            return Err(duplicate_server_error(name, scope));
         }
     }
 
@@ -578,9 +589,23 @@ async fn mcp_ping(name: &str, scope: &str) -> Result<(), String> {
 #[cfg(test)]
 mod mcp_cli_tests {
     use super::{
-        mcp_add_at_path, mcp_json_path_for_scope, read_mcp_config, render_mcp_get, render_mcp_list,
-        write_mcp_config,
+        mcp_json_path_for_scope, read_mcp_config, render_mcp_get, render_mcp_list, write_mcp_config,
     };
+
+    // These tests choose the file directly; scope only affects the duplicate advice,
+    // which `cli_mcp_setup` covers through the real command.
+    fn mcp_add_at_path(
+        name: &str,
+        command: &str,
+        args: &[String],
+        path: &std::path::Path,
+    ) -> Result<(), String> {
+        super::mcp_add_at_path(name, command, args, path, "project")
+    }
+
+    fn mcp_add_json_at_path(name: &str, json: &str, path: &std::path::Path) -> Result<(), String> {
+        super::mcp_add_json_at_path(name, json, path, "project")
+    }
 
     #[test]
     fn diagnostic_errors_hide_transport_values() {
@@ -782,7 +807,7 @@ mod mcp_cli_tests {
     fn mcp_add_and_remove_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mcp.json");
-        super::mcp_add_at_path("fixture", "fixture-command", &["argument".into()], &path).unwrap();
+        mcp_add_at_path("fixture", "fixture-command", &["argument".into()], &path).unwrap();
         assert_eq!(
             read_mcp_config(&path).unwrap()["mcpServers"]["fixture"]["command"],
             "fixture-command"
@@ -800,7 +825,7 @@ mod mcp_cli_tests {
     fn mcp_add_json_valid() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mcp.json");
-        super::mcp_add_json_at_path(
+        mcp_add_json_at_path(
             "sse-server",
             r#"{"type":"sse","url":"https://example.invalid/mcp"}"#,
             &path,
@@ -818,9 +843,9 @@ mod mcp_cli_tests {
         let path = dir.path().join("mcp.json");
         make_config(&path, serde_json::json!({}));
         let before = std::fs::read(&path).unwrap();
-        assert!(super::mcp_add_json_at_path("fixture", "not json", &path).is_err());
+        assert!(mcp_add_json_at_path("fixture", "not json", &path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
-        super::mcp_add_json_at_path("fixture", r#"{"command":"fixture"}"#, &path).unwrap();
+        mcp_add_json_at_path("fixture", r#"{"command":"fixture"}"#, &path).unwrap();
     }
 
     #[test]
