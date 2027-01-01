@@ -83,20 +83,22 @@ pub fn sort_tool_schemas_by_name(schemas: &mut [Value]) {
 /// materially different argument schemas fail closed in callers.
 #[must_use]
 pub fn prompt_schema_conflicting_tool_names(schemas: &[Value]) -> HashSet<String> {
-    let mut schemas_by_tool: HashMap<String, HashSet<Vec<u8>>> = HashMap::new();
+    let mut seen = HashMap::with_capacity(schemas.len());
+    let mut conflicts = HashSet::new();
     for schema in schemas {
-        let Some(tool_name) = tool_schema_name(schema) else {
+        let Some(name) = tool_schema_name(schema) else {
             continue;
         };
-        schemas_by_tool
-            .entry(tool_name.to_string())
-            .or_default()
-            .insert(prompt_tool_schema_canonical_bytes(schema));
+        // A unique name cannot conflict. Only normalize duplicate contracts.
+        if let Some(previous) = seen.insert(name, schema)
+            && !conflicts.contains(name)
+            && prompt_tool_schema_canonical_bytes(previous)
+                != prompt_tool_schema_canonical_bytes(schema)
+        {
+            conflicts.insert(name.to_owned());
+        }
     }
-    schemas_by_tool
-        .into_iter()
-        .filter_map(|(tool_name, schemas)| (schemas.len() > 1).then_some(tool_name))
-        .collect()
+    conflicts
 }
 
 fn prompt_tool_schema_canonical_bytes(schema: &Value) -> Vec<u8> {
@@ -250,12 +252,23 @@ mod tests {
 
     #[test]
     fn prompt_schema_conflicts_ignore_equivalent_function_shorthand() {
-        let conflicts = prompt_schema_conflicting_tool_names(&[
-            json!({"function": {"name": "bash"}}),
-            json!({"type": "function", "function": {"name": "bash"}}),
-        ]);
+        let shorthand = json!({"function": {"name": "bash"}});
+        let explicit = json!({"type": "function", "function": {"name": "bash"}});
+        let mut schemas = vec![
+            shorthand.clone(),
+            explicit,
+            json!({"function": {"name": "other"}}),
+        ];
+        assert!(prompt_schema_conflicting_tool_names(&schemas).is_empty());
 
-        assert!(conflicts.is_empty());
+        // A later contract can conflict after a matching pair. Repeating
+        // the original at the end must not erase the conflict.
+        schemas.push(json!({"function": {"name": "bash", "parameters": {}}}));
+        schemas.push(shorthand);
+        assert_eq!(
+            prompt_schema_conflicting_tool_names(&schemas),
+            HashSet::from(["bash".to_owned()])
+        );
     }
 
     #[test]

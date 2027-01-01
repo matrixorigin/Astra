@@ -1805,13 +1805,7 @@ pub fn enable_managed_background_bash_schema(schemas: &mut [Value]) {
 /// to detect schema↔handler mismatches at registration time rather than
 /// at runtime when the LLM calls an unimplemented or mis-specified tool.
 pub fn schema_exists_for_tool(name: &str) -> bool {
-    all_tool_schemas().iter().any(|schema| {
-        schema
-            .get("function")
-            .and_then(|f| f.get("name"))
-            .and_then(Value::as_str)
-            == Some(name)
-    })
+    built_in_schema_index().contains_key(name)
 }
 
 /// Project every action-shaped schema onto the selected execution surface.

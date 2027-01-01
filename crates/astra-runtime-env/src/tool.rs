@@ -373,12 +373,41 @@ impl ToolSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolRegistry {
-    tools: Arc<HashMap<String, ToolSpec>>,
+    tools: Arc<HashMap<String, RegisteredTool>>,
 }
+
+// The registry is immutable. Share the derived digest with its clones,
+// keeping provider selection and authority local to each admission.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(transparent)]
+struct RegisteredTool {
+    spec: ToolSpec,
+    #[serde(skip)]
+    digest: OnceLock<String>,
+}
+
+impl PartialEq for RegisteredTool {
+    fn eq(&self, other: &Self) -> bool {
+        self.spec == other.spec
+    }
+}
+
+impl Eq for RegisteredTool {}
 
 impl ToolRegistry {
     pub fn new(tools: Vec<ToolSpec>) -> Self {
-        let tools = tools.into_iter().map(|t| (t.name.clone(), t)).collect();
+        let tools = tools
+            .into_iter()
+            .map(|spec| {
+                (
+                    spec.name.clone(),
+                    RegisteredTool {
+                        spec,
+                        digest: OnceLock::new(),
+                    },
+                )
+            })
+            .collect();
         Self {
             tools: Arc::new(tools),
         }
@@ -394,11 +423,26 @@ impl ToolRegistry {
     }
 
     pub fn get(&self, name: &str) -> Option<&ToolSpec> {
-        self.tools.get(name)
+        self.tools.get(name).map(|tool| &tool.spec)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &ToolSpec> {
-        self.tools.values()
+        self.tools.values().map(|tool| &tool.spec)
+    }
+
+    pub(crate) fn provider_specs(
+        &self,
+        mut include: impl FnMut(&ToolSpec) -> bool,
+    ) -> impl Iterator<Item = (&ToolSpec, &str)> {
+        self.tools
+            .values()
+            .filter(move |tool| include(&tool.spec))
+            .map(|tool| {
+                let digest = tool
+                    .digest
+                    .get_or_init(|| crate::provider::canonical_tool_spec_digest(&tool.spec));
+                (&tool.spec, digest.as_str())
+            })
     }
 
     /// Whether a tool may appear in the surface for a coordinator or selected
@@ -675,21 +719,14 @@ impl CapabilityResolver {
         let mut tool_names = Vec::new();
         let mut denials = Vec::new();
         let mut admissions = Vec::new();
-        let mut specs: Vec<ToolSpec> = registry.iter().cloned().collect();
-        let mut seen: HashSet<String> = specs.iter().map(|spec| spec.name.clone()).collect();
-        for provider in providers {
-            for tool_name in &provider.tool_names {
-                if seen.contains(tool_name) {
-                    continue;
-                }
-                let Some(spec) = dynamic_tool_spec(tool_name) else {
-                    continue;
-                };
-                seen.insert(tool_name.clone());
-                specs.push(spec);
-            }
-        }
-        for spec in &specs {
+        let mut seen: HashSet<&str> = registry.iter().map(|spec| spec.name.as_str()).collect();
+        let dynamic = providers
+            .iter()
+            .flat_map(|provider| &provider.tool_names)
+            .filter(|name| seen.insert(name.as_str()))
+            .filter_map(|name| dynamic_tool_spec(name))
+            .collect::<Vec<_>>();
+        for spec in registry.iter().chain(&dynamic) {
             if !providers
                 .iter()
                 .any(|provider| provider.declares_tool(&spec.name))
@@ -1865,6 +1902,36 @@ mod tests {
             read_version
         );
         assert!(registry.tool_contract_version("missing").is_none());
+    }
+
+    #[test]
+    fn provider_digests_follow_the_registry_contract_across_clones_and_round_trips() {
+        let registry = ToolRegistry::new(vec![control_plane("agent", ToolLoadPolicy::AlwaysLoad)]);
+        let wire = serde_json::to_value(&registry).unwrap();
+        let restored: ToolRegistry = serde_json::from_value(wire.clone()).unwrap();
+        let spec = registry.get("agent").unwrap();
+        assert_eq!(wire["tools"]["agent"], serde_json::to_value(spec).unwrap());
+
+        let expected = crate::provider::canonical_tool_spec_digest(spec);
+        for id in ["first", "another"] {
+            let provider = crate::control_plane_provider(id, &registry.clone());
+            assert_eq!(
+                provider.schema_digest_for_tool("agent"),
+                Some(expected.as_str())
+            );
+            assert_eq!(provider.provider_id, id);
+        }
+        assert!(registry.tools["agent"].digest.get().is_some());
+        assert!(restored.tools["agent"].digest.get().is_none());
+        assert_eq!(registry, restored);
+        assert_eq!(serde_json::to_value(&registry).unwrap(), wire);
+        assert_eq!(
+            crate::control_plane_provider("first", &restored),
+            crate::control_plane_provider("first", &registry)
+        );
+        let changed = ToolRegistry::new(vec![control_plane("agent", ToolLoadPolicy::Deferred)]);
+        let other = crate::control_plane_provider("first", &changed);
+        assert_ne!(other.schema_digest_for_tool("agent").unwrap(), expected);
     }
 
     #[test]

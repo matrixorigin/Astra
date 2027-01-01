@@ -2933,24 +2933,15 @@ impl RuntimeToolExecutor {
     ) -> Option<RuntimeEnvironmentDenial> {
         let registry = astra_runtime_env::ToolRegistry::builtins();
         registry.get(name)?;
-        let admission_context = self.tool_admission_context();
-        let providers = crate::server::tool_admission::active_provider_declarations_for_binding(
+        let snapshot = crate::server::tool_binding_projection::ToolBindingAdmissionSnapshot::new(
             &[],
             self.execution_binding.workspace(),
             self.execution_binding.executor(),
             self.execution_binding.runtime(),
             &registry,
-            &admission_context,
+            self.tool_admission_context(),
         );
-        let admission = crate::server::tool_binding_projection::resolve_tool_visibility_for_binding_with_context(
-            name,
-            &[],
-            self.execution_binding.workspace(),
-            self.execution_binding.executor(),
-            self.execution_binding.runtime(),
-            &registry,
-            admission_context,
-        );
+        let admission = snapshot.decision(name);
         if let Some(denial) = admission_hidden_reason_to_denial(admission.hidden_reason) {
             return Some(denial);
         }
@@ -2961,9 +2952,9 @@ impl RuntimeToolExecutor {
             self.execution_binding.runtime().cloned(),
             &ToolPolicySnapshot::default(),
             &registry,
-            &providers,
+            snapshot.providers(),
         );
-        let call_denial = astra_runtime_env::CapabilityResolver
+        astra_runtime_env::CapabilityResolver
             .check_tool_call_for_surface(
                 &registry,
                 name,
@@ -2972,12 +2963,7 @@ impl RuntimeToolExecutor {
                 &binding.tool_surface,
             )
             .err()
-            .map(RuntimeEnvironmentDenial::from_unavailable_reason);
-        if call_denial.is_some() {
-            return call_denial;
-        }
-
-        None
+            .map(RuntimeEnvironmentDenial::from_unavailable_reason)
     }
 
     fn tool_has_runtime_binding(&self, name: &str) -> bool {

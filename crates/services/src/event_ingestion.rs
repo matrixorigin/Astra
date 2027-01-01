@@ -2851,9 +2851,9 @@ pub(crate) fn canonical_token_usage_db_fields_or_null(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct IngestionCaptureAttempt {
-    event_id: String,
-    payload_hash: String,
+struct IngestionCaptureAttempt<'a> {
+    event_id: &'a str,
+    payload_hash: &'a str,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2863,7 +2863,7 @@ struct IngestionCaptureReadback {
 }
 
 fn classify_ingestion_capture_attempts(
-    attempts: &[IngestionCaptureAttempt],
+    attempts: &[IngestionCaptureAttempt<'_>],
     readbacks: &HashMap<String, IngestionCaptureReadback>,
     attempted_write_id: &str,
 ) -> Result<Vec<DurableCaptureOutcome>, String> {
@@ -2871,7 +2871,7 @@ fn classify_ingestion_capture_attempts(
     attempts
         .iter()
         .map(|attempt| {
-            let stored = readbacks.get(&attempt.event_id).ok_or_else(|| {
+            let stored = readbacks.get(attempt.event_id).ok_or_else(|| {
                 format!(
                     "event_ingestion.capture_readback: missing owner-scoped row for event_id={}",
                     attempt.event_id
@@ -2880,11 +2880,11 @@ fn classify_ingestion_capture_attempts(
             let outcome = classify_capture(
                 &stored.payload_hash,
                 &stored.ingestion_write_id,
-                &attempt.payload_hash,
+                attempt.payload_hash,
                 attempted_write_id,
             );
             if outcome == DurableCaptureOutcome::Inserted
-                && !inserted_effects.insert(attempt.event_id.clone())
+                && !inserted_effects.insert(attempt.event_id)
             {
                 return Ok(DurableCaptureOutcome::Replayed);
             }
@@ -2896,11 +2896,11 @@ fn classify_ingestion_capture_attempts(
 async fn read_back_ingestion_captures(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
     user_id: &str,
-    attempts: &[IngestionCaptureAttempt],
+    attempts: &[IngestionCaptureAttempt<'_>],
 ) -> Result<HashMap<String, IngestionCaptureReadback>, String> {
     let event_ids = attempts
         .iter()
-        .map(|attempt| attempt.event_id.as_str())
+        .map(|attempt| attempt.event_id)
         .collect::<std::collections::BTreeSet<_>>();
     let mut builder = sqlx::QueryBuilder::<sqlx::MySql>::new(
         "SELECT event_id, payload_hash, ingestion_write_id FROM agent_events WHERE user_id = ",
@@ -2948,7 +2948,7 @@ const INGESTION_EVENT_INSERT_PREFIX: &str = "INSERT IGNORE INTO agent_events \
 
 async fn insert_ingestion_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
-    values: &[&IngestionEventInsertValues<'_>],
+    values: &[IngestionEventInsertValues<'_>],
     ingestion_write_id: &str,
     operation: &str,
 ) -> Result<u64, String> {
@@ -2957,7 +2957,7 @@ async fn insert_ingestion_rows(
     }
 
     let mut builder = sqlx::QueryBuilder::<sqlx::MySql>::new(INGESTION_EVENT_INSERT_PREFIX);
-    builder.push_values(values.iter().copied(), |mut row, values| {
+    builder.push_values(values, |mut row, values| {
         let event = values.event;
         row.push_bind(&event.event_id)
             .push_bind(&event.session_id)
@@ -2988,7 +2988,6 @@ async fn insert_ingestion_rows(
     builder.push(matrixone_null_shape_comment(
         values
             .iter()
-            .copied()
             .flat_map(IngestionEventInsertValues::nullable_shape),
     ));
 
@@ -3859,11 +3858,10 @@ impl EventIngestionWorker {
             accepted.push(index);
             event_rows.push(row);
         }
-        let rows = event_rows.iter().collect::<Vec<_>>();
         let reported_rows_inserted = crate::storage::rows_affected_to_i64(
             insert_ingestion_rows(
                 &mut tx,
-                &rows,
+                &event_rows,
                 &ingestion_write_id,
                 "ingestion batch insert",
             )
@@ -3872,24 +3870,15 @@ impl EventIngestionWorker {
         )
         .map_err(|error| error.to_string())?;
 
-        let capture_attempts = event_rows
-            .iter()
-            .map(|values| IngestionCaptureAttempt {
-                event_id: values.event.event_id.clone(),
-                payload_hash: values.payload_hash.clone(),
-            })
-            .collect::<Vec<_>>();
         let mut capture_outcomes = if crate::observation_capture::all_agent_event_rows_were_inserted(
             reported_rows_inserted as u64,
-            capture_attempts
-                .iter()
-                .map(|attempt| attempt.event_id.as_str()),
+            event_rows.iter().map(|row| row.event.event_id.as_str()),
         ) {
             // INSERT IGNORE reports one affected row per newly inserted row.
             // When every distinct, untruncated identity was inserted, there is
             // no existing row to classify. Partial insertion and retries after
             // an actually committed attempt take the owner-scoped readback path.
-            vec![DurableCaptureOutcome::Inserted; capture_attempts.len()]
+            vec![DurableCaptureOutcome::Inserted; event_rows.len()]
         } else {
             let mut owners = BTreeMap::<&str, Vec<usize>>::new();
             for (index, row) in event_rows.iter().enumerate() {
@@ -3899,7 +3888,10 @@ impl EventIngestionWorker {
             for (user_id, indices) in owners {
                 let attempts = indices
                     .iter()
-                    .map(|&index| capture_attempts[index].clone())
+                    .map(|&index| IngestionCaptureAttempt {
+                        event_id: &event_rows[index].event.event_id,
+                        payload_hash: &event_rows[index].payload_hash,
+                    })
                     .collect::<Vec<_>>();
                 let readbacks = read_back_ingestion_captures(&mut tx, user_id, &attempts).await?;
                 let classified = classify_ingestion_capture_attempts(
@@ -6575,28 +6567,28 @@ mod tests {
     fn capture_classification_isolates_collisions_and_deduplicates_inserted_effects() {
         let attempts = vec![
             IngestionCaptureAttempt {
-                event_id: "inserted".to_string(),
-                payload_hash: "hash-inserted".to_string(),
+                event_id: "inserted",
+                payload_hash: "hash-inserted",
             },
             IngestionCaptureAttempt {
-                event_id: "inserted".to_string(),
-                payload_hash: "hash-inserted".to_string(),
+                event_id: "inserted",
+                payload_hash: "hash-inserted",
             },
             IngestionCaptureAttempt {
-                event_id: "replayed".to_string(),
-                payload_hash: "hash-replayed".to_string(),
+                event_id: "replayed",
+                payload_hash: "hash-replayed",
             },
             IngestionCaptureAttempt {
-                event_id: "collision".to_string(),
-                payload_hash: "hash-attempted".to_string(),
+                event_id: "collision",
+                payload_hash: "hash-attempted",
             },
             IngestionCaptureAttempt {
-                event_id: "same-attempt-conflict".to_string(),
-                payload_hash: "hash-winner".to_string(),
+                event_id: "same-attempt-conflict",
+                payload_hash: "hash-winner",
             },
             IngestionCaptureAttempt {
-                event_id: "same-attempt-conflict".to_string(),
-                payload_hash: "hash-loser".to_string(),
+                event_id: "same-attempt-conflict",
+                payload_hash: "hash-loser",
             },
         ];
         let readbacks = HashMap::from([
@@ -6664,8 +6656,8 @@ mod tests {
     fn capture_classification_retries_when_owner_scoped_readback_is_missing() {
         let error = classify_ingestion_capture_attempts(
             &[IngestionCaptureAttempt {
-                event_id: "missing".to_string(),
-                payload_hash: "hash".to_string(),
+                event_id: "missing",
+                payload_hash: "hash",
             }],
             &HashMap::new(),
             "attempt",
