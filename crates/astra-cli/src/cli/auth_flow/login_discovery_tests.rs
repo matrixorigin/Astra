@@ -92,7 +92,8 @@ fn uc() -> serde_json::Value {
 #[serial_test::serial]
 async fn login_discovery_routes_uc_memoria_password_and_legacy_profiles() {
     let _home = crate::test_utils::HomeGuard::temp();
-    let _native_directory = crate::test_utils::ProcessEnvGuard::remove("MOI_AUTH_DIR");
+    let _native_directory =
+        crate::test_utils::ProcessEnvGuard::set("MOI_AUTH_DIR", _home.path().join(".moi"));
     let _credentials = crate::tests::isolate_credentials();
     credential_store()
         .mutate(|file| {

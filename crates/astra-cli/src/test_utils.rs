@@ -233,12 +233,20 @@ pub(crate) fn isolate_credentials() -> CredentialsGuard {
 /// must also use `#[serial_test::serial]` when other tests read the same key.
 pub(crate) struct ProcessEnvGuard {
     key: &'static str,
-    previous: Option<String>,
+    previous: Option<OsString>,
 }
 
 impl ProcessEnvGuard {
+    pub(crate) fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let previous = std::env::var_os(key);
+        unsafe {
+            set_var_serial(key, value);
+        }
+        Self { key, previous }
+    }
+
     pub(crate) fn remove(key: &'static str) -> Self {
-        let previous = std::env::var(key).ok();
+        let previous = std::env::var_os(key);
         unsafe {
             std::env::remove_var(key);
         }
@@ -480,7 +488,7 @@ impl crate::cli::ui_adapter::ReplUiAdapter for TestUi {
 
 #[cfg(test)]
 mod tests {
-    use super::{HomeGuard, isolate_credentials, test_temp_dir};
+    use super::{HomeGuard, ProcessEnvGuard, isolate_credentials, test_temp_dir};
 
     // ── HomeGuard ──────────────────────────────────────────────────
 
@@ -571,6 +579,21 @@ mod tests {
         let guard = HomeGuard::set(tmp.path());
         assert_eq!(guard.path(), tmp.path());
         drop(guard);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn process_env_guard_set_restores_previous_values() {
+        let key = "ASTRA_TEST_PROCESS_ENV_GUARD";
+        let original = std::env::var_os(key);
+        let outer = ProcessEnvGuard::set(key, "outer");
+        {
+            let _inner = ProcessEnvGuard::set(key, "inner");
+            assert_eq!(std::env::var_os(key), Some("inner".into()));
+        }
+        assert_eq!(std::env::var_os(key), Some("outer".into()));
+        drop(outer);
+        assert_eq!(std::env::var_os(key), original);
     }
 
     // ── CredentialsGuard ───────────────────────────────────────────
