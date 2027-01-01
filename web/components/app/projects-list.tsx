@@ -19,7 +19,8 @@ export function ProjectsList() {
   const searchParams = useSearchParams();
   const sortId = useId();
   const [query, setQuery] = useState('');
-  const debounced = useDebouncedValue(query, 250);
+  const searchTerm = query.trim();
+  const debounced = useDebouncedValue(searchTerm, 250);
   const urlSort = searchParams.get('sort');
   const sort: SortMode = urlSort === 'name' || urlSort === 'created' ? urlSort : 'activity';
   const [selectedSort, selectSort] = useOptimistic(sort);
@@ -37,7 +38,7 @@ export function ProjectsList() {
     });
   }
 
-  const pending = query !== debounced || selectedSort !== sort;
+  const pending = searchTerm !== debounced || selectedSort !== sort;
   return (
     <div className="h-full overflow-y-auto overscroll-contain px-8 py-8">
       <div className="mx-auto w-full max-w-[1200px]">
@@ -96,7 +97,7 @@ export function ProjectsList() {
           <div className="mt-8">
             <EmptyState
               icon={FolderPlus}
-              title={query ? `No results for "${query}"` : "No projects yet"}
+              title={searchTerm ? `No results for "${searchTerm}"` : "No projects yet"}
               description="Group chats and knowledge into projects."
               cta={<Button href="/projects/new">New project</Button>}
             />
