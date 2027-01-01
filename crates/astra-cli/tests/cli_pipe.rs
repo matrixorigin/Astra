@@ -3469,10 +3469,221 @@ async fn one_shot_wall_deadline_retains_inflight_callback_failure() {
     assert_one_shot_sigint(true, true, true, false, false, false, true).await;
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_shot_sigterm_settles_exact_run() {
+    let signal = nix::sys::signal::Signal::SIGTERM;
+    assert_one_shot_interrupt(signal, true, true, false, false, false, false, false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_shot_sigterm_interrupts_setup_before_stream_admission() {
+    let signal = nix::sys::signal::Signal::SIGTERM;
+    assert_one_shot_interrupt(signal, false, false, false, false, true, false, false).await;
+}
+
+/// `timeout` sends SIGTERM to its child and then to the whole process group, so
+/// the CLI can see it twice. Only Ctrl+C may cut the settlement short.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_shot_sigterm_stops_the_running_command_and_settles_its_run() {
+    use axum::body::{Body, Bytes};
+    use axum::http::{Response, header};
+    use axum::routing::{delete, get, post};
+    use futures_util::StreamExt as _;
+    use nix::sys::signal::{Signal, kill};
+    use nix::unistd::Pid;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let events = [
+        serde_json::json!({
+            "type":"session_info", "session_id":"sigterm-session", "run_id":"sigterm-run"
+        }),
+        serde_json::json!({
+            "type":"tool_request", "session_id":"sigterm-session", "run_id":"sigterm-run",
+            "turn_chain_id":"chain", "request_id":"sigterm-shell", "schema_admitted_by_server":true,
+            "execution_timeout_ms":300000, "command_timeout_cap_ms":120000,
+            "execution_deadline_unix_ms":4102444800000u64, "tool":"bash",
+            "args":{"command":"echo $$ > shell.pid; sleep 60; echo done > finished"}
+        }),
+    ]
+    .map(|event| format!("data: {event}\n\n"))
+    .concat();
+    let cancel_received = Arc::new(tokio::sync::Notify::new());
+    let (release_cancel, cancel_released) = tokio::sync::watch::channel(false);
+    let received = cancel_received.clone();
+    let results = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let posted = results.clone();
+    let app = axum::Router::new()
+        .route(
+            "/agents/edge",
+            post(|| async { axum::Json(serde_json::json!({"ok": true})) }),
+        )
+        .route(
+            "/sessions",
+            post(|| async { axum::Json(serde_json::json!({"session_id": "sigterm-session"})) }),
+        )
+        .route(
+            "/skills",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "skills": [], "total": 0, "limit": 100, "next_cursor": null
+                }))
+            }),
+        )
+        .route("/models", get(|| async { pipe_model_catalog() }))
+        .route(
+            "/chat/stream",
+            post(move || {
+                let stream =
+                    futures_util::stream::once(std::future::ready(
+                        Ok::<_, std::convert::Infallible>(Bytes::from(events.clone())),
+                    ))
+                    .chain(futures_util::stream::pending());
+                async move {
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .header(
+                            astra_server_types::AGENT_INTERACTION_API_MAJOR_HEADER,
+                            astra_server_types::AGENT_INTERACTION_API_MAJOR,
+                        )
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/tools/result",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                posted.lock().unwrap().push(body);
+                async { axum::Json(serde_json::json!({"ok": true})) }
+            }),
+        )
+        .route(
+            "/chat/runs/sigterm-run",
+            delete(move || {
+                let (received, mut released) = (received.clone(), cancel_released.clone());
+                async move {
+                    received.notify_one();
+                    released.wait_for(|released| *released).await.unwrap();
+                    axum::Json(
+                        serde_json::json!({"run_id": "sigterm-run", "execution_settled": true}),
+                    )
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let root = tempfile::tempdir().unwrap();
+    let mut command = isolated_cli(root.path());
+    let child = command
+        .args([
+            "--api-url",
+            &base,
+            "--model",
+            "mock-model",
+            "--no-instructions",
+        ])
+        .args([
+            "chat",
+            "--json",
+            "--no-resume",
+            "--permission-mode",
+            "bypass",
+        ])
+        .args(["-m", "run a long command"])
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("ASTRA_ACCESS_TOKEN", "synthetic-offline-signal-test")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let cli = Pid::from_raw(child.id().unwrap() as i32);
+    let shell = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let pid = std::fs::read_to_string(root.path().join("shell.pid")).unwrap_or_default();
+            if let Ok(pid) = pid.trim().parse::<i32>() {
+                break Pid::from_raw(pid);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the shell command must start");
+
+    kill(cli, Signal::SIGTERM).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), cancel_received.notified())
+        .await
+        .expect("SIGTERM must cancel the server run");
+    kill(cli, Signal::SIGTERM).unwrap();
+    release_cancel.send(true).unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .expect("bounded graceful SIGTERM exit")
+        .unwrap();
+    server.abort();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.signal(), None, "{stderr}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("terminal JSON: {error}; stderr={stderr}"));
+    assert_eq!(json["run_id"], "sigterm-run");
+    assert_eq!(json["final_state"], "interrupted", "{json:#}");
+    assert_eq!(json["interruption_reason"], "user_interrupted", "{json:#}");
+    assert_eq!(json["server_terminal_unverified"], false, "{json:#}");
+    let results = results.lock().unwrap().clone();
+    assert_eq!(results.len(), 1, "{results:#?}");
+    assert_eq!(results[0]["request_id"], "sigterm-shell");
+    assert_eq!(results[0]["status"], "failed");
+    let facts = &results[0]["tool_result_fields"];
+    assert_eq!(facts["cancelled"], true, "{facts:#}");
+    assert_eq!(facts["execution_started"], true, "{facts:#}");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while kill(shell, None).is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the shell command must not outlive the CLI");
+    assert!(!root.path().join("finished").exists());
+}
+
+#[cfg(unix)]
+async fn assert_one_shot_sigint(
+    settled: bool,
+    identity: bool,
+    wall: bool,
+    second: bool,
+    setup: bool,
+    local_fenced: bool,
+    callback: bool,
+) {
+    assert_one_shot_interrupt(
+        nix::sys::signal::Signal::SIGINT,
+        settled,
+        identity,
+        wall,
+        second,
+        setup,
+        local_fenced,
+        callback,
+    )
+    .await;
+}
+
 /// Exercise the real command router and process signal policy with a held
 /// response stream. No provider, credential store or model request is involved.
 #[cfg(unix)]
-async fn assert_one_shot_sigint(
+#[allow(clippy::too_many_arguments)]
+async fn assert_one_shot_interrupt(
+    signal: nix::sys::signal::Signal,
     settled: bool,
     identity: bool,
     wall: bool,
@@ -3656,7 +3867,7 @@ async fn assert_one_shot_sigint(
         );
     }
     if !(wall && callback) {
-        nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGINT).unwrap();
+        nix::sys::signal::kill(pid, signal).unwrap();
     }
     if second {
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -3670,13 +3881,13 @@ async fn assert_one_shot_sigint(
     }
     let output = tokio::time::timeout(std::time::Duration::from_secs(15), child.wait_with_output())
         .await
-        .expect("bounded graceful SIGINT exit")
+        .expect("bounded graceful exit")
         .unwrap();
     server.abort();
     assert_eq!(
         output.status.signal(),
         None,
-        "SIGINT must produce a terminal JSON document"
+        "{signal} must produce a terminal JSON document"
     );
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
         panic!(

@@ -82,6 +82,24 @@ async fn create_native_server_session_identity(
     }
 }
 
+/// Ctrl+C, or SIGTERM from `kill`, `timeout` or a service manager. Without a
+/// handler, SIGTERM ends the process with the run and its local command still
+/// active. The first poll installs the handlers and a pending future keeps the
+/// signal.
+async fn one_shot_interrupt() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            Some(()) = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
+}
+
 /// Keep both signal observations alive while joining the same cleanup future.
 /// A first interrupt during cleanup establishes the existing request deadline;
 /// a second interrupt vetoes recovery without abandoning owned cleanup work.
@@ -2615,7 +2633,7 @@ async fn execute_cli_command_impl(
         Some(Command::Chat(args)) => {
             // Poll before admission: Tokio installs the process signal handler on
             // first poll, and the pending future retains an interrupt during setup.
-            let interrupt = tokio::signal::ctrl_c();
+            let interrupt = one_shot_interrupt();
             tokio::pin!(interrupt);
             if let std::task::Poll::Ready(result) = futures_util::poll!(&mut interrupt) {
                 result.map_err(|error| error.to_string())?;
@@ -3028,6 +3046,7 @@ async fn execute_cli_command_impl(
             let mut cancelled_context_observation = None;
             // First polled after the initial interruption, then retained through
             // every settlement phase. Never poll again after it completes.
+            // Ctrl+C only: `timeout` can deliver one SIGTERM twice.
             let second_interrupt = tokio::signal::ctrl_c();
             tokio::pin!(second_interrupt);
             let mut second_interrupted = false;
