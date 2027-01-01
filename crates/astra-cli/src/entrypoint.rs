@@ -95,6 +95,9 @@ pub fn run() -> i32 {
     match astra_core::process_runtime::build_process_runtime() {
         Ok(runtime) => runtime.block_on(async {
             let result = run_async().await;
+            // The process exits without unwinding the runtime, so dropping MCP
+            // connections alone would leave their stdio servers running.
+            astra_mcp::shutdown_stdio_servers(std::time::Duration::from_secs(6)).await;
             astra_credentials::shutdown_refreshes(std::time::Duration::from_secs(20)).await;
             result
         }),

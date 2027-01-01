@@ -241,3 +241,56 @@ fn local_setup_reuses_scopes_and_preserves_secrets_on_failures() {
     let ping = run(root, &["mcp", "ping", "remote", "-s", "project"]);
     assert!(ping.status.success(), "{}", text(&ping));
 }
+
+#[test]
+#[cfg(unix)]
+fn exiting_settles_stdio_mcp_servers() {
+    let root = tempfile::tempdir().unwrap();
+    for dir in ["project", "home", "user"] {
+        std::fs::create_dir(root.path().join(dir)).unwrap();
+    }
+    let root = root.path();
+    // The shell is the direct child. It outlives the protocol server, which
+    // exits when Astra closes stdin.
+    let add = |name: &str, after_eof: &str| {
+        let script = format!(
+            "echo $$ > {name}.pid; '{}'; {after_eof}",
+            env!("CARGO_BIN_EXE_mock_mcp_server")
+        );
+        let entry = serde_json::json!({"command":"/bin/sh", "args":["-c", script]}).to_string();
+        let added = run(root, &["mcp", "add-json", name, &entry, "-s", "user"]);
+        assert!(added.status.success(), "{}", text(&added));
+    };
+    // Servers inherit stderr, so capturing it would wait for a leaked server to
+    // exit and hide the leak.
+    let ping = |name: &str| {
+        let status = command(root, &["mcp", "ping", name, "-s", "user"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "ping {name}: {status}");
+    };
+    let alive = |name: &str| {
+        let pid = std::fs::read_to_string(root.join(format!("project/{name}.pid"))).unwrap();
+        Command::new("/bin/kill")
+            .args(["-0", pid.trim()])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+
+    add("cleanup", "sleep 1; echo done > cleanup.done");
+    ping("cleanup");
+    assert!(
+        root.join("project/cleanup.done").exists(),
+        "Astra exited before the server finished its own cleanup"
+    );
+    assert!(!alive("cleanup"));
+
+    add("stuck", "exec sleep 30");
+    ping("stuck");
+    assert!(!alive("stuck"), "the server outlived Astra");
+}

@@ -9,6 +9,7 @@ mod connection;
 mod error;
 mod manager;
 mod result_projection;
+mod stdio;
 mod streamable_http;
 mod tools;
 mod types;
@@ -23,6 +24,7 @@ pub use manager::{
 };
 pub use result_projection::project_json as project_mcp_result_json;
 pub use rmcp::model::Tool as McpTool;
+pub use stdio::shutdown_stdio_servers;
 pub use tools::{
     MAX_DESCRIPTION_LENGTH, MAX_RESULT_CONTENT_LENGTH, McpToolCallResult,
     WORKSPACE_EFFECT_METADATA_KEY, WORKSPACE_EFFECT_SETTLED_FIELD, extract_result_text,

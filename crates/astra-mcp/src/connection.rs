@@ -16,8 +16,8 @@ use rmcp::{
     serve_client,
     service::{
         NotificationContext, PeerRequestOptions, RequestContext, RunningService, ServiceError,
+        serve_client_with_ct,
     },
-    transport::TokioChildProcess,
 };
 use serde::Serialize;
 use tokio::sync::RwLock;
@@ -27,6 +27,7 @@ use crate::types::{McpServerConfig, Transport};
 
 use super::{MCP_CONNECT_TIMEOUT_SECS, MCP_TOOL_CALL_TIMEOUT_SECS};
 use crate::classic_sse::ClassicSseTransport;
+use crate::stdio::{StdioServer, connection_token};
 use crate::tools::is_dangerous_env_var;
 
 // ── ChangeHandler ──────────────────────────────────────────────────────
@@ -597,12 +598,12 @@ async fn connect_stdio(
         cmd.env(key, value);
     }
 
-    let transport = TokioChildProcess::new(cmd).map_err(|e| McpError::Spawn(e.to_string()))?;
+    let transport = StdioServer::spawn(cmd).map_err(|e| McpError::Spawn(e.to_string()))?;
     let (handler, tools_changed, prompts_changed, resources_changed) = ChangeHandler::new(roots);
 
     let running = tokio::time::timeout(
         std::time::Duration::from_secs(MCP_CONNECT_TIMEOUT_SECS),
-        serve_client(handler, transport),
+        serve_client_with_ct(handler, transport, connection_token()),
     )
     .await
     .map_err(|_| {
