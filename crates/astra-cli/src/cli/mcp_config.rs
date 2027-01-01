@@ -291,6 +291,9 @@ fn mcp_add_at_path(
     args: &[String],
     path: &std::path::Path,
 ) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("MCP server name must not be empty".to_string());
+    }
     let config_lock = lock_mcp_config(path)?;
     let mut config = read_mcp_config(path)?;
 
@@ -333,6 +336,9 @@ fn mcp_add_json(name: &str, json: &str, scope: &str) -> Result<(), String> {
 }
 
 fn mcp_add_json_at_path(name: &str, json: &str, path: &std::path::Path) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("MCP server name must not be empty".to_string());
+    }
     let entry: serde_json::Value =
         serde_json::from_str(json).map_err(|e| json_parse_error("MCP server JSON", &e))?;
     if !entry.is_object() {
@@ -1131,5 +1137,20 @@ mod mcp_cli_tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn mcp_add_rejects_empty_or_blank_server_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        for name in ["", "   "] {
+            let err = super::mcp_add_at_path(name, "echo", &[], &path).unwrap_err();
+            assert!(err.contains("must not be empty"), "{err}");
+            let err =
+                super::mcp_add_json_at_path(name, r#"{"command":"echo"}"#, &path).unwrap_err();
+            assert!(err.contains("must not be empty"), "{err}");
+        }
+        assert!(!path.exists());
+        super::mcp_add_at_path("ok", "echo", &[], &path).unwrap();
     }
 }
