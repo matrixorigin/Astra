@@ -32,6 +32,8 @@ this does not wait for workspace provisioning or selection.
 - `astra auth status` shows a readable sign-in and workspace summary;
   `astra auth status --json` emits the versioned non-secret session state for tools.
 - `astra auth workspace` chooses a workspace; `--clear` removes the local choice.
+  Without an interactive terminal, pass the ID: `astra auth workspace <ID>`.
+  Omitting it there lists the available workspaces and exits with an error.
 - `astra model list` lists the server-governed model offerings.
 - `astra logout` removes the local credentials and asks UC to revoke this device’s session. If UC cannot confirm revocation, or the device is lost, ask your deployment administrator to revoke the device’s Astra CLI offline session. Running logout again after the local credentials have been removed cannot retry that request.
 

@@ -237,7 +237,7 @@ pub(crate) enum Command {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum NativeAuthCommand {
-    /// Select a MOI workspace; omit the ID to choose interactively
+    /// Select a MOI workspace; omit the ID to choose interactively (requires a terminal)
     Workspace {
         #[arg(conflicts_with = "clear")]
         id: Option<String>,

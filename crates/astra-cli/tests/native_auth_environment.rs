@@ -236,6 +236,86 @@ async fn fresh_process_login_cannot_downgrade_a_selected_uc_environment() {
     }
 }
 
+#[tokio::test]
+#[cfg(unix)]
+async fn workspace_without_id_fails_with_choices_when_stdin_is_not_a_terminal() {
+    use astra_credentials::native::{Environment, NativeSession, NativeStore};
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{method, path},
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let server = MockServer::start().await;
+    let origin = server.uri();
+    let issuer = format!("{origin}/realms/moi");
+    let store = NativeStore::with_directory(root.path().join(".moi"));
+    store
+        .publish(NativeSession {
+            environment: Environment {
+                issuer: issuer.clone(),
+                astra_url: origin.clone(),
+                moi_url: format!("{origin}/newmoi"),
+                authorization_endpoint: format!("{issuer}/protocol/openid-connect/auth"),
+                token_endpoint: format!("{issuer}/protocol/openid-connect/token"),
+                revocation_endpoint: format!("{issuer}/protocol/openid-connect/revoke"),
+                jwks_uri: format!("{issuer}/protocol/openid-connect/certs"),
+            },
+            generation: String::new(),
+            subject: "user".into(),
+            session_id: "session".into(),
+            astra_user_id: "astra-user".into(),
+            moi_principal_id: "moi-user".into(),
+            catalog_user_id: "catalog-user".into(),
+            access_token: "synthetic-access".into(),
+            refresh_token: "synthetic-refresh".into(),
+            expires_at: astra_credentials::native::unix_now().unwrap() + 3600,
+            workspace_id: None,
+            role_id: None,
+            refresh_pending: false,
+        })
+        .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/newmoi/auth/cli/bootstrap"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": "OK",
+            "data": {
+                "issuer": issuer, "subject": "user", "session_id": "session",
+                "principal_id": "moi-user", "catalog_user_id": "catalog-user",
+                "workspaces": [
+                    {"id":"ws-active","name":"Analytics","status":"ACTIVE","access_status":"accepted"},
+                    {"id":"ws-invited","name":"Invited","status":"ACTIVE","access_status":"pending"}
+                ],
+                "workspace_initialization": {"status":"ready"}
+            }
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    // `isolated_client` runs with a null stdin, as scripts and CI do.
+    let output = client_output(isolated_client(root.path()).args(["auth", "workspace"])).await;
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "selected nothing: {error}");
+    assert!(error.contains("astra auth workspace <ID>"), "{error}");
+    assert!(error.contains("Analytics (ws-active)"), "{error}");
+    assert!(!error.contains("ws-invited"), "{error}");
+    assert_eq!(store.current().unwrap().workspace_id, None);
+
+    // The suggested command works in the same non-interactive environment.
+    let output =
+        client_output(isolated_client(root.path()).args(["auth", "workspace", "ws-active"])).await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        store.current().unwrap().workspace_id.as_deref(),
+        Some("ws-active")
+    );
+}
+
 #[test]
 fn normal_commands_reject_workspace_auth_directory_but_keep_shell_override() {
     let root = tempfile::tempdir().unwrap();
