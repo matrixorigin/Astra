@@ -160,6 +160,36 @@ describe("MessageBubble", () => {
     ).toBeGreaterThan(0);
   });
 
+  it.each([
+    ["🚀", 52, ""],
+    ["e\u0301", 52, ""],
+    ["👩‍💻", 52, ""],
+    ["🚀", 51, "🚀"],
+  ] as const)(
+    "shortens the reasoning preview at a complete character (%s after %i units)",
+    (character, length, retained) => {
+      const prefix = "a".repeat(length);
+      const reasoning = `${prefix}${character} more text`;
+      render(
+        <MessageBubble
+          message={assistantMessage({
+            status: "complete",
+            reasoningStatus: "complete",
+            reasoning,
+            content: "Answer.",
+          })}
+        />,
+      );
+
+      const toggle = screen.getByRole("button", { name: /^Thought/ });
+      expect(toggle).toHaveTextContent(`${prefix}${retained}...`);
+      fireEvent.click(toggle);
+      expect(screen.getByTestId("reasoning-scroll-container")).toHaveTextContent(
+        reasoning,
+      );
+    },
+  );
+
   it("expands completed reasoning without offering to copy an empty answer", () => {
     render(
       <MessageBubble
