@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { WorkspaceSelection } from "@/lib/api/types";
+import type { EdgeStatusResponse, WorkspaceSelection } from "@/lib/api/types";
 
 const routerMock = vi.hoisted(() => ({
   push: vi.fn(),
@@ -44,7 +44,10 @@ vi.mock("@/components/app/composer", () => ({
       hostname?: string;
       workspace_dir?: string;
     }>;
+    edgeWorkspacesError?: string | null;
+    edgeWorkspacesLoading?: boolean;
     workspaceSelection?: WorkspaceSelection | null;
+    onRefreshEdgeWorkspaces?: () => void;
     onWorkspaceSelectionChange?: (selection: WorkspaceSelection | null) => void;
     onSubmit: (input: {
       text: string;
@@ -69,6 +72,11 @@ vi.mock("@/components/app/composer", () => ({
     return (
       <div>
         <div data-testid="edge-count">{props.edgeWorkspaces?.length ?? 0}</div>
+        <div data-testid="edge-error">{props.edgeWorkspacesError ?? ""}</div>
+        <div data-testid="edge-loading">{String(props.edgeWorkspacesLoading)}</div>
+        <button type="button" onClick={() => props.onRefreshEdgeWorkspaces?.()}>
+          Refresh composer environments
+        </button>
         <div data-testid="workspace-kind">
           {props.workspaceSelection?.kind ?? "none"}
         </div>
@@ -170,5 +178,70 @@ describe("HomeScreen environment selection", () => {
     );
     expect(routerMock.replace).toHaveBeenCalledWith("/chats/chat-1");
     expect(apiMock.startPendingChat).not.toHaveBeenCalled();
+  });
+
+  it("does not let an older response replace newer edge workspaces", async () => {
+    const { HomeScreen } = await import("@/components/app/home-screen");
+    const first = Promise.withResolvers<EdgeStatusResponse>();
+    const second = Promise.withResolvers<EdgeStatusResponse>();
+    apiMock.getEdgeStatus
+      .mockReset()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    render(<HomeScreen />);
+    await waitFor(() => expect(apiMock.getEdgeStatus).toHaveBeenCalledOnce());
+    await userEvent.setup().click(
+      screen.getByRole("button", { name: "Refresh composer environments" }),
+    );
+
+    await act(async () => {
+      second.resolve({
+        edges: [{ edge_agent_id: "new", hostname: "New", workspace_dir: "/new", connected_secs: 1 }],
+      });
+      await second.promise;
+    });
+    expect(screen.getByTestId("edge-count")).toHaveTextContent("1");
+
+    await act(async () => {
+      first.resolve({
+        edges: [
+          { edge_agent_id: "old-1", hostname: "Old 1", workspace_dir: "/old-1", connected_secs: 1 },
+          { edge_agent_id: "old-2", hostname: "Old 2", workspace_dir: "/old-2", connected_secs: 1 },
+        ],
+      });
+      await first.promise;
+    });
+    expect(screen.getByTestId("edge-count")).toHaveTextContent("1");
+  });
+
+  it("ignores an older failure and keeps the newer refresh pending", async () => {
+    const { HomeScreen } = await import("@/components/app/home-screen");
+    const first = Promise.withResolvers<EdgeStatusResponse>();
+    const second = Promise.withResolvers<EdgeStatusResponse>();
+    apiMock.getEdgeStatus
+      .mockReset()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    render(<HomeScreen />);
+    await waitFor(() => expect(apiMock.getEdgeStatus).toHaveBeenCalledOnce());
+    await userEvent.setup().click(
+      screen.getByRole("button", { name: "Refresh composer environments" }),
+    );
+
+    await act(async () => {
+      first.reject(new Error("stale failure"));
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId("edge-error")).toBeEmptyDOMElement();
+    expect(screen.getByTestId("edge-loading")).toHaveTextContent("true");
+
+    await act(async () => {
+      second.resolve({
+        edges: [{ edge_agent_id: "new", hostname: "New", workspace_dir: "/new", connected_secs: 1 }],
+      });
+      await second.promise;
+    });
+    expect(screen.getByTestId("edge-count")).toHaveTextContent("1");
+    expect(screen.getByTestId("edge-loading")).toHaveTextContent("false");
   });
 });

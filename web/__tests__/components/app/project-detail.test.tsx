@@ -1,11 +1,28 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProjectDetail } from '@/components/app/project-detail';
-import type { ProjectDetail as ProjectDetailData } from '@/lib/api/types';
+import { getEdgeStatus } from '@/lib/api/chats';
+import type { EdgeStatusResponse, ProjectDetail as ProjectDetailData } from '@/lib/api/types';
 import { emitChatLifecycleChange } from '@/lib/chat-lifecycle-events';
 
 vi.mock('next/navigation', () => ({ useRouter: () => ({ back: vi.fn(), push: vi.fn() }) }));
-vi.mock('@/components/app/composer', () => ({ Composer: () => null }));
+vi.mock('@/components/app/composer', () => ({
+  Composer: (props: {
+    edgeWorkspaces?: EdgeStatusResponse['edges'];
+    edgeWorkspacesError?: string | null;
+    edgeWorkspacesLoading?: boolean;
+    onRefreshEdgeWorkspaces?: () => void;
+  }) => (
+    <div>
+      <div data-testid="project-edge-count">{props.edgeWorkspaces?.length ?? 0}</div>
+      <div data-testid="project-edge-error">{props.edgeWorkspacesError ?? ''}</div>
+      <div data-testid="project-edge-loading">{String(props.edgeWorkspacesLoading)}</div>
+      <button type="button" onClick={() => props.onRefreshEdgeWorkspaces?.()}>
+        Refresh project environments
+      </button>
+    </div>
+  ),
+}));
 vi.mock('@/components/app/chat-row', () => ({ ChatRow: () => null }));
 vi.mock('@/components/app/knowledge-item', () => ({ KnowledgeItem: () => null }));
 vi.mock('@/lib/api/chats', () => ({
@@ -182,4 +199,65 @@ it('describes the current character count on the project instructions field', as
   expect(field).toHaveAccessibleDescription('8000/8000');
   fireEvent.change(field, { target: { value: '' } });
   expect(field).toHaveAccessibleDescription('0/8000');
+});
+
+describe('ProjectDetail edge workspace refresh ordering', () => {
+  it('does not let an older response replace newer edge workspaces', async () => {
+    const first = Promise.withResolvers<EdgeStatusResponse>();
+    const second = Promise.withResolvers<EdgeStatusResponse>();
+    vi.mocked(getEdgeStatus)
+      .mockReset()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const f = setup();
+    await f.resolveRead(0, 'Original text');
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh project environments' }));
+
+    await act(async () => {
+      second.resolve({
+        edges: [{ edge_agent_id: 'new', hostname: 'New', workspace_dir: '/new', connected_secs: 1 }],
+      });
+      await second.promise;
+    });
+    expect(screen.getByTestId('project-edge-count')).toHaveTextContent('1');
+
+    await act(async () => {
+      first.resolve({
+        edges: [
+          { edge_agent_id: 'old-1', hostname: 'Old 1', workspace_dir: '/old-1', connected_secs: 1 },
+          { edge_agent_id: 'old-2', hostname: 'Old 2', workspace_dir: '/old-2', connected_secs: 1 },
+        ],
+      });
+      await first.promise;
+    });
+    expect(screen.getByTestId('project-edge-count')).toHaveTextContent('1');
+  });
+
+  it('ignores an older failure and keeps the newer refresh pending', async () => {
+    const first = Promise.withResolvers<EdgeStatusResponse>();
+    const second = Promise.withResolvers<EdgeStatusResponse>();
+    vi.mocked(getEdgeStatus)
+      .mockReset()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const f = setup();
+    await f.resolveRead(0, 'Original text');
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh project environments' }));
+
+    await act(async () => {
+      first.reject(new Error('stale failure'));
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('project-edge-error')).toBeEmptyDOMElement();
+    expect(screen.getByTestId('project-edge-loading')).toHaveTextContent('true');
+
+    await act(async () => {
+      second.resolve({
+        edges: [{ edge_agent_id: 'new', hostname: 'New', workspace_dir: '/new', connected_secs: 1 }],
+      });
+      await second.promise;
+    });
+    expect(screen.getByTestId('project-edge-count')).toHaveTextContent('1');
+    expect(screen.getByTestId('project-edge-loading')).toHaveTextContent('false');
+  });
 });

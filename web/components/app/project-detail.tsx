@@ -42,21 +42,27 @@ export function ProjectDetail({ initial }: { initial: ProjectDetailType }) {
   const [edgeWorkspacesError, setEdgeWorkspacesError] = useState<string | null>(
     null,
   );
+  const edgeWorkspaceGeneration = useRef(0);
   const [fileStatus, setFileStatus] = useState<'idle' | 'pending' | FileError>('idle');
 
   const refreshEdgeWorkspaces = useCallback(async () => {
+    const generation = ++edgeWorkspaceGeneration.current;
     setEdgeWorkspacesLoading(true);
     setEdgeWorkspacesError(null);
     try {
       const status = await getEdgeStatus();
+      if (generation !== edgeWorkspaceGeneration.current) return;
       setEdgeWorkspaces(status.edges);
     } catch (error) {
+      if (generation !== edgeWorkspaceGeneration.current) return;
       setEdgeWorkspaces([]);
       setEdgeWorkspacesError(
         error instanceof Error ? error.message : 'Failed to load environments.',
       );
     } finally {
-      setEdgeWorkspacesLoading(false);
+      if (generation === edgeWorkspaceGeneration.current) {
+        setEdgeWorkspacesLoading(false);
+      }
     }
   }, []);
 
