@@ -478,6 +478,7 @@ function TaskRow({
               <button
                 type="button"
                 className="inline-flex items-center gap-1 font-medium text-text-secondary hover:text-text"
+                aria-label={`Details for ${item.objective}`}
                 aria-expanded={expanded}
                 onClick={onToggle}
               >
