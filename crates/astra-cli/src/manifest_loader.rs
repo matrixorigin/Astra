@@ -222,17 +222,13 @@ impl McpJsonServerEntry {
                 if self
                     .command
                     .as_deref()
-                    .map_or(true, |command| command.trim().is_empty())
+                    .is_none_or(|command| command.trim().is_empty())
                 {
                     return Err("MCP stdio transport requires a non-empty command".to_owned());
                 }
             }
             "sse" | "streamable_http" | "ws" => {
-                if self
-                    .url
-                    .as_deref()
-                    .map_or(true, |url| url.trim().is_empty())
-                {
+                if self.url.as_deref().is_none_or(|url| url.trim().is_empty()) {
                     return Err(format!(
                         "MCP {} transport requires a non-empty url",
                         self.r#type
