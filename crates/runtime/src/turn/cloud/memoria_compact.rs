@@ -103,6 +103,7 @@ pub struct HttpMemoriaPort {
     owner_user_id: Option<String>,
     owner_binding_required: bool,
     owner_scoped_master: bool,
+    inline: Option<std::sync::Arc<dyn astra_memoria::InlineMemory>>,
 }
 
 impl HttpMemoriaPort {
@@ -146,9 +147,7 @@ impl HttpMemoriaPort {
                     query.push(("cursor", cursor));
                 }
                 let resp = self
-                    .request(reqwest::Method::GET, &url)?
-                    .query(&query)
-                    .send()
+                    .send(self.request(reqwest::Method::GET, &url)?.query(&query))
                     .await
                     .map_err(|e| format!("Memoria typed list failed: {e}"))?;
                 if resp.status() != reqwest::StatusCode::OK {
@@ -205,6 +204,7 @@ impl HttpMemoriaPort {
         let mut client = Self::new(transport.base_url, transport.credential)
             .with_owner_user_id(transport.owner_user_id);
         client.owner_scoped_master = transport.owner_scoped_master;
+        client.inline = transport.inline;
         client
     }
 
@@ -222,6 +222,7 @@ impl HttpMemoriaPort {
             owner_user_id: None,
             owner_binding_required: false,
             owner_scoped_master: false,
+            inline: None,
         }
     }
 
@@ -286,6 +287,21 @@ impl HttpMemoriaPort {
             Some(owner) => request.header("X-User-Id", owner),
             None => request,
         })
+    }
+
+    async fn send(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        // Only an owner-bound transport carries an in-process backend.
+        match (&self.inline, &self.owner_user_id) {
+            (Some(inline), Some(owner)) => {
+                MemoriaToolTransport::in_process(owner, inline.clone())
+                    .send(request)
+                    .await
+            }
+            _ => request.send().await,
+        }
     }
 
     fn status_error(&self, operation: &str, status: reqwest::StatusCode) -> String {
@@ -437,12 +453,7 @@ impl UserScopedMemoriaPort {
                         return Err(MemoriaOperationError::Disabled(message.into()));
                     }
                 }
-                Ok(MemoriaToolTransport {
-                    base_url: self.resolver.provider.base_url.clone(),
-                    credential: credential.key,
-                    owner_user_id: credential.owner,
-                    owner_scoped_master: credential.owner_scoped_master,
-                })
+                Ok(self.resolver.provider.transport(credential))
             }
             MemoriaAuthoritySelection::SelfHosted => {
                 let fallback = self
@@ -454,6 +465,7 @@ impl UserScopedMemoriaPort {
                     credential: fallback.master_key.clone(),
                     owner_user_id: owner_user_id.to_string(),
                     owner_scoped_master: true,
+                    inline: None,
                 })
             }
             MemoriaAuthoritySelection::Disabled => Err(MemoriaOperationError::Disabled(
@@ -610,6 +622,7 @@ impl MemoriaPort for HttpMemoriaPort {
             credential: self.api_key.clone(),
             owner_user_id: scope.user_id,
             owner_scoped_master: self.owner_scoped_master,
+            inline: self.inline.clone(),
         }))
     }
 
@@ -648,9 +661,7 @@ impl MemoriaPort for HttpMemoriaPort {
             }
         }
         let resp = self
-            .request(reqwest::Method::POST, &url)?
-            .json(&body)
-            .send()
+            .send(self.request(reqwest::Method::POST, &url)?.json(&body))
             .await
             .map_err(|e| format!("Memoria retrieve failed: {e}"))?;
 

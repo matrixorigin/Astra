@@ -106,6 +106,7 @@ async fn uc_builtin_memory_preserves_identity_lifecycle_and_transport() {
         builtin_memory: true,
     };
     let memory = MemoriaSettings {
+        mode: Default::default(),
         base_url: base.clone(),
         master_key: Some("test-deployment-key".into()),
         self_hosted_master_access: false,

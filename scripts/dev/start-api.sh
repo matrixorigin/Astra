@@ -71,7 +71,7 @@ if [ "${ASTRA_DISABLE_MEMORIA_MASTER_KEY:-}" = "1" ]; then
 fi
 
 # Service reachability does not imply that local accounts can use memory.
-if [[ -n "${MEMORIA_MASTER_KEY:-}" && -z "${MEMORIA_WEB_URL:-}" && "${MEMORIA_SELF_HOSTED_MASTER_ACCESS:-0}" != 1 ]]; then
+if [[ "${ASTRA_MEMORY_MODE:-memoria}" != inline-memory && -n "${MEMORIA_MASTER_KEY:-}" && -z "${MEMORIA_WEB_URL:-}" && "${MEMORIA_SELF_HOSTED_MASTER_ACCESS:-0}" != 1 ]]; then
     echo "⚠️  Memoria is configured but local user memory is disabled. Set MEMORIA_SELF_HOSTED_MASTER_ACCESS=1 in $ENV_FILE for self-hosted Memoria 0.5.2+."
 fi
 

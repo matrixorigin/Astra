@@ -204,6 +204,10 @@ astra admin config set reasoning_offering_id <id> # optional: pin the judge/summ
 
 If `reasoning_offering_id` is not set, the server applies its governed default and currently selects the cheapest active Offering by `pricing.completion`. `astra admin model list` follows the server's seek-paginated catalog until completion; model names do not select execution routes, and clients must use the exact Offering ID from that complete projection.
 
+### Memory mode
+
+- `ASTRA_MEMORY_MODE` — `memoria` (default) uses the Memoria service configured below. `inline-memory` keeps memory in Astra's own database through its existing connection pool. Inline recall matches keywords and uses no embedding endpoint. Any other value stops startup. The modes do not share or migrate records. See [memory](../design/memory.md#backend-boundary).
+
 ### Memoria
 
 - `MEMORIA_BASE_URL`, `MEMORIA_MASTER_KEY` — Memoria endpoint and deployment master secret. Configuring the secret alone does not grant end-user memory access. Model-directed memory operations require current user authority.

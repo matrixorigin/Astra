@@ -450,6 +450,18 @@ async fn memoria_client(endpoint: &str) -> Result<&'static reqwest::Client, reqw
     .await
 }
 
+/// Composition-resolved authority also owns delivery. Calls through the Astra
+/// proxy or a local deployment key have no transport and always use HTTP.
+async fn send_memory_request(
+    transport: Option<&astra_memoria::MemoriaToolTransport>,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::Response, reqwest::Error> {
+    match transport {
+        Some(transport) => transport.send(request).await,
+        None => request.send().await,
+    }
+}
+
 /// Independent failure circuits for one server's optional reads.
 #[derive(Default)]
 pub struct MemoryIndexRuntime {
@@ -1510,7 +1522,7 @@ impl MemoriaToolGateway {
             None
         };
         let response = async {
-            let response = req.send().await?;
+            let response = send_memory_request(tool_transport.as_ref(), req).await?;
             Ok::<_, reqwest::Error>((response.status(), response.text().await?))
         }
         .await;
@@ -1725,7 +1737,7 @@ impl MemoriaToolGateway {
         if let Some(subject) = subject {
             request = request.query(&[("subject_id", subject)]);
         }
-        let response = request.send().await.ok()?;
+        let response = send_memory_request(tool_transport, request).await.ok()?;
         if response.status() != reqwest::StatusCode::OK {
             return None;
         }
@@ -1751,6 +1763,13 @@ impl MemoriaToolGateway {
         }
 
         let mem = astra_core::MemoriaSettings::from_env();
+        if mem.is_inline() {
+            return Err(json!({
+                "error": "Inline memory runs inside the Astra server. Connect this client to your Astra server to use it.",
+                "code": "local_memory_not_configured"
+            })
+            .to_string());
+        }
         let key = match mem.master_key {
             Some(k) => k,
             None => {
@@ -1845,9 +1864,7 @@ impl MemoriaToolGateway {
         if let Some(transport) = tool_transport {
             request = request.header("X-User-Id", &transport.owner_user_id);
         }
-        let response = request
-            .json(&json!({"name": name}))
-            .send()
+        let response = send_memory_request(tool_transport, request.json(&json!({"name": name})))
             .await
             .map_err(snapshot_transport_error)?;
         let status = response.status();
@@ -2398,6 +2415,7 @@ mod tests {
                     credential: "old-key".into(),
                     owner_user_id: "test-owner".into(),
                     owner_scoped_master: true,
+                    inline: None,
                 };
                 let mut refreshed = initial.clone();
                 refreshed.credential = "new-key".into();
@@ -2506,6 +2524,7 @@ mod tests {
                         credential: "fixture-key".into(),
                         owner_user_id: "fixture-owner".into(),
                         owner_scoped_master: true,
+                        inline: None,
                     },
                     admission: admission.clone(),
                     denied,
@@ -2645,6 +2664,7 @@ mod tests {
                 credential: "fixture-key".into(),
                 owner_user_id: "fixture-owner".into(),
                 owner_scoped_master: true,
+                inline: None,
             };
             let error = gateway
                 .proxy_snapshot_create("pre_update_fixture", direct.then_some(&transport))
@@ -2800,6 +2820,7 @@ mod tests {
                     credential: "fixture-key".into(),
                     owner_user_id: "fixture-owner".into(),
                     owner_scoped_master: true,
+                    inline: None,
                 },
                 admission: admission.clone(),
                 denied,
@@ -2845,6 +2866,7 @@ mod tests {
                 credential: "scoped-key".into(),
                 owner_user_id: "memoria-owner".into(),
                 owner_scoped_master: false,
+                inline: None,
             },
             admission,
         )
@@ -2889,6 +2911,7 @@ mod tests {
                     credential: format!("test-{owner}"),
                     owner_user_id: owner.into(),
                     owner_scoped_master,
+                    inline: None,
                 },
                 &admission,
             )
@@ -3652,6 +3675,7 @@ mod tests {
                 credential: "scoped-key".into(),
                 owner_user_id: "memoria-owner".into(),
                 owner_scoped_master: false,
+                inline: None,
             },
             admission: Arc::clone(&admission),
             denied: None,
@@ -3717,6 +3741,7 @@ mod tests {
                 credential: "scoped-key".into(),
                 owner_user_id: "u".into(),
                 owner_scoped_master: false,
+                inline: None,
             },
             admission: Arc::new(std::sync::Mutex::new(Vec::new())),
             denied: None,
@@ -3771,6 +3796,7 @@ mod tests {
                 credential: "scoped-key".into(),
                 owner_user_id: "u".into(),
                 owner_scoped_master: false,
+                inline: None,
             },
             admission: Arc::new(std::sync::Mutex::new(Vec::new())),
             denied: None,
@@ -3805,6 +3831,7 @@ mod tests {
                 credential: "scoped-key".into(),
                 owner_user_id: "u".into(),
                 owner_scoped_master: false,
+                inline: None,
             },
             admission: admission.clone(),
             denied: None,
@@ -3916,6 +3943,7 @@ mod tests {
                 credential: "scoped-key".into(),
                 owner_user_id: "u".into(),
                 owner_scoped_master: false,
+                inline: None,
             },
             admission: Arc::new(std::sync::Mutex::new(Vec::new())),
             denied: None,
@@ -3987,6 +4015,7 @@ mod tests {
                 credential: "master-key".into(),
                 owner_user_id: "astra-owner".into(),
                 owner_scoped_master: true,
+                inline: None,
             },
             admission: Arc::new(std::sync::Mutex::new(Vec::new())),
             denied: None,
@@ -4363,6 +4392,7 @@ mod tests {
                 credential: "scoped".into(),
                 owner_user_id: "memoria-owner".into(),
                 owner_scoped_master: false,
+                inline: None,
             },
             &reads,
         );

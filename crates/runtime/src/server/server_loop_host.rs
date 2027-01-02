@@ -24956,6 +24956,7 @@ mod tests {
                         owner_user_id: "provider-fixture-user".into(),
                         credential: "fixture".into(),
                         owner_scoped_master: false,
+                        inline: None,
                     })),
                 }
             }

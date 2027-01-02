@@ -311,6 +311,7 @@ async fn memoria_issuer_atomicity_concurrent_binding_and_disconnect() {
         axum::serve(listener, app).await.unwrap();
     });
     let settings = astra_core::MemoriaSettings {
+        mode: Default::default(),
         base_url: base.clone(),
         master_key: None,
         self_hosted_master_access: false,

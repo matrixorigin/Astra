@@ -134,6 +134,7 @@ async fn memoria_step_up_authorizes_real_device_and_takeover_routes_without_pass
     .unwrap();
     settings.matrixone = db;
     settings.memoria = MemoriaSettings {
+        mode: Default::default(),
         base_url: base.clone(),
         web_url: Some(base.clone()),
         issuer: Some("https://stepup-issuer.test".into()),

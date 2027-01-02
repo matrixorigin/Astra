@@ -22,9 +22,17 @@ required_keys=(
     ASTRA_JWT_SECRET
     ASTRA_TOKEN_ENCRYPTION_KEY
     ASTRA_RUNTIME_ROOT_SECRET
-    MEMORIA_BASE_URL
-    MEMORIA_MASTER_KEY
 )
+
+memory_mode="$(env_file_read "$env_file" ASTRA_MEMORY_MODE 2>/dev/null || true)"
+case "${memory_mode:-memoria}" in
+    memoria) required_keys+=(MEMORIA_BASE_URL MEMORIA_MASTER_KEY) ;;
+    inline-memory) ;;
+    *)
+        echo "Error: ASTRA_MEMORY_MODE must be memoria or inline-memory." >&2
+        exit 1
+        ;;
+esac
 
 declare -a invalid_keys=()
 for key in "${required_keys[@]}"; do
@@ -59,10 +67,12 @@ for key in ASTRA_JWT_SECRET ASTRA_TOKEN_ENCRYPTION_KEY ASTRA_RUNTIME_ROOT_SECRET
     fi
 done
 
-memoria_master_key="$(env_file_read "$env_file" MEMORIA_MASTER_KEY)"
-if ((${#memoria_master_key} < 16)); then
-    echo "Error: MEMORIA_MASTER_KEY must contain at least 16 characters." >&2
-    exit 1
+if [[ "${memory_mode:-memoria}" == memoria ]]; then
+    memoria_master_key="$(env_file_read "$env_file" MEMORIA_MASTER_KEY)"
+    if ((${#memoria_master_key} < 16)); then
+        echo "Error: MEMORIA_MASTER_KEY must contain at least 16 characters." >&2
+        exit 1
+    fi
 fi
 
 echo "production environment: ok"

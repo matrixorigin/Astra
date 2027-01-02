@@ -60,6 +60,7 @@ async fn a_preference_reaches_another_chat_and_expires_on_correction_and_deletio
         credential: std::env::var("MEMORIA_MASTER_KEY").unwrap(),
         owner_user_id: owner.clone(),
         owner_scoped_master: true,
+        inline: None,
     });
     let gateway = MemoriaToolGateway::new(None, None).with_memoria_port(Arc::new(port));
     let runtime = MemoryIndexRuntime::default();

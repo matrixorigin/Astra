@@ -106,7 +106,7 @@ pub const AGENT_ID_LEN: usize = 255;
 pub const AGENT_EVENT_ID_LEN: usize = 128;
 static CORE_SCHEMA_INIT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 const CORE_SCHEMA_CONTRACT_COMPONENT: &str = "astra-core";
-pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-30-v144";
+pub const CORE_SCHEMA_CONTRACT_VERSION: &str = "2026-12-31-v145";
 
 const AGENT_TOOL_CALL_DETAILS_DDL: &str = "CREATE TABLE IF NOT EXISTS agent_tool_call_details (
             user_id VARCHAR(128) NOT NULL,
@@ -3726,6 +3726,14 @@ async fn ensure_core_schema_while_leased(
             .authority
             .declare(work_schema.owner, table_name, ddl);
         query(ddl).execute(&work_schema).await?;
+    }
+
+    let memory_schema = pool.owned_by("inline_memory");
+    for &(table_name, ddl) in crate::inline_memory::INLINE_MEMORY_SCHEMA_TABLES {
+        memory_schema
+            .authority
+            .declare(memory_schema.owner, table_name, ddl);
+        query(ddl).execute(&memory_schema).await?;
     }
 
     let agent_events_sql = agent_events_create_sql();

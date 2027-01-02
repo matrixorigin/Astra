@@ -569,6 +569,7 @@ mod memory_tests {
     #[test]
     fn builtin_memory_requires_explicit_server_credentials_without_external_login() {
         let memory = MemoriaSettings {
+            mode: Default::default(),
             base_url: "http://memoria:8100".into(),
             master_key: Some("test-memory-secret".into()),
             self_hosted_master_access: false,

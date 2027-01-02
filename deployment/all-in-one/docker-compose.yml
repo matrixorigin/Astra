@@ -209,6 +209,7 @@ services:
       # Released images before the runtime-root rename still read this name.
       # Keep one operator-facing secret and translate only at the image boundary.
       ASTRA_BRIDGE_SECRET: ${ASTRA_RUNTIME_ROOT_SECRET:?Set ASTRA_RUNTIME_ROOT_SECRET in deployment/all-in-one/.env}
+      ASTRA_MEMORY_MODE: ${ASTRA_MEMORY_MODE:-memoria}
       MEMORIA_BASE_URL: http://memoria:8100
       MEMORIA_MASTER_KEY: ${MEMORIA_MASTER_KEY:?Set MEMORIA_MASTER_KEY in deployment/all-in-one/.env}
       MEMORIA_SELF_HOSTED_MASTER_ACCESS: ${MEMORIA_SELF_HOSTED_MASTER_ACCESS:-0}

@@ -22,6 +22,8 @@ External principals are identified by issuer/provider and subject, never subject
 
 ## One composition boundary
 
+With `ASTRA_MEMORY_MODE=inline-memory`, memory needs no Memoria binding or deployment key: the resolver grants an active account read/write access to the in-process store under its own Astra `user_id`. MOI sessions and UC accounts keep the owners described in [memory](memory.md#backend-boundary). The rest of this section describes the default `memoria` mode.
+
 The auth service captures validated Memoria settings during application composition and supplies one credential resolver to login, refresh, proxy routes and memory runtime consumers. A pool setter never selects a memory transport, and explicit fixture/admin transport overrides cannot redirect the user-scoped credential.
 
 Every user operation resolves that user's persisted scoped credential first. An existing binding remains authoritative for its Memoria owner and `none` / `read_only` / `read_write` consent, including on self-hosted deployments. Lookup failures fail closed and never change authority.

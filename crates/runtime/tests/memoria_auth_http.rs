@@ -215,6 +215,7 @@ async fn public_memoria_auth_uses_one_provider_and_enforces_disconnect() {
         axum::serve(listener, app).await.unwrap();
     });
     let provider = MemoriaSettings {
+        mode: Default::default(),
         base_url: base.clone(),
         master_key: None,
         self_hosted_master_access: false,

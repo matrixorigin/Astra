@@ -329,12 +329,13 @@ async fn read_page(
     transport: &MemoriaToolTransport,
     query: Value,
 ) -> Result<(Vec<Value>, Option<String>), IndexError> {
-    let mut response = client
+    let request = client
         .get(url)
         .header("Authorization", transport.authorization_header())
         .header("X-User-Id", &transport.owner_user_id)
-        .query(&query)
-        .send()
+        .query(&query);
+    let mut response = transport
+        .send(request)
         .await
         .map_err(|_| IndexError::Unavailable)?;
     match response.status() {
@@ -512,6 +513,7 @@ mod tests {
                 credential: "test".into(),
                 owner_user_id: "user".into(),
                 owner_scoped_master: false,
+                inline: None,
             },
             Instant::now() + Duration::from_millis(10),
         )
