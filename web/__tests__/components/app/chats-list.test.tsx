@@ -110,6 +110,33 @@ it("does not append old rows or restore an old cursor after a new search", async
   expect(screen.queryByText("Load more")).toBeNull();
 });
 
+it("keeps loaded pages when only surrounding search whitespace changes", async () => {
+  list.mockResolvedValueOnce(page("initial"))
+    .mockResolvedValueOnce(page("Lake recent", "50"))
+    .mockResolvedValueOnce(page("Lake older"));
+  render(<ChatsList />);
+  await screen.findByText("initial");
+  const input = screen.getByRole("textbox", { name: "Search chats" });
+  fireEvent.change(input, { target: { value: "Lake" } });
+  await screen.findByText("Lake recent");
+  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  await screen.findByText("Lake older");
+  expect(list).toHaveBeenCalledTimes(3);
+
+  fireEvent.change(input, { target: { value: " Lake " } });
+  expect(screen.getByText("Lake recent")).toBeInTheDocument();
+  expect(screen.getByText("Lake older")).toBeInTheDocument();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  });
+
+  expect(input).toHaveValue(" Lake ");
+  expect(screen.getByText("Lake recent")).toBeInTheDocument();
+  expect(screen.getByText("Lake older")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  expect(list).toHaveBeenCalledTimes(3);
+});
+
 it("locks pagination while pending and lets the user retry the same cursor on failure", async () => {
   const more = Promise.withResolvers<ChatListResponse>();
   list.mockResolvedValueOnce(page("first", "50"))
