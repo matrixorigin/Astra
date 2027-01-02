@@ -61,6 +61,73 @@ fn run_journal(root: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn text_digest_distinguishes_missing_and_measured_root_durations() {
+    let root = tempfile::tempdir().unwrap();
+    let _journals = JournalDirGuard::new(root.path().join("state/sessions"));
+    let sid = "d4245d36-ff5c-4087-99a7-4b2d2d34d946";
+    let owner = OwnerScope::user(local_profile_owner_id("default", None).unwrap()).unwrap();
+    let path = journal_file_path_for_owner(&owner, sid).unwrap();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let render = |format| {
+        let output = run_journal(root.path(), &["digest", sid, "--format", format]);
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let first = json!({"type":"turn","ts":"t1","session_id":sid,"turn":1,"duration_ms":80});
+    let child = json!({"type":"llm_round","ts":"t0","session_id":sid,"round":0,
+        "producer_scope":{"run_id":"child","parent_run_id":"root","local_turn":1}});
+    for (kind, duration, total, avg, row_ms) in [
+        ("turn", None, "80 (partial)", "unknown", Some("?")),
+        ("turn", Some(0), "80", "40.0", Some("0")),
+        ("turn", Some(20), "100", "50.0", Some("20")),
+        ("turn_error", None, "80 (partial)", "unknown", None),
+        ("turn_error", Some(20), "100", "50.0", None),
+    ] {
+        let mut second = json!({"type":kind,"ts":"t2","session_id":sid,"turn":2});
+        if let Some(ms) = duration {
+            second["duration_ms"] = json!(ms);
+        }
+        std::fs::write(&path, format!("{child}\n{first}\n{second}\n")).unwrap();
+        let text = render("text");
+        assert!(
+            text.contains(&format!(" duration_ms={total} root_tool_calls=")),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .any(|line| line.ends_with(&format!(" duration_ms={avg}"))),
+            "{text}"
+        );
+        if let Some(expected) = row_ms {
+            let row = text
+                .lines()
+                .find(|line| line.split_whitespace().next() == Some("2"))
+                .unwrap();
+            assert_eq!(row.split_whitespace().nth(4), Some(expected), "{row}");
+        }
+
+        // Text can qualify a partial observation without changing the v3 wire format.
+        let digest: Value = serde_json::from_str(&render("json")).unwrap();
+        let known_ms = 80 + duration.unwrap_or(0);
+        assert_eq!(digest["schema_version"], "astra-journal-digest-v3");
+        assert_eq!(digest["aggregates"]["total_duration_ms"], known_ms);
+        assert_eq!(
+            digest["aggregates"]["avg_duration_ms"],
+            f64::from(known_ms) / 2.0
+        );
+    }
+
+    std::fs::write(&path, format!("{child}\n")).unwrap();
+    let text = render("text");
+    assert!(
+        text.lines()
+            .any(|line| line.ends_with(" duration_ms=unknown")),
+        "{text}"
+    );
+}
+
+#[test]
 fn interrupted_digest_preserves_the_unknown_reads_from_a_legacy_round() {
     let root = tempfile::tempdir().unwrap();
     let _journals = JournalDirGuard::new(root.path().join("state/sessions"));

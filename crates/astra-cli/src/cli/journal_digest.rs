@@ -3603,6 +3603,8 @@ pub fn print_text(d: &JournalDigest) {
         );
     }
     let a = &d.aggregates;
+    let complete_duration = d.turns.iter().all(|t| t.duration_ms.is_some())
+        && d.turn_errors.iter().all(|t| t.duration_ms.is_some());
     let tool_total = |value: u64| {
         if a.root_tool_totals_complete {
             value.to_string()
@@ -3621,10 +3623,11 @@ pub fn print_text(d: &JournalDigest) {
         a.error_event_count
     );
     stdout_println!(
-        "  known_tokens_in={} known_tokens_out={} duration_ms={} root_tool_calls={} fresh={} noop_or_cached={} root_tool_failures={} root_tool_outcomes_unknown={}",
+        "  known_tokens_in={} known_tokens_out={} duration_ms={}{} root_tool_calls={} fresh={} noop_or_cached={} root_tool_failures={} root_tool_outcomes_unknown={}",
         a.total_tokens_in.to_string().magenta(),
         a.total_tokens_out.to_string().magenta(),
         a.total_duration_ms,
+        if complete_duration { "" } else { " (partial)" },
         if a.root_tool_counts_complete {
             a.reported_root_tool_calls.to_string()
         } else {
@@ -3708,12 +3711,16 @@ pub fn print_text(d: &JournalDigest) {
     }
     stdout_println!("\n  {}", "Averages (per root attempt)".bold().magenta());
     stdout_println!(
-        "  tokens_in={} tokens_out={} duration_ms={:.1}",
+        "  tokens_in={} tokens_out={} duration_ms={}",
         a.avg_tokens_in
             .map_or_else(|| "unknown".to_string(), |v| format!("{v:.1}")),
         a.avg_tokens_out
             .map_or_else(|| "unknown".to_string(), |v| format!("{v:.1}")),
-        a.avg_duration_ms
+        if complete_duration && a.attempt_count > 0 {
+            format!("{:.1}", a.avg_duration_ms)
+        } else {
+            "unknown".to_owned()
+        }
     );
     stdout_println!(
         "  llm_rounds={} tool_calls_per_round={}",
@@ -3739,7 +3746,9 @@ pub fn print_text(d: &JournalDigest) {
             let tout = t
                 .tokens_out
                 .map_or_else(|| "?".to_string(), |n| n.to_string());
-            let ms = t.duration_ms.unwrap_or(0);
+            let ms = t
+                .duration_ms
+                .map_or_else(|| "?".to_owned(), |n| n.to_string());
             let tid = t
                 .turn_id
                 .map(|n| n.to_string())
