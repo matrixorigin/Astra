@@ -102,6 +102,48 @@ it("retains visible destinations and retries the failed page without duplicating
   expect(screen.getAllByText("First project")).toHaveLength(1);
 });
 
+it("retains loaded projects when only search whitespace changes", async () => {
+  vi.mocked(listProjects).mockResolvedValue(projects("first", "First project"));
+  render(
+    <MoveChatModal
+      open
+      chatId="chat-1"
+      currentProjectId={null}
+      onOpenChange={() => {}}
+      onMoved={() => {}}
+    />,
+  );
+  const input = screen.getByPlaceholderText("Search projects...");
+  expect(await screen.findByText("First project")).toBeVisible();
+  expect(listProjects).toHaveBeenCalledTimes(1);
+
+  fireEvent.change(input, { target: { value: "   " } });
+  expect(input).toHaveValue("   ");
+  expect(screen.getByText("First project")).toBeVisible();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  });
+
+  expect(listProjects).toHaveBeenCalledTimes(1);
+  expect(screen.getByText("First project")).toBeVisible();
+
+  fireEvent.change(input, { target: { value: "project" } });
+  await waitFor(() =>
+    expect(listProjects).toHaveBeenLastCalledWith({ q: "project", limit: 20 }),
+  );
+  expect(listProjects).toHaveBeenCalledTimes(2);
+
+  fireEvent.change(input, { target: { value: "  project  " } });
+  expect(input).toHaveValue("  project  ");
+  expect(screen.getByText("First project")).toBeVisible();
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+  });
+
+  expect(listProjects).toHaveBeenCalledTimes(2);
+  expect(screen.getByText("First project")).toBeVisible();
+});
+
 it("identifies only the chat's currently associated project as its current item", async () => {
   vi.mocked(listProjects).mockResolvedValue({
     items: [
