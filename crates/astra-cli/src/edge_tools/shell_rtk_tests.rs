@@ -1,5 +1,7 @@
-// Use a fresh process so host detection sees this test's PATH and HOME only.
-#[cfg(unix)]
+// RTK presentation requires authoritative descendant cleanup. This fixture
+// exercises the Linux guarantee; other Unix hosts intentionally return raw
+// output when that guarantee is unavailable. Use a fresh process for PATH/HOME.
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn bash_uses_local_rtk_only_for_plain_foreground_commands() {
     use std::os::unix::fs::PermissionsExt;
