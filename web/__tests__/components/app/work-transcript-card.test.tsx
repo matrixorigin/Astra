@@ -155,7 +155,7 @@ test("prepends the next keyset page and advances its pagination fact", async () 
       sync: "current",
       canonical_head: head,
       items: [
-        { ...initial.items[0]!, item_seq: 2, committed_turn: 1, content: "Earlier question" },
+        { ...initial.items[0]!, item_seq: 2, committed_turn: 1, role: "user", content: "Earlier question" },
       ],
       next_before_item_seq: null,
       has_more: false,
@@ -172,6 +172,8 @@ test("prepends the next keyset page and advances its pagination fact", async () 
   });
   expect(screen.getAllByText("Recent answer")).toHaveLength(1);
   expectTranscriptOrder(["Earlier question", "Recent answer"]);
+  expect(screen.getByRole("article", { name: "You, Turn 1" })).toHaveTextContent("Earlier question");
+  expect(screen.getByRole("article", { name: "Astra, Turn 2" })).toHaveTextContent("Recent answer");
   expect(screen.queryByRole("button", { name: "Earlier" })).not.toBeInTheDocument();
 });
 

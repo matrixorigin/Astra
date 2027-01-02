@@ -166,7 +166,11 @@ export function WorkTranscriptCard({
       ) : page.items.length > 0 ? (
         <div className="divide-y divide-border/60 border-t border-border/70">
           {page.items.map((item) => (
-            <article key={item.item_seq} className="px-5 py-4">
+            <article
+              key={item.item_seq}
+              aria-label={`${transcriptRoleLabel(item.role)}, Turn ${item.committed_turn}`}
+              className="px-5 py-4"
+            >
               <div
                 className={cn(
                   "rounded-card border px-4 py-3.5",
