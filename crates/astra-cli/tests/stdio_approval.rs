@@ -308,6 +308,65 @@ async fn permissions_reports_user_mode_and_bad_settings_can_be_repaired() {
     assert!(mock.received_requests().is_empty());
 }
 
+/// `config` used to offer keys that nothing reads and to report them as set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_without_effect_are_refused_and_never_grant_approval() {
+    let mock = start_mock("completed").await;
+    let home = isolated_home();
+    let settings = home.path().join(".astra/settings.json");
+    let run = |args: &[&str]| {
+        let mut cmd = fixture_command(&mock, &home);
+        cmd.args(args).stdin(Stdio::null());
+        async move {
+            let output = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+                .await
+                .unwrap()
+                .unwrap();
+            (
+                output.status.success(),
+                String::from_utf8(output.stdout).unwrap(),
+                String::from_utf8(output.stderr).unwrap(),
+            )
+        }
+    };
+
+    for (key, value) in [
+        ("auto_approve", "true"),
+        ("theme", "dark"),
+        ("verbose", "true"),
+    ] {
+        let (accepted, _, stderr) = run(&["config", "set", key, value]).await;
+        assert!(!accepted, "`config set {key} {value}` reported success");
+        assert!(stderr.contains("has no effect"), "{stderr}");
+        assert!(!settings.exists(), "{key} was saved");
+        let (_, offered, _) = run(&["config", "list"]).await;
+        assert!(
+            offered.contains("permission_mode") && !offered.contains(key),
+            "{offered}"
+        );
+    }
+
+    // A value saved by an earlier version stays readable and is flagged, but it
+    // must not start approving tools.
+    std::fs::write(&settings, r#"{"auto_approve":true}"#).unwrap();
+    let (_, _, stderr) = run(&["permissions"]).await;
+    assert!(stderr.contains("Permission mode: Ask"), "{stderr}");
+    let (found, stdout, stderr) = run(&["config", "get", "auto_approve"]).await;
+    assert!(found && stdout.trim() == "true", "{stdout}");
+    assert!(stderr.contains("has no effect"), "{stderr}");
+    let (_, stdout, _) = run(&["config", "list"]).await;
+    assert!(stdout.contains("'auto_approve' has no effect"), "{stdout}");
+
+    // The replacement named in the error does change the mode, as printed.
+    let (_, _, stderr) = run(&["config", "set", "auto_approve", "true"]).await;
+    let suggested = stderr.split('`').nth(1).expect(&stderr);
+    let words = shell_words::split(suggested).unwrap();
+    let args = words[1..].iter().map(String::as_str).collect::<Vec<_>>();
+    assert!(run(&args).await.0, "{suggested}");
+    let (_, _, stderr) = run(&["permissions"]).await;
+    assert!(stderr.contains("Permission mode: Auto"), "{stderr}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relative_root_cannot_read_or_write_user_permission_mode() {
     let mock = start_mock("completed").await;

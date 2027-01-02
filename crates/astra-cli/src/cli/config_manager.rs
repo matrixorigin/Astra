@@ -252,15 +252,34 @@ pub(crate) const KNOWN_SETTINGS: &[(&str, &str)] = &[
         "default_model",
         "Default model for chat (e.g. gpt-4o, claude-3.5-sonnet)",
     ),
-    ("verbose", "Enable verbose output (true/false)"),
-    ("auto_approve", "Auto-approve tool calls (true/false)"),
     ("api_url", "API server URL"),
-    ("theme", "Color theme (auto/dark/light)"),
     (
         "permission_mode",
         "Default permission mode (auto/bypass/plan/accept_edits/prompt/deny/danger_full_access). Danger disables approvals and executor sandboxing",
     ),
 ];
+
+/// Keys that were offered before although nothing reads them, with what to use
+/// instead. They stay without effect: honoring an old `auto_approve` value now
+/// would start approving tools for users who never saw it work.
+const SETTINGS_WITHOUT_EFFECT: &[(&str, &str)] = &[
+    (
+        "auto_approve",
+        "Use `astra config set permission_mode auto` to approve ordinary tool calls.",
+    ),
+    (
+        "theme",
+        "Change \"Terminal theme\" under `/config` in chat, or set `theme` under `[tui]` in runtime.toml.",
+    ),
+    ("verbose", "There is no verbosity setting."),
+];
+
+fn setting_without_effect(key: &str) -> Option<String> {
+    SETTINGS_WITHOUT_EFFECT
+        .iter()
+        .find(|(name, _)| *name == key)
+        .map(|(_, instead)| format!("'{key}' has no effect. {instead}"))
+}
 
 pub(crate) async fn execute_config_command(cmd: ConfigCmd) -> Result<(), String> {
     match cmd {
@@ -614,6 +633,12 @@ fn config_list() -> Result<(), String> {
         };
         stdout_println!("  {:<20} {display}", key.as_str().magenta());
     }
+    for notice in settings
+        .keys()
+        .filter_map(|key| setting_without_effect(key))
+    {
+        stdout_println!("\n  {} {notice}", theme::icon_warn());
+    }
     stdout_println!(
         "\n  {} {}",
         "Config:".dim(),
@@ -633,9 +658,15 @@ fn config_get(key: &str) -> Result<(), String> {
                 serde_json::Value::String(s) => stdout_println!("{s}"),
                 other => stdout_println!("{other}"),
             }
+            if let Some(notice) = setting_without_effect(key) {
+                eprintln!("  {} {notice}", theme::icon_warn());
+            }
             Ok(())
         }
         None => {
+            if let Some(notice) = setting_without_effect(key) {
+                return Err(notice);
+            }
             // Check if it's a known key
             if let Some((_, desc)) = KNOWN_SETTINGS.iter().find(|(k, _)| *k == key) {
                 Err(format!("'{key}' is not set. {desc}"))
@@ -647,6 +678,9 @@ fn config_get(key: &str) -> Result<(), String> {
 }
 
 fn config_set(key: &str, value: &str) -> Result<(), String> {
+    if let Some(notice) = setting_without_effect(key) {
+        return Err(notice);
+    }
     if key == "permission_mode" {
         check_permission_settings_path()?;
         parse_user_permission_mode(value)?;
@@ -840,8 +874,10 @@ mod config_cli_tests {
     }
 
     #[test]
-    fn known_settings_has_auto_approve() {
-        assert!(KNOWN_SETTINGS.iter().any(|(k, _)| *k == "auto_approve"));
+    fn known_settings_exclude_keys_without_effect() {
+        for (key, _) in super::SETTINGS_WITHOUT_EFFECT {
+            assert!(!KNOWN_SETTINGS.iter().any(|(k, _)| k == key), "{key}");
+        }
     }
 
     #[test]
