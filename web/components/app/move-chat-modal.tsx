@@ -27,10 +27,10 @@ export function MoveChatModal({
   onMoved: (chat: ChatDetail) => void;
 }) {
   const [query, setQuery] = useState('');
-  const debounced = useDebouncedValue(query, 250);
+  const debounced = useDebouncedValue(query.trim(), 250);
   const read = useCallback((cursor?: string) =>
     listProjects({ q: debounced, limit: 20, ...(cursor && { cursor }) }), [debounced]);
-  const searching = query !== debounced;
+  const searching = query.trim() !== debounced;
   const { items: projects, loading, error, loadMore, reload } = usePagedList(read, open && !searching);
   const pending = useRef(false);
   const [moveState, setMoveState] = useState<'idle' | 'moving' | 'failed'>('idle');
