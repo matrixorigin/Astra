@@ -34,6 +34,38 @@ it('lets the user reach projects past the default first page in the selected ord
   expect(screen.queryByText('Load more')).toBeNull();
 });
 
+it('keeps loaded project pages when only surrounding search whitespace changes', async () => {
+  for (let n = 1; n <= 25; n++) {
+    createProject(owner, { name: 'Lake ' + String(n).padStart(2, '0') });
+  }
+  render(<ProjectsList />);
+  const search = screen.getByRole('textbox', { name: 'Search projects' });
+  fireEvent.change(search, { target: { value: 'Lake' } });
+  fireEvent.click(await screen.findByRole('button', { name: 'Load more' }));
+  await screen.findByText('Lake 25');
+
+  vi.useFakeTimers();
+  try {
+    fireEvent.change(search, { target: { value: ' Lake ' } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(search).toHaveValue(' Lake ');
+    expect(screen.queryByText('Lake 25')).toBeVisible();
+    expect(screen.queryByText('Load more')).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('returns to the empty project list when a search is cleared with spaces', async () => {
+  list.mockResolvedValue({ items: [], nextCursor: null });
+  render(<ProjectsList />);
+  const search = screen.getByRole('textbox', { name: 'Search projects' });
+  fireEvent.change(search, { target: { value: 'Lake' } });
+  await screen.findByText('No results for "Lake"');
+  fireEvent.change(search, { target: { value: '   ' } });
+  expect(await screen.findByText('No projects yet')).toBeVisible();
+});
+
 it('retains the first page and retries the same filtered cursor after a failure', async () => {
   const first = createProject(owner, { name: 'Lake north' });
   const second = createProject(owner, { name: 'Lake south' });
