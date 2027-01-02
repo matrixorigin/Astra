@@ -10,6 +10,15 @@ pub(crate) fn csl_log_path_for(session_id: &str) -> std::path::PathBuf {
 pub(crate) fn csl_store_base_dir() -> std::path::PathBuf {
     session_journal::local_owner_sessions_dir()
 }
+
+// Windows cannot flush a directory like a Unix file. The temporary file
+// is still flushed before replacement, but the rename has no directory barrier.
+#[cfg(windows)]
+pub(crate) fn sync_parent_dir(_path: &std::path::Path) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(not(windows))]
 pub(crate) fn sync_parent_dir(path: &std::path::Path) -> Result<(), String> {
     let Some(parent) = path.parent() else {
         return Ok(());
@@ -47,4 +56,15 @@ pub(crate) fn write_bytes_atomic(
     std::fs::rename(&tmp_path, path)
         .map_err(|e| format!("{label}: replace {}: {e}", path.display()))?;
     sync_parent_dir(path)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_recovery_replaces_existing_file() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("session").join("continuation.json");
+    for data in [b"first", b"again"] {
+        write_bytes_atomic(&path, data, "continuation").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), data);
+    }
 }

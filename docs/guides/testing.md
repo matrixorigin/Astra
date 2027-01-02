@@ -545,6 +545,13 @@ These unsigned debug binaries are for testing only. The startup checks
 do not require a server or login. For CLI chat, configure a reachable
 Astra Server and authentication. Windows Edge runs in the foreground
 and supports read-only workspace file reads and directory listings.
+On Windows, ask the CLI to run `Get-Location` or `git --version` with
+the native `powershell` tool. Review the command before approving it. It runs
+as the signed-in Windows user without loading a profile. No WSL or MCP server
+is required. Only one Astra foreground PowerShell invocation can run at a time
+on the machine. A command may change files. Background descendants are stopped
+when the command ends. Bash and typed workspace writers still require the Unix
+coordination host.
 
 ## Candidate CLI and Edge integration
 

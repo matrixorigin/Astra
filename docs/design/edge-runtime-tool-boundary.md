@@ -589,8 +589,15 @@ administrator provision the required root-owned sticky directory.
   Replacing or unlinking a witness or workspace binding must not admit a second
   generation, and any observed tamper revokes receipt authority permanently
   for the active lease.
-- Platforms without an equivalent trusted namespace and tamper watch fail
-  closed before launching a local command.
+- The Unix observation protocol still refuses unsupported hosts. The native
+  Windows CLI offers foreground PowerShell through a separate Windows process
+  owner. A machine-wide kernel event serializes invocations across checkouts.
+  The executor starts the system PowerShell suspended, assigns it to a
+  kill-on-close job and only then resumes its primary thread. Failure to acquire
+  either the lease or the job prevents execution. The job contains descendants
+  for cleanup. It does not provide filesystem isolation or Unix write receipts.
+  Commands run with the local user's rights after normal policy and approval
+  checks. Bash and typed writers requiring the Unix protocol remain unavailable.
 
 Workspace lease admission uses the asynchronous options APIs with explicit
 cancellation and wait budgets. Observation, mutation, and opaque writer APIs
