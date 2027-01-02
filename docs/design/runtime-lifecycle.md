@@ -253,9 +253,11 @@ Each CLI SSE invocation publishes its server-verified session and run identity
 before terminal output, including resumed sessions. A previously installed
 session id does not bind a new stream observer or authorize timeout cleanup.
 
-One-shot CLI chat registers SIGINT before admission. The first interrupt stops
-local work and uses the captured owner to cancel only the observed exact run,
-within a bounded settlement window (also bounded by any request wall deadline).
+One-shot CLI chat registers SIGINT and, on Unix, SIGTERM before admission. The
+first interrupt stops local work and uses the captured owner to cancel only the
+observed exact run, within a bounded settlement window (also bounded by any
+request wall deadline). Only Ctrl+C counts as a second interrupt, because
+`timeout` can deliver one SIGTERM twice.
 It drains the existing turn and commits the existing canonical partial before
 publishing an interrupted JSON result. Its nullable `interruption_reason` field
 preserves the typed reason, including `user_interrupted`, independently of any
