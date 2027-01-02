@@ -29,6 +29,26 @@ function results(id: string, name: string): SearchResponse {
   };
 }
 
+test('links the focused search field to the selected result until the list clears', async () => {
+  const matches = results('first', 'Atlas');
+  matches.projects.push(...results('second', 'Atlas').projects);
+  vi.mocked(searchWorkspace).mockReset()
+    .mockResolvedValueOnce(matches)
+    .mockResolvedValue({ projects: [], chats: [] });
+  render(<SearchModal open onOpenChange={vi.fn()} />);
+  const input = screen.getByRole('combobox');
+  const rows = await screen.findAllByRole('option', { name: /Atlas/ });
+  expect(input).toHaveFocus();
+  await waitFor(() => expect(input).toHaveAttribute('aria-activedescendant', rows[0]!.id));
+  fireEvent.keyDown(input, { key: 'ArrowDown' });
+  expect(input).toHaveAttribute('aria-activedescendant', rows[1]!.id);
+
+  fireEvent.change(input, { target: { value: 'missing' } });
+  expect(input).not.toHaveAttribute('aria-activedescendant');
+  await screen.findByText('No results for "missing"');
+  expect(input).not.toHaveAttribute('aria-activedescendant');
+});
+
 test.each(['', 'Atlas'])('reopening workspace search with unchanged query %j refreshes before selection', async query => {
   push.mockClear();
   vi.mocked(searchWorkspace).mockReset().mockResolvedValue(results('old-id', 'Old Atlas'));
@@ -50,14 +70,18 @@ test.each(['', 'Atlas'])('reopening workspace search with unchanged query %j ref
   rerender(<SearchModal open onOpenChange={onOpenChange} />);
 
   expect(searchWorkspace).toHaveBeenCalledWith(query, expect.any(AbortSignal));
-  expect(screen.getByRole('combobox')).toHaveValue(query);
+  const input = screen.getByRole('combobox');
+  expect(input).toHaveValue(query);
+  expect(input).not.toHaveAttribute('aria-activedescendant');
   expect(screen.queryByRole('option', { name: /Old Atlas/ })).not.toBeInTheDocument();
   expect(screen.getByText('Searching...')).toBeVisible();
-  fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Enter' });
+  fireEvent.keyDown(input, { key: 'Enter' });
   expect(push).not.toHaveBeenCalled();
 
   await act(async () => { finish(results('new-id', 'New Atlas')); });
-  fireEvent.click(await screen.findByRole('option', { name: /New Atlas/ }));
+  const fresh = await screen.findByRole('option', { name: /New Atlas/ });
+  await waitFor(() => expect(input).toHaveAttribute('aria-activedescendant', fresh.id));
+  fireEvent.click(fresh);
   expect(push).toHaveBeenCalledWith('/projects/new-id');
 });
 
@@ -80,9 +104,12 @@ test('a previously queried term cannot be selected while its newer lookup is pen
   const input = screen.getByRole('combobox');
 
   fireEvent.change(input, { target: { value: 'Atlas' } });
-  expect(await screen.findByRole('option', { name: /Old Atlas/ })).toBeVisible();
+  const old = await screen.findByRole('option', { name: /Old Atlas/ });
+  expect(old).toBeVisible();
+  await waitFor(() => expect(input).toHaveAttribute('aria-activedescendant', old.id));
 
   fireEvent.change(input, { target: { value: 'Beta' } });
+  expect(input).not.toHaveAttribute('aria-activedescendant');
   await waitFor(() => expect(searchWorkspace).toHaveBeenLastCalledWith('Beta', expect.any(AbortSignal)));
   expect(screen.queryByRole('option', { name: /Old Atlas/ })).not.toBeInTheDocument();
 
