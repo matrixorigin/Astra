@@ -10,6 +10,8 @@ import type { SearchResponse } from '@/lib/api/types';
 import { compactRelativeTime } from '@/lib/utils/time';
 import { useDebouncedValue } from '@/hooks/use-debounced-value';
 
+const searchLabel = 'Search chats and projects';
+
 export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
   const router = useRouter();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -49,13 +51,13 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
 
   return (
     <Modal open={open} onOpenChange={onOpenChange} title="Search workspace" titleHidden width={720}>
-      <Command shouldFilter={false} className="bg-surface p-3">
+      <Command label={searchLabel} shouldFilter={false} className="bg-surface p-3">
         <Command.Input
           ref={inputRef}
           autoFocus
           value={query}
           onValueChange={setQuery}
-          placeholder="Search chats and projects"
+          placeholder={searchLabel}
           className="h-12 w-full rounded-control border border-border bg-surface px-4 text-sm outline-none focus:border-accent"
         />
         <Command.List className="mt-2 max-h-[420px] overflow-y-auto">
