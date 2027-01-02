@@ -39,6 +39,17 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it('identifies the file for each Indexed indicator after the project refreshes', async () => {
+  const files = [record, { ...record, id: 'f2', filename: 'notes.txt' }];
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json({ ...initial, files })));
+  render(<ProjectDetail initial={initial} />);
+
+  const indicators = await screen.findAllByRole('img', { name: 'Indexed' });
+  expect(indicators).toHaveLength(2);
+  expect(indicators[0]).toHaveAccessibleDescription('brief.txt');
+  expect(indicators[1]).toHaveAccessibleDescription('notes.txt');
+});
+
 it('allows choosing the same file again after a failed upload', async () => {
   const { request, user, file, input, methods } = setup();
   request
