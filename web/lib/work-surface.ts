@@ -10,6 +10,7 @@ import type {
 import { toolEventIsCancelled, toolTerminalStatus } from "@astra/sdk";
 import { isForeignRunLifecycleEvent } from "@/lib/api/stream-event-helpers";
 import type { PendingRunApproval } from "@/lib/api/run-approval";
+import { graphemeSuffix } from "@/lib/utils/graphemes";
 import {
   blockedRunMessage,
   runWaitingStatusMessage,
@@ -948,7 +949,7 @@ function appendAgentEvent(
     (entry.type === "agent_live_event:output_delta" ||
       entry.type === "agent_live_event:thinking_delta")
   ) {
-    const detail = `${previous.detail ?? ""}${entry.detail ?? ""}`.slice(-2000);
+    const detail = graphemeSuffix(`${previous.detail ?? ""}${entry.detail ?? ""}`, 2000);
     return [
       ...events.slice(0, -1),
       { ...entry, id: previous.id, detail, timestamp },

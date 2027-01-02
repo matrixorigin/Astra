@@ -991,7 +991,13 @@ describe("WorkSurfacePanel", () => {
     ).toBeGreaterThan(0);
   });
 
-  it("shows selected subagent live output as a readable transcript", async () => {
+  it.each([
+    ["short output", "child review result: no critical issues", "child review result: no critical issues"],
+    ["emoji across the cut", "a".repeat(92) + "🚀 done", "a".repeat(92) + "..."],
+    ["emoji ending at the cut", "a".repeat(91) + "🚀 done", "a".repeat(91) + "🚀..."],
+    ["joined emoji cut at the start", "👩‍💻" + "a".repeat(3998), "a".repeat(93) + "...", "a".repeat(3998)],
+    ["emoji fits at the start", "x🚀" + "a".repeat(3998), "🚀" + "a".repeat(91) + "...", "🚀" + "a".repeat(3998)],
+  ])("shows selected subagent live output and preview: %s", async (_, detail, preview, retained = detail) => {
     render(
       <WorkSurfacePanel
         state={{
@@ -1015,7 +1021,7 @@ describe("WorkSurfacePanel", () => {
                   id: "event-output",
                   type: "agent_live_event:output_delta",
                   label: "Output",
-                  detail: "child review result: no critical issues",
+                  detail,
                   tone: "running",
                   timestamp: 2_000,
                 },
@@ -1032,9 +1038,9 @@ describe("WorkSurfacePanel", () => {
       />,
     );
 
-    await screen.findAllByText("Output");
-    expect(
-      screen.getAllByText("child review result: no critical issues").length,
-    ).toBeGreaterThan(0);
+    const button = await screen.findByRole("button", { name: /^Output: / });
+    expect(within(button).getByText(preview)).toBeInTheDocument();
+    expect(button).toHaveAccessibleName(`Output: ${preview}`);
+    expect(screen.getByText(retained, { selector: "p" })).toBeInTheDocument();
   });
 });

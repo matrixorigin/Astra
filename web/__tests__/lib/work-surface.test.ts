@@ -1978,6 +1978,19 @@ describe('work surface reducer', () => {
     });
   });
 
+  it.each([
+    ['output_delta', '🚀', 1999, ''],
+    ['thinking_delta', 'e\u0301', 1999, ''],
+    ['output_delta', '👩‍💻', 1998, ''],
+    ['thinking_delta', '🚀', 1998, '🚀'],
+  ] as const)('keeps the merged %s tail intact for %s followed by %i units', (kind, character, length, kept) => {
+    const tail = 'a'.repeat(length);
+    const event = { type: 'agent_live_event', agent_id: 'agent-live', event_kind: kind } as const;
+    const first = applyWorkSurfaceEvent(createEmptyWorkSurface(), { ...event, content: 'x' + character });
+    const next = applyWorkSurfaceEvent(first, { ...event, content: tail });
+    expect(next.agents[0].events?.at(-1)?.detail).toBe(kept + tail);
+  });
+
   it('streams agent live output and tool lifecycle into the subagent card', () => {
     let state = applyWorkSurfaceEvent(createEmptyWorkSurface(), {
       type: 'agent_spawned',
