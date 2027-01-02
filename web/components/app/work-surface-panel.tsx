@@ -36,7 +36,7 @@ import type {
 } from "@/lib/api/types";
 import { WORKSPACE_EXECUTION_BLOCKED_MESSAGE } from "@/lib/run-status-messages";
 import { cn } from "@/lib/utils/cn";
-import { graphemePrefix } from "@/lib/utils/graphemes";
+import { graphemePrefix, graphemeSuffix } from "@/lib/utils/graphemes";
 import { useVisiblePoll } from "@/lib/use-visible-poll";
 import { workTaskCounts } from "@/lib/work-task-presentation";
 
@@ -1540,11 +1540,11 @@ function agentLiveTranscript(
   const latest = textEvents[textEvents.length - 1];
   const kind: AgentLiveTranscript["kind"] =
     latest.type === "agent_live_event:thinking_delta" ? "thinking" : "output";
-  const detail = textEvents
+  const text = textEvents
     .map((event) => event.detail)
     .filter((detail): detail is string => Boolean(detail))
-    .join("\n")
-    .slice(-4000);
+    .join("\n");
+  const detail = graphemeSuffix(text, 4000);
   return {
     kind,
     label: kind === "thinking" ? "Thinking" : "Output",

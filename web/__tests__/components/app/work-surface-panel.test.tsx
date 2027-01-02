@@ -995,7 +995,9 @@ describe("WorkSurfacePanel", () => {
     ["short output", "child review result: no critical issues", "child review result: no critical issues"],
     ["emoji across the cut", "a".repeat(92) + "🚀 done", "a".repeat(92) + "..."],
     ["emoji ending at the cut", "a".repeat(91) + "🚀 done", "a".repeat(91) + "🚀..."],
-  ])("shows selected subagent live output and preview: %s", async (_, detail, preview) => {
+    ["joined emoji cut at the start", "👩‍💻" + "a".repeat(3998), "a".repeat(93) + "...", "a".repeat(3998)],
+    ["emoji fits at the start", "x🚀" + "a".repeat(3998), "🚀" + "a".repeat(91) + "...", "🚀" + "a".repeat(3998)],
+  ])("shows selected subagent live output and preview: %s", async (_, detail, preview, retained = detail) => {
     render(
       <WorkSurfacePanel
         state={{
@@ -1039,6 +1041,6 @@ describe("WorkSurfacePanel", () => {
     const button = await screen.findByRole("button", { name: /^Output: / });
     expect(within(button).getByText(preview)).toBeInTheDocument();
     expect(button).toHaveAccessibleName(`Output: ${preview}`);
-    expect(screen.getByText(detail, { selector: "p" })).toBeInTheDocument();
+    expect(screen.getByText(retained, { selector: "p" })).toBeInTheDocument();
   });
 });
