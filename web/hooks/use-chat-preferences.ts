@@ -62,6 +62,7 @@ export function useChatPreferences(ownerId: string, detail: ChatDetail, setDetai
   const [edgeWorkspacesError, setEdgeWorkspacesError] = useState<string | null>(
     null,
   );
+  const edgeWorkspaceGeneration = useRef(0);
 
   const choose = useCallback((choice: Choice) => {
     const field = "model" in choice ? "model" : "workspace";
@@ -103,12 +104,15 @@ export function useChatPreferences(ownerId: string, detail: ChatDetail, setDetai
   }, [addToast, captureVisit, chatId, scope, sessionId, setDetail]);
 
   const refreshEdgeWorkspaces = useCallback(async () => {
+    const generation = ++edgeWorkspaceGeneration.current;
     setEdgeWorkspacesLoading(true);
     setEdgeWorkspacesError(null);
     try {
       const status = await getEdgeStatus();
+      if (generation !== edgeWorkspaceGeneration.current) return;
       setEdgeWorkspaces(status.edges);
     } catch (error) {
+      if (generation !== edgeWorkspaceGeneration.current) return;
       if (isNotFoundError(error)) {
         setEdgeWorkspaces([]);
         return;
@@ -119,7 +123,9 @@ export function useChatPreferences(ownerId: string, detail: ChatDetail, setDetai
           : "Failed to load environments.",
       );
     } finally {
-      setEdgeWorkspacesLoading(false);
+      if (generation === edgeWorkspaceGeneration.current) {
+        setEdgeWorkspacesLoading(false);
+      }
     }
   }, []);
 
