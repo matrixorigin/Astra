@@ -208,6 +208,67 @@ async fn memory_list_shows_records_and_can_continue() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn local_inspection_commands_skip_skill_and_mcp_discovery() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+    let server = MockServer::start().await;
+    Mock::given(path("/skills"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "skills": [], "total": 0, "limit": 500, "next_cursor": null
+        })))
+        .mount(&server)
+        .await;
+    let root = tempfile::tempdir().unwrap();
+    let mcp_started = root.path().join("mcp-started");
+    let added = isolated_cli(root.path())
+        .args(["mcp", "add", "-s", "user", "probe", "touch"])
+        .arg(&mcp_started)
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+
+    for args in [
+        &["diff"][..],
+        &["permissions"],
+        &["bug", "print"],
+        &["agent", "list"],
+    ] {
+        let mut command = isolated_cli(root.path());
+        command
+            .args(["--api-url", &server.uri()])
+            .args(args)
+            .env("ASTRA_ACCESS_TOKEN", "local-command-token")
+            .stdin(std::process::Stdio::null());
+        let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+            .await
+            .unwrap_or_else(|_| panic!("astra {args:?} timed out"))
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "astra {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !mcp_started.exists(),
+            "astra {args:?} started an MCP server"
+        );
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.url.path() != "/skills"),
+        "{requests:?}"
+    );
+}
+
+#[cfg(unix)]
 fn isolated_cli(root: &std::path::Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_astra"));
     cmd.env_clear()

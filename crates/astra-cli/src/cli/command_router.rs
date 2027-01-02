@@ -393,6 +393,13 @@ fn repl_bridge_command_requires_access_token(slash_cmd: &str) -> bool {
     matches!(slash_cmd, "/plan" | "/review" | "/grep")
 }
 
+/// Only agent turns use skills and MCP tools. Setting them up starts every
+/// configured MCP server and waits for the remote skill catalog, so commands
+/// that just read local state must not do it.
+fn repl_bridge_command_runs_agent_turn(slash_cmd: &str) -> bool {
+    matches!(slash_cmd, "/plan" | "/review")
+}
+
 async fn repl_bridge_access_token(
     slash_cmd: &str,
     api: &astra_thin_client::ThinClient,
@@ -1273,13 +1280,19 @@ async fn execute_repl_bridge_command_impl(
         handle_debug_command(arg, &state);
         return Ok(ExitCode::Success);
     }
-    maybe_load_project_instructions(&mut state);
 
-    let pipeline_modules = create_pipeline_modules(api, profile).await;
-    state.unified_skill_registry = pipeline_modules.unified_skill_registry.clone();
-    state.mcp_manager = pipeline_modules.mcp_manager.clone();
-
+    // Check sign-in first so commands that need it fail before any slow setup.
     let token = repl_bridge_access_token(slash_cmd, api, profile).await?;
+
+    let _pipeline_modules = if repl_bridge_command_runs_agent_turn(slash_cmd) {
+        maybe_load_project_instructions(&mut state);
+        let modules = create_pipeline_modules(api, profile).await;
+        state.unified_skill_registry = modules.unified_skill_registry.clone();
+        state.mcp_manager = modules.mcp_manager.clone();
+        Some(modules)
+    } else {
+        None
+    };
 
     match slash_cmd {
         "/telemetry" => slash_telemetry::handle_telemetry_command(arg, &state),

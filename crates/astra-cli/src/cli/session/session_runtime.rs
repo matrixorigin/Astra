@@ -193,18 +193,17 @@ async fn create_pipeline_modules_inner(
     // CLI and Web aligned for shared server capabilities without pretending
     // that project-local CLI skills are available to Web sessions.
     // Runner terminals are bound for the life of the process and cannot read /skills.
-    // Other sessions resolve the token on each call so login and refresh still work.
-    let remote_catalog = crate::cli::runner_terminal_auth::active()
-        .is_none()
-        .then(|| {
-            let profile_owned = profile.map(str::to_string);
-            let token_provider: astra_runtime::capabilities::TokenProvider =
-                std::sync::Arc::new(move || current_access_token(profile_owned.as_deref()));
-            astra_runtime::capabilities::RemoteSkillCatalogProvider::new(
-                api.clone(),
-                token_provider,
-            )
-        });
+    // A one-shot command cannot sign in later. Without a token it would only wait
+    // out the catalog's startup retries, so leave the catalog out.
+    // Interactive sessions resolve the token on each call so login and refresh still work.
+    let can_read_remote_catalog = crate::cli::runner_terminal_auth::active().is_none()
+        && (!connect_external || fresh_access_token(api, profile).await.is_some());
+    let remote_catalog = can_read_remote_catalog.then(|| {
+        let profile_owned = profile.map(str::to_string);
+        let token_provider: astra_runtime::capabilities::TokenProvider =
+            std::sync::Arc::new(move || current_access_token(profile_owned.as_deref()));
+        astra_runtime::capabilities::RemoteSkillCatalogProvider::new(api.clone(), token_provider)
+    });
     let unified_skill_registry = if connect_external {
         astra_runtime::capabilities::build_cli_local_skill_registry(remote_catalog, project_root)
             .await
@@ -3249,9 +3248,10 @@ mod tests {
     use super::{
         ACCESS_TOKEN_REFRESH_SKEW_SECS, BannerTextStyle, RestoredSessionState, ServerDefaultModel,
         SilentRefreshError, access_token_needs_refresh, create_pipeline_modules,
-        current_access_token, current_git_root, default_model_selection_from_access,
-        ensure_state_default_model, fetch_server_model_catalog, fresh_access_token, git_root_from,
-        initialize_session_state, load_server_model_access, model_default_invalid_reason_message,
+        create_pipeline_modules_quiet, current_access_token, current_git_root,
+        default_model_selection_from_access, ensure_state_default_model,
+        fetch_server_model_catalog, fresh_access_token, git_root_from, initialize_session_state,
+        load_server_model_access, model_default_invalid_reason_message,
         model_selection_for_name_from_catalog, pending_recovery_status_line,
         resolve_server_default_model, resolve_server_model_selection, restore_history_from_journal,
         restore_session_state_from_journal, restored_journal_state,
@@ -3412,6 +3412,77 @@ mod tests {
         let api = astra_thin_client::ThinClient::new(&mock.uri(), None).unwrap();
         let _modules = create_pipeline_modules(&api, None).await;
         assert_eq!(mock.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[serial_test::serial]
+    #[tokio::test(start_paused = true)]
+    async fn one_shot_pipeline_does_not_wait_for_a_catalog_it_cannot_read() {
+        let _home = crate::tests::HomeGuard::temp();
+        let _credentials = isolate_credentials();
+        let _token = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let api = astra_thin_client::ThinClient::new("http://127.0.0.1:9", None).unwrap();
+
+        let started = tokio::time::Instant::now();
+        let _modules = create_pipeline_modules_quiet(&api, None).await;
+
+        let waited = started.elapsed();
+        assert!(
+            waited < std::time::Duration::from_secs(1),
+            "signed out, so retrying the remote catalog cannot succeed: {waited:?}"
+        );
+    }
+
+    #[serial_test::serial]
+    #[tokio::test]
+    async fn one_shot_pipeline_refreshes_an_expired_token_before_reading_the_catalog() {
+        let _home = crate::tests::HomeGuard::temp();
+        let _credentials = isolate_credentials();
+        let _token = crate::test_utils::ProcessEnvGuard::remove("ASTRA_ACCESS_TOKEN");
+        let mut credentials = CredentialsFile::default();
+        credentials.profiles.insert(
+            "default".to_string(),
+            Profile {
+                account_id: Some("user-id-1".to_string()),
+                access_token: Some(jwt_with_exp(1)),
+                refresh_token: Some("old-refresh".to_string()),
+                ..Profile::default()
+            },
+        );
+        save_credentials(&credentials).unwrap();
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth/refresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "user_id": "user-id-1",
+                "access_token": "fresh-access",
+                "refresh_token": "fresh-refresh"
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/skills"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer fresh-access",
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "skills": [],
+                "limit": 500,
+                "total": 0,
+                "next_cursor": null
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+
+        let api = astra_thin_client::ThinClient::new(&mock.uri(), None).unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            create_pipeline_modules_quiet(&api, None),
+        )
+        .await
+        .expect("the catalog must be read with a usable token on the first attempt");
     }
 
     #[tokio::test]
