@@ -1,8 +1,8 @@
 'use client';
 
-import { Command } from 'cmdk';
+import { Command, useCommandState } from 'cmdk';
 import { useRouter } from 'next/navigation';
-import { useEffect, useRef, useState } from 'react';
+import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { TuiEntityMark } from '@/components/app/tui-entity-mark';
 import { Modal } from '@/components/ui/modal';
 import { searchWorkspace } from '@/lib/api/search';
@@ -58,6 +58,7 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
           placeholder="Search chats and projects"
           className="h-12 w-full rounded-control border border-border bg-surface px-4 text-sm outline-none focus:border-accent"
         />
+        <ActiveSearchResult inputRef={inputRef} />
         <Command.List className="mt-2 max-h-[420px] overflow-y-auto">
           <Command.Empty className="px-3 py-8 text-center text-sm text-text-muted">
             {emptyText}
@@ -117,4 +118,19 @@ export function SearchModal({ open, onOpenChange }: { open: boolean; onOpenChang
       </Command>
     </Modal>
   );
+}
+
+// cmdk 1.1.1 can read the active id before React commits the first async option.
+// Follow cmdk's selection after the DOM update, including when results disappear.
+function ActiveSearchResult({ inputRef }: { inputRef: RefObject<HTMLInputElement | null> }) {
+  const value = useCommandState(state => state.value);
+  useLayoutEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    const list = input.ownerDocument.getElementById(input.getAttribute('aria-controls') ?? '');
+    const selected = value && list?.querySelector('[role="option"][aria-selected="true"]');
+    if (selected && selected.id) input.setAttribute('aria-activedescendant', selected.id);
+    else input.removeAttribute('aria-activedescendant');
+  }, [inputRef, value]);
+  return null;
 }
