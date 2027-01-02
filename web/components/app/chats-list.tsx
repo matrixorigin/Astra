@@ -15,13 +15,13 @@ import { subscribeChatLifecycleChange } from '@/lib/chat-lifecycle-events';
 
 export function ChatsList({ projectId = null }: { projectId?: string | null }) {
   const [query, setQuery] = useState('');
-  const debounced = useDebouncedValue(query, 250);
+  const searchTerm = query.trim();
+  const debounced = useDebouncedValue(searchTerm, 250);
   const read = useCallback((cursor?: string) =>
     listChats({ projectId, q: debounced, cursor, limit: 50 }), [debounced, projectId]);
   const { items, loading, error, reload, loadMore } = usePagedList(read);
   useEffect(() => subscribeChatLifecycleChange(reload), [reload]);
-  const searching = query !== debounced;
-  const searchTerm = debounced.trim();
+  const searching = searchTerm !== debounced;
 
   return (
     <div className="h-full overflow-y-auto overscroll-contain px-8 py-8">
