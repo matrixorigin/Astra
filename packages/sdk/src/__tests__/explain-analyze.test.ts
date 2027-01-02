@@ -280,6 +280,56 @@ describe("Explain Analyze graph reducer", () => {
     expect(graph.conflictedNodeIds).toEqual(["stage"]);
   });
 
+  it.each([false, true])("withholds disputed terminal times in reports (reused event ID: %s)", (reuseId) => {
+    const first = finished("turn", "turn", 0, 117);
+    const replay = finished("turn", "turn", 0, 419, {
+      event_id: reuseId ? first.event_id : "other:finish",
+    });
+    const known = finished("stage", "preparation", 0, 23);
+
+    for (const facts of [[first, replay, known], [replay, first, known]]) {
+      const graph = reduceExplainAnalyzeEvents(facts);
+      expect(graph.conflictedNodeIds).toEqual(["turn"]);
+      const turn = graph.nodes.find(node => node.nodeId === "turn")!;
+      expect(turn.terminalObserved).toBe(true);
+      expect(turn.durationMs).toBeUndefined();
+      expect(turn.endElapsedMs).toBeUndefined();
+      const text = renderExplainAnalyzeText(facts);
+      const html = renderExplainAnalyzeHtml(facts);
+      expect(text).toContain("turn · unknown · unknown (conflicting facts)");
+      expect(html).toContain("Conflicting facts");
+      for (const report of [text, html]) {
+        expect(report).not.toMatch(/\b(117|419) ms/);
+        expect(report).toContain("23 ms");
+      }
+    }
+  });
+
+  it("checks a finish discarded because it reused the start event ID", () => {
+    const start = started("turn", "turn", 0);
+    const discarded = finished("turn", "turn", 0, 117, { event_id: start.event_id });
+    const other = finished("turn", "turn", 0, 419);
+
+    for (const facts of [[start, discarded, other], [start, other, discarded]]) {
+      const graph = reduceExplainAnalyzeEvents(facts);
+      expect(graph.conflictedNodeIds).toEqual(["turn"]);
+      expect(graph.nodes[0].durationMs).toBeUndefined();
+      expect(graph.nodes[0].endElapsedMs).toBeUndefined();
+    }
+  });
+
+  it.each([
+    [{ outcome: "failed" }, 0, 0],
+    [{ duration_ms: 1 }, 0, undefined],
+    [{ elapsed_ms: 1 }, undefined, 0],
+  ] as const)("keeps each agreed zero measurement with %j", (change, end, duration) => {
+    const turn = finished("turn", "turn", 0, 0);
+    const graph = reduceExplainAnalyzeEvents([turn, { ...turn, ...change }]);
+    expect(graph.conflictedNodeIds).toEqual(["turn"]);
+    expect(graph.nodes[0].endElapsedMs).toBe(end);
+    expect(graph.nodes[0].durationMs).toBe(duration);
+  });
+
   it("detects contradictory start offsets and attempt identity in either arrival order", () => {
     const start = started("attempt", "provider_attempt", 10, {
       round_index: 0,

@@ -785,6 +785,16 @@ export function reduceExplainAnalyzeEvents(
       diagnostics.push({ code: "unresolved_terminal_node", nodeId: node.nodeId });
     }
   }
+  if (conflictedNodeIds.size > 0) {
+    // Recheck all valid finishes, including those dropped by event ID deduplication.
+    for (const event of events) {
+      if (!isExplainAnalyzeEventV1(event) || event.transition !== "finished") continue;
+      const node = nodes.get(event.node_id);
+      if (!node?.conflicted) continue;
+      if (node.endElapsedMs !== event.elapsed_ms) delete node.endElapsedMs;
+      if (node.durationMs !== event.duration_ms) delete node.durationMs;
+    }
+  }
   for (const nodeId of conflictedNodeIds) diagnostics.push({ code: "conflicting_fact", nodeId });
   diagnoseCycles(nodeById, "parent_cycle", (node) => node.parentNodeId ? [node.parentNodeId] : [], diagnostics);
   diagnoseCycles(nodeById, "dependency_cycle", (node) => node.dependencyNodeIds, diagnostics);
