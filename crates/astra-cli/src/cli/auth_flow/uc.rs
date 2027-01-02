@@ -867,7 +867,19 @@ pub(crate) async fn choose_workspace(
         );
         None
     } else if !std::io::stdin().is_terminal() {
-        None
+        // Nobody declined the prompt, so this must not look like "Skip for now".
+        eprintln!("Available MOI workspaces:");
+        for choice in &choices {
+            eprintln!(
+                "  {} ({})",
+                terminal_text(&choice.name),
+                terminal_text(&choice.id)
+            );
+        }
+        return Err(
+            "choosing a workspace requires an interactive terminal; run `astra auth workspace <ID>`"
+                .into(),
+        );
     } else {
         let mut labels = vec!["Skip for now".to_string()];
         labels.extend(
