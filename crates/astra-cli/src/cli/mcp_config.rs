@@ -291,6 +291,9 @@ fn mcp_add_at_path(
     args: &[String],
     path: &std::path::Path,
 ) -> Result<(), String> {
+    if command.trim().is_empty() {
+        return Err("MCP server command must not be empty".to_owned());
+    }
     let config_lock = lock_mcp_config(path)?;
     let mut config = read_mcp_config(path)?;
 
@@ -338,6 +341,12 @@ fn mcp_add_json_at_path(name: &str, json: &str, path: &std::path::Path) -> Resul
     if !entry.is_object() {
         return Err("JSON config must be an object".to_string());
     }
+    if entry.get("mcpServers").is_some() {
+        return Err(
+            "JSON config must be a single server object without an mcpServers wrapper".to_owned(),
+        );
+    }
+    crate::manifest_loader::validate_mcp_json_server_entry(&entry)?;
 
     let config_lock = lock_mcp_config(path)?;
     let mut config = read_mcp_config(path)?;
@@ -821,6 +830,55 @@ mod mcp_cli_tests {
         assert!(super::mcp_add_json_at_path("fixture", "not json", &path).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
         super::mcp_add_json_at_path("fixture", r#"{"command":"fixture"}"#, &path).unwrap();
+    }
+
+    #[test]
+    fn mcp_add_validation_rejects_blank_commands_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        make_config(&path, serde_json::json!({}));
+        let before = std::fs::read(&path).unwrap();
+
+        for command in ["", " \t\n"] {
+            let error = mcp_add_at_path("fixture", command, &[], &path)
+                .expect_err("blank commands must be rejected");
+            assert!(error.contains("command"), "{error}");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn mcp_add_validation_rejects_invalid_json_servers_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        make_config(&path, serde_json::json!({}));
+        let before = std::fs::read(&path).unwrap();
+        let cases = [
+            (r#"{"command":"fixture","args":[7]}"#, "field types"),
+            (r#"{"command":7}"#, "field types"),
+            (
+                r#"{"type":"http","url":"https://example.invalid"}"#,
+                "transport",
+            ),
+            (r#"{}"#, "command"),
+            (r#"{"command":" \t"}"#, "command"),
+            (r#"{"type":"sse"}"#, "url"),
+            (r#"{"type":"ws","url":"  "}"#, "url"),
+            (
+                r#"{"mcpServers":{"fixture":{"command":"fixture"}}}"#,
+                "single server object",
+            ),
+        ];
+
+        for (json, expected_error) in cases {
+            let error = super::mcp_add_json_at_path("fixture", json, &path)
+                .expect_err("invalid server entries must be rejected");
+            assert!(
+                error.contains(expected_error),
+                "expected {expected_error:?} in {error:?} for {json}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
     }
 
     #[test]

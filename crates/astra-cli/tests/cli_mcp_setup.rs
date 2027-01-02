@@ -120,16 +120,29 @@ fn local_setup_reuses_scopes_and_preserves_secrets_on_failures() {
         .status
         .success()
     );
-    // A permissive diagnostic must not claim success for a file chat rejects.
+    let before_blank = std::fs::read(&config_path).unwrap();
+    let rejected = run(root, &["mcp", "add", "blank", " \t", "-s", "project"]);
+    assert!(!rejected.status.success());
+    assert!(text(&rejected).contains("command"));
+    assert_eq!(std::fs::read(&config_path).unwrap(), before_blank);
+
+    // Invalid field types are rejected before they can poison the whole file.
     let malformed = serde_json::json!({
         "command":env!("CARGO_BIN_EXE_mock_mcp_server"), "args":[7, secret]
     })
     .to_string();
-    assert!(
-        run(root, &["mcp", "add-json", "malformed", &malformed])
-            .status
-            .success()
-    );
+    let before_malformed = std::fs::read(&config_path).unwrap();
+    let rejected = run(root, &["mcp", "add-json", "malformed", &malformed]);
+    assert!(!rejected.status.success(), "{}", text(&rejected));
+    assert!(text(&rejected).contains("field types"));
+    assert!(!text(&rejected).contains(secret));
+    assert_eq!(std::fs::read(&config_path).unwrap(), before_malformed);
+
+    // Preserve coverage for diagnostics when a bad file is edited externally.
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["mcpServers"]["malformed"] = serde_json::from_str(&malformed).unwrap();
+    std::fs::write(&config_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
     for action in ["ping", "test", "get"] {
         let rejected = run(root, &["mcp", action, "malformed"]);
         assert!(!rejected.status.success(), "{action}: {}", text(&rejected));

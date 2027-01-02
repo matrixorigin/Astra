@@ -212,6 +212,51 @@ struct McpJsonServerEntry {
     disabled: bool,
 }
 
+impl McpJsonServerEntry {
+    fn validate(&self) -> Result<(), String> {
+        if self.disabled {
+            return Ok(());
+        }
+        match self.r#type.as_str() {
+            "stdio" | "" => {
+                if self
+                    .command
+                    .as_deref()
+                    .map_or(true, |command| command.trim().is_empty())
+                {
+                    return Err("MCP stdio transport requires a non-empty command".to_owned());
+                }
+            }
+            "sse" | "streamable_http" | "ws" => {
+                if self
+                    .url
+                    .as_deref()
+                    .map_or(true, |url| url.trim().is_empty())
+                {
+                    return Err(format!(
+                        "MCP {} transport requires a non-empty url",
+                        self.r#type
+                    ));
+                }
+            }
+            _ => {
+                return Err(
+                    "Unsupported MCP transport; expected stdio, sse, streamable_http, or ws"
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_mcp_json_server_entry(value: &serde_json::Value) -> Result<(), String> {
+    let entry: McpJsonServerEntry = serde_json::from_value(value.clone()).map_err(|_| {
+        "Invalid MCP server JSON field types; expected string type/command/url/authToken, string array args, string maps env/headers, and boolean disabled".to_owned()
+    })?;
+    entry.validate()
+}
+
 fn default_stdio() -> String {
     "stdio".to_owned()
 }
@@ -220,6 +265,7 @@ fn json_entry_to_config(name: &str, entry: &McpJsonServerEntry) -> Option<McpSer
     if entry.disabled {
         return None;
     }
+    entry.validate().ok()?;
     let transport = match entry.r#type.as_str() {
         "stdio" | "" => {
             let mut command = vec![entry.command.clone()?];
