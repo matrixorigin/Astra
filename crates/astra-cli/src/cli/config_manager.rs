@@ -651,6 +651,12 @@ fn config_set(key: &str, value: &str) -> Result<(), String> {
         check_permission_settings_path()?;
         parse_user_permission_mode(value)?;
     }
+    if key == "api_url" {
+        // Same check as startup (ThinClient::new), so a bad value cannot lock the CLI.
+        url::Url::parse(value.trim_end_matches('/')).map_err(|_| {
+            format!("invalid api_url '{value}': expected a URL such as http://127.0.0.1:17001")
+        })?;
+    }
     let mut settings = read_settings()?;
 
     // Parse value: try bool, then number, then keep as string
