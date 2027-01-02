@@ -40,6 +40,48 @@ it("announces a failed chat search and clears the alert when the same query succ
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
+it("restores the empty chat list when a search is replaced with spaces", async () => {
+  list.mockResolvedValue({ items: [], nextCursor: null });
+  render(<ChatsPage />);
+  await screen.findByRole("heading", { name: "No chats yet" });
+  const input = screen.getByRole("textbox", { name: "Search chats" });
+  fireEvent.change(input, { target: { value: "Kyoto" } });
+  await screen.findByRole("heading", { name: 'No results for "Kyoto"' });
+
+  fireEvent.change(input, { target: { value: "   " } });
+  await screen.findByRole("heading", { name: "No chats yet" });
+  expect(screen.getByText("Start a new conversation to see it here.")).toBeInTheDocument();
+  expect(input).toHaveValue("   ");
+});
+
+it("keeps loaded chat pages when only surrounding search whitespace changes", async () => {
+  list.mockResolvedValueOnce(page("recent"))
+    .mockResolvedValueOnce(page("notes", "50"))
+    .mockResolvedValueOnce(page("plans"))
+    .mockResolvedValue(page("notes", "50"));
+  render(<ChatsPage />);
+  await screen.findByText("recent");
+  const input = screen.getByRole("textbox", { name: "Search chats" });
+  fireEvent.change(input, { target: { value: "Lake  Bay" } });
+  fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+  await screen.findByText("plans");
+  expect(list).toHaveBeenLastCalledWith(expect.objectContaining({ q: "Lake  Bay", cursor: "50" }));
+
+  vi.useFakeTimers();
+  try {
+    fireEvent.change(input, { target: { value: " Lake  Bay " } });
+    expect(screen.getByText("plans")).toBeVisible();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(input).toHaveValue(" Lake  Bay ");
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(screen.getByText("notes")).toBeVisible();
+    expect(screen.getByText("plans")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("keeps one row per chat when new activity shifts the next page", async () => {
   const boundary = page("previous title").items[0];
   list.mockResolvedValueOnce({
